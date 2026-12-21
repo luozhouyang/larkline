@@ -4529,7 +4529,7 @@ async fn acp_permission_card_callback_router_allows_operator_or_admin_and_reject
     assert_eq!(handled.as_deref(), Some("已处理。"));
     let outcome = task.await.expect("permission handler task");
     match outcome {
-        agent_client_protocol::v1::schema::RequestPermissionOutcome::Selected(selected) => {
+        larkline_agent::acp_sdk::v1::schema::RequestPermissionOutcome::Selected(selected) => {
             assert_eq!(selected.option_id.0.as_ref(), "opt_allow");
         }
         other => panic!("expected selected outcome, got {other:?}"),

@@ -207,36 +207,7 @@ pub struct PromptContext {
     pub source: String,
 }
 
-/// One inbound attachment, rendered in the `<attachments>` section.
-///
-/// Field names and order mirror `BridgePromptAttachment` in
-/// `src/agent/prompt.ts`; absent optional fields are omitted from the JSON so
-/// a skipped/rejected entry never fabricates metadata it does not have.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PromptAttachment {
-    /// Absolute path of the cached file on this machine.
-    pub path: String,
-    /// `"image"`, `"file"`, `"audio"`, `"video"` or `"sticker"`.
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hash: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub size: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mime: Option<String>,
-    /// The message the attachment arrived with.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_message_id: Option<String>,
-    /// `"required"` or `"optional"`; inbound message resources are optional.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub requiredness: Option<String>,
-    /// `"accepted"`, `"rejected"` or `"skipped"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decision: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rejection_reason: Option<String>,
-}
+pub use larkline_core::domain::message::PromptAttachment;
 
 /// Build the per-message prompt. `<`/`>`/`&` are escaped so the injected JSON
 /// can never be confused for the XML-ish section tags.

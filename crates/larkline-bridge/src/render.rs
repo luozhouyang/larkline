@@ -49,8 +49,8 @@
 
 use std::time::Duration;
 
-use agent_client_protocol::v1::schema::PermissionOptionKind;
 use larkline_agent::acp::schema::{ElicitationForm, FormField, FormFieldKind};
+use larkline_agent::acp_interaction::sdk::PermissionOptionKind;
 use larkline_agent::{AgentEvent, TerminationReason, UserQuestion};
 use serde_json::{Value, json};
 
@@ -4419,7 +4419,7 @@ mod new_session_card_tests {
 
     #[test]
     fn acp_permission_card_maps_options_masks_preview_and_builds_signed_payloads() {
-        use agent_client_protocol::v1::schema::PermissionOptionKind;
+        use larkline_agent::acp_interaction::sdk::PermissionOptionKind;
 
         assert_eq!(
             acp_permission_option_label(PermissionOptionKind::AllowOnce, "x").as_deref(),
