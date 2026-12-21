@@ -157,6 +157,14 @@ pub enum AgentEvent {
     Notice { message: String },
     /// A pending permission/question request was withdrawn by the agent.
     PermissionCancelled { request_id: String },
+    /// ACP interaction (permission or elicitation) is waiting on the user.
+    ///
+    /// This is a non-rendered activity signal for the idle watchdog: waiting
+    /// on an approval/form card must keep the run alive, just like an
+    /// in-flight tool call. Renderers ignore it.
+    InteractionPending { request_id: String },
+    /// ACP interaction finished or was withdrawn; the run may idle again.
+    InteractionResolved { request_id: String },
     /// The final answer, when the protocol distinguishes it from commentary.
     FinalText { content: String },
     Usage {

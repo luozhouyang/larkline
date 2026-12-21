@@ -16,6 +16,9 @@ pub struct CodexArgsInput {
     /// `None` means "ignore rules" (the default); `Some(false)` keeps them.
     pub ignore_rules: Option<bool>,
     pub model: Option<String>,
+    /// Reasoning effort forwarded as `-c model_reasoning_effort="..."`.
+    /// Omitted when `None` so the CLI keeps its configured default.
+    pub effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +49,10 @@ pub fn build_codex_args(input: &CodexArgsInput) -> Result<Vec<String>, CodexArgE
     if let Some(model) = &input.model {
         global.push("--model".into());
         global.push(model.clone());
+    }
+    if let Some(effort) = &input.effort {
+        global.push("-c".into());
+        global.push(format!("model_reasoning_effort=\"{effort}\""));
     }
     global.push("-c".into());
     global.push("approval_policy=\"never\"".into());
@@ -499,6 +506,57 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--model", "gpt-5"]));
         assert!(args.iter().any(|a| a == "--ignore-user-config"));
         assert!(!args.iter().any(|a| a == "--ignore-rules"));
+    }
+
+    #[test]
+    fn effort_is_mapped_to_a_codex_config_override() {
+        let mut input = base();
+        input.effort = Some("high".into());
+        assert_eq!(
+            build_codex_args(&input).unwrap(),
+            vec![
+                "exec",
+                "--json",
+                "--sandbox",
+                "danger-full-access",
+                "-c",
+                "model_reasoning_effort=\"high\"",
+                "-c",
+                "approval_policy=\"never\"",
+                "-c",
+                "shell_environment_policy.inherit=\"all\"",
+                "--ignore-rules",
+                "--skip-git-repo-check",
+                "-C",
+                "/work",
+                "-",
+            ]
+        );
+    }
+
+    #[test]
+    fn effort_is_omitted_when_not_selected() {
+        let args = build_codex_args(&base()).unwrap();
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.contains("model_reasoning_effort"))
+        );
+    }
+
+    #[test]
+    fn effort_is_a_global_flag_before_resume() {
+        let mut input = base();
+        input.thread_id = Some("thread-123".into());
+        input.model = Some("gpt-5-codex".into());
+        input.effort = Some("medium".into());
+        let args = build_codex_args(&input).unwrap();
+        let effort = args
+            .iter()
+            .position(|arg| arg == "model_reasoning_effort=\"medium\"")
+            .expect("effort override is present");
+        assert_eq!(args[effort - 1], "-c");
+        assert!(effort < args.iter().position(|arg| arg == "resume").unwrap());
     }
 
     #[test]

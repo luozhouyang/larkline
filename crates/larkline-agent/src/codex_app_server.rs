@@ -28,6 +28,8 @@ pub struct CodexThreadConfig {
     pub cwd: String,
     pub sandbox: SandboxMode,
     pub model: Option<String>,
+    /// Reasoning effort sent as the `model_reasoning_effort` config override.
+    pub effort: Option<String>,
     /// Bridge instructions; sent as `developerInstructions` so Codex keeps its
     /// own base instructions.
     pub developer_instructions: Option<String>,
@@ -58,6 +60,9 @@ pub fn thread_start_request(id: u64, config: &CodexThreadConfig) -> Value {
     if let Some(model) = &config.model {
         params["model"] = json!(model);
     }
+    if let Some(effort) = &config.effort {
+        params["config"]["model_reasoning_effort"] = json!(effort);
+    }
     if let Some(instructions) = &config.developer_instructions {
         params["developerInstructions"] = json!(instructions);
     }
@@ -74,6 +79,9 @@ pub fn thread_resume_request(id: u64, thread_id: &str, config: &CodexThreadConfi
     });
     if let Some(model) = &config.model {
         params["model"] = json!(model);
+    }
+    if let Some(effort) = &config.effort {
+        params["config"]["model_reasoning_effort"] = json!(effort);
     }
     if let Some(instructions) = &config.developer_instructions {
         params["developerInstructions"] = json!(instructions);
@@ -191,10 +199,10 @@ impl CodexAppServerTranslator {
     }
 
     pub fn translate_notification(&mut self, method: &str, params: &Value) -> Vec<AgentEvent> {
-        if self.thread_id.is_none() {
-            if let Some(thread_id) = params.get("threadId").and_then(Value::as_str) {
-                self.thread_id = Some(thread_id.to_string());
-            }
+        if self.thread_id.is_none()
+            && let Some(thread_id) = params.get("threadId").and_then(Value::as_str)
+        {
+            self.thread_id = Some(thread_id.to_string());
         }
         match method {
             "thread/started" => {
@@ -226,10 +234,10 @@ impl CodexAppServerTranslator {
                 match status {
                     "completed" => {
                         let mut events = Vec::new();
-                        if let Some(text) = self.last_agent_message.take() {
-                            if !text.is_empty() {
-                                events.push(AgentEvent::FinalText { content: text });
-                            }
+                        if let Some(text) = self.last_agent_message.take()
+                            && !text.is_empty()
+                        {
+                            events.push(AgentEvent::FinalText { content: text });
                         }
                         events.push(AgentEvent::Done {
                             session_id: self.thread_id.clone(),
@@ -668,6 +676,7 @@ mod tests {
             cwd: "/work".into(),
             sandbox: SandboxMode::WorkspaceWrite,
             model: Some("gpt-5".into()),
+            effort: None,
             developer_instructions: Some("bridge".into()),
         };
         let start = thread_start_request(2, &config);
@@ -685,11 +694,36 @@ mod tests {
         let resume = thread_resume_request(3, "thr_1", &config);
         assert_eq!(resume["method"], "thread/resume");
         assert_eq!(resume["params"]["threadId"], "thr_1");
+        assert!(
+            start["params"]["config"]
+                .get("model_reasoning_effort")
+                .is_none()
+        );
+        assert!(
+            resume["params"]["config"]
+                .get("model_reasoning_effort")
+                .is_none()
+        );
 
         let turn = turn_start_request(4, "thr_1", "hello", &["/tmp/a.png".into()]);
         assert_eq!(turn["method"], "turn/start");
         assert_eq!(turn["params"]["input"][0]["text"], "hello");
         assert_eq!(turn["params"]["input"][1]["type"], "localImage");
+    }
+
+    #[test]
+    fn thread_requests_carry_reasoning_effort_when_selected() {
+        let config = CodexThreadConfig {
+            cwd: "/work".into(),
+            sandbox: SandboxMode::WorkspaceWrite,
+            model: None,
+            effort: Some("high".into()),
+            developer_instructions: None,
+        };
+        let start = thread_start_request(2, &config);
+        assert_eq!(start["params"]["config"]["model_reasoning_effort"], "high");
+        let resume = thread_resume_request(3, "thr_1", &config);
+        assert_eq!(resume["params"]["config"]["model_reasoning_effort"], "high");
     }
 
     #[test]

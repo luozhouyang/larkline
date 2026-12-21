@@ -22,6 +22,9 @@ pub struct ClaudeArgsInput<'a> {
     pub system_prompt_file: Option<&'a Path>,
     pub session_id: Option<&'a str>,
     pub model: Option<&'a str>,
+    /// Reasoning effort level (`low`, `medium`, `high`, `xhigh`, `max` on
+    /// current Claude Code). Omitted when `None` so the CLI keeps its default.
+    pub effort: Option<&'a str>,
     /// Feed the prompt as a `stream-json` user frame and keep stdin open for
     /// control responses. Required by the permission-prompt control protocol.
     pub stream_json_input: bool,
@@ -83,6 +86,10 @@ pub fn build_claude_args(input: &ClaudeArgsInput<'_>) -> Vec<String> {
     if let Some(model) = input.model {
         args.push("--model".into());
         args.push(model.into());
+    }
+    if let Some(effort) = input.effort {
+        args.push("--effort".into());
+        args.push(effort.into());
     }
     args
 }
@@ -173,16 +180,17 @@ impl ClaudeStreamTranslator {
             .get("requires_user_interaction")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if requires_user_interaction && tool_name == "AskUserQuestion" {
-            if let Some(questions) = parse_user_questions(&input) {
-                out.push(AgentEvent::QuestionRequest {
-                    request_id,
-                    tool_name,
-                    questions,
-                    raw_input: input,
-                });
-                return;
-            }
+        if requires_user_interaction
+            && tool_name == "AskUserQuestion"
+            && let Some(questions) = parse_user_questions(&input)
+        {
+            out.push(AgentEvent::QuestionRequest {
+                request_id,
+                tool_name,
+                questions,
+                raw_input: input,
+            });
+            return;
         }
         out.push(AgentEvent::PermissionRequest {
             request_id,
@@ -246,10 +254,10 @@ impl ClaudeStreamTranslator {
             };
             match string_field(block, "type").as_deref() {
                 Some("text") => {
-                    if let Some(text) = string_field(block, "text") {
-                        if !text.is_empty() {
-                            out.push(AgentEvent::Text { delta: text });
-                        }
+                    if let Some(text) = string_field(block, "text")
+                        && !text.is_empty()
+                    {
+                        out.push(AgentEvent::Text { delta: text });
                     }
                 }
                 Some("thinking") => {
@@ -383,6 +391,7 @@ mod tests {
             system_prompt_file: Some(Path::new("/tmp/sys.txt")),
             session_id: Some("s-1"),
             model: Some("claude-sonnet-4-5"),
+            effort: None,
             stream_json_input: false,
             permission_prompt_tool: false,
         });
@@ -397,9 +406,44 @@ mod tests {
             args.windows(2)
                 .any(|w| w == ["--model", "claude-sonnet-4-5"])
         );
+        assert!(!args.iter().any(|arg| arg == "--effort"));
         assert!(
             args.windows(2)
                 .any(|w| w == ["--permission-mode", "bypassPermissions"])
+        );
+    }
+
+    #[test]
+    fn effort_is_mapped_to_the_cli_flag() {
+        let args = build_claude_args(&ClaudeArgsInput {
+            permission_mode: None,
+            system_prompt_file: None,
+            session_id: None,
+            model: Some("claude-sonnet-5"),
+            effort: Some("high"),
+            stream_json_input: false,
+            permission_prompt_tool: false,
+        });
+        assert_eq!(
+            &args[args.len() - 4..],
+            ["--model", "claude-sonnet-5", "--effort", "high"]
+        );
+    }
+
+    #[test]
+    fn no_effort_flag_preserves_the_existing_argv_snapshot() {
+        let args = build_claude_args(&ClaudeArgsInput::default());
+        assert_eq!(
+            args,
+            vec![
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
+                "--permission-mode",
+                "bypassPermissions",
+            ]
         );
     }
 
@@ -410,6 +454,7 @@ mod tests {
             system_prompt_file: None,
             session_id: None,
             model: None,
+            effort: None,
             stream_json_input: true,
             permission_prompt_tool: true,
         });

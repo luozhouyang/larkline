@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-larkline-core.workspace = true
+agent-client-protocol = { version = "5.9", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
