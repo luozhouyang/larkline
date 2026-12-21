@@ -14,7 +14,8 @@ larkline is a single, self-contained static binary that bridges Feishu / Lark me
 
 ## What it does
 
-- Forwards Feishu / Lark messages to a local Claude Code or Codex CLI. DM the bot directly, or `@`-mention it in a group.
+- Forwards Feishu / Lark messages to a local coding agent CLI: Claude Code, Codex or OpenCode (ACP). DM the bot directly, or `@`-mention it in a group.
+- **Session = group chat**: `/new` creates a new group chat whose session remembers its project/working directory, agent, model and reasoning effort. `/session` inspects and changes those settings; `/new chat` stays as a compatibility alias for `/new`, and the old "start over" behavior is now `/clear` / `/reset`.
 - **Streaming card**: the answer and a tool summary update on one Lark card while the agent works. Running cards carry a stop button. After about 8.5 minutes the run rolls over to a fresh card instead of going silent.
 - **Session continuity**: each chat or topic thread resumes its own agent session. A session is only resumed from the working directory it was created in.
 - **Queueing and batching**: messages sent in quick succession run as one turn; messages that arrive during a run wait for the next one. The queue is written through to disk and restored after a restart; the chat gets a short restored-count notice. `/stop` aborts the current run and drops its queued batch.
@@ -34,6 +35,7 @@ larkline is a single, self-contained static binary that bridges Feishu / Lark me
 - One local coding agent installed and logged in:
   - Claude Code: `claude`, see https://docs.anthropic.com/en/docs/claude-code/quickstart
   - Codex CLI: `codex`, see https://developers.openai.com/codex/cli
+  - OpenCode: `opencode` with ACP support (`opencode acp --help` must succeed). Log in to your providers in a terminal with `opencode auth login`; larkline does not perform provider login.
 - A Feishu / Lark **PersonalAgent** app. `larkline onboard` can create and bind one through the QR flow.
 - Network access to Feishu / Lark from the machine running the bridge.
 
@@ -104,7 +106,7 @@ The easiest path creates a PersonalAgent app through the QR device flow:
 larkline onboard
 ```
 
-A QR code renders in the terminal. Scan it with Feishu / Lark, confirm in the app, and the profile is written to `~/.larkline/config.json`. The default profile name is `bot` (then `bot-2`, `bot-3`, …); use `--name` to choose one, `--agent codex` for Codex, and `--tenant lark` for a Lark global app.
+A QR code renders in the terminal. Scan it with Feishu / Lark, confirm in the app, and the profile is written to `~/.larkline/config.json`. The default profile name is `bot` (then `bot-2`, `bot-3`, …); use `--name` to choose one, `--agent claude|codex|opencode` for the default agent, and `--tenant lark` for a Lark global app.
 
 If you already have a PersonalAgent app, create the profile directly:
 
@@ -112,7 +114,7 @@ If you already have a PersonalAgent app, create the profile directly:
 larkline profile create claude --app-id cli_xxx
 ```
 
-The command prompts for the App Secret without echoing it. Pass `--agent codex` for Codex, `--tenant lark` for a Lark global app, and `--app-secret` when a script needs to supply the secret non-interactively. `--no-use` creates the profile without making it active.
+The command prompts for the App Secret without echoing it. Pass `--agent claude|codex|opencode` for the default agent, `--tenant lark` for a Lark global app, and `--app-secret` when a script needs to supply the secret non-interactively. `--no-use` creates the profile without making it active.
 
 You do not need to choose a project directory up front. The bridge creates a profile-managed default workspace; use `/cd <absolute path>` in Feishu / Lark to switch to a real project later.
 
@@ -122,7 +124,7 @@ You do not need to choose a project directory up front. The bridge creates a pro
 larkline doctor
 ```
 
-`doctor` checks the state directory, config, profiles, active profile, app id, keystore decryption, the agent binary, and (as a warning) `lark-cli`. It exits non-zero when a required check fails.
+`doctor` checks the state directory, config, profiles, active profile, app id, keystore decryption, agent binaries and (as a warning) `lark-cli`. Agent checks honor each profile's `agents.binaries` override, print the resolved path and `--version`, and for OpenCode also require `opencode acp --help` to succeed. They do not check provider login; if login is missing, run `opencode auth login` in a terminal. It exits non-zero when a required check fails.
 
 ### 3. Run in the foreground
 
@@ -132,7 +134,7 @@ larkline run
 
 `run` prints the profile, app, tenant, agent and workspace, then connects to the Feishu / Lark long connection. Send a direct message or `@`-mention the bot in a group. Press `Ctrl-C` to stop.
 
-Use `larkline run --dry-run` to validate config, credentials and the agent binary without connecting. `--cwd` selects a working directory for this run when the profile does not define `workspaces.default`.
+Use `larkline run --dry-run` to validate config, credentials and the agent binary without connecting or starting an ACP process. `--agent <claude|codex|opencode>` overrides the profile default for one run, and `--cwd` selects a working directory for this run when the profile does not define `workspaces.default`.
 
 ### 4. Run as a service
 
@@ -167,10 +169,10 @@ Daemon stdout/stderr logs are under `~/.larkline/profiles/<profile>/logs/daemon/
 
 | Command | What it does |
 |---|---|
-| `larkline run [--cwd <path>] [--dry-run]` | Run the bridge in the foreground. `--dry-run` validates and prints what would run without connecting. |
-| `larkline doctor` | Check config, credentials, keystore, profiles and agent binaries. Non-zero exit on a failed required check. |
-| `larkline onboard [--name <name>] [--agent claude\|codex] [--tenant feishu\|lark] [--no-use]` | Create a profile by scanning a QR code (app registration device flow). |
-| `larkline profile list\|create\|use\|remove\|show` | Manage profiles. `create` needs `--app-id`; it also accepts `--app-secret`, `--agent`, `--tenant` and `--no-use`. `remove` takes `--yes` and `--purge-secret`. `show` prints one profile as JSON. |
+| `larkline run [--cwd <path>] [--agent claude\|codex\|opencode] [--dry-run]` | Run the bridge in the foreground. `--agent` overrides the profile default for this run. `--dry-run` validates and prints what would run without connecting or starting ACP. |
+| `larkline doctor` | Check config, credentials, keystore, profiles and agent binaries (including OpenCode ACP support). Non-zero exit on a failed required check. |
+| `larkline onboard [--name <name>] [--agent claude\|codex\|opencode] [--tenant feishu\|lark] [--no-use]` | Create a profile by scanning a QR code (app registration device flow). |
+| `larkline profile list\|create\|use\|remove\|show` | Manage profiles. `create` needs `--app-id`; it also accepts `--app-secret`, `--agent claude\|codex\|opencode`, `--tenant` and `--no-use`. `remove` takes `--yes` and `--purge-secret`. `show` prints one profile as JSON. |
 | `larkline secrets get\|set\|list\|remove` | Manage the encrypted keystore. `get` speaks the exec-provider JSON protocol on stdin/stdout; `list` prints ids, never values. |
 | `larkline upgrade [--check] [--target-version <v>]` | Report the latest release and print the installer command. It never replaces the binary automatically; it needs network access. |
 | `larkline start` | Install (if needed) and start the OS-managed daemon. |
@@ -189,10 +191,16 @@ Global options: `--home <path>` (defaults to `$LARKLINE_HOME` or `~/.larkline`),
 
 | Command | Effect |
 |---|---|
-| `/new`, `/reset` | Clear the current session for this chat/topic. |
+| `/new [群名] [--project <name\|path>] [--agent <claude\|codex\|opencode>] [--model <model>] [--effort <effort>]` | Create a new session by creating a new group chat. With no parameters, open a two-step card wizard. Requires the app to have the `im:chat` permission. |
+| `/new chat [群名]` | Compatibility alias for `/new`; it keeps working and reminds you to use `/new`. |
+| `/clear`, `/reset` | Interrupt the current run and clear the session context while keeping the scope's project, agent, model, effort and timeout settings. |
+| `/session [show\|project <name\|path>\|agent <claude\|codex\|opencode>\|model <model\|default>\|effort <effort\|default>]` | Show or change the current session's settings. `show` is open; changes are admin only. Changing `project` or `agent` interrupts the run and resets the session; `model`/`effort` do not interrupt and apply to the active or next run. |
+| `/resume [use <session-id>]` | List recent sessions for the effective agent/cwd or bind a specific session id. In group chats the list is hidden; `use` works there. |
 | `/cd <absolute path>` | Switch this chat/topic's working directory. The path must exist and be absolute; it is canonicalized. |
 | `/pwd` | Show the effective working directory. |
-| `/status` | Show profile, agent, app id, tenant, cwd, reply mode, whether a session is resumable and the live run scopes. |
+| `/ws [list\|save <name>\|use <name>\|remove <name>]` | Manage named project aliases (`/work` is an alias; admin only). |
+| `/status` | Show profile, app id, tenant, effective project/agent/model/effort, cwd, reply mode, runtime state, OpenCode version/options, whether a session is resumable and the live run scopes. |
+| `/doctor` | Admin-only in-chat self-check of the effective agent, binary/runtime state, session and OpenCode config options. |
 | `/config` | Show the current reply preferences and concurrency cap. |
 | `/config set messageReply <card\|markdown\|text>` | Set the reply mode (admin only). |
 | `/config set showToolCalls <true\|false>` | Show or hide tool summaries (admin only). |
@@ -211,13 +219,23 @@ Global options: `--home <path>` (defaults to `$LARKLINE_HOME` or `~/.larkline`),
 Notes:
 
 - DMs do not need an `@` mention. Groups require one by default; set `access.requireMentionInGroup` to `false` to relax that.
-- `/config set`, `/meeting` and `/stop <scope>` are admin commands. They accept a sender in `access.admins`; while the admin list is empty, a sender in `access.allowedUsers` is accepted instead. The runtime app owner is also accepted. If the owner lookup fails, non-admins are denied.
-- `/config` reads are open to any sender the message policy already admitted.
-- Commands bypass the debounce queue and drop anything already waiting for that scope (chat or topic).
+- `/config set`, `/meeting`, `/stop <scope>`, `/cd`, `/ws`, `/doctor` and the modifying subcommands of `/session` are admin commands. They accept a sender in `access.admins`; while the admin list is empty, a sender in `access.allowedUsers` is accepted instead. The runtime app owner is also accepted. If the owner lookup fails, non-admins are denied.
+- `/config`, `/status`, `/pwd`, `/resume` and `/session show` are open to any sender the message policy already admitted.
+- Commands bypass the debounce queue and drop anything already waiting for that scope (chat or topic). The exceptions are `/session model` and `/session effort`, which leave the active run and queued work intact.
 - `/stop <scope>` aborts a run that has no chat scope of its own. `/status` lists the live scopes.
 - `maxConcurrentRuns` caps concurrent agent runs across IM, comment and meeting runs. When the cap is reached, IM batches stay queued; comment and meeting runs wait briefly for a slot and then reply with a timeout notice.
 - `/meeting` additionally requires the profile's `meeting.enabled` to be `true`, and the app must have the VC bot scopes.
-- Commands are replied to as text, not as interactive cards.
+- `/new` without parameters and the confirmation card are interactive cards; `/session`, `/status`, `/doctor` and most other commands reply as text.
+
+## Sessions as chats
+
+A session is bound to a chat or topic. `/new` creates a new ordinary Feishu / Lark group chat, makes the requester its owner, and saves the new session's settings against that group. You then talk to the bot in the new group. Creating the group calls `POST /open-apis/im/v1/chats`, so the app needs the `im:chat` permission and the requester must be in the app's availability scope.
+
+Each scope remembers its project/working directory, agent, model and reasoning effort, independently from the bot-wide defaults. Existing chats keep working: they inherit the profile defaults until you change them with `/session`. `/session project` and `/session agent` validate the target, interrupt the active run, reset the cached session and clear queued work. `/session model` and `/session effort` save the choice without interrupting the current run; OpenCode applies them to an active ACP session when possible, otherwise the next run picks them up.
+
+For OpenCode, the valid model and effort values are whatever the current project's ACP `configOptions` advertise. They are cached after the first session response (or a `config_option_update`) and shown by `/session show`, `/status` and `/doctor`. If a saved value is not in the current list, larkline does not send it to the agent; it falls back to the option's current/default value and tells you in the chat.
+
+Legacy states are migrated on load: `/new` no longer clears a chat, `/new chat` is a compatibility alias that points to `/new`, and clearing context is `/clear` (or `/reset`).
 
 ## Reply modes
 
@@ -257,6 +275,19 @@ A profile fragment looks like this. Do not replace the whole `config.json` with 
       }
     }
   },
+  "agents": {
+    "enabled": ["claude", "codex", "opencode"],
+    "binaries": {
+      "claude": "/Users/me/.local/bin/claude",
+      "opencode": "/Users/me/.opencode/bin/opencode"
+    }
+  },
+  "defaults": {
+    "agent": "claude",
+    "project": "app",
+    "model": "claude-opus-4-8",
+    "effort": "high"
+  },
   "preferences": {
     "messageReply": "card",
     "showToolCalls": true,
@@ -275,7 +306,9 @@ A profile fragment looks like this. Do not replace the whole `config.json` with 
 
 The binary preserves config fields it does not read yet, so a round-trip never drops settings.
 
-### App Secret and the keystore
+- `agents.enabled` lists the agents this bot may use; when absent, all known agents (`claude`, `codex`, `opencode`) are enabled. `agents.binaries` maps an agent to its executable path and takes precedence over the `CLAUDE_BIN` / `CODEX_BIN` / `OPENCODE_BIN` environment variables and `PATH`.
+- `defaults` selects the default agent/project/model/effort for new scopes. `defaults.agent` falls back to the legacy `agentKind`, then to the first enabled agent; `defaults.model` falls back to the legacy `preferences.model`. Per-chat changes made with `/session` override these defaults for that chat only.
+- `larkline run --agent <kind>` overrides the default agent for one run. `larkline doctor`, `run` and `profile` commands all honor `agents.binaries`.
 
 `profile create` and `onboard` encrypt the App Secret into the profile's `secrets.enc` using AES-256-GCM. The config stores only a reference (`source: "exec"`, `provider: "bridge"`, `id: "app-<app_id>"`); the plaintext never appears in `config.json`.
 
@@ -294,6 +327,9 @@ The encryption key is derived from the machine's hostname and your user name, pl
 | `LARKLINE_HOME` | State root. Defaults to `~/.larkline`; `--home` overrides it. |
 | `LARKLINE_PROFILE` | Profile for this process. `--profile` overrides it. |
 | `LARKLINE_CALLBACK_SECRET` | Optional override for the HMAC key used to verify card buttons rendered by the agent. When absent, the profile App Secret is used as key version 1. |
+| `CLAUDE_BIN`, `CODEX_BIN`, `OPENCODE_BIN` | Executable override for the corresponding agent when `agents.binaries` does not set one. |
+
+Precedence for an agent binary is `agents.binaries.<agent>` in the profile, then the matching `*_BIN` variable, then `PATH`.
 
 The pre-rename fallbacks `LARK_CHANNEL_HOME`, `LARK_CHANNEL_PROFILE` and `LARK_CHANNEL_CALLBACK_SECRET` are still read when the new names are absent.
 
@@ -304,6 +340,23 @@ For callbacks, the key defaults to the profile App Secret, so tokens minted by a
 The profile may define a default working directory at `workspaces.default`. If it does not, the bridge uses the profile-managed default workspace under `<state-root>-workspaces/<profile>/default` (`~/.larkline-workspaces/<profile>/default` with the default home) and creates it on demand.
 
 The working directory is the current directory for an agent run, not a filesystem sandbox. Actual file access still depends on the agent process and its permissions.
+
+### OpenCode (ACP)
+
+OpenCode is driven through the official Rust ACP SDK and `opencode acp`. Before using it:
+
+1. Install OpenCode so that `opencode acp --help` succeeds. `larkline doctor` checks the binary's `--version` and `acp --help` (honoring `agents.binaries.opencode` if set).
+2. Log in to your model providers in a terminal with `opencode auth login`. Login is interactive and cannot be completed inside Feishu / Lark; auth failures in a run include this command as guidance.
+3. Enable `opencode` in `agents.enabled` (the default already includes it), optionally choose it with `/new --agent opencode` or `/session agent opencode`, and make sure the provider/model you want is configured in OpenCode.
+
+Behavior and boundaries:
+
+- The ACP runtime is shared by the adapter and starts lazily on the first run. `larkline run --dry-run`, `doctor`, capability lookups and unopened `/status` views do not start it. `/status`, `/session show` and `/doctor` report whether the runtime is running, its cached version, current model/effort and config options; a crashed runtime is restarted on the next run and pending interactions for the old runtime are cancelled.
+- Model and effort choices come from ACP `configOptions` returned by session creation/load/resume responses and `config_option_update` notifications. There is no hard-coded OpenCode model list. Before the first session response the list may be empty; `/session model` and `/session effort` reject unknown values dynamically once options are cached. A valid choice is applied with `session/set_config_option` when a session is active, otherwise on the next run.
+- ACP prompt capabilities decide message encoding: images are sent as image content blocks only when the agent advertises `promptCapabilities.image`; otherwise larkline falls back to text path references. Streamed text, thinking, tool calls/results, diffs and usage are rendered in the same card pipeline as Claude/Codex.
+- `/resume` lists OpenCode sessions through ACP `session/list` only when explicitly requested, lazily starting the runtime, following cursors with a 100-session cap, filtering by the current working directory and hiding OpenCode child sessions. Group chats do not display the list (only `/resume use <id>` works); DMs show recent candidates.
+- larkline handles slash commands it owns before the agent sees them. A message starting with `/` that matches a larkline command (for example `/help`, `/status`, `/new`, `/session`) is handled by larkline and cannot invoke an OpenCode slash command or skill with the same name; other `/`-prefixed messages are passed through to OpenCode.
+- OpenCode elicitation is supported for form schemas larkline can render (strings/enums, booleans, integers/numbers, required fields and custom "other" input). Unsupported schemas, and headless comment/meeting runs, are cancelled cleanly instead of hanging the agent.
 
 ### Permissions and approvals
 
@@ -321,8 +374,10 @@ The profile's `permissions` block selects the agent's access and whether tool pr
 
 - **Claude Code** with `default` or `acceptEdits` uses its stdio permission-prompt protocol. A tool prompt arrives as a separate card showing the agent and working directory, the command/path, and a collapsible parameters panel. `允许本次` echoes the original input; `本次会话都允许` sends the CLI's session suggestion when one is available; `拒绝` tells the model the user refused. `plan` and `bypassPermissions` never ask and keep the one-shot path. Parameters are shown in full up to a 12KB card budget; oversized inputs are cut with a visible notice.
 - **Codex** with `read-only` or `workspace-write` runs through `codex app-server` (the plain `codex exec` protocol has no way to ask for approval). Command, file-change and additional-permission requests use the same card. `danger-full-access` keeps `codex exec` and never prompts.
+- **OpenCode** handles ACP `session/request_permission` requests. Following `permissions.defaultAccess`: `full` auto-allows; `read-only` auto-allows read/search tools and rejects edits, execution, deletes and moves; `workspace` auto-allows reads and edits inside the cwd but turns execute, delete, move, edits outside the cwd and unknown tools into approval cards. Buttons come from the permission options OpenCode offers (allow once/always, reject once/always). Headless comment and meeting runs never send cards and auto-reject anything that would require approval. OpenCode interaction cards time out after 5 minutes (deny/cancel), and stopping the run, a crashed runtime or a replaced session cancels pending interactions fail-closed.
+- **OpenCode elicitation forms**: ACP `elicitation/create` requests in form mode become Feishu form cards with string/enum selects, text inputs, booleans and integer/number fields, required markers and optional custom "other" inputs. Submissions are validated against the schema before being returned (declined or cancelled cleanly on request/timeout/headless runs); an invalid submission shows an error toast without replying to the agent, and result cards do not echo submitted sensitive values. Unsupported schemas (for example multi-select or nested arrays) are cancelled without sending a card.
 - **User questions** (`AskUserQuestion` and Codex `request_user_input`) use the same card channel: options become buttons, multiple questions are answered one by one, multi-select questions get a submit button, and free-text questions render a Feishu form with input boxes. Mixed option/free-text questions (and `isOther` choices) use a hybrid card with both buttons and inputs. Answers go back to the agent in its native shape.
-- Only the sender of the run's first message can answer; a click from anyone else is rejected. Ten minutes without a decision denies the tool/question automatically, and a card that cannot be sent is denied immediately. The approval/question card is a normal (non-streaming) message, so it is not affected by the 8.5-minute progress-card limit.
+- Only the sender of the run's first message can answer; a click from anyone else is rejected. Claude/Codex approval and question cards time out after ten minutes; OpenCode ACP cards time out after five minutes. A card that cannot be sent is denied immediately. The approval/question card is a normal (non-streaming) message, so it is not affected by the 8.5-minute progress-card limit.
 - The card is posted in the chat, so other chat members can see the command and tool parameters (only the initiator can click). Do not use a group chat for approvals if the tool input is sensitive.
 - Comment and meeting runs do not have an approval-card flow; they keep the agent's non-interactive behavior. Run those scopes with full access if the agent needs to execute tools there.
 - This needs a recent Claude Code with the stdio permission-prompt protocol, or a recent Codex with `codex app-server`. `larkline doctor` does not probe the approval protocol; if the installed CLI is too old, the run reports the CLI's error instead of silently auto-approving.
@@ -357,8 +412,10 @@ The app needs the VC bot scopes, and the tenant must support the VC bot capabili
 | Path | Content |
 |---|---|
 | `~/.larkline/config.json` | Root config: `activeProfile` and `profiles` |
-| `~/.larkline/profiles/<profile>/sessions.json` | Resumable session per chat/topic scope |
-| `~/.larkline/profiles/<profile>/workspaces.json` | Per-scope working directory overrides |
+| `~/.larkline/profiles/<profile>/sessions.json` | Resumable session per chat/topic scope and agent |
+| `~/.larkline/profiles/<profile>/workspaces.json` | Legacy per-scope working directory overrides |
+| `~/.larkline/profiles/<profile>/projects.json` | Named project aliases managed by `/ws` |
+| `~/.larkline/profiles/<profile>/scope-settings.json` | Per-scope project, agent, model and effort settings |
 | `~/.larkline/profiles/<profile>/pending.json` | Durable per-scope message queue (24-hour per-message TTL, mode 0600) |
 | `~/.larkline/profiles/<profile>/secrets.enc` | Encrypted App Secret and other secrets |
 | `~/.larkline/profiles/<profile>/.keystore.salt` | Per-profile keystore salt |
@@ -412,11 +469,11 @@ items remain:
 
 ## FAQ
 
-**The bot is silent, or the local agent never replies.** Run `larkline doctor` first. Then check that the agent CLI is installed and logged in, and send `/status` to see the current cwd and whether a session is resumable. `/new` often fixes a stale session.
+**The bot is silent, or the local agent never replies.** Run `larkline doctor` first. Then check that the agent CLI is installed and logged in (for OpenCode, run `opencode auth login` in a terminal), and send `/status` to see the current cwd, runtime state, model options and whether a session is resumable. Use `/clear` to reset a stale context without losing settings, or `/new` to start a fresh session in a new group.
 
 **The card stops updating and no answer arrives.** If the run passed about 8.5 minutes, look for a newer card in the same chat: the bridge rolls the progress over to a fresh card and puts the final answer there. Only if that new card could not be created does it fall back to sending the final answer as a separate message.
 
-**Can I use Claude Code for one bot and Codex for another?** Yes. Create two profiles with different `--agent` values and run one service per profile. The agent kind is set at profile creation; create a new profile if you need to switch it.
+**Can I use Claude Code for one bot and Codex for another?** Yes. Create two profiles with different `--agent` values and run one service per profile. A single profile can also enable multiple agents in `agents.enabled` and choose one per session with `/new --agent` or `/session agent`; `defaults.agent` (or the legacy `agentKind`) sets the fallback.
 
 **How do I change the App Secret?** Run `larkline secrets set app-<app_id>`, then restart the bridge or service. The config reference stays the same.
 
