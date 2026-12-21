@@ -151,10 +151,8 @@ fn render_text_impl(view: &RunView, opts: TextRenderOptions, include_footer: boo
 
     if let Some(notice) = terminal_notice(view, opts.idle_timeout_minutes, markdown) {
         parts.push(notice);
-    } else if include_footer {
-        if let Some(footer) = footer_line(view, markdown) {
-            parts.push(footer);
-        }
+    } else if include_footer && let Some(footer) = footer_line(view, markdown) {
+        parts.push(footer);
     }
 
     // Masking happens before truncation so a cut can never expose a partial
@@ -185,14 +183,15 @@ pub fn mask_emails(text: &str) -> String {
             // non-local byte. If that byte is `@` and the domain does not
             // match, no later start inside the run can match either, so copy
             // the run and continue (avoids quadratic rescanning).
-            if i < bytes.len() && bytes[i] == b'@' {
-                if let Some(end) = match_domain(bytes, i + 1) {
-                    out.push_str(&text[run_start..i]);
-                    out.push_str("[at]");
-                    out.push_str(&text[i + 1..end]);
-                    i = end;
-                    continue;
-                }
+            if i < bytes.len()
+                && bytes[i] == b'@'
+                && let Some(end) = match_domain(bytes, i + 1)
+            {
+                out.push_str(&text[run_start..i]);
+                out.push_str("[at]");
+                out.push_str(&text[i + 1..end]);
+                i = end;
+                continue;
             }
             out.push_str(&text[run_start..i]);
             continue;

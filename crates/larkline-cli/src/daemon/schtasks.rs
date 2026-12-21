@@ -212,20 +212,20 @@ pub struct TaskState {
 pub fn parse_status(text: &str) -> TaskState {
     let mut state = TaskState::default();
     for line in text.lines() {
-        if let Some(value) = field_after_colon(line, "Status") {
-            if value.eq_ignore_ascii_case("running") {
-                state.running = true;
-            }
+        if let Some(value) = field_after_colon(line, "Status")
+            && value.eq_ignore_ascii_case("running")
+        {
+            state.running = true;
         }
-        if state.pid.is_none() {
-            if let Some(value) = field_after_colon(line, "Process ID") {
-                state.pid = parse_u32_prefix(value);
-            }
+        if state.pid.is_none()
+            && let Some(value) = field_after_colon(line, "Process ID")
+        {
+            state.pid = parse_u32_prefix(value);
         }
-        if state.last_exit.is_none() {
-            if let Some(value) = field_after_colon(line, "Last Result") {
-                state.last_exit = parse_i32_prefix(value);
-            }
+        if state.last_exit.is_none()
+            && let Some(value) = field_after_colon(line, "Last Result")
+        {
+            state.last_exit = parse_i32_prefix(value);
         }
     }
     state

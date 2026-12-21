@@ -63,7 +63,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
 fn replace(from: &Path, to: &Path) -> Result<()> {
     match fs::rename(from, to) {
         Ok(()) => Ok(()),
-        Err(err) if cfg!(windows) && to.exists() => {
+        Err(_err) if cfg!(windows) && to.exists() => {
             // Windows cannot atomically replace an existing file. Removing the
             // destination first trades atomicity for correctness; the caller
             // holds the config lock, so a concurrent reader is not expected.

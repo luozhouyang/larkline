@@ -664,16 +664,16 @@ impl MediaCache {
         let mut removed: HashSet<PathBuf> = HashSet::new();
         let mut removed_count = 0usize;
 
-        if !policy.cache_ttl.is_zero() {
-            if let Some(cutoff) = SystemTime::now().checked_sub(policy.cache_ttl) {
-                for file in &files {
-                    if file.modified < cutoff
-                        && !protect.contains(&file.path)
-                        && remove_cache_file(&file.path).await
-                    {
-                        removed.insert(file.path.clone());
-                        removed_count += 1;
-                    }
+        if !policy.cache_ttl.is_zero()
+            && let Some(cutoff) = SystemTime::now().checked_sub(policy.cache_ttl)
+        {
+            for file in &files {
+                if file.modified < cutoff
+                    && !protect.contains(&file.path)
+                    && remove_cache_file(&file.path).await
+                {
+                    removed.insert(file.path.clone());
+                    removed_count += 1;
                 }
             }
         }

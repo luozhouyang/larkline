@@ -208,7 +208,9 @@ impl KeepaliveState {
             self.consecutive_down = 0;
             decision.network_down_ticks = Some(self.network_down_ticks);
             decision.log_network_down = self.network_down_ticks == 1
-                || self.network_down_ticks % NETWORK_DOWN_LOG_EVERY == 0;
+                || self
+                    .network_down_ticks
+                    .is_multiple_of(NETWORK_DOWN_LOG_EVERY);
             return decision;
         }
 
@@ -338,10 +340,10 @@ async fn run<H: KeepaliveHost>(host: Arc<H>, mut shutdown: watch::Receiver<bool>
         if let Some(after_ticks) = decision.network_recovered_after {
             tracing::info!(after_ticks, "network reachable again");
         }
-        if let Some(network_down_ticks) = decision.network_down_ticks {
-            if decision.log_network_down {
-                tracing::warn!(network_down_ticks, "network unreachable");
-            }
+        if let Some(network_down_ticks) = decision.network_down_ticks
+            && decision.log_network_down
+        {
+            tracing::warn!(network_down_ticks, "network unreachable");
         }
         if let Some(consecutive_down) = decision.consecutive_down {
             tracing::warn!(

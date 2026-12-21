@@ -69,7 +69,7 @@ fn get_protocol(ctx: &AppContext) -> anyhow::Result<()> {
     let mut values = Map::new();
     let mut errors = Map::new();
     for id in ids {
-        match lookup(&ctx, &id)? {
+        match lookup(ctx, &id)? {
             Some(value) => {
                 values.insert(id, Value::String(value));
             }
@@ -92,7 +92,7 @@ fn get_protocol(ctx: &AppContext) -> anyhow::Result<()> {
 
 /// Search every profile's keystore, then fall back to declared providers.
 fn lookup(ctx: &AppContext, id: &str) -> anyhow::Result<Option<String>> {
-    for (name, _profile) in &ctx.root.profiles {
+    for name in ctx.root.profiles.keys() {
         let keystore = keystore_for(&ctx.root_dir, name)?;
         if let Some(value) = keystore.get(id)? {
             return Ok(Some(value));

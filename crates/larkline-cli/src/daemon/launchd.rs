@@ -159,15 +159,15 @@ pub fn print_args(uid: u32, label: &str) -> Vec<String> {
 pub fn parse_status(text: &str) -> ParsedStatus {
     let mut parsed = ParsedStatus::default();
     for line in text.lines() {
-        if parsed.pid.is_none() {
-            if let Some(value) = value_after(line, "pid = ") {
-                parsed.pid = parse_u32_prefix(value);
-            }
+        if parsed.pid.is_none()
+            && let Some(value) = value_after(line, "pid = ")
+        {
+            parsed.pid = parse_u32_prefix(value);
         }
-        if parsed.last_exit.is_none() {
-            if let Some(value) = value_after(line, "last exit code = ") {
-                parsed.last_exit = parse_i32_prefix(value);
-            }
+        if parsed.last_exit.is_none()
+            && let Some(value) = value_after(line, "last exit code = ")
+        {
+            parsed.last_exit = parse_i32_prefix(value);
         }
     }
     parsed

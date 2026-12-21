@@ -184,15 +184,17 @@ pub fn status_args(unit: &str) -> Vec<String> {
 pub fn parse_status(text: &str) -> ParsedStatus {
     let mut parsed = ParsedStatus::default();
     for line in text.lines() {
-        if parsed.pid.is_none() {
-            if let Some(value) = field_after_colon(line, "Main PID") {
-                parsed.pid = parse_u32_prefix(value);
-            }
+        if parsed.pid.is_none()
+            && let Some(value) = field_after_colon(line, "Main PID")
+        {
+            parsed.pid = parse_u32_prefix(value);
         }
-        if parsed.last_exit.is_none() && line.contains("ExecStart=") && line.contains("status=") {
-            if let Some((_, value)) = line.rsplit_once("status=") {
-                parsed.last_exit = parse_i32_prefix(value);
-            }
+        if parsed.last_exit.is_none()
+            && line.contains("ExecStart=")
+            && line.contains("status=")
+            && let Some((_, value)) = line.rsplit_once("status=")
+        {
+            parsed.last_exit = parse_i32_prefix(value);
         }
     }
     parsed

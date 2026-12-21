@@ -175,10 +175,10 @@ impl OwnerGate {
 
     async fn resolve_at(&self, app_id: &str, now: Instant) -> OwnerSnapshot {
         let mut cache = lock(&self.cache).await;
-        if let Some(refreshed_at) = cache.refreshed_at {
-            if now.saturating_duration_since(refreshed_at) < self.refresh_interval {
-                return snapshot(&cache);
-            }
+        if let Some(refreshed_at) = cache.refreshed_at
+            && now.saturating_duration_since(refreshed_at) < self.refresh_interval
+        {
+            return snapshot(&cache);
         }
 
         match tokio::time::timeout(OWNER_FETCH_TIMEOUT, self.source.fetch_owner(app_id)).await {

@@ -206,7 +206,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex(value: &str) -> Option<Vec<u8>> {
-    if value.len() % 2 != 0 || value.len() != 64 {
+    if !value.len().is_multiple_of(2) || value.len() != 64 {
         return None;
     }
     let mut out = Vec::with_capacity(32);
@@ -427,14 +427,14 @@ impl CallbackAuth {
         app_secret: Option<&str>,
     ) -> Option<Self> {
         let mut keys = configured_keys(profile, env);
-        if keys.is_empty() {
-            if let Some(secret) = app_secret.filter(|secret| !secret.is_empty()) {
-                keys.push(CallbackKey {
-                    version: 1,
-                    secret: secret.to_string(),
-                    retired: false,
-                });
-            }
+        if keys.is_empty()
+            && let Some(secret) = app_secret.filter(|secret| !secret.is_empty())
+        {
+            keys.push(CallbackKey {
+                version: 1,
+                secret: secret.to_string(),
+                retired: false,
+            });
         }
         Self::new(keys)
     }
@@ -540,14 +540,14 @@ impl CallbackAuth {
         // snapshot over a newer one. A failed write is logged, not fatal: the
         // token is still consumed in memory, which is what TS does when its
         // async persist fails.
-        if let Some(store) = &self.nonce_store {
-            if let Err(err) = store.persist(&nonces) {
-                tracing::warn!(
-                    path = %store.path().display(),
-                    error = %err,
-                    "cannot persist an accepted callback nonce"
-                );
-            }
+        if let Some(store) = &self.nonce_store
+            && let Err(err) = store.persist(&nonces)
+        {
+            tracing::warn!(
+                path = %store.path().display(),
+                error = %err,
+                "cannot persist an accepted callback nonce"
+            );
         }
         Ok(payload)
     }
@@ -582,7 +582,7 @@ fn configured_keys(
         }];
     }
     for name in [CALLBACK_SECRET_ENV, LEGACY_CALLBACK_SECRET_ENV] {
-        if let Some(secret) = env(name).and_then(|value| trimmed(value)) {
+        if let Some(secret) = env(name).and_then(trimmed) {
             return vec![CallbackKey {
                 version: 1,
                 secret,

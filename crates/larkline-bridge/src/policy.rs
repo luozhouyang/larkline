@@ -51,10 +51,10 @@ pub fn allowed(
 }
 
 fn require_mention(profile: &ProfileConfig) -> bool {
-    if let Some(access) = profile.access.as_ref() {
-        if let Some(value) = access.require_mention_in_group {
-            return value;
-        }
+    if let Some(access) = profile.access.as_ref()
+        && let Some(value) = access.require_mention_in_group
+    {
+        return value;
     }
     profile
         .preferences

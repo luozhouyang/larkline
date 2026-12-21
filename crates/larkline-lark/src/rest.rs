@@ -70,10 +70,10 @@ impl RestClient {
     /// Tenant access token, cached until shortly before expiry.
     pub async fn tenant_token(&self) -> RestResult<String> {
         let mut cache = self.token.lock().await;
-        if let Some(cached) = cache.as_ref() {
-            if cached.expires_at > Instant::now() {
-                return Ok(cached.value.clone());
-            }
+        if let Some(cached) = cache.as_ref()
+            && cached.expires_at > Instant::now()
+        {
+            return Ok(cached.value.clone());
         }
 
         let response = self

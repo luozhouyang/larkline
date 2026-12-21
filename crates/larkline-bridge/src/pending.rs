@@ -182,10 +182,10 @@ impl<T> PendingQueue<T> {
         if !self.blocked.remove(scope) {
             return;
         }
-        if let Some(entry) = self.entries.get_mut(scope) {
-            if !entry.messages.is_empty() {
-                entry.deadline = Some(now + self.delay);
-            }
+        if let Some(entry) = self.entries.get_mut(scope)
+            && !entry.messages.is_empty()
+        {
+            entry.deadline = Some(now + self.delay);
         }
     }
 
