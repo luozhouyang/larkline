@@ -14,7 +14,7 @@
 
 use larkline_agent::TerminationReason;
 
-use crate::render::RunView;
+use larkline_core::domain::presentation::RunView;
 
 /// TS `DEFAULT_REASONING_MAX_CHARS` in `text-renderer.ts`.
 pub const DEFAULT_REASONING_MAX_CHARS: usize = 3_000;
