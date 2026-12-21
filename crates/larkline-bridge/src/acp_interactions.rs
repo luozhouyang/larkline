@@ -36,16 +36,16 @@ use larkline_agent::acp_interaction::sdk::{
 };
 use tokio::sync::oneshot;
 
-use crate::callback::CallbackTokens;
-#[cfg(test)]
-use crate::permissions::AccessMode;
 use crate::render::{
     AcpElicitationCardInput, AcpPermissionCardInput, AcpPermissionCardOption, acp_elicitation_card,
     acp_elicitation_decided_card, acp_permission_card, acp_permission_decided_card,
     acp_permission_option_label,
 };
-use crate::reply;
-use crate::transport::BridgeTransport;
+#[cfg(test)]
+use larkline_core::domain::permission::AccessMode;
+use larkline_lark::callback::CallbackTokens;
+use larkline_lark::reply;
+use larkline_lark::transport::BridgeTransport;
 
 /// Prefix of every ACP permission callback action name.
 pub const ACP_PERMISSION_ACTION_PREFIX: &str = "acp_permission:";
@@ -1836,7 +1836,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use crate::render::ACP_PERMISSION_PREVIEW_MAX_CHARS;
-    use crate::transport::{BridgeStream, StreamTarget};
+    use larkline_lark::transport::{BridgeStream, StreamTarget};
 
     #[derive(Debug, Clone)]
     enum RecordedFrame {

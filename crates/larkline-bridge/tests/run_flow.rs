@@ -31,7 +31,7 @@ use lark_channel::event::{
 use lark_channel::media::{DownloadedResource, ResourceDescriptor, ResourceType};
 use lark_channel::message::MessageId;
 use lark_channel::{Card, CardId};
-use larkline_bridge::agent_runner::{AgentProcess, AgentSpec};
+use larkline_agent::agent_runner::{AgentProcess, AgentSpec};
 use larkline_bridge::{
     AgentAdapter, AgentAvailability, AgentRunRequest, Bridge, BridgeStream, BridgeTransport,
     MediaCache, MediaError, ReactionTransport, ResourceDownloader, StreamTarget,
@@ -2404,8 +2404,8 @@ async fn shutdown_agents_closes_every_registered_adapter() {
 // /new session wizard + ChatProvisioner integration tests
 // ---------------------------------------------------------------------------
 
-use larkline_bridge::chat_provisioner::{ChatProvisioner, CreatedChat};
 use larkline_bridge::new_session::{NewSessionContext, NewSessionRequest, parse_new_session_args};
+use larkline_lark::chat_provisioner::{ChatProvisioner, CreatedChat};
 
 #[derive(Default)]
 struct SessionFakeProvisionerState {

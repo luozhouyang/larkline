@@ -8,11 +8,11 @@
 
 use std::os::unix::fs::PermissionsExt;
 
+use larkline_agent::agent_runner::{AgentProcess, AgentSpec};
 use larkline_agent::{AgentEvent, PermissionResponse, TerminationReason};
-use larkline_bridge::agent_runner::{AgentProcess, AgentSpec};
-use larkline_bridge::permissions::{AccessMode, ClaudePermissionMode, RunPermissions};
 use larkline_bridge::render::RunView;
 use larkline_core::AgentKind;
+use larkline_core::domain::permission::{AccessMode, ClaudePermissionMode, RunPermissions};
 
 fn fake_agent(dir: &std::path::Path) -> std::path::PathBuf {
     let path = dir.join("fake-claude");

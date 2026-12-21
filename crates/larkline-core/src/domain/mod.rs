@@ -27,7 +27,7 @@ pub use message::{
     AttachmentKind, AttachmentRef, AttachmentRequiredness, ChatType, DeliveryTarget, InboundMessage,
 };
 pub use permission::{AccessMode, ClaudePermissionMode, RunPermissions, clamp_access};
-pub use queue::{PendingEntry, PendingQueue, QueueLimits, QueuePushOutcome};
+pub use queue::{PendingQueue, PushOutcome, QueueLimits};
 pub use settings::{
     EffectiveSessionSettings, MigrateReport, ProjectConflict, SettingsSources,
     migrate_legacy_state, profile_default_workspace, resolve_effective_settings,

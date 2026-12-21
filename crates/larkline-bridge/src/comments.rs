@@ -111,10 +111,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::agent_registry::AgentRunRequest;
-use crate::permissions::RunPermissions;
 use crate::render::RunView;
 use crate::run::{Bridge, RUN_SLOT_TIMEOUT_REPLY, RUN_SLOT_WAIT, RUN_TIMEOUT, ReactionState};
+use larkline_agent::agent_registry::AgentRunRequest;
+use larkline_core::domain::permission::RunPermissions;
 
 /// Platform event type of a cloud-doc comment @-mention.
 ///

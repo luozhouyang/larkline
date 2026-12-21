@@ -1,6 +1,6 @@
 //! Durable pending batches.
 //!
-//! The in-memory queue in [`crate::pending`] is lost when the process exits.
+//! The in-memory queue in [`larkline_core::domain::queue`] is lost when the process exits.
 //! A long run can hold messages for up to [`crate::run::RUN_TIMEOUT`], and the
 //! service manager restarts a crashed bridge automatically, so a queued
 //! message that is never executed is the worst kind of loss: silent.

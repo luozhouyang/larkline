@@ -15,6 +15,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use larkline_agent::AgentEvent;
 use larkline_agent::acp::{AcpTranslator, InitializeResponseExt};
+use larkline_agent::acp_client::{
+    AcpRuntime, AcpServerRequestHandler, CancelAllRequests, prompt_response_value,
+};
 use larkline_agent::acp_sdk::{
     Agent, Channel, Client, Error as SdkError, on_receive_request, v1,
     v1::schema::{
@@ -26,9 +29,6 @@ use larkline_agent::acp_sdk::{
         SelectedPermissionOutcome, SessionNotification, SetSessionConfigOptionRequest,
         SetSessionConfigOptionResponse, StopReason, Usage,
     },
-};
-use larkline_bridge::acp_client::{
-    AcpRuntime, AcpServerRequestHandler, CancelAllRequests, prompt_response_value,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot};

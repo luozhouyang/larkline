@@ -48,7 +48,7 @@
 //!   `@<botName>` trigger cannot work.
 //! * `summaryOwnerOpenId` — the owner DM target for `summaryTarget: "owner"`.
 //!   The runtime app owner resolved for `/meeting` command gating
-//!   ([`crate::owner`]) is not yet handed to the meeting manager, so the
+//!   ([`larkline_lark::owner`]) is not yet handed to the meeting manager, so the
 //!   summary target needs this explicit open id; when it is absent, `owner`
 //!   falls back to `origin` exactly like the TypeScript
 //!   `resolveSummaryTarget` fallback.
@@ -93,13 +93,13 @@ use serde_json::{Map, Value};
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::agent_registry::AgentRunRequest;
-use crate::agent_runner::AgentProcess;
-use crate::permissions::RunPermissions;
 use crate::render::RunView;
 use crate::run::{RUN_SLOT_TIMEOUT_REPLY, RUN_SLOT_WAIT, RUN_TIMEOUT};
 use crate::run_limit::RunLimiter;
-use crate::session_settings::EffectiveSessionSettings;
+use larkline_agent::agent_registry::AgentRunRequest;
+use larkline_agent::agent_runner::AgentProcess;
+use larkline_core::domain::permission::RunPermissions;
+use larkline_core::domain::settings::EffectiveSessionSettings;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -325,7 +325,7 @@ pub fn meeting_enabled(profile: &ProfileConfig) -> bool {
 /// `canRunAdminCommand` subset *without* the runtime owner.
 ///
 /// The bridge's command handlers call
-/// [`crate::owner::can_run_admin_command`] with the resolved owner, so they
+/// [`larkline_lark::owner::can_run_admin_command`] with the resolved owner, so they
 /// also accept the app owner. This helper keeps the pre-owner behaviour for
 /// callers/tests that only have a profile: a configured admin always passes;
 /// with an empty admin list a sender must be in `access.allowedUsers`
@@ -333,7 +333,7 @@ pub fn meeting_enabled(profile: &ProfileConfig) -> bool {
 /// fails closed, which is the safe default for a capability that exposes the
 /// bot to every participant.
 pub fn can_run_meeting_command(profile: &ProfileConfig, sender_id: &str) -> bool {
-    crate::owner::can_run_admin_command(profile, None, sender_id)
+    larkline_lark::owner::can_run_admin_command(profile, None, sender_id)
 }
 
 fn bool_field(object: &Map<String, Value>, key: &str) -> bool {
@@ -2828,8 +2828,8 @@ mod tests {
     use larkline_lark::Channel;
     use serde_json::json;
 
-    use crate::agent_runner::AgentSpec;
     use crate::run::BridgeMeetingHost;
+    use larkline_agent::agent_runner::AgentSpec;
 
     // -----------------------------------------------------------------------
     // Fakes: network + bridge seam

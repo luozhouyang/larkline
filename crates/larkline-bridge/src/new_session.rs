@@ -23,19 +23,19 @@ use lark_channel::message::NormalizedMessage;
 use larkline_core::{AgentKind, ScopeSettings, is_valid_project_name, validate_project_name};
 use serde_json::Value;
 
-use crate::agent_settings::{
-    AgentOption, default_option, normalize_selection_value, validate_selection,
-};
-use crate::chat_provisioner::CreatedChat;
 use crate::render::{
     NewSessionCardButton, NewSessionErrorCardInput, NewSessionStep1CardInput,
     NewSessionStep2CardInput, NewSessionSummaryCardInput, new_session_cancelled_card,
     new_session_committed_error_card, new_session_created_card, new_session_error_card,
     new_session_step1_card, new_session_step2_card, new_session_welcome_card,
 };
-use crate::reply;
 use crate::run::{Bridge, message_sender_id, scope_key, validate_cd_target};
-use crate::session_settings::SettingsSources;
+use larkline_agent::agent_settings::{
+    AgentOption, default_option, normalize_selection_value, validate_selection,
+};
+use larkline_core::domain::settings::SettingsSources;
+use larkline_lark::chat_provisioner::CreatedChat;
+use larkline_lark::reply;
 
 /// Prefix of every wizard card callback action.
 pub const NEW_SESSION_ACTION_PREFIX: &str = "new_session:";

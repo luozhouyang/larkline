@@ -8,7 +8,7 @@
 //! A scope is the chat id for p2p / regular-group messages and
 //! `chatId:threadId` for topic-group messages (see [`scope_key`]); each topic
 //! thread therefore has its own session, cwd, pending queue and live run.
-//! Every scope is also a debounce scope (see [`crate::pending`], a port of
+//! Every scope is also a debounce scope (see [`larkline_core::domain::queue`], a port of
 //! `src/bot/pending-queue.ts`): a message opens a 600ms quiet window and
 //! messages arriving inside it merge into one agent run. While that run is
 //! live the scope is blocked, so later messages keep accumulating instead of
@@ -70,10 +70,10 @@
 //! per scope, always.
 //!
 //! `/config set`, `/cd`, `/ws` and `/meeting` use a shared admin gate
-//! ([`crate::owner::can_run_admin_command`]): configured admins (or the legacy
+//! ([`larkline_lark::owner::can_run_admin_command`]): configured admins (or the legacy
 //! allowed-users fallback) plus the runtime app owner resolved from
 //! `application/v6/applications/<app_id>`. The owner lookup fails closed for
-//! non-admins; see [`crate::owner`] for the cache/refresh semantics.
+//! non-admins; see [`larkline_lark::owner`] for the cache/refresh semantics.
 //!
 //! The TypeScript keepalive watchdog is **not** started here: its decisions
 //! need a WebSocket connection status and a force-reconnect hook that
@@ -115,19 +115,9 @@ use crate::acp_interactions::{
     ACP_INTERACTION_TIMEOUT, AcpAdminChecker, AcpInteractionHandler, AcpInteractions,
     AcpRunContext, AcpRunInteraction, is_acp_elicitation_action, is_acp_permission_action,
 };
-use crate::agent_registry::{AgentRegistry, AgentRunRequest};
-use crate::agent_runner::AgentProcess;
-use crate::callback::{CallbackAuth, CallbackExpected, CallbackTokens};
 use crate::cot::{COT_DEGRADED_NOTICE, CotPlan, CotRun, CotRunParams};
-use crate::media::{
-    AttachmentDecision, AttachmentKind, MediaCache, MediaPolicy, NormalizedAttachment,
-    to_prompt_attachments,
-};
 use crate::meeting::{self, AgentSettings, MeetingHandle, MeetingHost, MeetingManager};
-use crate::owner::{self, OwnerGate, RestOwnerSource};
-use crate::pending::{PendingQueue, QueueLimits};
 use crate::pending_store::PendingStore;
-use crate::permissions::RunPermissions;
 use crate::policy;
 use crate::render::{
     ApprovalCardInput, Block, CardRenderOptions, MAX_CARD_TEXT_CHARS, QuestionCardInput,
@@ -135,11 +125,23 @@ use crate::render::{
     card_status, card_summary, question_card, question_card_questions, question_decided_card,
     question_hybrid_card, question_text_card, render_card,
 };
-use crate::reply;
 use crate::run_limit::{RunLimiter, RunPermit};
-use crate::session_settings::{EffectiveSessionSettings, SettingsSources, migrate_legacy_state};
 use crate::text_render::{TextFormat, TextRenderOptions, render_text, render_text_without_footer};
-use crate::transport::{BridgeStream, BridgeTransport, ReactionTransport};
+use larkline_agent::agent_registry::{AgentRegistry, AgentRunRequest};
+use larkline_agent::agent_runner::AgentProcess;
+use larkline_core::domain::permission::RunPermissions;
+use larkline_core::domain::queue::{PendingQueue, QueueLimits};
+use larkline_core::domain::settings::{
+    EffectiveSessionSettings, SettingsSources, migrate_legacy_state,
+};
+use larkline_lark::callback::{CallbackAuth, CallbackExpected, CallbackTokens};
+use larkline_lark::media::{
+    AttachmentDecision, AttachmentKind, MediaCache, MediaPolicy, NormalizedAttachment,
+    to_prompt_attachments,
+};
+use larkline_lark::owner::{self, OwnerGate, RestOwnerSource};
+use larkline_lark::reply;
+use larkline_lark::transport::{BridgeStream, BridgeTransport, ReactionTransport};
 
 /// Card updates are throttled; Feishu rate-limits card writes and a token
 /// stream would otherwise produce dozens of updates per second.
@@ -196,11 +198,11 @@ const MAX_PENDING_PER_SCOPE: usize = 100;
 const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Marker the bridge (and bridge-aware agents) put on callback button values.
-const BRIDGE_CALLBACK_MARKER: &str = crate::callback::BRIDGE_CALLBACK_MARKER;
+const BRIDGE_CALLBACK_MARKER: &str = larkline_lark::callback::BRIDGE_CALLBACK_MARKER;
 /// Token field of an agent-rendered callback button.
-const BRIDGE_TOKEN_FIELD: &str = crate::callback::BRIDGE_TOKEN_FIELD;
+const BRIDGE_TOKEN_FIELD: &str = larkline_lark::callback::BRIDGE_TOKEN_FIELD;
 /// Action bound into v1 tokens for agent-rendered callbacks.
-const AGENT_CALLBACK_ACTION: &str = crate::callback::AGENT_CALLBACK_ACTION;
+const AGENT_CALLBACK_ACTION: &str = larkline_lark::callback::AGENT_CALLBACK_ACTION;
 
 /// `/config` usage text (also returned for unknown keys/values).
 const CONFIG_USAGE: &str = "用法：\n\
@@ -295,7 +297,7 @@ pub struct Bridge {
     /// (IM, comments, meetings) start agents through this registry.
     agent_registry: Arc<AgentRegistry>,
     /// Creates Feishu group chats for `/new` sessions. Injectable for tests.
-    chat_provisioner: Arc<dyn crate::chat_provisioner::ChatProvisioner>,
+    chat_provisioner: Arc<dyn larkline_lark::chat_provisioner::ChatProvisioner>,
     /// In-memory `/new` wizard state keyed by request id.
     new_session_wizards: Arc<crate::new_session::NewSessionBroker>,
     /// Inbound attachment downloader + bounded on-disk cache
@@ -1125,7 +1127,7 @@ impl Bridge {
             None => tracing::info!(
                 "agent card callbacks are disabled: no callback key configured \
                  (profile extra.callback.secret, {}, or the profile App Secret)",
-                crate::callback::CALLBACK_SECRET_ENV
+                larkline_lark::callback::CALLBACK_SECRET_ENV
             ),
         }
         let live_profile = profile.clone();
@@ -1138,8 +1140,8 @@ impl Bridge {
         // call; the transport is injectable so tests stay offline.
         let cot_transport: Arc<dyn CotTransport> = Arc::new(CotClient::new(rest.clone()));
         let reaction_transport: Arc<dyn ReactionTransport> = Arc::new(rest.clone());
-        let chat_provisioner: Arc<dyn crate::chat_provisioner::ChatProvisioner> = Arc::new(
-            crate::chat_provisioner::RestChatProvisioner::new(rest.clone()),
+        let chat_provisioner: Arc<dyn larkline_lark::chat_provisioner::ChatProvisioner> = Arc::new(
+            larkline_lark::chat_provisioner::RestChatProvisioner::new(rest.clone()),
         );
         let new_session_wizards = Arc::new(crate::new_session::NewSessionBroker::default());
         let tokens = Arc::new(CallbackTokens::new());
@@ -1271,7 +1273,7 @@ impl Bridge {
     /// tests inject a fake so the attachment path never touches the network.
     pub fn with_attachment_downloader(
         mut self,
-        downloader: Arc<dyn crate::media::ResourceDownloader>,
+        downloader: Arc<dyn larkline_lark::media::ResourceDownloader>,
     ) -> Self {
         self.media = self.media.with_downloader(downloader);
         self
@@ -1435,7 +1437,7 @@ impl Bridge {
     /// tests inject a fake so no network call is made.
     pub fn with_chat_provisioner(
         mut self,
-        provisioner: Arc<dyn crate::chat_provisioner::ChatProvisioner>,
+        provisioner: Arc<dyn larkline_lark::chat_provisioner::ChatProvisioner>,
     ) -> Self {
         self.chat_provisioner = provisioner;
         self
@@ -1445,7 +1447,9 @@ impl Bridge {
         self.tokens.as_ref()
     }
 
-    pub(crate) fn chat_provisioner(&self) -> Arc<dyn crate::chat_provisioner::ChatProvisioner> {
+    pub(crate) fn chat_provisioner(
+        &self,
+    ) -> Arc<dyn larkline_lark::chat_provisioner::ChatProvisioner> {
         Arc::clone(&self.chat_provisioner)
     }
 
@@ -1522,7 +1526,7 @@ impl Bridge {
     }
 
     /// Resolve the runtime owner id for the profile's app, with the 30-minute
-    /// cache from [`crate::owner`].
+    /// cache from [`larkline_lark::owner`].
     ///
     /// Returns `None` when the profile has no app id or the lookup fails; the
     /// caller must treat that as "no owner exemption" (fail closed).
@@ -2379,8 +2383,8 @@ impl Bridge {
             .clone()
             .unwrap_or_else(|| "未探测".to_string());
         let runtime = crate::commands::runtime_status_label(snapshot.runtime_started);
-        let model_options = crate::agent_settings::format_options(&capabilities.models);
-        let effort_options = crate::agent_settings::format_options(&capabilities.efforts);
+        let model_options = larkline_agent::agent_settings::format_options(&capabilities.models);
+        let effort_options = larkline_agent::agent_settings::format_options(&capabilities.efforts);
         let runtime_config = crate::commands::runtime_config_label(&snapshot);
         let config_options = crate::commands::config_options_label(&snapshot);
 
@@ -2456,7 +2460,7 @@ impl Bridge {
     /// open to any user the message policy already admitted. Writes reuse the
     /// `/meeting` admin gate: `access.admins`, the legacy `access.allowed_users`
     /// fallback while the admin list is empty, or the runtime app owner
-    /// resolved by [`crate::owner`]. A denied gate never writes; an allowed one
+    /// resolved by [`larkline_lark::owner`]. A denied gate never writes; an allowed one
     /// persists to the root config and reloads the live profile (including the
     /// run limiter when `maxConcurrentRuns` changed).
     async fn handle_config(&self, message: &NormalizedMessage, args: &str) -> String {
@@ -4000,7 +4004,7 @@ impl Bridge {
     /// Push the current view to the run card.
     ///
     /// While the CardKit entity is live the whole card is PUT back through
-    /// [`crate::transport::BridgeStream::set_card`]. Once it is expired, finished, or a write
+    /// [`larkline_lark::transport::BridgeStream::set_card`]. Once it is expired, finished, or a write
     /// failed, the same message is updated through the message API for the
     /// rest of the run (and only inside the safe window).
     async fn refresh_card(
@@ -6034,7 +6038,7 @@ fn truncate_chars(value: &str, max: usize) -> String {
 
 /// Profile-configured default cwd (`workspaces.default`), shared with the
 /// effective-settings resolver in `session_settings`.
-pub(crate) use crate::session_settings::profile_default_workspace;
+pub(crate) use larkline_core::domain::settings::profile_default_workspace;
 
 /// Validate and canonicalize a `/cd` argument.
 ///
@@ -6212,7 +6216,7 @@ fn parse_config_set(key: &str, value: &str) -> Result<PreferenceEdit, String> {
 /// action event carries no chat mode, so the operator may pass through either
 /// the DM allowlist (`allowedUsers`) or the group allowlist (`allowedChats`).
 /// Team mode opens usage to everyone. Empty lists fail closed. The runtime app
-/// owner is not wired into card-click checks yet ([`crate::owner`] currently
+/// owner is not wired into card-click checks yet ([`larkline_lark::owner`] currently
 /// gates admin commands only), so this stays a static-list check.
 fn card_click_allowed(profile: &ProfileConfig, chat_id: &str, operator: &str) -> bool {
     if profile.mode == ProfileMode::Team {
@@ -6303,10 +6307,10 @@ mod tests {
     use larkline_core::config::{Access, AgentKind};
     use larkline_core::{RootConfig, ScopeSettings, SessionDefaults};
 
-    use crate::agent_registry::{AgentAdapter, AgentAvailability};
-    use crate::callback::{CallbackKey, CallbackSignInput};
-    use crate::owner::OwnerSource;
     use crate::render::Terminal;
+    use larkline_agent::agent_registry::{AgentAdapter, AgentAvailability};
+    use larkline_lark::callback::{CallbackKey, CallbackSignInput};
+    use larkline_lark::owner::OwnerSource;
 
     fn profile() -> ProfileConfig {
         ProfileConfig {
@@ -6449,7 +6453,7 @@ mod tests {
             source_message_id: source_message_id.to_string(),
             source_file_key: "file_key".to_string(),
             original_name: None,
-            requiredness: crate::media::AttachmentRequiredness::Optional,
+            requiredness: larkline_lark::media::AttachmentRequiredness::Optional,
             decision,
             rejection_reason: None,
         }
@@ -6515,18 +6519,21 @@ mod tests {
     struct FakeAttachmentDownloader;
 
     #[async_trait]
-    impl crate::media::ResourceDownloader for FakeAttachmentDownloader {
+    impl larkline_lark::media::ResourceDownloader for FakeAttachmentDownloader {
         async fn download(
             &self,
             resource: &lark_channel::media::ResourceDescriptor,
-        ) -> Result<lark_channel::media::DownloadedResource, crate::media::MediaError> {
+        ) -> Result<lark_channel::media::DownloadedResource, larkline_lark::media::MediaError>
+        {
             let key = resource
                 .image_key
                 .clone()
                 .or_else(|| resource.file_key.clone())
                 .unwrap_or_default();
             if key == "img_bad" {
-                return Err(crate::media::MediaError::Download("not found".into()));
+                return Err(larkline_lark::media::MediaError::Download(
+                    "not found".into(),
+                ));
             }
             Ok(lark_channel::media::DownloadedResource {
                 bytes: b"bytes".to_vec(),
@@ -9518,12 +9525,12 @@ mod tests {
             kind: AgentKind::Opencode,
             requests: Arc::new(StdMutex::new(Vec::new())),
             closes: Arc::new(AtomicUsize::new(0)),
-            snapshot: crate::agent_registry::AgentRuntimeSnapshot {
+            snapshot: larkline_agent::agent_registry::AgentRuntimeSnapshot {
                 runtime_started: Some(true),
                 version: Some("opencode test 1.2.3".into()),
                 current_model: Some("p/m2".into()),
                 current_effort: Some("high".into()),
-                config_options: vec![crate::agent_registry::AgentConfigOptionView {
+                config_options: vec![larkline_agent::agent_registry::AgentConfigOptionView {
                     id: "model".into(),
                     name: "Model".into(),
                     current: Some("p/m2".into()),
@@ -10002,7 +10009,7 @@ mod tests {
         kind: AgentKind,
         requests: Arc<StdMutex<Vec<AgentRunRequest>>>,
         closes: Arc<AtomicUsize>,
-        snapshot: crate::agent_registry::AgentRuntimeSnapshot,
+        snapshot: larkline_agent::agent_registry::AgentRuntimeSnapshot,
     }
 
     #[async_trait]
@@ -10018,8 +10025,8 @@ mod tests {
         async fn capabilities(
             &self,
             _project: Option<&Path>,
-        ) -> crate::agent_settings::AgentCapabilities {
-            crate::agent_settings::static_capabilities(self.kind)
+        ) -> larkline_agent::agent_settings::AgentCapabilities {
+            larkline_agent::agent_settings::static_capabilities(self.kind)
         }
 
         async fn start_run(&self, request: AgentRunRequest) -> anyhow::Result<AgentProcess> {
@@ -10031,7 +10038,7 @@ mod tests {
             &self,
             _project: Option<&Path>,
             _session_id: Option<&str>,
-        ) -> crate::agent_registry::AgentRuntimeSnapshot {
+        ) -> larkline_agent::agent_registry::AgentRuntimeSnapshot {
             self.snapshot.clone()
         }
 
@@ -10373,7 +10380,7 @@ mod tests {
             kind: AgentKind::Claude,
             requests: Arc::clone(&requests),
             closes: Arc::new(AtomicUsize::new(0)),
-            snapshot: crate::agent_registry::AgentRuntimeSnapshot::default(),
+            snapshot: larkline_agent::agent_registry::AgentRuntimeSnapshot::default(),
         }));
         let host = BridgeMeetingHost {
             bridge: Arc::downgrade(&bridge),
@@ -10418,7 +10425,7 @@ mod tests {
             kind: AgentKind::Claude,
             requests: Arc::new(StdMutex::new(Vec::new())),
             closes: Arc::clone(&closes),
-            snapshot: crate::agent_registry::AgentRuntimeSnapshot::default(),
+            snapshot: larkline_agent::agent_registry::AgentRuntimeSnapshot::default(),
         }));
         bridge.shutdown_agents().await;
         assert_eq!(closes.load(Ordering::SeqCst), 1);

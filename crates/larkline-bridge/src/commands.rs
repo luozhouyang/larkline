@@ -24,7 +24,7 @@
 //! | `/ws`, `/work` | `handleWs` | named workspace aliases through [`larkline_core::WorkspaceStore`] |
 //!
 //! Everything user-visible is a text reply, routed by `run.rs` through the
-//! topic-aware [`crate::reply`] helpers. Commands never call the network:
+//! topic-aware [`larkline_lark::reply`] helpers. Commands never call the network:
 //! `all group` needs the chat-list API the port does not have, `/doctor`'s
 //! agent echo probe is not ported, and process control (`/exit`) belongs to
 //! the CLI. Those cases return explicit guidance instead of pretending to
@@ -37,7 +37,7 @@
 //! as admin commands. The handlers that stayed in `run.rs` keep their own
 //! gates; this module gates its admin-only commands (including `/cd`) with the
 //! same
-//! [`crate::owner::can_run_admin_command`] check used by `/meeting` and
+//! [`larkline_lark::owner::can_run_admin_command`] check used by `/meeting` and
 //! `/config set` (configured admins, the legacy allowed-users fallback while
 //! the admin list is empty, and the runtime app owner). `/timeout` is open to
 //! everyone for the current scope and admin-only when it targets an explicit
@@ -51,12 +51,12 @@ use lark_channel::message::{MessageChatType, MessageSenderType, NormalizedMessag
 use larkline_core::config::{Access, AgentKind, ProfileConfig, SecretInput, TenantBrand};
 use larkline_core::{Keystore, ScopeSettings, store, validate_project_name};
 
-use crate::agent_settings::{
-    format_options, normalize_selection_value, resolve_selection_with_fallback, validate_selection,
-};
 use crate::new_session::{NewSessionContext, NewSessionRequest, parse_new_session_args};
 use crate::run::{
     Bridge, message_sender_id, profile_default_workspace, scope_key, validate_cd_target,
+};
+use larkline_agent::agent_settings::{
+    format_options, normalize_selection_value, resolve_selection_with_fallback, validate_selection,
 };
 
 /// Reply used for a denied admin command (same text as
@@ -463,7 +463,7 @@ pub(crate) fn runtime_status_label(started: Option<bool>) -> &'static str {
 
 /// Render cached config options (`id=current`) for `/status` / `/doctor`.
 pub(crate) fn config_options_label(
-    snapshot: &crate::agent_registry::AgentRuntimeSnapshot,
+    snapshot: &larkline_agent::agent_registry::AgentRuntimeSnapshot,
 ) -> String {
     if snapshot.config_options.is_empty() {
         return "(未缓存)".to_string();
@@ -478,7 +478,7 @@ pub(crate) fn config_options_label(
 
 /// Render the runtime's current model/effort selection for status replies.
 pub(crate) fn runtime_config_label(
-    snapshot: &crate::agent_registry::AgentRuntimeSnapshot,
+    snapshot: &larkline_agent::agent_registry::AgentRuntimeSnapshot,
 ) -> String {
     let mut parts = Vec::new();
     if let Some(model) = snapshot.current_model.as_deref() {
@@ -975,7 +975,7 @@ async fn handle_session_agent(bridge: &Arc<Bridge>, scope: &str, raw: &str) -> C
 async fn best_effort_apply_opencode(
     bridge: &Arc<Bridge>,
     scope: &str,
-    settings: &crate::session_settings::EffectiveSessionSettings,
+    settings: &larkline_core::domain::settings::EffectiveSessionSettings,
     model: Option<&str>,
     effort: Option<&str>,
 ) {
@@ -5155,19 +5155,19 @@ mod tests {
     use async_trait::async_trait;
 
     struct FakeOpenCodeAdapter {
-        sessions: Vec<crate::agent_registry::AgentSessionSummary>,
+        sessions: Vec<larkline_agent::agent_registry::AgentSessionSummary>,
         list_error: Option<String>,
-        snapshot: crate::agent_registry::AgentRuntimeSnapshot,
+        snapshot: larkline_agent::agent_registry::AgentRuntimeSnapshot,
     }
 
     #[async_trait]
-    impl crate::agent_registry::AgentAdapter for FakeOpenCodeAdapter {
+    impl larkline_agent::agent_registry::AgentAdapter for FakeOpenCodeAdapter {
         fn kind(&self) -> AgentKind {
             AgentKind::Opencode
         }
 
-        async fn availability(&self) -> crate::agent_registry::AgentAvailability {
-            crate::agent_registry::AgentAvailability::available(std::path::PathBuf::from(
+        async fn availability(&self) -> larkline_agent::agent_registry::AgentAvailability {
+            larkline_agent::agent_registry::AgentAvailability::available(std::path::PathBuf::from(
                 "/fake/opencode",
             ))
         }
@@ -5175,30 +5175,31 @@ mod tests {
         async fn capabilities(
             &self,
             _project: Option<&Path>,
-        ) -> crate::agent_settings::AgentCapabilities {
-            let mut capabilities = crate::agent_settings::static_capabilities(AgentKind::Opencode);
+        ) -> larkline_agent::agent_settings::AgentCapabilities {
+            let mut capabilities =
+                larkline_agent::agent_settings::static_capabilities(AgentKind::Opencode);
             capabilities.models = vec![
-                crate::agent_settings::default_option(),
-                crate::agent_settings::option("p/m2", "Model 2"),
+                larkline_agent::agent_settings::default_option(),
+                larkline_agent::agent_settings::option("p/m2", "Model 2"),
             ];
             capabilities.efforts = vec![
-                crate::agent_settings::default_option(),
-                crate::agent_settings::option("high", "High"),
+                larkline_agent::agent_settings::default_option(),
+                larkline_agent::agent_settings::option("high", "High"),
             ];
             capabilities
         }
 
         async fn start_run(
             &self,
-            _request: crate::agent_registry::AgentRunRequest,
-        ) -> anyhow::Result<crate::agent_runner::AgentProcess> {
+            _request: larkline_agent::agent_registry::AgentRunRequest,
+        ) -> anyhow::Result<larkline_agent::agent_runner::AgentProcess> {
             Err(anyhow::anyhow!("unused fake adapter start_run"))
         }
 
         async fn list_sessions(
             &self,
             _cwd: &Path,
-        ) -> anyhow::Result<Vec<crate::agent_registry::AgentSessionSummary>> {
+        ) -> anyhow::Result<Vec<larkline_agent::agent_registry::AgentSessionSummary>> {
             if let Some(error) = self.list_error.as_deref() {
                 return Err(anyhow::anyhow!(error.to_string()));
             }
@@ -5209,7 +5210,7 @@ mod tests {
             &self,
             _project: Option<&Path>,
             _session_id: Option<&str>,
-        ) -> crate::agent_registry::AgentRuntimeSnapshot {
+        ) -> larkline_agent::agent_registry::AgentRuntimeSnapshot {
             self.snapshot.clone()
         }
 
@@ -5222,27 +5223,29 @@ mod tests {
         id: &str,
         title: Option<&str>,
         updated_at: Option<i64>,
-    ) -> crate::agent_registry::AgentSessionSummary {
-        crate::agent_registry::AgentSessionSummary {
+    ) -> larkline_agent::agent_registry::AgentSessionSummary {
+        larkline_agent::agent_registry::AgentSessionSummary {
             id: id.to_string(),
             title: title.map(str::to_string),
             updated_at,
         }
     }
 
-    fn fake_runtime_snapshot(running: bool) -> crate::agent_registry::AgentRuntimeSnapshot {
-        crate::agent_registry::AgentRuntimeSnapshot {
+    fn fake_runtime_snapshot(
+        running: bool,
+    ) -> larkline_agent::agent_registry::AgentRuntimeSnapshot {
+        larkline_agent::agent_registry::AgentRuntimeSnapshot {
             runtime_started: Some(running),
             version: Some("opencode test 1.2.3".into()),
             current_model: Some("p/m2".into()),
             current_effort: Some("high".into()),
             config_options: vec![
-                crate::agent_registry::AgentConfigOptionView {
+                larkline_agent::agent_registry::AgentConfigOptionView {
                     id: "model".into(),
                     name: "Model".into(),
                     current: Some("p/m2".into()),
                 },
-                crate::agent_registry::AgentConfigOptionView {
+                larkline_agent::agent_registry::AgentConfigOptionView {
                     id: "effort".into(),
                     name: "Effort".into(),
                     current: Some("high".into()),
