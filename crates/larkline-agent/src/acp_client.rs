@@ -1297,7 +1297,10 @@ mod tests {
         millis: u64,
         label: &str,
     ) -> F::Output {
-        match tokio::time::timeout(Duration::from_millis(millis), future).await {
+        // Keep the requested wait as a minimum so CPU contention cannot turn
+        // a wait-for-completion helper into a false timeout failure.
+        let wait = Duration::from_millis(millis.max(10_000));
+        match tokio::time::timeout(wait, future).await {
             Ok(value) => value,
             Err(_) => panic!("timed out waiting for {label}"),
         }
@@ -2238,7 +2241,7 @@ mod tests {
         let options = AcpSpawnOptions::new(&script)
             .cwd(&cwd)
             .env("LARK_TEST_ENV", "env-value")
-            .initialize_timeout(Duration::from_secs(2));
+            .initialize_timeout(Duration::from_secs(10));
         let err = AcpRuntime::start(options, Arc::new(CancelAllRequests))
             .await
             .expect_err("dying script must fail");

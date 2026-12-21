@@ -8,6 +8,7 @@
 
 use crate::{RestClient, RestError};
 use async_trait::async_trait;
+use larkline_core::ports::chat::ChatProvisionError;
 use serde_json::{Value, json};
 
 /// Path of the Feishu create-chat endpoint.
@@ -32,7 +33,7 @@ pub trait ChatProvisioner: Send + Sync {
         &self,
         name: &str,
         member_open_ids: &[String],
-    ) -> Result<CreatedChat, String>;
+    ) -> Result<CreatedChat, ChatProvisionError>;
 }
 
 /// Production provisioner backed by an authenticated [`RestClient`].
@@ -53,16 +54,18 @@ impl ChatProvisioner for RestChatProvisioner {
         &self,
         name: &str,
         member_open_ids: &[String],
-    ) -> Result<CreatedChat, String> {
-        let body = create_chat_body(name, member_open_ids)?;
+    ) -> Result<CreatedChat, ChatProvisionError> {
+        let body = create_chat_body(name, member_open_ids).map_err(ChatProvisionError::Failed)?;
         let value = self
             .rest
             .post(CREATE_CHAT_PATH_WITH_QUERY, &body)
             .await
             .map_err(|error| map_create_chat_error(&error))?;
         let chat_id = parse_chat_id(&value).ok_or_else(|| {
-            "创建群聊失败：飞书响应缺少 chat_id，请稍后重试；若持续失败请检查应用是否已开通 `im:chat` 权限。"
-                .to_string()
+            ChatProvisionError::Failed(
+                "创建群聊失败：飞书响应缺少 chat_id，请稍后重试；若持续失败请检查应用是否已开通 `im:chat` 权限。"
+                    .to_string(),
+            )
         })?;
         Ok(CreatedChat {
             chat_id,
@@ -124,7 +127,7 @@ pub fn parse_chat_id(value: &Value) -> Option<String> {
 
 /// Translate a REST/API failure into an actionable Chinese error with the
 /// `im:chat` permission guidance.
-pub fn map_create_chat_error(error: &RestError) -> String {
+pub fn map_create_chat_error(error: &RestError) -> ChatProvisionError {
     let raw = error.to_string();
     let permission = match error {
         RestError::Api { code, message } => {
@@ -134,13 +137,13 @@ pub fn map_create_chat_error(error: &RestError) -> String {
         RestError::Http(_) => false,
     };
     if permission {
-        format!(
+        ChatProvisionError::PermissionDenied(format!(
             "创建群聊失败：应用缺少飞书 `im:chat` 权限，或发起人不在应用可用范围内。请在飞书开发者后台「权限管理」中开通 `im:chat` 权限并重新发布应用后重试。（{raw}）"
-        )
+        ))
     } else {
-        format!(
+        ChatProvisionError::Failed(format!(
             "创建群聊失败：{raw}。请确认应用已开通飞书 `im:chat` 权限并重新发布应用，且发起人在应用可用范围内后重试。"
-        )
+        ))
     }
 }
 
@@ -216,7 +219,9 @@ mod tests {
             message: "Access denied. One of the following scopes is required: [im:chat]"
                 .to_string(),
         };
-        let text = map_create_chat_error(&scope_err);
+        let mapped = map_create_chat_error(&scope_err);
+        assert!(matches!(mapped, ChatProvisionError::PermissionDenied(_)));
+        let text = mapped.to_string();
         assert!(text.contains("im:chat"), "{text}");
         assert!(text.contains("权限"), "{text}");
         assert!(text.contains("99991672"), "{text}");
@@ -224,7 +229,9 @@ mod tests {
         let http_403 = RestError::Message(
             "http 403 Forbidden from /open-apis/im/v1/chats: denied".to_string(),
         );
-        let text = map_create_chat_error(&http_403);
+        let mapped = map_create_chat_error(&http_403);
+        assert!(matches!(mapped, ChatProvisionError::PermissionDenied(_)));
+        let text = mapped.to_string();
         assert!(text.contains("im:chat"), "{text}");
         assert!(text.contains("权限"), "{text}");
     }
@@ -235,7 +242,9 @@ mod tests {
             code: 232001,
             message: "invalid chat name".to_string(),
         };
-        let text = map_create_chat_error(&err);
+        let mapped = map_create_chat_error(&err);
+        assert!(matches!(mapped, ChatProvisionError::Failed(_)));
+        let text = mapped.to_string();
         assert!(text.contains("创建群聊失败"), "{text}");
         assert!(text.contains("invalid chat name"), "{text}");
         assert!(text.contains("im:chat"), "{text}");

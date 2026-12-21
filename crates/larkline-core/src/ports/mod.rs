@@ -1,11 +1,36 @@
 //! Application ports implemented by platform adapters and injected by the CLI.
 
+pub mod agent;
 pub mod callback;
+pub mod cards;
+pub use larkline_kernel::ports::{AtomicIdGenerator, Clock, IdGenerator, SystemClock, time};
 pub mod chat;
+pub mod cot;
+pub mod media;
 pub mod owner;
 pub mod platform;
+pub mod repositories;
 
-pub use callback::CallbackVerifier;
+pub use agent::{
+    AgentConfigOptionView, AgentError, AgentRun, AgentRunCommand, AgentRuntime,
+    AgentRuntimeSnapshot, AgentSessionSummary,
+};
+pub use callback::{
+    CallbackAuthPort, CallbackExpected, CallbackPayload, CallbackRejection, CallbackTokenPort,
+    CallbackVerifier,
+};
+pub use cards::CardRenderer;
 pub use chat::{ChatInfo, ChatProvisionError, ChatProvisioner};
+pub use cot::{CotPortError, CotTransportPort};
+pub use media::{
+    MediaAttachmentKind, MediaDecision, MediaRequiredness, MediaResolverPort, NormalizedAttachment,
+    to_prompt_attachments,
+};
 pub use owner::{AdminPolicy, OwnerDirectory, OwnerInfo};
-pub use platform::{PlatformError, PlatformPort, PlatformStream};
+pub use platform::{
+    PlatformError, PlatformPort, PlatformStream, ReactionPort, StreamTarget, StreamUpdate,
+};
+pub use repositories::{
+    KeystoreStatus, PendingRepository, ProfileRepository, ProjectRepository, RepositoryError,
+    ScopeSettingsRepository, SessionRepository, WorkspaceRepository,
+};

@@ -6,19 +6,13 @@
 //! 3. initialise tracing;
 //! 4. run the requested command on a Tokio runtime.
 
-mod cli;
-mod commands;
-mod context;
-mod daemon;
-mod ps;
-mod registry;
-
 use clap::Parser;
-use cli::{Cli, Commands};
-use context::AppContext;
+use larkline_cli::cli::{Cli, Commands};
+use larkline_cli::commands;
+use larkline_cli::context::AppContext;
 
 fn main() -> anyhow::Result<()> {
-    let _ = larkline_core::paths::migrate_legacy_home();
+    let _ = larkline_persistence::paths::migrate_legacy_home();
 
     let cli = Cli::parse();
     init_tracing(cli.verbose);

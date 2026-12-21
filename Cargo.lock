@@ -1345,29 +1345,9 @@ dependencies = [
  "async-trait",
  "chrono",
  "larkline-core",
+ "larkline-kernel",
  "serde",
  "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "larkline-bridge"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "chrono",
- "lark-channel",
- "larkline-agent",
- "larkline-core",
- "larkline-lark",
- "serde",
- "serde_json",
- "sha2",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1380,14 +1360,18 @@ name = "larkline-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chrono",
  "clap",
  "getrandom 0.3.4",
  "lark-channel",
  "larkline-agent",
- "larkline-bridge",
+ "larkline-comments",
  "larkline-core",
+ "larkline-kernel",
  "larkline-lark",
+ "larkline-meeting",
+ "larkline-persistence",
  "libc",
  "qrcode",
  "reqwest",
@@ -1401,25 +1385,46 @@ dependencies = [
 ]
 
 [[package]]
-name = "larkline-core"
+name = "larkline-comments"
 version = "0.1.0"
 dependencies = [
- "aes-gcm",
  "async-trait",
- "base64 0.22.1",
- "dirs",
- "fs4",
- "getrandom 0.3.4",
- "hostname",
- "libc",
- "pbkdf2",
+ "larkline-core",
+ "larkline-kernel",
  "serde",
  "serde_json",
  "sha2",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "larkline-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "larkline-kernel",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
  "tracing",
- "whoami",
+ "uuid",
+]
+
+[[package]]
+name = "larkline-kernel"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
 ]
 
 [[package]]
@@ -1430,7 +1435,10 @@ dependencies = [
  "getrandom 0.3.4",
  "hmac",
  "lark-channel",
+ "larkline-comments",
  "larkline-core",
+ "larkline-kernel",
+ "larkline-meeting",
  "reqwest",
  "serde",
  "serde_json",
@@ -1440,6 +1448,45 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "larkline-meeting"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "larkline-core",
+ "larkline-kernel",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "larkline-persistence"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "async-trait",
+ "base64 0.22.1",
+ "dirs",
+ "fs4",
+ "getrandom 0.3.4",
+ "hostname",
+ "larkline-core",
+ "larkline-kernel",
+ "libc",
+ "pbkdf2",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "whoami",
 ]
 
 [[package]]

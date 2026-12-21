@@ -1,0 +1,448 @@
+//! Core port implementations over the real Lark transport/adapters.
+
+use async_trait::async_trait;
+use lark_channel::Card;
+use lark_channel::message::MessageId as LarkMessageId;
+
+use larkline_core::domain::card::RenderedCard;
+use larkline_core::domain::cot::{CotCompleteReason, CotEvent, CotRef};
+use larkline_core::domain::ids::MessageId;
+use larkline_core::domain::message::ResourceDescriptor;
+use larkline_core::ports::callback::{
+    CallbackAuthPort, CallbackExpected, CallbackPayload, CallbackRejection, CallbackTokenPort,
+};
+use larkline_core::ports::chat::{ChatInfo, ChatProvisionError, ChatProvisioner};
+use larkline_core::ports::cot::{CotPortError, CotTransportPort};
+use larkline_core::ports::media::{
+    MediaAttachmentKind, MediaDecision, MediaRequiredness, MediaResolverPort, NormalizedAttachment,
+};
+use larkline_core::ports::owner::{OwnerDirectory, OwnerInfo};
+use larkline_core::ports::platform::{
+    PlatformError, PlatformPort, PlatformStream, ReactionPort, StreamTarget,
+};
+use larkline_kernel::config::ProfileConfig;
+
+use crate::callback::{CallbackAuth, CallbackTokens};
+use crate::chat_provisioner::RestChatProvisioner;
+use crate::cot::CotClient;
+use crate::media::MediaCache;
+use crate::owner::RestOwnerSource;
+use crate::rest::RestClient;
+use crate::transport::{BridgeStream, BridgeTransport, ReactionTransport};
+
+fn lark_card(card: &RenderedCard) -> Result<Card, PlatformError> {
+    Card::from_value(card.as_value().clone()).map_err(PlatformError::other)
+}
+
+fn core_mid(id: LarkMessageId) -> MessageId {
+    MessageId(id.0)
+}
+
+struct LarkStream(Box<dyn BridgeStream>);
+
+#[async_trait]
+impl PlatformStream for LarkStream {
+    fn message_id(&self) -> &str {
+        self.0.message_id()
+    }
+
+    fn is_live(&self) -> bool {
+        self.0.is_live()
+    }
+
+    async fn set_content(&mut self, content: &str) -> Result<bool, PlatformError> {
+        self.0
+            .set_content(content)
+            .await
+            .map_err(PlatformError::other)
+    }
+
+    async fn set_card(&mut self, card: &RenderedCard) -> Result<bool, PlatformError> {
+        let card = lark_card(card)?;
+        self.0.set_card(&card).await.map_err(PlatformError::other)
+    }
+
+    async fn set_live_card(&mut self, card: &RenderedCard) -> Result<bool, PlatformError> {
+        let card = lark_card(card)?;
+        let card = crate::enable_streaming(card).map_err(PlatformError::other)?;
+        self.0.set_card(&card).await.map_err(PlatformError::other)
+    }
+
+    async fn finish(&mut self, content: &str) -> Result<bool, PlatformError> {
+        self.0.finish(content).await.map_err(PlatformError::other)
+    }
+}
+
+#[async_trait]
+impl PlatformPort for crate::Channel {
+    async fn send_text(&self, chat_id: &str, text: String) -> Result<MessageId, PlatformError> {
+        <Self as BridgeTransport>::send_text(self, chat_id, text)
+            .await
+            .map(core_mid)
+            .map_err(PlatformError::other)
+    }
+
+    async fn send_dm_text(&self, open_id: &str, text: String) -> Result<MessageId, PlatformError> {
+        <Self as BridgeTransport>::send_dm_text(self, open_id, text)
+            .await
+            .map(core_mid)
+            .map_err(PlatformError::other)
+    }
+
+    async fn send_markdown(
+        &self,
+        chat_id: &str,
+        markdown: String,
+    ) -> Result<MessageId, PlatformError> {
+        <Self as BridgeTransport>::send_markdown(self, chat_id, markdown)
+            .await
+            .map(core_mid)
+            .map_err(PlatformError::other)
+    }
+
+    async fn send_card(
+        &self,
+        chat_id: &str,
+        card: &RenderedCard,
+    ) -> Result<MessageId, PlatformError> {
+        let card = lark_card(card)?;
+        <Self as BridgeTransport>::send_card(self, chat_id, &card)
+            .await
+            .map(core_mid)
+            .map_err(PlatformError::other)
+    }
+
+    async fn reply_text(
+        &self,
+        parent: &MessageId,
+        text: String,
+    ) -> Result<MessageId, PlatformError> {
+        let parent = LarkMessageId(parent.0.clone());
+        <Self as BridgeTransport>::reply_text(self, &parent, text)
+            .await
+            .map(core_mid)
+            .map_err(PlatformError::other)
+    }
+
+    async fn reply_markdown(
+        &self,
+        parent: &MessageId,
+        markdown: String,
+    ) -> Result<MessageId, PlatformError> {
+        let parent = LarkMessageId(parent.0.clone());
+        <Self as BridgeTransport>::reply_markdown(self, &parent, markdown)
+            .await
+            .map(core_mid)
+            .map_err(PlatformError::other)
+    }
+
+    async fn reply_card(
+        &self,
+        parent: &MessageId,
+        card: &RenderedCard,
+    ) -> Result<MessageId, PlatformError> {
+        let parent = LarkMessageId(parent.0.clone());
+        let card = lark_card(card)?;
+        <Self as BridgeTransport>::reply_card(self, &parent, &card)
+            .await
+            .map(core_mid)
+            .map_err(PlatformError::other)
+    }
+
+    async fn send_card_reference(
+        &self,
+        chat_id: &str,
+        card_id: &str,
+    ) -> Result<MessageId, PlatformError> {
+        let card_id = lark_channel::CardId(card_id.to_string());
+        <Self as BridgeTransport>::send_card_reference(self, chat_id, &card_id)
+            .await
+            .map(core_mid)
+            .map_err(PlatformError::other)
+    }
+
+    async fn reply_card_reference(
+        &self,
+        parent: &MessageId,
+        card_id: &str,
+    ) -> Result<MessageId, PlatformError> {
+        let parent = LarkMessageId(parent.0.clone());
+        let card_id = lark_channel::CardId(card_id.to_string());
+        <Self as BridgeTransport>::reply_card_reference(self, &parent, &card_id)
+            .await
+            .map(core_mid)
+            .map_err(PlatformError::other)
+    }
+
+    async fn update_card_message(
+        &self,
+        message_id: &str,
+        card: &RenderedCard,
+    ) -> Result<(), PlatformError> {
+        let card = lark_card(card)?;
+        <Self as BridgeTransport>::update_card_message(self, message_id, &card)
+            .await
+            .map_err(PlatformError::other)
+    }
+
+    async fn create_card_entity(&self, card: &RenderedCard) -> Result<String, PlatformError> {
+        let card = lark_card(card)?;
+        <Self as BridgeTransport>::create_card_entity(self, &card)
+            .await
+            .map(|id| id.0)
+            .map_err(PlatformError::other)
+    }
+
+    async fn start_stream(
+        &self,
+        target: StreamTarget<'_>,
+        card: RenderedCard,
+        element_id: &str,
+    ) -> Result<Box<dyn PlatformStream>, PlatformError> {
+        let card = lark_card(&card)?;
+        let target = match target {
+            StreamTarget::Chat(chat) => crate::transport::StreamTarget::Chat(chat),
+            StreamTarget::Thread(parent) => {
+                crate::transport::StreamTarget::Thread(&LarkMessageId(parent.to_string()))
+            }
+        };
+        let stream = <Self as BridgeTransport>::start_stream(self, target, card, element_id)
+            .await
+            .map_err(PlatformError::other)?;
+        Ok(Box::new(LarkStream(stream)))
+    }
+}
+
+#[async_trait]
+impl ReactionPort for RestClient {
+    async fn add(&self, message_id: &str, emoji_type: &str) -> Result<String, PlatformError> {
+        <Self as ReactionTransport>::add(self, message_id, emoji_type)
+            .await
+            .map_err(PlatformError::other)
+    }
+
+    async fn remove(&self, message_id: &str, reaction_id: &str) -> Result<(), PlatformError> {
+        <Self as ReactionTransport>::remove(self, message_id, reaction_id)
+            .await
+            .map_err(PlatformError::other)
+    }
+}
+
+impl CallbackTokenPort for CallbackTokens {
+    fn sign(&self, scope: &str, action: &str) -> String {
+        CallbackTokens::sign(self, scope, action)
+    }
+
+    fn verify(&self, scope: &str, action: &str, token: &str) -> bool {
+        CallbackTokens::verify(self, scope, action, token)
+    }
+}
+
+impl CallbackAuthPort for CallbackAuth {
+    fn verify(
+        &self,
+        token: &str,
+        expected: &CallbackExpected,
+    ) -> Result<CallbackPayload, CallbackRejection> {
+        CallbackAuth::verify(self, token, expected)
+    }
+}
+
+#[async_trait]
+impl MediaResolverPort for MediaCache {
+    async fn resolve(
+        &self,
+        resources: &[ResourceDescriptor],
+        profile: &ProfileConfig,
+    ) -> Vec<NormalizedAttachment> {
+        let resources: Vec<lark_channel::media::ResourceDescriptor> = resources
+            .iter()
+            .map(|resource| lark_channel::media::ResourceDescriptor {
+                message_id: resource.message_id.clone(),
+                resource_type: match resource.resource_type {
+                    larkline_kernel::domain::message::ResourceType::Image => {
+                        lark_channel::media::ResourceType::Image
+                    }
+                    larkline_kernel::domain::message::ResourceType::File => {
+                        lark_channel::media::ResourceType::File
+                    }
+                    larkline_kernel::domain::message::ResourceType::Folder => {
+                        lark_channel::media::ResourceType::Folder
+                    }
+                    larkline_kernel::domain::message::ResourceType::Audio => {
+                        lark_channel::media::ResourceType::Audio
+                    }
+                    larkline_kernel::domain::message::ResourceType::Media => {
+                        lark_channel::media::ResourceType::Media
+                    }
+                    larkline_kernel::domain::message::ResourceType::Sticker => {
+                        lark_channel::media::ResourceType::Sticker
+                    }
+                    larkline_kernel::domain::message::ResourceType::Unknown => {
+                        lark_channel::media::ResourceType::Unknown
+                    }
+                },
+                file_key: resource.file_key.clone(),
+                image_key: resource.image_key.clone(),
+                file_name: resource.file_name.clone(),
+                duration_ms: resource.duration_ms,
+            })
+            .collect();
+        let policy = crate::media::MediaPolicy::from_profile(profile);
+        self.resolve(&resources, &policy)
+            .await
+            .into_iter()
+            .map(|attachment| NormalizedAttachment {
+                path: attachment.path,
+                kind: match attachment.kind {
+                    crate::media::AttachmentKind::Image => MediaAttachmentKind::Image,
+                    crate::media::AttachmentKind::File => MediaAttachmentKind::File,
+                    crate::media::AttachmentKind::Audio => MediaAttachmentKind::Audio,
+                    crate::media::AttachmentKind::Video => MediaAttachmentKind::Video,
+                    crate::media::AttachmentKind::Sticker => MediaAttachmentKind::Sticker,
+                },
+                size: attachment.size,
+                mime: attachment.mime,
+                hash: attachment.hash,
+                source_message_id: attachment.source_message_id,
+                source_file_key: attachment.source_file_key,
+                original_name: attachment.original_name,
+                requiredness: match attachment.requiredness {
+                    crate::media::AttachmentRequiredness::Required => MediaRequiredness::Required,
+                    crate::media::AttachmentRequiredness::Optional => MediaRequiredness::Optional,
+                },
+                decision: match attachment.decision {
+                    crate::media::AttachmentDecision::Accepted => MediaDecision::Accepted,
+                    crate::media::AttachmentDecision::Rejected => MediaDecision::Rejected,
+                    crate::media::AttachmentDecision::Skipped => MediaDecision::Skipped,
+                },
+                rejection_reason: attachment.rejection_reason,
+            })
+            .collect()
+    }
+}
+
+#[async_trait]
+impl ChatProvisioner for RestChatProvisioner {
+    async fn create_group(
+        &self,
+        name: &str,
+        member_open_ids: &[String],
+    ) -> Result<ChatInfo, ChatProvisionError> {
+        let chat =
+            crate::chat_provisioner::ChatProvisioner::create_group(self, name, member_open_ids)
+                .await?;
+        Ok(ChatInfo {
+            chat_id: chat.chat_id,
+            name: chat.name,
+        })
+    }
+}
+
+#[async_trait]
+impl CotTransportPort for CotClient {
+    async fn create(
+        &self,
+        chat_id: &str,
+        origin_message_id: Option<&str>,
+    ) -> Result<CotRef, CotPortError> {
+        CotClient::create(self, chat_id, origin_message_id)
+            .await
+            .map_err(|error| CotPortError(error.to_string()))
+    }
+
+    async fn update(&self, reference: &CotRef, events: &[CotEvent]) -> Result<(), CotPortError> {
+        CotClient::update(self, reference, events)
+            .await
+            .map_err(|error| CotPortError(error.to_string()))
+    }
+
+    async fn complete(
+        &self,
+        reference: &CotRef,
+        reason: CotCompleteReason,
+    ) -> Result<(), CotPortError> {
+        CotClient::complete(self, reference, reason)
+            .await
+            .map_err(|error| CotPortError(error.to_string()))
+    }
+}
+
+#[async_trait]
+impl OwnerDirectory for RestOwnerSource {
+    async fn fetch_owner(&self, app_id: &str) -> Result<Option<OwnerInfo>, String> {
+        crate::owner::OwnerSource::fetch_owner(self, app_id)
+            .await
+            .map(|id| id.map(|open_id| OwnerInfo { open_id }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    use larkline_core::domain::card::RenderedCard;
+    use serde_json::{Value, json};
+
+    struct CaptureStream {
+        cards: Arc<Mutex<Vec<Value>>>,
+    }
+
+    #[async_trait]
+    impl BridgeStream for CaptureStream {
+        fn message_id(&self) -> &str {
+            "om_stream"
+        }
+
+        fn is_live(&self) -> bool {
+            true
+        }
+
+        async fn set_content(&mut self, _content: &str) -> crate::LarkResult<bool> {
+            Ok(true)
+        }
+
+        async fn set_card(&mut self, card: &Card) -> crate::LarkResult<bool> {
+            self.cards.lock().unwrap().push(card.as_value().clone());
+            Ok(true)
+        }
+
+        async fn finish(&mut self, _content: &str) -> crate::LarkResult<bool> {
+            Ok(true)
+        }
+    }
+
+    fn rendered_card(streaming_mode: bool) -> RenderedCard {
+        RenderedCard::from_value(json!({
+            "schema": "2.0",
+            "config": { "streaming_mode": streaming_mode },
+            "body": { "elements": [{ "tag": "markdown", "content": "hi" }] }
+        }))
+        .expect("valid card")
+    }
+
+    #[tokio::test]
+    async fn set_card_writes_verbatim_while_set_live_card_enables_streaming() {
+        let cards = Arc::new(Mutex::new(Vec::new()));
+        let mut stream = LarkStream(Box::new(CaptureStream {
+            cards: Arc::clone(&cards),
+        }));
+
+        stream
+            .set_card(&rendered_card(false))
+            .await
+            .expect("final card");
+        stream
+            .set_live_card(&rendered_card(false))
+            .await
+            .expect("live card");
+
+        let cards = cards.lock().unwrap();
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0]["config"]["streaming_mode"], false);
+        assert!(cards[0]["config"].get("streaming_config").is_none());
+        assert_eq!(cards[1]["config"]["streaming_mode"], true);
+        assert!(cards[1]["config"]["streaming_config"].is_object());
+    }
+}

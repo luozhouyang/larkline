@@ -1,0 +1,278 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn crate_dir(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../").join(name)
+}
+
+fn dependencies(name: &str) -> BTreeSet<String> {
+    let manifest = crate_dir(name).join("Cargo.toml");
+    let text = fs::read_to_string(&manifest).expect("read Cargo.toml");
+    let mut in_deps = false;
+    let mut deps = BTreeSet::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_deps = line == "[dependencies]" || line == "[dev-dependencies]";
+            continue;
+        }
+        if in_deps
+            && !line.is_empty()
+            && !line.starts_with('#')
+            && let Some((key, _)) = line.split_once('=')
+        {
+            let key = key.trim().split('.').next().unwrap_or_default();
+            deps.insert(key.to_string());
+        }
+    }
+    deps
+}
+
+#[test]
+fn final_workspace_has_eight_crates_and_no_bridge() {
+    let expected = [
+        "larkline-agent",
+        "larkline-cli",
+        "larkline-comments",
+        "larkline-core",
+        "larkline-kernel",
+        "larkline-lark",
+        "larkline-meeting",
+        "larkline-persistence",
+    ];
+    let mut actual = fs::read_dir(crate_dir("..").join("crates"))
+        .expect("read crates directory")
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with("larkline-"))
+        .collect::<Vec<_>>();
+    actual.sort();
+    assert_eq!(
+        actual, expected,
+        "workspace must contain exactly the 8 crates"
+    );
+    for name in expected {
+        assert!(
+            crate_dir(name).join("Cargo.toml").exists(),
+            "missing crate {name}"
+        );
+    }
+    assert!(!crate_dir("larkline-bridge").exists());
+    let workspace = fs::read_to_string(crate_dir("..").join("Cargo.toml")).unwrap();
+    assert!(!workspace.contains("larkline-bridge"));
+    for name in expected {
+        assert!(
+            !dependencies(name).contains("larkline-bridge"),
+            "{name} still depends on bridge"
+        );
+    }
+}
+
+#[test]
+fn kernel_stays_pure() {
+    assert!(crate_dir("larkline-kernel").join("Cargo.toml").exists());
+    let deps = dependencies("larkline-kernel");
+    for banned in [
+        "larkline-core",
+        "larkline-agent",
+        "larkline-lark",
+        "larkline-cli",
+        "larkline-meeting",
+        "larkline-comments",
+        "larkline-persistence",
+        "lark-channel",
+        "agent-client-protocol",
+        "reqwest",
+        "tokio",
+    ] {
+        assert!(!deps.contains(banned), "kernel must not depend on {banned}");
+    }
+}
+
+#[test]
+fn core_application_module_exists() {
+    assert!(
+        crate_dir("larkline-core")
+            .join("src/application/mod.rs")
+            .exists()
+    );
+}
+
+#[test]
+fn core_keeps_adapter_dependencies_out() {
+    let deps = dependencies("larkline-core");
+    for banned in [
+        "larkline-lark",
+        "larkline-agent",
+        "larkline-bridge",
+        "larkline-cli",
+        "larkline-meeting",
+        "larkline-comments",
+        "larkline-persistence",
+        "lark-channel",
+        "agent-client-protocol",
+        "reqwest",
+    ] {
+        assert!(!deps.contains(banned), "core must not depend on {banned}");
+    }
+}
+
+#[test]
+fn lark_and_agent_only_depend_inward() {
+    for crate_name in ["larkline-lark", "larkline-agent"] {
+        let deps = dependencies(crate_name);
+        for banned in ["larkline-bridge", "larkline-cli"] {
+            assert!(
+                !deps.contains(banned),
+                "{crate_name} must not depend on {banned}"
+            );
+        }
+    }
+    let agent = dependencies("larkline-agent");
+    for banned in [
+        "larkline-lark",
+        "larkline-meeting",
+        "larkline-comments",
+        "larkline-persistence",
+    ] {
+        assert!(
+            !agent.contains(banned),
+            "larkline-agent must not depend on {banned}"
+        );
+    }
+    let lark = dependencies("larkline-lark");
+    for banned in ["larkline-agent", "larkline-persistence"] {
+        assert!(
+            !lark.contains(banned),
+            "larkline-lark must not depend on {banned}"
+        );
+    }
+    let persistence = dependencies("larkline-persistence");
+    for banned in [
+        "larkline-lark",
+        "larkline-agent",
+        "larkline-meeting",
+        "larkline-comments",
+    ] {
+        assert!(
+            !persistence.contains(banned),
+            "larkline-persistence must not depend on {banned}"
+        );
+    }
+}
+
+#[test]
+fn core_and_context_dependencies_stay_inward() {
+    let core_deps = dependencies("larkline-core");
+    for banned in [
+        "larkline-lark",
+        "larkline-agent",
+        "larkline-meeting",
+        "larkline-comments",
+        "larkline-persistence",
+        "larkline-cli",
+        "larkline-bridge",
+    ] {
+        assert!(
+            !core_deps.contains(banned),
+            "core must not depend on {banned}"
+        );
+    }
+    for name in ["larkline-meeting", "larkline-comments"] {
+        let deps = dependencies(name);
+        assert!(deps.contains("larkline-core"), "{name} must depend on core");
+        assert!(
+            deps.contains("larkline-kernel"),
+            "{name} must depend on kernel"
+        );
+        for banned in [
+            "larkline-lark",
+            "larkline-agent",
+            "larkline-persistence",
+            "larkline-bridge",
+            "larkline-cli",
+        ] {
+            assert!(!deps.contains(banned), "{name} must not depend on {banned}");
+        }
+    }
+    for name in ["larkline-agent", "larkline-lark", "larkline-persistence"] {
+        let deps = dependencies(name);
+        assert!(deps.contains("larkline-core"), "{name} must depend on core");
+        for banned in ["larkline-bridge", "larkline-cli"] {
+            assert!(!deps.contains(banned), "{name} must not depend on {banned}");
+        }
+    }
+    let cli_deps = dependencies("larkline-cli");
+    for required in [
+        "larkline-kernel",
+        "larkline-core",
+        "larkline-persistence",
+        "larkline-agent",
+        "larkline-lark",
+        "larkline-meeting",
+        "larkline-comments",
+    ] {
+        assert!(cli_deps.contains(required), "cli must compose {required}");
+    }
+}
+
+#[test]
+fn core_source_does_not_reference_adapters_or_contexts() {
+    let core = crate_dir("larkline-core");
+    let mut stack = vec![core.join("src")];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let text = fs::read_to_string(path).unwrap();
+                for banned in [
+                    "larkline_bridge",
+                    "larkline_lark",
+                    "larkline_agent",
+                    "larkline_meeting",
+                    "larkline_comments",
+                    "larkline_persistence",
+                ] {
+                    assert!(!text.contains(banned), "core source references {banned}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn kernel_source_does_not_reference_adapters_or_io() {
+    let kernel = crate_dir("larkline-kernel");
+    let mut stack = vec![kernel.join("src")];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let text = fs::read_to_string(path).unwrap();
+                for banned in [
+                    "larkline_bridge",
+                    "larkline_lark",
+                    "larkline_agent",
+                    "larkline_core",
+                    "larkline_meeting",
+                    "larkline_comments",
+                    "larkline_persistence",
+                    "lark_channel",
+                    "agent_client_protocol",
+                    "reqwest",
+                    "tokio::",
+                ] {
+                    assert!(!text.contains(banned), "kernel source references {banned}");
+                }
+            }
+        }
+    }
+}

@@ -19,7 +19,7 @@
 //! bridge runtime locks yet, so no lock metadata exists for its entries.
 //!
 //! Cross-language note: the TypeScript side holds `processes.json.lock` as a
-//! `proper-lockfile` *directory*, while [`larkline_core::lock::FileLock`]
+//! `proper-lockfile` *directory*, while [`larkline_persistence::lock::FileLock`]
 //! locks a regular file at the same path. A write from one implementation can
 //! therefore not interleave with the other, but the two lock representations
 //! are not interchangeable while both processes are inside a critical section.
@@ -31,8 +31,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{SecondsFormat, Utc};
-use larkline_core::lock::FileLock;
 use larkline_core::{AgentKind, TenantBrand};
+use larkline_persistence::lock::FileLock;
 use serde::Serialize;
 
 use crate::ps::{self, ProcessEntry};
@@ -271,7 +271,7 @@ fn write_entries(registry_file: &Path, entries: &[ProcessEntry]) -> Result<()> {
     let mut bytes =
         serde_json::to_vec_pretty(&body).context("cannot serialize the process registry")?;
     bytes.push(b'\n');
-    larkline_core::atomic::write_atomic(registry_file, &bytes, 0o600)
+    larkline_persistence::atomic::write_atomic(registry_file, &bytes, 0o600)
         .with_context(|| format!("cannot write {}", registry_file.display()))
 }
 

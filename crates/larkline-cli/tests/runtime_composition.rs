@@ -1,0 +1,221 @@
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+
+use larkline_cli::context::AppContext;
+use larkline_cli::runtime::build_runtime;
+use larkline_core::config::{AgentKind, ProfileConfig, RootConfig, SecretInput, TenantBrand};
+use larkline_persistence::{AppPaths, SessionStore};
+use serde_json::json;
+
+#[tokio::test]
+async fn cli_migration_binds_legacy_sessions_to_the_persisted_default_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let legacy_cwd = root.join("legacy-cwd");
+    fs::create_dir_all(&legacy_cwd).unwrap();
+    let legacy_cwd_str = legacy_cwd.to_string_lossy().into_owned();
+    let paths = AppPaths::resolve(root, "test").expect("app paths");
+    fs::create_dir_all(&paths.profile_dir).unwrap();
+    fs::write(
+        &paths.sessions_file,
+        serde_json::to_vec(&json!({
+            "oc_legacy": {
+                "sessionId": "sess-legacy",
+                "cwd": legacy_cwd_str,
+                "updatedAt": 1
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let persisted_profile = ProfileConfig::new(
+        AgentKind::Claude,
+        "cli_test_app",
+        SecretInput::Plain("secret".into()),
+        TenantBrand::Feishu,
+    );
+    let persisted_default_agent = persisted_profile.default_agent();
+    assert_eq!(persisted_default_agent, AgentKind::Claude);
+
+    // Mirror `larkline run --agent codex`: only the in-memory profile is
+    // overridden; legacy migration must still use the persisted default.
+    let mut overridden_profile = persisted_profile.clone();
+    overridden_profile.agent_kind = AgentKind::Codex;
+    overridden_profile
+        .defaults
+        .get_or_insert_with(Default::default)
+        .agent = Some(AgentKind::Codex);
+
+    let fake_binary = root.join("fake-codex-bin");
+    fs::write(&fake_binary, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&fake_binary, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ctx = AppContext {
+        root_dir: root.to_path_buf(),
+        config_file: paths.config_file.clone(),
+        paths: paths.clone(),
+        root: RootConfig::default(),
+    };
+    let runtime = build_runtime(
+        &ctx,
+        overridden_profile,
+        fake_binary.clone(),
+        root.join("workspace"),
+        "secret",
+        Some(persisted_default_agent),
+    )
+    .expect("runtime");
+
+    assert_eq!(
+        runtime
+            .core
+            .resume_scope_session("oc_legacy", AgentKind::Claude, &legacy_cwd_str)
+            .await
+            .as_deref(),
+        Some("sess-legacy")
+    );
+    assert_eq!(
+        runtime
+            .core
+            .resume_scope_session("oc_legacy", AgentKind::Codex, &legacy_cwd_str)
+            .await,
+        None
+    );
+    let on_disk = SessionStore::load(&paths.sessions_file).expect("reload sessions");
+    assert_eq!(
+        on_disk.raw("oc_legacy").and_then(|entry| entry.agent_id),
+        Some(AgentKind::Claude),
+        "legacy session migrates to the persisted default, not the transient override"
+    );
+
+    let effective = runtime
+        .core
+        .resolve_effective_settings("oc_any", false)
+        .await;
+    assert_eq!(effective.agent, AgentKind::Codex);
+    let availability = runtime
+        .core
+        .agent_registry()
+        .availability(AgentKind::Codex)
+        .await;
+    assert!(availability.available, "{availability:?}");
+    assert_eq!(
+        availability
+            .binary
+            .as_deref()
+            .and_then(|path| path.file_name()),
+        Some(std::ffi::OsStr::new("fake-codex-bin")),
+        "the transient override drives this process's binary configuration"
+    );
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn meeting_poller_starts_lazily_on_first_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let paths = AppPaths::resolve(root, "test").expect("app paths");
+    fs::create_dir_all(&paths.profile_dir).unwrap();
+
+    let mut profile = ProfileConfig::new(
+        AgentKind::Claude,
+        "cli_test_app",
+        SecretInput::Plain("secret".into()),
+        TenantBrand::Feishu,
+    );
+    profile.extra.insert(
+        "meeting".to_string(),
+        json!({ "enabled": true, "pollIntervalMs": 60000 }),
+    );
+
+    let fake_binary = root.join("fake-claude-bin");
+    fs::write(&fake_binary, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&fake_binary, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ctx = AppContext {
+        root_dir: root.to_path_buf(),
+        config_file: paths.config_file.clone(),
+        paths,
+        root: RootConfig::default(),
+    };
+    let runtime = build_runtime(
+        &ctx,
+        profile,
+        fake_binary,
+        root.join("workspace"),
+        "secret",
+        None,
+    )
+    .expect("runtime");
+
+    assert!(
+        !runtime.meeting_is_started(),
+        "construction must not eagerly spawn the meeting poller"
+    );
+    assert!(runtime.start_meeting());
+    assert!(runtime.meeting_is_started());
+    assert!(runtime.start_meeting(), "starting twice is idempotent");
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn build_runtime_wires_and_prunes_persisted_callback_nonces() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let paths = AppPaths::resolve(root, "test").expect("app paths");
+    fs::create_dir_all(&paths.profile_dir).unwrap();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    fs::write(
+        &paths.callback_nonces_file,
+        format!(
+            r#"{{"n_expired":"used","n_live":"used","__larkline_nonce_expiry":{{"n_expired":1,"n_live":{}}}}}"#,
+            now + 60_000
+        ),
+    )
+    .unwrap();
+
+    let mut profile = ProfileConfig::new(
+        AgentKind::Claude,
+        "cli_test_app",
+        SecretInput::Plain("secret".into()),
+        TenantBrand::Feishu,
+    );
+    profile
+        .extra
+        .insert("callback".to_string(), json!({ "secret": "s3cret" }));
+    let fake_binary = root.join("fake-claude-bin");
+    fs::write(&fake_binary, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&fake_binary, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ctx = AppContext {
+        root_dir: root.to_path_buf(),
+        config_file: paths.config_file.clone(),
+        paths: paths.clone(),
+        root: RootConfig::default(),
+    };
+    let runtime = build_runtime(
+        &ctx,
+        profile,
+        fake_binary,
+        root.join("workspace"),
+        "secret",
+        None,
+    )
+    .expect("runtime");
+
+    let raw = fs::read_to_string(&paths.callback_nonces_file).unwrap();
+    assert!(
+        !raw.contains("n_expired"),
+        "expired nonce should be pruned: {raw}"
+    );
+    assert!(raw.contains("n_live"), "live nonce should survive: {raw}");
+    runtime.shutdown().await;
+}

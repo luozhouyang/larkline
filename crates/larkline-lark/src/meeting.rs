@@ -158,7 +158,7 @@ impl JoinResult {
     }
 }
 
-pub use larkline_core::domain::meeting::{Meeting, MeetingActivityItem};
+pub use larkline_meeting::domain::{Meeting, MeetingActivityItem};
 
 /// One page of in-meeting activity events.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

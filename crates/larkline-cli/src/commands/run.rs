@@ -12,13 +12,13 @@ use lark_channel::event::{
     ChannelEvent, EventLoop, EventLoopOptions, OpenApiWebSocketEventConnector,
 };
 use lark_channel::lark_openapi::{TokioTungsteniteWebSocketTransport, WebSocketEventAck};
-use larkline_bridge::Bridge;
 use larkline_core::{AgentKind, ProfileConfig};
 use larkline_lark::Channel;
 
 use crate::cli::{AgentArg, Cli, RunArgs};
 use crate::context::AppContext;
 use crate::registry::{RegisterOptions, Registration};
+use crate::runtime::build_runtime;
 
 pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
     let ctx = AppContext::load(cli)?;
@@ -72,7 +72,7 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
         profile.message_reply(),
         profile.max_concurrent_runs()
     );
-    let meeting_config = larkline_bridge::meeting::config_from_profile(&profile);
+    let meeting_config = larkline_meeting::domain::config_from_profile(&profile);
     println!(
         "meeting: {} (trigger {:?}, poll {}ms, respondIn {:?})",
         if meeting_config.enabled {
@@ -91,25 +91,29 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
     }
 
     let channel = Channel::new(app.id.clone(), secret.clone(), app.tenant);
-    let bridge = Arc::new(Bridge::new_with_migration_default_agent(
-        channel.clone(),
+    let runtime = Arc::new(build_runtime(
+        &ctx,
         profile.clone(),
         agent_binary.path.clone(),
         cwd.clone(),
-        None,
-        None,
-        ctx.paths.clone(),
-        Some(secret.as_str()),
-        persisted_default_agent,
+        &secret,
+        Some(persisted_default_agent),
     )?);
-    println!("sessions: {}", bridge.sessions_path().display());
-    let restored = bridge.restored_pending_count();
+    println!(
+        "sessions: {}",
+        runtime
+            .core
+            .sessions_path()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "(memory)".to_string())
+    );
+    let restored = runtime.core.restored_pending_count();
     if restored > 0 {
         println!("pending: {restored} restored message(s)");
     }
-    // `Bridge::new` restored the persisted queue but does not spawn tasks in a
-    // constructor; the runtime is live here, so start the driver now.
-    bridge.resume_pending();
+    // The constructor restored the persisted queue but does not spawn tasks;
+    // the runtime is live here, so start the driver now.
+    runtime.core.resume_pending();
 
     // Register this process before connecting so `larkline ps` / `kill` can see
     // it from the moment it starts talking to Feishu. Registration prunes dead
@@ -137,10 +141,10 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
     );
 
     // The in-meeting agent polls `bots/events` on its own Tokio task. Starting
-    // it here (rather than inside `Bridge::new`) keeps construction synchronous
-    // and makes the runtime dependency explicit.
+    // it here (rather than inside `build_runtime`) keeps construction
+    // synchronous and makes the runtime dependency explicit.
     if meeting_config.enabled {
-        if bridge.start_meeting() {
+        if runtime.start_meeting() {
             println!("meeting poller: started");
         } else {
             println!("meeting poller: could not start (no tokio runtime?)");
@@ -159,9 +163,9 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
     println!("\nconnecting to the Feishu long connection… (ctrl-c to stop)");
     let outcome: anyhow::Result<()> = tokio::select! {
         result = event_loop.run({
-            let bridge = Arc::clone(&bridge);
+            let runtime = Arc::clone(&runtime);
             move |event| {
-                let bridge = Arc::clone(&bridge);
+                let runtime = Arc::clone(&runtime);
                 async move {
                     match event.event.clone() {
                         ChannelEvent::Message(message) => {
@@ -170,35 +174,17 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
                                 sender = %message.sender_id,
                                 "inbound message"
                             );
-                            bridge.handle_message(*message).await;
+                            let message = crate::runtime::channel::inbound_message(&message);
+                            runtime.handle_inbound_message(message).await;
                         }
                         ChannelEvent::CardAction(action) => {
-                            if let Some(status) = bridge.handle_card_action(&action).await {
+                            let action = crate::runtime::channel::card_action(&action);
+                            if let Some(status) = runtime.handle_card_action_event(action).await {
                                 tracing::info!(%status, "card action handled");
                             }
                         }
                         ChannelEvent::Unknown { raw, .. } => {
-                            // The SDK types only messages and card actions.
-                            if larkline_bridge::comments::is_file_comment_event(&raw) {
-                                // Cloud-doc comment @-mentions
-                                // (`drive.notice.comment_add_v1`) arrive here
-                                // with the whole platform payload; hand them to
-                                // the comment flow, which parses it itself.
-                                tracing::info!("inbound file-comment event");
-                                // Detached on purpose: a comment run can take
-                                // minutes, and the event loop must keep
-                                // acknowledging frames and heartbeats.
-                                let bridge = Arc::clone(&bridge);
-                                tokio::spawn(async move {
-                                    bridge.handle_comment_event(&raw).await;
-                                });
-                            } else if bridge.handle_meeting_event(&raw) {
-                                // `vc.bot.meeting_*` frames feed the meeting
-                                // manager; the poller is the gap-fill lane.
-                                tracing::debug!("routed meeting event");
-                            } else {
-                                tracing::debug!("ignoring unhandled event type");
-                            }
+                            runtime.handle_unknown_raw(&raw).await;
                         }
                     }
                     Ok(WebSocketEventAck::ok())
@@ -223,12 +209,8 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
         tracing::warn!(error = %err, "failed to remove the process registry entry");
     }
 
-    // Leave the meetings we joined before dropping the bridge, so the bot does
-    // not linger as a participant after the process exits.
-    bridge.stop_meeting().await;
-    // Release every instantiated agent adapter (including any long-lived ACP
-    // child processes) before returning.
-    bridge.shutdown_agents().await;
+    // Leave the meetings we joined and release every agent adapter before exiting.
+    runtime.shutdown().await;
     outcome
 }
 

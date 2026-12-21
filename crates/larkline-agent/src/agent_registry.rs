@@ -15,9 +15,9 @@ use anyhow::{anyhow, bail};
 use async_trait::async_trait;
 use larkline_core::AgentKind;
 
-use crate::acp_interaction::AcpRunInteraction;
 use crate::agent_runner::{AgentProcess, AgentSpec};
 use crate::opencode::OpenCodeAdapter;
+#[cfg(test)]
 use larkline_core::domain::permission::RunPermissions;
 
 // Capability types and the static Claude/Codex option tables live in
@@ -28,60 +28,12 @@ pub use crate::agent_settings::{
 };
 
 pub use larkline_core::domain::capabilities::AgentAvailability;
-
-/// One historical session returned by an adapter that supports listing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentSessionSummary {
-    pub id: String,
-    pub title: Option<String>,
-    /// Milliseconds since the Unix epoch when the session was last updated.
-    pub updated_at: Option<i64>,
-}
-
-/// One config option currently cached/reported by an adapter runtime.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentConfigOptionView {
-    pub id: String,
-    pub name: String,
-    pub current: Option<String>,
-}
+pub use larkline_core::ports::agent::{
+    AgentConfigOptionView, AgentRuntimeSnapshot, AgentSessionSummary,
+};
+pub use larkline_kernel::domain::acp::AgentRunRequest;
 
 /// Best-effort runtime snapshot for `/status` / `/doctor`. Querying it must
-/// never start a long-lived agent process.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AgentRuntimeSnapshot {
-    /// `Some(true/false)` for adapters owning a shared long-lived runtime
-    /// (OpenCode ACP); `None` when not applicable/unknown.
-    pub runtime_started: Option<bool>,
-    /// Last probed version string (for example from `--version`), if known.
-    pub version: Option<String>,
-    pub current_model: Option<String>,
-    pub current_effort: Option<String>,
-    pub config_options: Vec<AgentConfigOptionView>,
-}
-
-/// Everything needed to start one agent run.
-#[derive(Debug, Clone)]
-pub struct AgentRunRequest {
-    pub kind: AgentKind,
-    /// Explicit per-run binary path; falls back to the registry override,
-    /// `<KIND>_BIN` environment override, then the default binary name.
-    pub binary: Option<PathBuf>,
-    pub cwd: PathBuf,
-    pub prompt: String,
-    pub session_id: Option<String>,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    pub permissions: RunPermissions,
-    pub approvals: bool,
-    pub images: Vec<String>,
-    pub bot_open_id: Option<String>,
-    pub bot_name: Option<String>,
-    /// Per-run ACP permission handler + context. `None` for headless runs
-    /// (comments/meetings) and non-ACP agents.
-    pub acp_interaction: Option<AcpRunInteraction>,
-}
-
 /// Uniform adapter interface. Claude/Codex wrap `AgentProcess::spawn`; the
 /// OpenCode ACP adapter lazily starts a shared ACP process and wraps each run
 /// in the same `AgentProcess` handle.
@@ -150,9 +102,10 @@ pub(crate) fn resolve_binary(
             .cloned();
         if let Some(path) = override_path {
             (path, "registry override")
-        } else if let Some(env_override) =
-            larkline_core::env::agent_bin_override(kind.binary_name())
-        {
+        } else if let Some(env_override) = {
+            let key = format!("{}_BIN", kind.binary_name().to_ascii_uppercase());
+            std::env::var(key).ok().filter(|value| !value.is_empty())
+        } {
             (PathBuf::from(env_override), "environment override")
         } else {
             (PathBuf::from(kind.binary_name()), "PATH")
@@ -460,6 +413,114 @@ impl AgentRegistry {
                 );
             }
         }
+    }
+}
+
+#[async_trait]
+impl larkline_core::ports::agent::AgentRuntime for AgentRegistry {
+    fn is_enabled(&self, kind: AgentKind) -> bool {
+        AgentRegistry::is_enabled(self, kind)
+    }
+
+    async fn availability(&self, kind: AgentKind) -> AgentAvailability {
+        AgentRegistry::availability(self, kind).await
+    }
+
+    async fn capabilities(&self, kind: AgentKind, project: Option<&Path>) -> AgentCapabilities {
+        AgentRegistry::capabilities(self, kind, project).await
+    }
+
+    fn runtime_snapshot(
+        &self,
+        kind: AgentKind,
+        project: Option<&Path>,
+        session_id: Option<&str>,
+    ) -> AgentRuntimeSnapshot {
+        AgentRegistry::runtime_snapshot(self, kind, project, session_id)
+    }
+
+    async fn list_sessions(
+        &self,
+        kind: AgentKind,
+        cwd: &Path,
+    ) -> Result<Vec<AgentSessionSummary>, larkline_core::ports::agent::AgentError> {
+        AgentRegistry::list_sessions(self, kind, cwd)
+            .await
+            .map_err(|error| larkline_core::ports::agent::AgentError::new(error.to_string()))
+    }
+
+    async fn apply_session_config(
+        &self,
+        kind: AgentKind,
+        session_id: &str,
+        cwd: &Path,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<(), larkline_core::ports::agent::AgentError> {
+        let adapter = self
+            .get(kind)
+            .map_err(|error| larkline_core::ports::agent::AgentError::new(error.to_string()))?;
+        adapter
+            .apply_session_config(session_id, cwd, model, effort)
+            .await
+            .map_err(|error| larkline_core::ports::agent::AgentError::new(error.to_string()))
+    }
+
+    async fn start_run(
+        &self,
+        request: AgentRunRequest,
+    ) -> Result<
+        Box<dyn larkline_core::ports::agent::AgentRun>,
+        larkline_core::ports::agent::AgentError,
+    > {
+        let process = AgentRegistry::start_run(self, request)
+            .await
+            .map_err(|error| larkline_core::ports::agent::AgentError::new(error.to_string()))?;
+        Ok(Box::new(process))
+    }
+
+    async fn close_all(&self) {
+        AgentRegistry::close_all(self).await;
+    }
+}
+
+#[async_trait]
+impl larkline_core::ports::agent::AgentRun for AgentProcess {
+    async fn next_events(&mut self) -> Option<Vec<larkline_core::domain::event::AgentEvent>> {
+        AgentProcess::next_events(self).await
+    }
+
+    async fn respond_to_permission(
+        &mut self,
+        request_id: &str,
+        response: larkline_core::domain::event::PermissionResponse,
+    ) -> Result<(), larkline_core::ports::agent::AgentError> {
+        AgentProcess::respond_to_permission(self, request_id, response)
+            .await
+            .map_err(|error| larkline_core::ports::agent::AgentError::new(error.to_string()))
+    }
+
+    async fn respond_to_question(
+        &mut self,
+        request_id: &str,
+        raw_input: &serde_json::Value,
+        answers: &[larkline_core::domain::event::QuestionAnswer],
+    ) -> Result<(), larkline_core::ports::agent::AgentError> {
+        AgentProcess::respond_to_question(self, request_id, raw_input, answers)
+            .await
+            .map_err(|error| larkline_core::ports::agent::AgentError::new(error.to_string()))
+    }
+
+    async fn close_stdin(&mut self) {
+        AgentProcess::close_stdin(self).await;
+    }
+
+    async fn finish(&mut self) -> Vec<larkline_core::domain::event::AgentEvent> {
+        AgentProcess::finish(self).await
+    }
+
+    async fn kill(&mut self) {
+        AgentProcess::kill(self).await;
     }
 }
 

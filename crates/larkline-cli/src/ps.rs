@@ -148,7 +148,7 @@ pub struct KillOutcome {
 /// Default registry path: `<root>/registry/processes.json`, where `<root>` is
 /// `$LARKLINE_HOME` or `~/.larkline`.
 pub fn registry_file() -> PathBuf {
-    registry_file_in(&larkline_core::paths::default_root_dir())
+    registry_file_in(&larkline_persistence::paths::default_root_dir())
 }
 
 /// Registry path for an explicit state root (the CLI's `--home`).

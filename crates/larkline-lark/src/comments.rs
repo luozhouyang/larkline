@@ -26,7 +26,7 @@ const COMMENT_HAS_NO_THREAD: i64 = 1069302;
 const LIST_PAGE_SIZE: &str = "100";
 const MAX_LIST_PAGES: usize = 10;
 
-pub use larkline_core::domain::comment::{
+pub use larkline_comments::domain::{
     Comment, CommentPerson, CommentRef, CommentReply, DocsLink, ReplyContent, ReplyElement, TextRun,
 };
 

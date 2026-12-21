@@ -13,11 +13,15 @@ path = "src/main.rs"
 
 [dependencies]
 larkline-core.workspace = true
+larkline-kernel.workspace = true
+larkline-persistence.workspace = true
 larkline-lark.workspace = true
 larkline-agent.workspace = true
-larkline-bridge.workspace = true
+larkline-meeting.workspace = true
+larkline-comments.workspace = true
 lark-channel = { version = "0.6", features = ["websocket"] }
 tokio.workspace = true
+async-trait.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true

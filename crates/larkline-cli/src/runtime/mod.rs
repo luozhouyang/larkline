@@ -1,0 +1,8 @@
+//! CLI composition root, platform event conversion and cross-context routing.
+
+pub mod channel;
+pub mod composition;
+pub mod router;
+
+pub use composition::{Runtime, build_runtime};
+pub use router::RuntimeEventRouter;

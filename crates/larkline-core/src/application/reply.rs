@@ -1,0 +1,138 @@
+//! Thread-aware outbound replies over the platform port.
+
+use crate::domain::card::RenderedCard;
+use crate::domain::ids::MessageId;
+use crate::ports::platform::{
+    PlatformError, PlatformPort, PlatformStream, StreamTarget, StreamUpdate,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplyRoute<'a> {
+    Chat,
+    Thread { parent_message_id: &'a str },
+}
+
+pub fn is_topic_scope(scope: &str) -> bool {
+    let Some((chat_id, thread_id)) = scope.split_once(':') else {
+        return false;
+    };
+    chat_id.starts_with("oc_") && !chat_id.is_empty() && !thread_id.is_empty()
+}
+
+pub fn reply_route<'a>(scope: &str, source_message_id: Option<&'a str>) -> ReplyRoute<'a> {
+    match source_message_id.filter(|id| !id.is_empty()) {
+        Some(parent_message_id) if is_topic_scope(scope) => {
+            ReplyRoute::Thread { parent_message_id }
+        }
+        _ => ReplyRoute::Chat,
+    }
+}
+
+pub async fn send_text(
+    transport: &dyn PlatformPort,
+    scope: &str,
+    chat_id: &str,
+    source_message_id: Option<&str>,
+    text: impl Into<String>,
+) -> Result<MessageId, PlatformError> {
+    let text = text.into();
+    match reply_route(scope, source_message_id) {
+        ReplyRoute::Chat => transport.send_text(chat_id, text).await,
+        ReplyRoute::Thread { parent_message_id } => {
+            let parent = MessageId(parent_message_id.to_owned());
+            match transport.reply_text(&parent, text.clone()).await {
+                Ok(id) => Ok(id),
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        chat = %chat_id,
+                        parent = %parent_message_id,
+                        "thread reply failed; falling back to a top-level message"
+                    );
+                    transport.send_text(chat_id, text).await
+                }
+            }
+        }
+    }
+}
+
+pub async fn send_markdown(
+    transport: &dyn PlatformPort,
+    scope: &str,
+    chat_id: &str,
+    source_message_id: Option<&str>,
+    markdown: impl Into<String>,
+) -> Result<MessageId, PlatformError> {
+    let markdown = markdown.into();
+    match reply_route(scope, source_message_id) {
+        ReplyRoute::Chat => transport.send_markdown(chat_id, markdown).await,
+        ReplyRoute::Thread { parent_message_id } => {
+            let parent = MessageId(parent_message_id.to_owned());
+            match transport.reply_markdown(&parent, markdown.clone()).await {
+                Ok(id) => Ok(id),
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        chat = %chat_id,
+                        parent = %parent_message_id,
+                        "thread markdown reply failed; falling back to a top-level message"
+                    );
+                    transport.send_markdown(chat_id, markdown).await
+                }
+            }
+        }
+    }
+}
+
+pub async fn send_card(
+    transport: &dyn PlatformPort,
+    scope: &str,
+    chat_id: &str,
+    source_message_id: Option<&str>,
+    card: &RenderedCard,
+) -> Result<MessageId, PlatformError> {
+    match reply_route(scope, source_message_id) {
+        ReplyRoute::Chat => transport.send_card(chat_id, card).await,
+        ReplyRoute::Thread { parent_message_id } => {
+            let parent = MessageId(parent_message_id.to_owned());
+            match transport.reply_card(&parent, card).await {
+                Ok(id) => Ok(id),
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        chat = %chat_id,
+                        parent = %parent_message_id,
+                        "thread card reply failed; falling back to a top-level card"
+                    );
+                    transport.send_card(chat_id, card).await
+                }
+            }
+        }
+    }
+}
+
+pub async fn start_streaming_card(
+    transport: &dyn PlatformPort,
+    scope: &str,
+    chat_id: &str,
+    source_message_id: Option<&str>,
+    card: RenderedCard,
+    element_id: &str,
+) -> Result<Box<dyn PlatformStream>, PlatformError> {
+    match reply_route(scope, source_message_id) {
+        ReplyRoute::Chat => {
+            transport
+                .start_stream(StreamTarget::Chat(chat_id), card, element_id)
+                .await
+        }
+        ReplyRoute::Thread { parent_message_id } => {
+            let parent = MessageId(parent_message_id.to_owned());
+            transport
+                .start_stream(StreamTarget::Thread(&parent.0), card, element_id)
+                .await
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn _stream_update_placeholder(_: StreamUpdate) {}

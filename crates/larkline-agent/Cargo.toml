@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 larkline-core.workspace = true
+larkline-kernel.workspace = true
 agent-client-protocol.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true

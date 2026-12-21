@@ -8,11 +8,11 @@
 
 use anyhow::{Context as _, bail};
 use larkline_core::TenantBrand;
-use larkline_core::store::{
+use larkline_lark::qr::{self, RegistrationOptions, RegistrationSession};
+use larkline_persistence::store::{
     create_profile, ensure_secrets_getter_wrapper, secret_key_for_app, set_active_profile,
     with_config_lock,
 };
-use larkline_lark::qr::{self, RegistrationOptions, RegistrationSession};
 use qrcode::QrCode;
 use qrcode::render::unicode;
 
@@ -27,7 +27,7 @@ pub async fn execute(cli: &Cli, args: &OnboardArgs) -> anyhow::Result<()> {
     let ctx = AppContext::load(cli)?;
     let name = match args.name.as_deref() {
         Some(raw) => {
-            let name = larkline_core::paths::normalize_profile_name(raw)?;
+            let name = larkline_persistence::paths::normalize_profile_name(raw)?;
             if ctx.root.profiles.contains_key(&name) {
                 bail!("profile {name} already exists");
             }
@@ -74,7 +74,7 @@ pub async fn execute(cli: &Cli, args: &OnboardArgs) -> anyhow::Result<()> {
         // The profile may have appeared while the user was scanning; refuse to
         // overwrite it rather than silently replacing someone else's config.
         if root.profiles.contains_key(&name) {
-            return Err(larkline_core::CoreError::Message(format!(
+            return Err(larkline_persistence::CoreError::Message(format!(
                 "profile {name} already exists"
             )));
         }

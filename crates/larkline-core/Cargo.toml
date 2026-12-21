@@ -8,21 +8,16 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+larkline-kernel = { path = "../larkline-kernel" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tracing.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+anyhow.workspace = true
 async-trait.workspace = true
-base64.workspace = true
-aes-gcm.workspace = true
-pbkdf2.workspace = true
-sha2.workspace = true
-getrandom.workspace = true
-fs4.workspace = true
-dirs.workspace = true
-whoami.workspace = true
-hostname.workspace = true
-libc.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

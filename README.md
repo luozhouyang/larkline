@@ -441,8 +441,8 @@ If both `~/.lark-channel` and `~/.larkline` exist, nothing is renamed; the exist
 
 ### Remaining gaps
 
-The bridge has an injectable outbound transport (`BridgeTransport`) plus
-end-to-end run-flow tests (`crates/larkline-bridge/tests/run_flow.rs`) covering
+The runtime composes through injectable ports, with end-to-end run-flow tests
+(`crates/larkline-cli/tests/run_flow.rs`) covering
 the happy path, `/stop`, the idle timeout, markdown mode, attachment failures,
 8.5-minute card rollover, and Claude/Codex approval click-throughs. Only these
 items remain:

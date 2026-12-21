@@ -24,8 +24,7 @@
 //! still loading every nonce state — a downgrade keeps replay protection
 //! (TS never prunes, so the expiry sidecar is simply ignored there). Entries
 //! written by TypeScript have no expiry; they are loaded as [`NO_EXPIRY`] and,
-//! like TS, retained forever. Writes are atomic and mode `0600` through
-//! [`larkline_core::atomic`].
+//! like TS, retained forever. Writes are atomic and mode `0600`.
 //!
 //! Persistence is **write-through**: every accepted nonce is written under
 //! the verifier's nonce lock before verification returns, so there is no
@@ -37,9 +36,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
-
-use larkline_core::CoreError;
-use larkline_core::atomic;
 
 /// Expiry marker for entries loaded from a TypeScript file: that format has
 /// no expiry, and TS never prunes its map, so those nonces are kept forever.
@@ -157,7 +153,7 @@ impl CallbackNonceStore {
     /// The TS-compatible flat map is sorted by nonce for a stable file; the
     /// expiry sidecar accompanies it whenever at least one entry has a known
     /// expiry.
-    pub fn persist(&self, nonces: &HashMap<String, NonceEntry>) -> larkline_core::Result<()> {
+    pub fn persist(&self, nonces: &HashMap<String, NonceEntry>) -> std::io::Result<()> {
         let mut entries: Vec<(&String, &NonceEntry)> = nonces.iter().collect();
         entries.sort_by(|left, right| left.0.cmp(right.0));
 
@@ -176,11 +172,77 @@ impl CallbackNonceStore {
             object.insert(EXPIRY_SIDECAR.to_string(), Value::Object(expiry));
         }
 
-        let mut bytes = serde_json::to_vec_pretty(&Value::Object(object))
-            .map_err(|err| CoreError::Message(format!("cannot encode callback nonces: {err}")))?;
+        let mut bytes = serde_json::to_vec_pretty(&Value::Object(object)).map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("cannot encode callback nonces: {err}"),
+            )
+        })?;
         bytes.push(b'\n');
-        atomic::write_atomic(&self.path, &bytes, 0o600)
+        write_atomic(&self.path, &bytes, 0o600)
     }
+}
+
+/// Atomically replace `path` with `bytes` using `mode` (for example `0o600`).
+///
+/// Mirrors the persistence crate's crash-safe write: a sibling temp file is
+/// created with the final permissions, fsynced, renamed over the destination,
+/// and the parent directory is fsynced on a best-effort basis.
+fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("path has no parent: {}", path.display()),
+        )
+    })?;
+    std::fs::create_dir_all(parent)?;
+
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "state".to_string());
+    let tmp = parent.join(format!(".{file_name}.tmp-{}", std::process::id()));
+
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+
+        let mut file = options.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+    }
+
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => {}
+        Err(_) if cfg!(windows) && path.exists() => {
+            std::fs::remove_file(path)?;
+            std::fs::rename(&tmp, path)?;
+        }
+        Err(err) => return Err(err),
+    }
+
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
 }
 
 /// Parse a store file. `None` means the bytes are not a JSON object (the

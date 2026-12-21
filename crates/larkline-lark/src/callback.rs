@@ -104,7 +104,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use hmac::{Hmac, Mac};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Sha256;
 
@@ -118,15 +117,9 @@ type HmacSha256 = Hmac<Sha256>;
 /// `PREFIX`).
 pub const CALLBACK_TOKEN_PREFIX: &str = "bridge_cb.v1";
 
-/// Action name bound into tokens for agent-rendered buttons. The TypeScript
-/// dispatcher uses the same string (`'agent_callback'`).
-pub const AGENT_CALLBACK_ACTION: &str = "agent_callback";
-
-/// Marker key on a button value that flags the click as a bridge callback.
-pub const BRIDGE_CALLBACK_MARKER: &str = "__bridge_cb";
-
-/// Token field of an agent-rendered callback button.
-pub const BRIDGE_TOKEN_FIELD: &str = "bridge_token";
+pub use larkline_core::ports::callback::{
+    AGENT_CALLBACK_ACTION, BRIDGE_CALLBACK_MARKER, BRIDGE_TOKEN_FIELD,
+};
 
 /// Environment variable holding the version 1 callback key.
 pub const CALLBACK_SECRET_ENV: &str = "LARKLINE_CALLBACK_SECRET";
@@ -240,40 +233,9 @@ impl fmt::Debug for CallbackKey {
     }
 }
 
-/// Decoded version 1 payload. The short field names are the wire format.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CallbackPayload {
-    /// Run id (`r`).
-    pub r: String,
-    /// Scope (`s`).
-    pub s: String,
-    /// Chat id (`c`).
-    pub c: String,
-    /// Operator open id (`o`).
-    pub o: String,
-    /// Action (`a`).
-    pub a: String,
-    /// Expiry, Unix milliseconds (`exp`).
-    pub exp: i64,
-    /// Policy fingerprint (`fp`).
-    pub fp: String,
-    /// Nonce (`n`).
-    pub n: String,
-    /// Key version (`kv`).
-    pub kv: u32,
-}
-
-/// Context a token must be bound to. `None` fields are not compared because
-/// the Rust bridge has no equivalent (see the module docs).
-#[derive(Debug, Clone, Default)]
-pub struct CallbackExpected {
-    pub run_id: Option<String>,
-    pub scope: String,
-    pub chat_id: String,
-    pub operator_open_id: String,
-    pub action: String,
-    pub policy_fingerprint: Option<String>,
-}
+// Decoded payload / expected / sign-input wire types live in core ports;
+// pure wire types are re-exported so existing imports keep working.
+pub use larkline_core::ports::callback::{CallbackExpected, CallbackPayload, CallbackRejection};
 
 /// Input for [`CallbackAuth::sign`].
 #[derive(Debug, Clone, Default)]
@@ -290,38 +252,6 @@ pub struct CallbackSignInput {
 }
 
 /// Why a token was rejected. Kept small and non-secret so it can be logged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CallbackRejection {
-    Malformed,
-    UnknownKey,
-    BadSignature,
-    Expired,
-    ContextMismatch,
-    Replay,
-    /// An operator explicitly revoked the nonce (loaded from the TS store).
-    Revoked,
-}
-
-impl CallbackRejection {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Malformed => "malformed",
-            Self::UnknownKey => "unknown-key",
-            Self::BadSignature => "bad-signature",
-            Self::Expired => "expired",
-            Self::ContextMismatch => "context-mismatch",
-            Self::Replay => "nonce-replay",
-            Self::Revoked => "nonce-revoked",
-        }
-    }
-}
-
-impl fmt::Display for CallbackRejection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// Version 1 callback signer/verifier.
 #[derive(Debug)]
 pub struct CallbackAuth {

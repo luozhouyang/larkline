@@ -38,9 +38,12 @@ use crate::acp_client::{
     prompt_response_value,
 };
 use crate::acp_interaction::{
-    AcpRunInteraction, ElicitationRequest, PermissionPolicyDecision, PermissionRequest,
-    policy_outcome, select_permission_decision, tool_call_title, tool_kind_label,
+    AcpRunInteraction, PermissionPolicyDecision, elicitation_request_from_sdk,
+    permission_request_from_sdk, policy_outcome, sdk_elicitation_outcome, sdk_permission_outcome,
+    select_permission_decision, tool_call_title, tool_kind_label,
 };
+#[cfg(test)]
+use crate::acp_interaction::{ElicitationRequest, PermissionRequest};
 use crate::agent_registry::{
     AgentAdapter, AgentAvailability, AgentCapabilities, AgentConfigOptionView, AgentOption,
     AgentRunRequest, AgentRuntimeSnapshot, AgentSessionSummary, BinaryOverrides, resolve_binary,
@@ -1023,7 +1026,7 @@ impl AcpServerRequestHandler for AdapterInteractionRouter {
         let dispatch = inner.interaction_dispatch(&session_id);
         let run_tag = dispatch.as_ref().map(|entry| entry.run_id).unwrap_or(0);
         let request_id = format!("acp-{run_tag}-{sequence}");
-        let bridge_request = PermissionRequest::from_sdk(request_id.clone(), request);
+        let bridge_request = permission_request_from_sdk(request_id.clone(), request);
         let Some(dispatch) = dispatch else {
             // A cleaned-up/unknown session belongs to a finished, stopped, or
             // crashed run (or an unmapped child session): fail closed instead
@@ -1046,10 +1049,12 @@ impl AcpServerRequestHandler for AdapterInteractionRouter {
             InteractionEventGuard::new(dispatch.event_tx.clone(), request_id.clone());
 
         if let Some(interaction) = dispatch.interaction.clone() {
-            interaction
-                .handler
-                .request_permission(&interaction.ctx, bridge_request.clone())
-                .await
+            sdk_permission_outcome(
+                interaction
+                    .handler
+                    .request_permission(&interaction.ctx, bridge_request.clone())
+                    .await,
+            )
         } else {
             let decision = select_permission_decision(
                 dispatch.access,
@@ -1062,7 +1067,7 @@ impl AcpServerRequestHandler for AdapterInteractionRouter {
                 PermissionPolicyDecision::Selected { option_index, .. } => bridge_request
                     .options
                     .get(option_index)
-                    .map(|option| option.option_id.0.to_string())
+                    .map(|option| option.option_id.clone())
                     .unwrap_or_default(),
                 _ => String::new(),
             };
@@ -1125,22 +1130,19 @@ impl AcpServerRequestHandler for AdapterInteractionRouter {
         let dispatch = inner.interaction_dispatch(&session_id);
         let run_tag = dispatch.as_ref().map(|entry| entry.run_id).unwrap_or(0);
         let request_id = format!("acp-{run_tag}-{sequence}");
-        let bridge_request = match ElicitationRequest::from_sdk_with_raw_schema(
-            request_id.clone(),
-            request,
-            raw_requested_schema,
-        ) {
-            Ok(request) => request,
-            Err(rejection) => {
-                tracing::info!(
-                    session_id = %session_id,
-                    metric = "acp_elicitation_cancel",
-                    reason = rejection.reason(),
-                    "ACP elicitation cancelled without card: unsupported request mode/scope"
-                );
-                return ElicitationAction::Cancel;
-            }
-        };
+        let bridge_request =
+            match elicitation_request_from_sdk(request_id.clone(), request, raw_requested_schema) {
+                Ok(request) => request,
+                Err(rejection) => {
+                    tracing::info!(
+                        session_id = %session_id,
+                        metric = "acp_elicitation_cancel",
+                        reason = rejection.reason(),
+                        "ACP elicitation cancelled without card: unsupported request mode/scope"
+                    );
+                    return ElicitationAction::Cancel;
+                }
+            };
         if let Err(err) = bridge_request.parse_form() {
             tracing::info!(
                 session_id = %session_id,
@@ -1178,10 +1180,12 @@ impl AcpServerRequestHandler for AdapterInteractionRouter {
             request_id: request_id.clone(),
         }]);
         let _resolved_guard = InteractionEventGuard::new(dispatch.event_tx.clone(), request_id);
-        interaction
-            .handler
-            .create_elicitation(&interaction.ctx, bridge_request)
-            .await
+        sdk_elicitation_outcome(
+            interaction
+                .handler
+                .create_elicitation(&interaction.ctx, bridge_request)
+                .await,
+        )
     }
 }
 
@@ -2067,11 +2071,11 @@ mod tests {
         Agent, Channel, Client, ConnectTo, Error as SdkError, UntypedMessage,
         on_receive_notification, on_receive_request, v1,
         v1::schema::{
-            CreateElicitationResponse, ElicitationAcceptAction, ElicitationContentValue,
-            InitializeRequest, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
-            LoadSessionResponse, NewSessionRequest, NewSessionResponse, PromptRequest,
-            ResumeSessionRequest, ResumeSessionResponse, SessionNotification,
-            SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
+            CreateElicitationResponse, InitializeRequest, ListSessionsRequest,
+            ListSessionsResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest,
+            NewSessionResponse, PromptRequest, ResumeSessionRequest, ResumeSessionResponse,
+            SessionNotification, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
+            StopReason,
         },
     };
     use serde_json::{Value, json};
@@ -3565,7 +3569,7 @@ mod tests {
 
     use std::sync::atomic::AtomicUsize;
 
-    use agent_client_protocol::v1::schema::ToolKind;
+    use larkline_kernel::domain::acp::ToolKind;
 
     fn permission_gate_script() -> PromptScript {
         let request = json!({
@@ -3603,14 +3607,12 @@ mod tests {
             &self,
             ctx: &crate::acp_interaction::AcpRunContext,
             request: PermissionRequest,
-        ) -> RequestPermissionOutcome {
+        ) -> larkline_kernel::domain::acp::PermissionOutcome {
             *self.seen.lock().unwrap() = Some((ctx.clone(), request));
             self.release.notified().await;
-            RequestPermissionOutcome::Selected(
-                agent_client_protocol::v1::schema::SelectedPermissionOutcome::new(
-                    self.option_id.clone(),
-                ),
-            )
+            larkline_kernel::domain::acp::PermissionOutcome::Selected {
+                option_id: self.option_id.clone(),
+            }
         }
 
         async fn cancel_run(&self, _ctx: &crate::acp_interaction::AcpRunContext) {
@@ -3830,10 +3832,10 @@ mod tests {
             &self,
             _ctx: &crate::acp_interaction::AcpRunContext,
             _request: PermissionRequest,
-        ) -> RequestPermissionOutcome {
+        ) -> larkline_kernel::domain::acp::PermissionOutcome {
             *self.seen.lock().unwrap() = true;
             self.release.notified().await;
-            RequestPermissionOutcome::Cancelled
+            larkline_kernel::domain::acp::PermissionOutcome::Cancelled
         }
 
         async fn cancel_run(&self, _ctx: &crate::acp_interaction::AcpRunContext) {
@@ -3989,7 +3991,7 @@ mod tests {
     struct WaitingElicitationHandler {
         seen: Arc<StdMutex<Option<(crate::acp_interaction::AcpRunContext, ElicitationRequest)>>>,
         release: Arc<tokio::sync::Notify>,
-        outcome: StdMutex<Option<ElicitationAction>>,
+        outcome: StdMutex<Option<larkline_kernel::domain::acp::ElicitationOutcome>>,
         cancelled: Arc<AtomicUsize>,
     }
 
@@ -3999,22 +4001,22 @@ mod tests {
             &self,
             _ctx: &crate::acp_interaction::AcpRunContext,
             _request: PermissionRequest,
-        ) -> RequestPermissionOutcome {
-            RequestPermissionOutcome::Cancelled
+        ) -> larkline_kernel::domain::acp::PermissionOutcome {
+            larkline_kernel::domain::acp::PermissionOutcome::Cancelled
         }
 
         async fn create_elicitation(
             &self,
             ctx: &crate::acp_interaction::AcpRunContext,
             request: ElicitationRequest,
-        ) -> ElicitationAction {
+        ) -> larkline_kernel::domain::acp::ElicitationOutcome {
             *self.seen.lock().unwrap() = Some((ctx.clone(), request));
             self.release.notified().await;
             self.outcome
                 .lock()
                 .unwrap()
                 .take()
-                .unwrap_or(ElicitationAction::Cancel)
+                .unwrap_or(larkline_kernel::domain::acp::ElicitationOutcome::Cancel)
         }
 
         async fn cancel_run(&self, _ctx: &crate::acp_interaction::AcpRunContext) {
@@ -4033,17 +4035,17 @@ mod tests {
             &self,
             _ctx: &crate::acp_interaction::AcpRunContext,
             _request: PermissionRequest,
-        ) -> RequestPermissionOutcome {
-            RequestPermissionOutcome::Cancelled
+        ) -> larkline_kernel::domain::acp::PermissionOutcome {
+            larkline_kernel::domain::acp::PermissionOutcome::Cancelled
         }
 
         async fn create_elicitation(
             &self,
             _ctx: &crate::acp_interaction::AcpRunContext,
             _request: ElicitationRequest,
-        ) -> ElicitationAction {
+        ) -> larkline_kernel::domain::acp::ElicitationOutcome {
             self.called.fetch_add(1, Ordering::SeqCst);
-            ElicitationAction::Cancel
+            larkline_kernel::domain::acp::ElicitationOutcome::Cancel
         }
 
         async fn cancel_run(&self, _ctx: &crate::acp_interaction::AcpRunContext) {}
@@ -4081,9 +4083,12 @@ mod tests {
         let seen = Arc::new(StdMutex::new(None));
         let release = Arc::new(tokio::sync::Notify::new());
         let cancelled = Arc::new(AtomicUsize::new(0));
-        let accepted = ElicitationAction::Accept(ElicitationAcceptAction::new().content(
-            BTreeMap::from([("choice".to_string(), ElicitationContentValue::from("a"))]),
-        ));
+        let accepted = larkline_kernel::domain::acp::ElicitationOutcome::Accept {
+            content: BTreeMap::from([(
+                "choice".to_string(),
+                larkline_kernel::domain::acp::ElicitationContentValue::String("a".to_string()),
+            )]),
+        };
         let handler = Arc::new(WaitingElicitationHandler {
             seen: Arc::clone(&seen),
             release: Arc::clone(&release),
@@ -4352,7 +4357,9 @@ mod tests {
         let handler = Arc::new(WaitingElicitationHandler {
             seen: Arc::clone(&seen),
             release: Arc::clone(&release),
-            outcome: StdMutex::new(Some(ElicitationAction::Cancel)),
+            outcome: StdMutex::new(Some(
+                larkline_kernel::domain::acp::ElicitationOutcome::Cancel,
+            )),
             cancelled: Arc::clone(&cancelled),
         });
         let mut request = test_request(&cwd);
@@ -4540,8 +4547,8 @@ mod tests {
             &self,
             _ctx: &crate::acp_interaction::AcpRunContext,
             _request: PermissionRequest,
-        ) -> RequestPermissionOutcome {
-            RequestPermissionOutcome::Cancelled
+        ) -> larkline_kernel::domain::acp::PermissionOutcome {
+            larkline_kernel::domain::acp::PermissionOutcome::Cancelled
         }
 
         async fn cancel_run(&self, _ctx: &crate::acp_interaction::AcpRunContext) {

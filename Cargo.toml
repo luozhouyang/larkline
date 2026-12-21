@@ -1,10 +1,13 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/larkline-kernel",
   "crates/larkline-core",
+  "crates/larkline-persistence",
   "crates/larkline-lark",
   "crates/larkline-agent",
-  "crates/larkline-bridge",
+  "crates/larkline-meeting",
+  "crates/larkline-comments",
   "crates/larkline-cli",
 ]
 
@@ -16,10 +19,13 @@ license = "MIT"
 repository = "https://github.com/luozhouyang/larkline"
 
 [workspace.dependencies]
+larkline-kernel = { path = "crates/larkline-kernel" }
 larkline-core = { path = "crates/larkline-core" }
+larkline-persistence = { path = "crates/larkline-persistence" }
 larkline-lark = { path = "crates/larkline-lark" }
 larkline-agent = { path = "crates/larkline-agent" }
-larkline-bridge = { path = "crates/larkline-bridge" }
+larkline-meeting = { path = "crates/larkline-meeting" }
+larkline-comments = { path = "crates/larkline-comments" }
 agent-client-protocol = { version = "5.9", features = ["process", "unstable_end_turn_token_usage"] }
 
 anyhow = "1"

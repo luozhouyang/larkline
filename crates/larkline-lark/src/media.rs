@@ -34,8 +34,8 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use lark_channel::media::{DownloadedResource, ResourceDescriptor, ResourceType};
+use larkline_core::ProfileConfig;
 use larkline_core::domain::message::PromptAttachment;
-use larkline_core::{AppPaths, ProfileConfig};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt as _;
@@ -457,12 +457,9 @@ impl MediaCache {
         }
     }
 
-    /// Cache rooted at the profile's `media/` directory.
-    pub fn for_channel(paths: &AppPaths, channel: &crate::Channel) -> Self {
-        Self::new(
-            paths.media_dir.clone(),
-            Arc::new(SdkResourceDownloader::new(channel)),
-        )
+    /// Cache rooted at `media_dir` and downloading through `channel`.
+    pub fn for_channel(media_dir: impl Into<PathBuf>, channel: &crate::Channel) -> Self {
+        Self::new(media_dir, Arc::new(SdkResourceDownloader::new(channel)))
     }
 
     /// Same cache with a different downloader (tests inject a fake).

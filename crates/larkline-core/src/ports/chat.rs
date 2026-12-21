@@ -10,9 +10,9 @@ pub struct ChatInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ChatProvisionError {
-    #[error("chat creation failed: {0}")]
+    #[error("{0}")]
     Failed(String),
-    #[error("permission denied while creating chat: {0}")]
+    #[error("{0}")]
     PermissionDenied(String),
 }
 

@@ -441,8 +441,8 @@ bridge 目前实现了以下访问模型：
 
 ### 剩余缺口
 
-bridge 的出站 transport 可注入（`BridgeTransport`），并且有端到端 run-flow 测试
-（`crates/larkline-bridge/tests/run_flow.rs`），覆盖正常流程、`/stop`、空闲超时、
+运行时通过可注入端口组合依赖，并且有端到端 run-flow 测试
+（`crates/larkline-cli/tests/run_flow.rs`），覆盖正常流程、`/stop`、空闲超时、
 markdown 模式、附件下载失败、8.5 分钟卡片接续，以及 Claude / Codex 授权卡片点击。
 目前只剩以下项目：
 

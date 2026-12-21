@@ -1,6 +1,5 @@
 //! Platform event and card action boundary types.
 
-use super::ids::{ChatId, MessageId, OpenId};
 use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,20 +10,34 @@ pub struct PlatformRawEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardActionEvent {
-    pub action: String,
-    pub value: Value,
-    pub form_value: Option<Value>,
-    pub operator: OpenId,
-    pub message_id: Option<MessageId>,
-    pub chat_id: Option<ChatId>,
-    pub callback_verified: bool,
+    pub operator: CardActionOperator,
+    pub action: CardActionPayload,
+    pub card_context: Option<CardActionContext>,
     pub raw: Value,
 }
 
-impl CardActionEvent {
-    pub fn action(&self) -> &str {
-        &self.action
-    }
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CardActionOperator {
+    pub tenant_key: Option<String>,
+    pub user_id: Option<String>,
+    pub open_id: Option<String>,
+    pub union_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardActionPayload {
+    pub value: Value,
+    pub form_value: Option<Value>,
+    pub raw: Value,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CardActionContext {
+    pub url: Option<String>,
+    pub preview_token: Option<String>,
+    pub open_message_id: Option<String>,
+    pub open_chat_id: Option<String>,
+    pub raw: Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

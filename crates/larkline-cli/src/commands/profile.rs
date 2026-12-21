@@ -3,7 +3,7 @@
 use std::io::Write as _;
 
 use anyhow::{Context as _, bail};
-use larkline_core::store::{
+use larkline_persistence::store::{
     create_profile, delete_profile, secret_key_for_app, set_active_profile, with_config_lock,
 };
 
@@ -84,9 +84,9 @@ fn list(ctx: &AppContext) -> anyhow::Result<()> {
 pub(crate) fn initialize_new_profile_agents(
     root: &mut larkline_core::RootConfig,
     name: &str,
-) -> larkline_core::Result<()> {
+) -> larkline_persistence::Result<()> {
     let profile = root.profiles.get_mut(name).ok_or_else(|| {
-        larkline_core::CoreError::Message(format!("profile {name} missing after creation"))
+        larkline_persistence::CoreError::Message(format!("profile {name} missing after creation"))
     })?;
     profile.agents = Some(larkline_core::AgentsConfig {
         enabled: Some(larkline_core::AgentKind::ALL.to_vec()),
@@ -113,7 +113,8 @@ fn create(ctx: &AppContext, args: &CreateArgs) -> anyhow::Result<()> {
     // The wrapper keeps lark-cli's exec-provider audit happy and is stable
     // across upgrades (it points at this binary, not at a temp path).
     let binary = std::env::current_exe().context("cannot resolve current executable")?;
-    let wrapper = larkline_core::store::ensure_secrets_getter_wrapper(&ctx.root_dir, &binary)?;
+    let wrapper =
+        larkline_persistence::store::ensure_secrets_getter_wrapper(&ctx.root_dir, &binary)?;
 
     // Write the secret first: a config that points at a missing secret is
     // worse than an orphaned secret.

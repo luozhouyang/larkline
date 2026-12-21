@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use larkline_core::keystore::Keystore;
-use larkline_core::paths::AppPaths;
-use larkline_core::store::{active_profile_name, load_or_default};
-use larkline_core::{CoreError, RootConfig};
+use larkline_core::RootConfig;
+use larkline_persistence::CoreError;
+use larkline_persistence::keystore::Keystore;
+use larkline_persistence::paths::AppPaths;
+use larkline_persistence::store::{active_profile_name, load_or_default};
 
 use crate::cli::Cli;
 
@@ -24,14 +25,14 @@ impl AppContext {
         let root_dir = cli
             .home
             .clone()
-            .unwrap_or_else(larkline_core::paths::default_root_dir);
+            .unwrap_or_else(larkline_persistence::paths::default_root_dir);
         let config_file = root_dir.join("config.json");
         let root = load_or_default(&config_file)?;
 
         let profile = cli
             .profile
             .clone()
-            .or_else(larkline_core::env::profile_override)
+            .or_else(larkline_persistence::env::profile_override)
             .unwrap_or_else(|| active_profile_name(&root));
 
         let paths = AppPaths::resolve(root_dir.clone(), &profile)?;
@@ -64,7 +65,7 @@ impl AppContext {
     pub fn app_secret(&self) -> anyhow::Result<String> {
         let profile = self.require_profile()?;
         let keystore = self.keystore();
-        Ok(larkline_core::store::resolve_app_secret(
+        Ok(larkline_persistence::store::resolve_app_secret(
             &self.root, profile, &keystore,
         )?)
     }
@@ -85,7 +86,7 @@ pub fn resolve_agent_binary(
 ) -> Result<PathBuf, larkline_agent::detect::DetectError> {
     let name = kind.binary_name();
     let configured =
-        larkline_core::env::agent_bin_override(name).unwrap_or_else(|| name.to_string());
+        larkline_persistence::env::agent_bin_override(name).unwrap_or_else(|| name.to_string());
     larkline_agent::resolve_executable(&configured).map(|resolved| resolved.path)
 }
 
