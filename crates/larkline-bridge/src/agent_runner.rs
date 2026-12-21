@@ -24,6 +24,7 @@ use larkline_core::AgentKind;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
+use crate::opencode::AcpRun;
 use crate::permissions::RunPermissions;
 
 #[derive(Debug, Clone)]
@@ -41,6 +42,9 @@ pub struct AgentSpec {
     pub prompt: String,
     pub session_id: Option<String>,
     pub model: Option<String>,
+    /// Reasoning effort level forwarded to the adapter (`--effort` for Claude,
+    /// `-c model_reasoning_effort="..."` for Codex).
+    pub effort: Option<String>,
     /// Profile-resolved access policy for this run. The adapters turn it into
     /// Codex's `--sandbox` and Claude's `--permission-mode`.
     pub permissions: RunPermissions,
@@ -77,26 +81,35 @@ impl Translator {
 }
 
 pub struct AgentProcess {
-    child: Child,
-    transport: Transport,
-    /// Removed on drop: the agent has already read it by then.
-    _system_prompt: Option<TempFile>,
+    backend: Backend,
 }
 
 // One instance lives inside `AgentProcess`; the size difference between the
 // line and app-server states is irrelevant next to the child process.
+// `Backend::Acp` wraps the shared OpenCode ACP run handle; every public
+// handle method matches on this enum so the caller-facing API stays stable.
 #[allow(clippy::large_enum_variant)]
-enum Transport {
+enum Backend {
     /// `claude -p` or `codex exec --json`: newline-delimited output, optional
     /// control-protocol stdin for Claude approvals.
     Line {
+        child: Child,
         stdout: BufReader<ChildStdout>,
         translator: Translator,
         stdin: Option<ChildStdin>,
+        /// Removed on drop: the agent has already read it by then.
+        _system_prompt: Option<TempFile>,
     },
     /// `codex app-server`: JSON-RPC over stdio with server-initiated approval
     /// requests.
-    CodexAppServer(Box<CodexAppServer>),
+    CodexAppServer {
+        child: Child,
+        server: Box<CodexAppServer>,
+        /// Removed on drop: the agent has already read it by then.
+        _system_prompt: Option<TempFile>,
+    },
+    /// One OpenCode ACP run on the adapter's lazily started shared process.
+    Acp(AcpRun),
 }
 
 struct CodexServerRequest {
@@ -337,6 +350,7 @@ fn build_agent_args(
                     system_prompt_file: Some(system_prompt_file),
                     session_id: spec.session_id.as_deref(),
                     model: spec.model.as_deref(),
+                    effort: spec.effort.as_deref(),
                     stream_json_input: approvals,
                     permission_prompt_tool: approvals,
                 }),
@@ -347,6 +361,9 @@ fn build_agent_args(
                 },
             ))
         }
+        AgentKind::Opencode => {
+            anyhow::bail!("opencode runs require the OpenCode ACP adapter")
+        }
         AgentKind::Codex => {
             let args = build_codex_args(&CodexArgsInput {
                 cwd: spec.cwd.to_string_lossy().into_owned(),
@@ -356,6 +373,7 @@ fn build_agent_args(
                 ignore_user_config: false,
                 ignore_rules: None,
                 model: spec.model.clone(),
+                effort: spec.effort.clone(),
             })
             .map_err(|e| anyhow!("invalid codex arguments: {e}"))?;
             // Codex has no `--append-system-prompt-file`; the system prompt is
@@ -382,6 +400,13 @@ fn response_thread_id(response: &serde_json::Value) -> Option<String> {
 }
 
 impl AgentProcess {
+    /// Wrap an ACP run handle created by `OpenCodeAdapter`.
+    pub fn from_acp(run: AcpRun) -> Self {
+        Self {
+            backend: Backend::Acp(run),
+        }
+    }
+
     pub async fn spawn(spec: AgentSpec) -> anyhow::Result<Self> {
         let system_prompt = build_bridge_system_prompt(Some(&BridgePromptContext {
             bot_open_id: spec.bot_open_id.clone(),
@@ -462,16 +487,19 @@ impl AgentProcess {
         let translator = match spec.kind {
             AgentKind::Claude => Translator::Claude(ClaudeStreamTranslator::new()),
             AgentKind::Codex => Translator::Codex(CodexJsonlTranslator::new()),
+            AgentKind::Opencode => {
+                return Err(anyhow!("opencode runs require the OpenCode ACP adapter"));
+            }
         };
 
         Ok(Self {
-            child,
-            transport: Transport::Line {
+            backend: Backend::Line {
+                child,
                 stdout: BufReader::new(stdout),
                 translator,
                 stdin,
+                _system_prompt: Some(system_prompt_file),
             },
-            _system_prompt: Some(system_prompt_file),
         })
     }
 
@@ -531,6 +559,7 @@ impl AgentProcess {
             cwd: spec.cwd.to_string_lossy().into_owned(),
             sandbox: spec.permissions.sandbox(),
             model: spec.model.clone(),
+            effort: spec.effort.clone(),
             developer_instructions: Some(system_prompt),
         };
         let mut resume_notice = None;
@@ -599,16 +628,18 @@ impl AgentProcess {
         }
 
         Ok(Self {
-            child,
-            transport: Transport::CodexAppServer(Box::new(server)),
-            _system_prompt: Some(system_prompt_file),
+            backend: Backend::CodexAppServer {
+                child,
+                server: Box::new(server),
+                _system_prompt: Some(system_prompt_file),
+            },
         })
     }
 
     /// Next translated event batch, or `None` at EOF.
     pub async fn next_events(&mut self) -> Option<Vec<AgentEvent>> {
-        match &mut self.transport {
-            Transport::Line {
+        match &mut self.backend {
+            Backend::Line {
                 stdout, translator, ..
             } => {
                 let mut line = String::new();
@@ -621,7 +652,8 @@ impl AgentProcess {
                     }
                 }
             }
-            Transport::CodexAppServer(server) => server.next_events().await,
+            Backend::CodexAppServer { server, .. } => server.next_events().await,
+            Backend::Acp(run) => run.next_events().await,
         }
     }
 
@@ -631,8 +663,8 @@ impl AgentProcess {
         request_id: &str,
         response: PermissionResponse,
     ) -> anyhow::Result<()> {
-        match &mut self.transport {
-            Transport::Line { stdin, .. } => {
+        match &mut self.backend {
+            Backend::Line { stdin, .. } => {
                 let Some(stdin) = stdin.as_mut() else {
                     anyhow::bail!("agent stdin is closed; cannot answer the permission request");
                 };
@@ -674,8 +706,14 @@ impl AgentProcess {
                 stdin.flush().await.ok();
                 Ok(())
             }
-            Transport::CodexAppServer(server) => {
+            Backend::CodexAppServer { server, .. } => {
                 server.respond_to_permission(request_id, response).await
+            }
+            Backend::Acp(_) => {
+                let _ = (request_id, response);
+                anyhow::bail!(
+                    "ACP permission responses are handled by the ACP interaction broker, not AgentProcess::respond_to_permission"
+                )
             }
         }
     }
@@ -688,8 +726,8 @@ impl AgentProcess {
         raw_input: &serde_json::Value,
         answers: &[QuestionAnswer],
     ) -> anyhow::Result<()> {
-        match &mut self.transport {
-            Transport::Line { stdin, .. } => {
+        match &mut self.backend {
+            Backend::Line { stdin, .. } => {
                 let Some(stdin) = stdin.as_mut() else {
                     anyhow::bail!("agent stdin is closed; cannot answer the question");
                 };
@@ -721,8 +759,14 @@ impl AgentProcess {
                 stdin.flush().await.ok();
                 Ok(())
             }
-            Transport::CodexAppServer(server) => {
+            Backend::CodexAppServer { server, .. } => {
                 server.respond_to_question(request_id, answers).await
+            }
+            Backend::Acp(_) => {
+                let _ = (request_id, raw_input, answers);
+                anyhow::bail!(
+                    "ACP interactions are handled by the ACP interaction broker, not AgentProcess::respond_to_question"
+                )
             }
         }
     }
@@ -731,35 +775,56 @@ impl AgentProcess {
     ///
     /// Idempotent; a non-approval run already closed stdin at spawn.
     pub async fn close_stdin(&mut self) {
-        match &mut self.transport {
-            Transport::Line { stdin, .. } => {
+        match &mut self.backend {
+            Backend::Line { stdin, .. } => {
                 if let Some(mut stdin) = stdin.take() {
                     stdin.shutdown().await.ok();
                 }
             }
-            Transport::CodexAppServer(server) => {
+            Backend::CodexAppServer { server, .. } => {
                 if let Some(mut stdin) = server.stdin.take() {
                     stdin.shutdown().await.ok();
                 }
+            }
+            Backend::Acp(_) => {
+                // The shared ACP process stays alive across runs; stdin is
+                // owned by the adapter and closed by `OpenCodeAdapter::close`.
             }
         }
     }
 
     /// Flush a terminal event when the child exits without one.
     pub async fn finish(&mut self) -> Vec<AgentEvent> {
-        let events = match &mut self.transport {
-            Transport::Line { translator, .. } => translator.finish(),
-            Transport::CodexAppServer(server) => server.translator.finish(),
-        };
-        match self.child.wait().await {
-            Ok(status) => tracing::info!(%status, "agent exited"),
-            Err(err) => tracing::warn!(error = %err, "agent wait failed"),
+        match &mut self.backend {
+            Backend::Acp(run) => return run.finish().await,
+            Backend::Line {
+                translator, child, ..
+            } => {
+                let events = translator.finish();
+                match child.wait().await {
+                    Ok(status) => tracing::info!(%status, "agent exited"),
+                    Err(err) => tracing::warn!(error = %err, "agent wait failed"),
+                }
+                events
+            }
+            Backend::CodexAppServer { server, child, .. } => {
+                let events = server.translator.finish();
+                match child.wait().await {
+                    Ok(status) => tracing::info!(%status, "agent exited"),
+                    Err(err) => tracing::warn!(error = %err, "agent wait failed"),
+                }
+                events
+            }
         }
-        events
     }
 
     pub async fn kill(&mut self) {
-        let _ = self.child.kill().await;
+        match &mut self.backend {
+            Backend::Acp(run) => run.kill().await,
+            Backend::Line { child, .. } | Backend::CodexAppServer { child, .. } => {
+                let _ = child.kill().await;
+            }
+        }
     }
 }
 
@@ -839,6 +904,7 @@ mod tests {
             prompt: "hello".into(),
             session_id: None,
             model: None,
+            effort: None,
             permissions,
             images: Vec::new(),
             bot_open_id: None,
@@ -979,6 +1045,55 @@ mod tests {
         spec.images = vec!["/tmp/a.png".into()];
         let (args, _) = build_agent_args(&spec, Path::new("/tmp/system.md")).expect("claude args");
         assert!(!args.iter().any(|arg| arg == "--image"));
+    }
+
+    #[test]
+    fn claude_and_codex_argv_carry_effort_when_selected() {
+        let claude = build_agent_args(
+            &spec(
+                AgentKind::Claude,
+                permissions(AccessMode::Full, AccessMode::Full),
+            ),
+            Path::new("/tmp/system.md"),
+        )
+        .expect("claude args");
+        assert!(!claude.0.iter().any(|arg| arg == "--effort"));
+
+        let codex = build_agent_args(
+            &spec(
+                AgentKind::Codex,
+                permissions(AccessMode::Full, AccessMode::Full),
+            ),
+            Path::new("/tmp/system.md"),
+        )
+        .expect("codex args");
+        assert!(
+            !codex
+                .0
+                .iter()
+                .any(|arg| arg.contains("model_reasoning_effort"))
+        );
+
+        let mut claude_spec = spec(
+            AgentKind::Claude,
+            permissions(AccessMode::Full, AccessMode::Full),
+        );
+        claude_spec.effort = Some("high".into());
+        let (args, _) = build_agent_args(&claude_spec, Path::new("/tmp/system.md"))
+            .expect("claude effort args");
+        assert!(args.windows(2).any(|w| w == ["--effort", "high"]));
+
+        let mut codex_spec = spec(
+            AgentKind::Codex,
+            permissions(AccessMode::Full, AccessMode::Full),
+        );
+        codex_spec.effort = Some("medium".into());
+        let (args, _) =
+            build_agent_args(&codex_spec, Path::new("/tmp/system.md")).expect("codex effort args");
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["-c", "model_reasoning_effort=\"medium\""])
+        );
     }
 
     #[test]

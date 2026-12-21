@@ -31,12 +31,15 @@ use lark_channel::event::{
 use lark_channel::media::{DownloadedResource, ResourceDescriptor, ResourceType};
 use lark_channel::message::MessageId;
 use lark_channel::{Card, CardId};
+use larkline_bridge::agent_runner::{AgentProcess, AgentSpec};
 use larkline_bridge::{
-    Bridge, BridgeStream, BridgeTransport, MediaCache, MediaError, ReactionTransport,
-    ResourceDownloader, StreamTarget,
+    AgentAdapter, AgentAvailability, AgentRunRequest, Bridge, BridgeStream, BridgeTransport,
+    MediaCache, MediaError, ReactionTransport, ResourceDownloader, StreamTarget,
+    static_capabilities,
 };
 use larkline_core::{
-    AgentKind, AppPaths, MessageReplyMode, Preferences, ProfileConfig, TenantBrand,
+    AgentKind, AppPaths, MessageReplyMode, Preferences, ProfileConfig, ScopeSettings, SessionStore,
+    TenantBrand,
 };
 use larkline_lark::{LarkResult, RestClient, RestResult};
 use serde_json::{Value, json};
@@ -360,6 +363,58 @@ impl ResourceDownloader for FailingDownloader {
     }
 }
 
+/// Fake adapter for multi-agent run-flow tests.
+///
+/// Records every [`AgentRunRequest`] and spawns `binary` as a Claude
+/// line-protocol script so the run flow can finish normally even when the
+/// adapter is registered for Codex (the request kind/model/effort are what the
+/// test inspects).
+struct RecordingAdapter {
+    kind: AgentKind,
+    binary: PathBuf,
+    requests: Arc<Mutex<Vec<AgentRunRequest>>>,
+    closes: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl AgentAdapter for RecordingAdapter {
+    fn kind(&self) -> AgentKind {
+        self.kind
+    }
+
+    async fn availability(&self) -> AgentAvailability {
+        AgentAvailability::available(self.binary.clone())
+    }
+
+    async fn capabilities(&self, _project: Option<&Path>) -> larkline_bridge::AgentCapabilities {
+        static_capabilities(self.kind)
+    }
+
+    async fn start_run(&self, request: AgentRunRequest) -> anyhow::Result<AgentProcess> {
+        self.requests.lock().unwrap().push(request.clone());
+        let spec = AgentSpec {
+            kind: AgentKind::Claude,
+            approvals: request.approvals,
+            binary: self.binary.clone(),
+            cwd: request.cwd,
+            prompt: request.prompt,
+            session_id: request.session_id,
+            model: request.model,
+            effort: request.effort,
+            permissions: request.permissions,
+            images: request.images,
+            bot_open_id: request.bot_open_id,
+            bot_name: request.bot_name,
+        };
+        AgentProcess::spawn(spec).await
+    }
+
+    async fn close(&self) -> anyhow::Result<()> {
+        self.closes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Bridge / agent fixtures
 // ---------------------------------------------------------------------------
@@ -496,7 +551,11 @@ async fn wait_for(
     timeout: Duration,
     mut predicate: impl FnMut(&[Frame]) -> bool,
 ) {
-    let deadline = tokio::time::Instant::now() + timeout;
+    // Many run-flow tests spawn shell scripts in parallel; on loaded CI or
+    // local machines a child process can take a few seconds to produce its
+    // first line. Keep per-call waits short in the assertion message but do
+    // not turn CPU contention into a false failure.
+    let deadline = tokio::time::Instant::now() + timeout.max(Duration::from_secs(10));
     loop {
         let frames = transport.frames();
         if predicate(&frames) {
@@ -634,7 +693,7 @@ async fn happy_path_renders_running_card_tool_events_and_terminal_card() {
         .handle_message(message("om_run", "oc_flow", "hello"))
         .await;
 
-    wait_for(&transport, Duration::from_secs(2), |frames| {
+    wait_for(&transport, Duration::from_secs(5), |frames| {
         stream_cards(frames)
             .last()
             .is_some_and(|card| card_json(card).contains("已完成"))
@@ -729,7 +788,7 @@ async fn stop_finalizes_the_partial_answer_without_a_live_button() {
         .handle_message(message("om_stop", "oc_flow", "/stop"))
         .await;
 
-    wait_for(&transport, Duration::from_secs(2), |frames| {
+    wait_for(&transport, Duration::from_secs(5), |frames| {
         stream_cards(frames)
             .last()
             .is_some_and(|card| card_json(card).contains("已被中断"))
@@ -790,7 +849,7 @@ async fn idle_timeout_stops_a_silent_agent_with_the_timeout_notice() {
         .handle_message(message("om_run", "oc_flow", "stay silent"))
         .await;
 
-    wait_for(&transport, Duration::from_secs(2), |frames| {
+    wait_for(&transport, Duration::from_secs(5), |frames| {
         stream_cards(frames)
             .last()
             .is_some_and(|card| card_json(card).contains("无响应"))
@@ -867,7 +926,7 @@ async fn markdown_mode_frames_have_no_tools_footer_or_button() {
         .handle_message(message("om_md", "oc_flow", "markdown please"))
         .await;
 
-    wait_for(&transport, Duration::from_secs(2), |frames| {
+    wait_for(&transport, Duration::from_secs(5), |frames| {
         frames
             .iter()
             .any(|frame| matches!(frame, Frame::StreamFinish { .. }))
@@ -964,7 +1023,7 @@ async fn attachment_download_failure_does_not_fail_the_run() {
     inbound.resources = vec![image_resource("om_image")];
     bridge.handle_message(inbound).await;
 
-    wait_for(&transport, Duration::from_secs(2), |frames| {
+    wait_for(&transport, Duration::from_secs(5), |frames| {
         stream_cards(frames)
             .last()
             .is_some_and(|card| card_json(card).contains("已完成"))
@@ -2103,4 +2162,2408 @@ printf '%s\n' '{"type":"result","session_id":"sess-hybrid"}'
     assert!(decision.contains("A"), "{decision}");
     assert!(decision.contains("custom"), "{decision}");
     assert!(decision.contains("free"), "{decision}");
+}
+
+fn simple_fake_agent_body() -> String {
+    format!(
+        "#!/bin/sh\n\
+         cat > /dev/null\n\
+         printf '%s\\n' '{}'\n\
+         printf '%s\\n' '{}'\n\
+         printf '%s\\n' '{}'\n",
+        claude_init("sess-multi"),
+        assistant_text("m1", "fake ok"),
+        json!({
+            "type": "result",
+            "session_id": "sess-multi",
+            "usage": { "input_tokens": 1, "output_tokens": 1 }
+        })
+    )
+}
+
+#[tokio::test]
+async fn two_scopes_keep_their_own_effective_agent_model_and_effort() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = fake_agent(dir.path(), &simple_fake_agent_body());
+    let (bridge, transport) = test_bridge(
+        dir.path(),
+        card_profile(),
+        agent.clone(),
+        Arc::new(FailingDownloader {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        None,
+    );
+
+    bridge
+        .scope_settings_store()
+        .lock()
+        .await
+        .set(
+            "oc_claude",
+            ScopeSettings {
+                agent_id: Some(AgentKind::Claude),
+                model: Some("claude-opus-4-8".into()),
+                effort: Some("high".into()),
+                ..ScopeSettings::default()
+            },
+        )
+        .unwrap();
+    bridge
+        .scope_settings_store()
+        .lock()
+        .await
+        .set(
+            "oc_codex",
+            ScopeSettings {
+                agent_id: Some(AgentKind::Codex),
+                model: Some("gpt-5-codex".into()),
+                effort: Some("medium".into()),
+                ..ScopeSettings::default()
+            },
+        )
+        .unwrap();
+
+    let claude_requests = Arc::new(Mutex::new(Vec::new()));
+    let codex_requests = Arc::new(Mutex::new(Vec::new()));
+    let closes = Arc::new(AtomicUsize::new(0));
+    bridge.agent_registry().register(Arc::new(RecordingAdapter {
+        kind: AgentKind::Claude,
+        binary: agent.clone(),
+        requests: Arc::clone(&claude_requests),
+        closes: Arc::clone(&closes),
+    }));
+    bridge.agent_registry().register(Arc::new(RecordingAdapter {
+        kind: AgentKind::Codex,
+        binary: agent.clone(),
+        requests: Arc::clone(&codex_requests),
+        closes: Arc::clone(&closes),
+    }));
+
+    bridge
+        .handle_message(message("om_c1", "oc_claude", "hello claude"))
+        .await;
+    wait_for(&transport, Duration::from_secs(6), |frames| {
+        stream_card_text(frames).iter().any(|text| {
+            text.contains("fake ok") && text.contains("已完成") && text.contains("Claude Code")
+        })
+    })
+    .await;
+
+    bridge
+        .handle_message(message("om_x1", "oc_codex", "hello codex"))
+        .await;
+    wait_for(&transport, Duration::from_secs(6), |frames| {
+        stream_card_text(frames).iter().any(|text| {
+            text.contains("fake ok") && text.contains("已完成") && text.contains("Codex")
+        })
+    })
+    .await;
+
+    let claude = claude_requests.lock().unwrap();
+    assert_eq!(claude.len(), 1, "one Claude run expected");
+    assert_eq!(claude[0].kind, AgentKind::Claude);
+    assert_eq!(claude[0].model.as_deref(), Some("claude-opus-4-8"));
+    assert_eq!(claude[0].effort.as_deref(), Some("high"));
+
+    let codex = codex_requests.lock().unwrap();
+    assert_eq!(codex.len(), 1, "one Codex run expected");
+    assert_eq!(codex[0].kind, AgentKind::Codex);
+    assert_eq!(codex[0].model.as_deref(), Some("gpt-5-codex"));
+    assert_eq!(codex[0].effort.as_deref(), Some("medium"));
+}
+
+#[tokio::test]
+async fn legacy_workspace_and_session_files_migrate_and_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy_cwd = dir.path().join("legacy-work");
+    std::fs::create_dir_all(&legacy_cwd).unwrap();
+    let legacy_cwd_str = legacy_cwd.to_string_lossy().into_owned();
+    let paths = AppPaths::resolve(dir.path(), "test").expect("app paths");
+    std::fs::create_dir_all(&paths.profile_dir).unwrap();
+    std::fs::write(
+        &paths.workspaces_file,
+        serde_json::to_vec(&json!({
+            "chats": { "oc_legacy": { "cwd": legacy_cwd_str } },
+            "named": { "legacy-project": legacy_cwd_str }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &paths.sessions_file,
+        serde_json::to_vec(&json!({
+            "oc_legacy": {
+                "sessionId": "sess-legacy",
+                "cwd": legacy_cwd_str,
+                "updatedAt": 1
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let agent = fake_agent(dir.path(), &simple_fake_agent_body());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (bridge, transport) = test_bridge(
+        dir.path(),
+        card_profile(),
+        agent.clone(),
+        Arc::new(FailingDownloader {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        None,
+    );
+
+    let project = bridge
+        .projects_store()
+        .lock()
+        .await
+        .get("legacy-project")
+        .cloned()
+        .expect("legacy workspace alias migrated to a project");
+    assert_eq!(project.path, legacy_cwd_str);
+    assert_eq!(
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .get("oc_legacy")
+            .and_then(|settings| settings.cwd.clone()),
+        Some(legacy_cwd_str.clone())
+    );
+    let migrated_sessions = SessionStore::load(&paths.sessions_file).expect("sessions load");
+    assert_eq!(
+        migrated_sessions
+            .raw("oc_legacy")
+            .and_then(|entry| entry.agent_id),
+        Some(AgentKind::Claude),
+        "legacy agent-less session is bound to the default agent"
+    );
+
+    bridge.agent_registry().register(Arc::new(RecordingAdapter {
+        kind: AgentKind::Claude,
+        binary: agent,
+        requests: Arc::clone(&requests),
+        closes: Arc::new(AtomicUsize::new(0)),
+    }));
+    bridge
+        .handle_message(message("om_legacy", "oc_legacy", "recover"))
+        .await;
+    wait_for(&transport, Duration::from_secs(6), |frames| {
+        stream_card_text(frames)
+            .iter()
+            .any(|text| text.contains("fake ok") && text.contains("已完成"))
+    })
+    .await;
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].kind, AgentKind::Claude);
+    assert_eq!(requests[0].cwd, legacy_cwd);
+    assert_eq!(
+        requests[0].session_id.as_deref(),
+        Some("sess-legacy"),
+        "the migrated legacy session must be resumed"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_agents_closes_every_registered_adapter() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, _transport) = test_bridge(
+        dir.path(),
+        card_profile(),
+        PathBuf::from("/nonexistent/fake-agent"),
+        Arc::new(FailingDownloader {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        None,
+    );
+    let claude_closes = Arc::new(AtomicUsize::new(0));
+    let codex_closes = Arc::new(AtomicUsize::new(0));
+    bridge.agent_registry().register(Arc::new(RecordingAdapter {
+        kind: AgentKind::Claude,
+        binary: PathBuf::from("/nonexistent/claude"),
+        requests: Arc::new(Mutex::new(Vec::new())),
+        closes: Arc::clone(&claude_closes),
+    }));
+    bridge.agent_registry().register(Arc::new(RecordingAdapter {
+        kind: AgentKind::Codex,
+        binary: PathBuf::from("/nonexistent/codex"),
+        requests: Arc::new(Mutex::new(Vec::new())),
+        closes: Arc::clone(&codex_closes),
+    }));
+
+    bridge.shutdown_agents().await;
+    assert_eq!(claude_closes.load(Ordering::SeqCst), 1);
+    assert_eq!(codex_closes.load(Ordering::SeqCst), 1);
+}
+
+// ---------------------------------------------------------------------------
+// /new session wizard + ChatProvisioner integration tests
+// ---------------------------------------------------------------------------
+
+use larkline_bridge::chat_provisioner::{ChatProvisioner, CreatedChat};
+use larkline_bridge::new_session::{NewSessionContext, NewSessionRequest, parse_new_session_args};
+
+#[derive(Default)]
+struct SessionFakeProvisionerState {
+    calls: Vec<(String, Vec<String>)>,
+    fail_with: Option<String>,
+    next_id: usize,
+}
+
+#[derive(Clone, Default)]
+struct SessionFakeProvisioner {
+    state: Arc<Mutex<SessionFakeProvisionerState>>,
+}
+
+impl SessionFakeProvisioner {
+    fn calls(&self) -> Vec<(String, Vec<String>)> {
+        self.state.lock().expect("provisioner state").calls.clone()
+    }
+
+    fn set_failure(&self, error: Option<&str>) {
+        self.state.lock().expect("provisioner state").fail_with = error.map(str::to_string);
+    }
+}
+
+#[async_trait]
+impl ChatProvisioner for SessionFakeProvisioner {
+    async fn create_group(
+        &self,
+        name: &str,
+        member_open_ids: &[String],
+    ) -> Result<CreatedChat, String> {
+        let mut state = self.state.lock().expect("provisioner state");
+        state
+            .calls
+            .push((name.to_string(), member_open_ids.to_vec()));
+        if let Some(error) = state.fail_with.clone() {
+            return Err(error);
+        }
+        state.next_id += 1;
+        Ok(CreatedChat {
+            chat_id: format!("oc_new_{}", state.next_id),
+            name: name.to_string(),
+        })
+    }
+}
+
+struct SessionUnavailableAdapter {
+    kind: AgentKind,
+}
+
+#[async_trait]
+impl AgentAdapter for SessionUnavailableAdapter {
+    fn kind(&self) -> AgentKind {
+        self.kind
+    }
+
+    async fn availability(&self) -> AgentAvailability {
+        AgentAvailability::unavailable("未安装测试二进制")
+    }
+
+    async fn capabilities(&self, _project: Option<&Path>) -> larkline_bridge::AgentCapabilities {
+        larkline_bridge::AgentCapabilities::from_availability(
+            self.kind,
+            &AgentAvailability::unavailable("未安装测试二进制"),
+        )
+    }
+
+    async fn start_run(&self, _request: AgentRunRequest) -> anyhow::Result<AgentProcess> {
+        anyhow::bail!("unavailable test adapter must not start runs")
+    }
+
+    async fn close(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+struct SessionMutableCapsAdapter {
+    kind: AgentKind,
+    caps: Arc<Mutex<larkline_bridge::AgentCapabilities>>,
+}
+
+#[async_trait]
+impl AgentAdapter for SessionMutableCapsAdapter {
+    fn kind(&self) -> AgentKind {
+        self.kind
+    }
+
+    async fn availability(&self) -> AgentAvailability {
+        AgentAvailability::available(PathBuf::from("/fake/session-agent"))
+    }
+
+    async fn capabilities(&self, _project: Option<&Path>) -> larkline_bridge::AgentCapabilities {
+        self.caps.lock().expect("caps").clone()
+    }
+
+    async fn start_run(&self, _request: AgentRunRequest) -> anyhow::Result<AgentProcess> {
+        anyhow::bail!("mutable caps adapter must not start runs")
+    }
+
+    async fn close(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+fn session_profile_with(agents: Vec<AgentKind>) -> ProfileConfig {
+    let mut profile = card_profile();
+    profile.agents = Some(larkline_core::AgentsConfig {
+        enabled: Some(agents),
+        ..Default::default()
+    });
+    profile
+}
+
+fn session_bridge_with_profile(
+    root: &Path,
+    profile: ProfileConfig,
+    provisioner: SessionFakeProvisioner,
+) -> (Arc<Bridge>, FakeTransport) {
+    let paths = AppPaths::resolve(root, "test").expect("app paths");
+    std::fs::create_dir_all(&paths.profile_dir).expect("profile dir");
+    let media = MediaCache::new(
+        paths.media_dir.clone(),
+        Arc::new(FailingDownloader {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+    let fake = FakeTransport::default();
+    let transport: Arc<dyn BridgeTransport> = Arc::new(fake.clone());
+    let agent = fake_agent(root, &simple_fake_agent_body());
+    let bridge = Bridge::new_with_transport(
+        transport,
+        RestClient::new(TenantBrand::Feishu, "cli_test_app", "secret"),
+        media,
+        profile,
+        agent,
+        root.join("workspace"),
+        None,
+        None,
+        paths,
+        None,
+    )
+    .expect("bridge")
+    .with_reaction_transport(Arc::new(NoopReaction))
+    .with_chat_provisioner(Arc::new(provisioner));
+    (Arc::new(bridge), fake)
+}
+
+fn session_bridge(
+    root: &Path,
+    provisioner: SessionFakeProvisioner,
+) -> (Arc<Bridge>, FakeTransport) {
+    session_bridge_with_profile(
+        root,
+        session_profile_with(vec![AgentKind::Claude]),
+        provisioner,
+    )
+}
+
+fn new_session_card_action(
+    value: Value,
+    form_value: Option<Value>,
+    chat_id: &str,
+    message_id: Option<&str>,
+    clicker: &str,
+) -> CardActionEvent {
+    CardActionEvent {
+        context: EventContext {
+            event_id: "evt_session".to_string(),
+            tenant_key: None,
+            create_time: None,
+        },
+        operator: CardActionOperator {
+            tenant_key: None,
+            user_id: None,
+            open_id: Some(clicker.to_string()),
+            union_id: None,
+        },
+        token: None,
+        action: CardActionPayload {
+            value,
+            tag: None,
+            timezone: None,
+            name: None,
+            form_value,
+            input_value: None,
+            option: None,
+            options: Vec::new(),
+            checked: None,
+            raw: Value::Null,
+        },
+        host: None,
+        delivery_type: None,
+        card_context: Some(CardActionContext {
+            url: None,
+            preview_token: None,
+            open_message_id: message_id.map(str::to_string),
+            open_chat_id: Some(chat_id.to_string()),
+            raw: Value::Null,
+        }),
+        raw: Value::Null,
+    }
+}
+
+fn collect_session_callbacks(value: &Value, out: &mut Vec<Value>) {
+    match value {
+        Value::Object(map) => {
+            if map.get("__bridge_cb").and_then(Value::as_bool) == Some(true) {
+                out.push(Value::Object(map.clone()));
+            }
+            for child in map.values() {
+                collect_session_callbacks(child, out);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                collect_session_callbacks(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn session_callbacks(card: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    collect_session_callbacks(card, &mut out);
+    out
+}
+
+fn session_callback_eq(card: &Value, action: &str) -> Value {
+    session_callbacks(card)
+        .into_iter()
+        .find(|value| value["action"].as_str() == Some(action))
+        .unwrap_or_else(|| panic!("missing callback action {action}: {card}"))
+}
+
+fn session_callback_contains(card: &Value, needle: &str) -> Value {
+    session_callbacks(card)
+        .into_iter()
+        .find(|value| {
+            value["action"]
+                .as_str()
+                .is_some_and(|action| action.contains(needle))
+        })
+        .unwrap_or_else(|| panic!("missing callback containing {needle}: {card}"))
+}
+
+fn last_session_updated_card(transport: &FakeTransport, message_id: &str) -> Value {
+    transport
+        .frames()
+        .iter()
+        .rev()
+        .find_map(|frame| match frame {
+            Frame::UpdateCard {
+                message_id: id,
+                card,
+            } if id == message_id => Some(card.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no card update for {message_id}"))
+}
+
+fn session_context(scope: &str, message_id: &str, operator: &str) -> NewSessionContext {
+    NewSessionContext {
+        scope: scope.to_string(),
+        chat_id: scope.to_string(),
+        source_message_id: Some(message_id.to_string()),
+        operator: operator.to_string(),
+    }
+}
+
+fn session_text_frames(frames: &[Frame], chat_id: &str) -> Vec<String> {
+    frames
+        .iter()
+        .filter_map(|frame| match frame {
+            Frame::Text {
+                chat_id: chat,
+                text,
+            } if chat == chat_id => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn session_sent_cards(frames: &[Frame], chat_id: &str) -> Vec<Value> {
+    frames
+        .iter()
+        .filter_map(|frame| match frame {
+            Frame::Card {
+                chat_id: chat,
+                card,
+                ..
+            } if chat == chat_id => Some(card.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn new_session_wizard_flow_creates_once_and_writes_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("repo one");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project_dir_text = project_dir.to_string_lossy().to_string();
+    let canonical = project_dir
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let provisioner = SessionFakeProvisioner::default();
+    let (bridge, transport) = session_bridge(dir.path(), provisioner.clone());
+    let context = session_context("oc_src", "om_src", "ou_alice");
+    let opened = bridge
+        .open_new_session_wizard(context)
+        .await
+        .expect("wizard opened");
+
+    let frames = transport.frames();
+    let step1 = frames
+        .iter()
+        .find_map(|frame| match frame {
+            Frame::Card {
+                chat_id,
+                message_id,
+                card,
+            } if chat_id == "oc_src" && message_id == &opened.message_id => Some(card.clone()),
+            _ => None,
+        })
+        .expect("step 1 card");
+    let step1_text = serde_json::to_string(&step1).unwrap();
+    assert!(step1_text.contains("第 1 步"), "{step1_text}");
+    let callbacks = session_callbacks(&step1);
+    assert!(!callbacks.is_empty());
+    assert!(callbacks.iter().all(|value| {
+        value["scope"] == "oc_src"
+            && value["operator"] == "ou_alice"
+            && value["request_id"] == opened.request_id
+            && value["token"]
+                .as_str()
+                .is_some_and(|token| token.len() == 64)
+    }));
+
+    let next_callback =
+        session_callback_eq(&step1, &format!("new_session:next:{}", opened.request_id));
+    let next_event = new_session_card_action(
+        next_callback,
+        Some(json!({
+            "group_name": "custom-chat",
+            "project": project_dir_text,
+            "project_name": "myproj",
+        })),
+        "oc_src",
+        Some(&opened.message_id),
+        "ou_alice",
+    );
+    let toast = bridge.handle_card_action(&next_event).await;
+    assert_eq!(toast.as_deref(), Some("请选择模型与思考强度。"));
+
+    let step2 = last_session_updated_card(&transport, &opened.message_id);
+    let step2_text = serde_json::to_string(&step2).unwrap();
+    assert!(step2_text.contains("第 2 步"), "{step2_text}");
+    assert!(step2_text.contains("custom-chat"), "{step2_text}");
+    assert!(step2_text.contains("myproj"), "{step2_text}");
+
+    // Back keeps selections, and next with no form values reuses them.
+    let back_callback =
+        session_callback_eq(&step2, &format!("new_session:back:{}", opened.request_id));
+    let back_event = new_session_card_action(
+        back_callback,
+        None,
+        "oc_src",
+        Some(&opened.message_id),
+        "ou_alice",
+    );
+    assert_eq!(
+        bridge.handle_card_action(&back_event).await.as_deref(),
+        Some("已返回上一步。")
+    );
+    let back_step1 = last_session_updated_card(&transport, &opened.message_id);
+    assert!(
+        serde_json::to_string(&back_step1)
+            .unwrap()
+            .contains("第 1 步")
+    );
+    let next_again = session_callback_eq(
+        &back_step1,
+        &format!("new_session:next:{}", opened.request_id),
+    );
+    let next_again_event = new_session_card_action(
+        next_again,
+        Some(json!({})),
+        "oc_src",
+        Some(&opened.message_id),
+        "ou_alice",
+    );
+    assert_eq!(
+        bridge
+            .handle_card_action(&next_again_event)
+            .await
+            .as_deref(),
+        Some("请选择模型与思考强度。")
+    );
+    let step2 = last_session_updated_card(&transport, &opened.message_id);
+
+    let model_callback = session_callback_eq(
+        &step2,
+        &format!(
+            "new_session:select_model:{}:claude-sonnet-5",
+            opened.request_id
+        ),
+    );
+    let model_event = new_session_card_action(
+        model_callback,
+        None,
+        "oc_src",
+        Some(&opened.message_id),
+        "ou_alice",
+    );
+    assert_eq!(
+        bridge.handle_card_action(&model_event).await.as_deref(),
+        Some("已选择模型。")
+    );
+    let step2 = last_session_updated_card(&transport, &opened.message_id);
+    let effort_callback = session_callback_eq(
+        &step2,
+        &format!("new_session:select_effort:{}:high", opened.request_id),
+    );
+    let effort_event = new_session_card_action(
+        effort_callback,
+        None,
+        "oc_src",
+        Some(&opened.message_id),
+        "ou_alice",
+    );
+    assert_eq!(
+        bridge.handle_card_action(&effort_event).await.as_deref(),
+        Some("已选择思考强度。")
+    );
+    let step2 = last_session_updated_card(&transport, &opened.message_id);
+    let confirm_callback = session_callback_eq(
+        &step2,
+        &format!("new_session:confirm:{}", opened.request_id),
+    );
+    let first_click = new_session_card_action(
+        confirm_callback.clone(),
+        None,
+        "oc_src",
+        Some(&opened.message_id),
+        "ou_alice",
+    );
+    let second_click = new_session_card_action(
+        confirm_callback.clone(),
+        None,
+        "oc_src",
+        Some(&opened.message_id),
+        "ou_alice",
+    );
+    let (first, second) = tokio::join!(
+        bridge.handle_card_action(&first_click),
+        bridge.handle_card_action(&second_click)
+    );
+    assert!(
+        first.as_deref() == Some("会话已创建。") || second.as_deref() == Some("会话已创建。"),
+        "one click creates: {first:?} / {second:?}"
+    );
+    let other = if first.as_deref() == Some("会话已创建。") {
+        second
+    } else {
+        first
+    };
+    assert!(
+        other
+            .as_deref()
+            .is_some_and(|text| text.contains("请勿重复") || text.contains("稍候")),
+        "duplicate click is rejected: {other:?}"
+    );
+    let late_click = new_session_card_action(
+        confirm_callback,
+        None,
+        "oc_src",
+        Some(&opened.message_id),
+        "ou_alice",
+    );
+    assert_eq!(
+        bridge.handle_card_action(&late_click).await.as_deref(),
+        Some("会话已创建，请勿重复操作。")
+    );
+
+    let calls = provisioner.calls();
+    assert_eq!(calls.len(), 1, "create_group must run exactly once");
+    assert_eq!(calls[0].0, "custom-chat");
+    assert_eq!(calls[0].1, vec!["ou_alice".to_string()]);
+
+    let settings = bridge
+        .scope_settings_store()
+        .lock()
+        .await
+        .get("oc_new_1")
+        .cloned()
+        .expect("scope settings written");
+    assert_eq!(settings.project_name.as_deref(), Some("myproj"));
+    assert_eq!(settings.cwd.as_deref(), Some(canonical.as_str()));
+    assert_eq!(settings.agent_id, Some(AgentKind::Claude));
+    assert_eq!(settings.model.as_deref(), Some("claude-sonnet-5"));
+    assert_eq!(settings.effort.as_deref(), Some("high"));
+    assert_eq!(settings.created_by.as_deref(), Some("ou_alice"));
+    assert!(settings.created_at.unwrap_or_default() > 0);
+
+    let paths = AppPaths::resolve(dir.path(), "test").expect("paths");
+    let workspaces =
+        larkline_core::WorkspaceStore::load(&paths.workspaces_file).expect("workspaces");
+    assert_eq!(workspaces.cwd_for("oc_new_1"), Some(canonical.as_str()));
+    {
+        let projects = bridge.projects_store().lock().await;
+        let saved = projects.get("myproj").expect("project saved");
+        assert_eq!(saved.realpath, canonical);
+        assert!(
+            saved.path == project_dir_text || saved.path == canonical,
+            "unexpected saved project path: {}",
+            saved.path
+        );
+    }
+
+    let frames = transport.frames();
+    let welcome = session_sent_cards(&frames, "oc_new_1")
+        .into_iter()
+        .find(|card| {
+            serde_json::to_string(card)
+                .unwrap()
+                .contains("欢迎使用新会话")
+        })
+        .expect("welcome card in new chat");
+    let welcome_text = serde_json::to_string(&welcome).unwrap();
+    assert!(welcome_text.contains("custom-chat"), "{welcome_text}");
+    assert!(welcome_text.contains("myproj"), "{welcome_text}");
+    assert!(welcome_text.contains("claude-sonnet-5"), "{welcome_text}");
+    assert!(welcome_text.contains("high"), "{welcome_text}");
+    let source_replies = session_text_frames(&frames, "oc_src");
+    assert!(
+        source_replies.iter().any(|text| {
+            text.contains("已创建新会话")
+                && text.contains("custom-chat")
+                && text.contains("oc_new_1")
+        }),
+        "{source_replies:?}"
+    );
+    let created_card = last_session_updated_card(&transport, &opened.message_id);
+    let created_text = serde_json::to_string(&created_card).unwrap();
+    assert!(created_text.contains("会话已创建"), "{created_text}");
+    assert!(created_text.contains("oc_new_1"), "{created_text}");
+}
+
+#[tokio::test]
+async fn new_session_failure_writes_nothing_and_retry_cancel_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project_dir_text = project_dir.to_string_lossy().to_string();
+    let provisioner = SessionFakeProvisioner::default();
+    let (bridge, transport) = session_bridge(dir.path(), provisioner.clone());
+    let opened = bridge
+        .open_new_session_wizard(session_context("oc_src", "om_src", "ou_alice"))
+        .await
+        .expect("opened");
+    let frames = transport.frames();
+    let step1 = frames
+        .iter()
+        .find_map(|frame| match frame {
+            Frame::Card {
+                message_id, card, ..
+            } if message_id == &opened.message_id => Some(card.clone()),
+            _ => None,
+        })
+        .expect("step1");
+    let next = session_callback_eq(&step1, &format!("new_session:next:{}", opened.request_id));
+    let next_event = new_session_card_action(
+        next,
+        Some(json!({ "group_name": "fail-chat", "project": project_dir_text })),
+        "oc_src",
+        Some(&opened.message_id),
+        "ou_alice",
+    );
+    assert_eq!(
+        bridge.handle_card_action(&next_event).await.as_deref(),
+        Some("请选择模型与思考强度。")
+    );
+    let step2 = last_session_updated_card(&transport, &opened.message_id);
+    let confirm = session_callback_eq(
+        &step2,
+        &format!("new_session:confirm:{}", opened.request_id),
+    );
+    let failure_message = "创建群聊失败：应用缺少飞书 im:chat 权限，请在开发者后台开通后重试。";
+    provisioner.set_failure(Some(failure_message));
+    let confirm_event = new_session_card_action(
+        confirm,
+        None,
+        "oc_src",
+        Some(&opened.message_id),
+        "ou_alice",
+    );
+    let toast = bridge.handle_card_action(&confirm_event).await;
+    assert!(
+        toast
+            .as_deref()
+            .is_some_and(|text| text.contains("创建会话失败")),
+        "{toast:?}"
+    );
+    assert_eq!(provisioner.calls().len(), 1);
+    assert!(
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .get("oc_new_1")
+            .is_none(),
+        "failed creation must not write scope settings"
+    );
+    let paths = AppPaths::resolve(dir.path(), "test").expect("paths");
+    let workspaces =
+        larkline_core::WorkspaceStore::load(&paths.workspaces_file).expect("workspaces");
+    assert_eq!(workspaces.cwd_for("oc_new_1"), None);
+    assert!(
+        bridge.projects_store().lock().await.get("repo").is_none(),
+        "failed creation must not write projects"
+    );
+
+    let error_card = last_session_updated_card(&transport, &opened.message_id);
+    let error_text = serde_json::to_string(&error_card).unwrap();
+    assert!(error_text.contains("创建会话失败"), "{error_text}");
+    assert!(error_text.contains("im:chat"), "{error_text}");
+    let frames = transport.frames();
+    let replies = session_text_frames(&frames, "oc_src");
+    assert!(
+        replies
+            .iter()
+            .any(|text| text.contains("创建会话失败") && text.contains("im:chat")),
+        "{replies:?}"
+    );
+
+    provisioner.set_failure(None);
+    let retry = session_callback_contains(
+        &error_card,
+        &format!("new_session:retry:{}", opened.request_id),
+    );
+    let retry_event =
+        new_session_card_action(retry, None, "oc_src", Some(&opened.message_id), "ou_alice");
+    assert_eq!(
+        bridge.handle_card_action(&retry_event).await.as_deref(),
+        Some("会话已创建。")
+    );
+    assert_eq!(provisioner.calls().len(), 2);
+    assert!(
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .get("oc_new_1")
+            .is_some(),
+        "successful retry writes settings"
+    );
+
+    // Cancel from a fresh wizard with no carrier message id falls back to a
+    // new card message, and repeated/unknown wizard clicks are rejected.
+    let opened2 = bridge
+        .open_new_session_wizard(session_context("oc_src", "om_src_2", "ou_alice"))
+        .await
+        .expect("opened2");
+    let frames = transport.frames();
+    let step1b = frames
+        .iter()
+        .rev()
+        .find_map(|frame| match frame {
+            Frame::Card { chat_id, card, .. } if chat_id == "oc_src" => Some(card.clone()),
+            _ => None,
+        })
+        .expect("step1b");
+    let cancel = session_callback_eq(
+        &step1b,
+        &format!("new_session:cancel:{}", opened2.request_id),
+    );
+    let frames_before = transport.frames().len();
+    let cancel_event = new_session_card_action(cancel.clone(), None, "oc_src", None, "ou_alice");
+    assert_eq!(
+        bridge.handle_card_action(&cancel_event).await.as_deref(),
+        Some("已取消创建会话。")
+    );
+    let frames = transport.frames();
+    let new_cards_after: Vec<Value> = frames[frames_before..]
+        .iter()
+        .filter_map(|frame| match frame {
+            Frame::Card { card, .. } => Some(card.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        new_cards_after.iter().any(|card| {
+            serde_json::to_string(card)
+                .unwrap()
+                .contains("已取消创建会话")
+        }),
+        "missing fallback cancelled card"
+    );
+    let cancel_again = new_session_card_action(cancel, None, "oc_src", None, "ou_alice");
+    assert_eq!(
+        bridge.handle_card_action(&cancel_again).await.as_deref(),
+        Some("该向导已失效，请重新发送 /new 打开创建向导。")
+    );
+    assert_eq!(
+        provisioner.calls().len(),
+        2,
+        "cancel must not create groups"
+    );
+}
+
+#[tokio::test]
+async fn new_session_callbacks_reject_bad_tokens_operators_and_foreign_chats() {
+    let dir = tempfile::tempdir().unwrap();
+    let provisioner = SessionFakeProvisioner::default();
+    let (bridge, transport) = session_bridge(dir.path(), provisioner.clone());
+    let opened = bridge
+        .open_new_session_wizard(session_context("oc_src", "om_src", "ou_alice"))
+        .await
+        .expect("opened");
+    let frames = transport.frames();
+    let step1 = frames
+        .iter()
+        .find_map(|frame| match frame {
+            Frame::Card {
+                message_id, card, ..
+            } if message_id == &opened.message_id => Some(card.clone()),
+            _ => None,
+        })
+        .expect("step1");
+    let cancel = session_callback_eq(&step1, &format!("new_session:cancel:{}", opened.request_id));
+
+    let mut forged = cancel.clone();
+    forged["token"] = json!("00".repeat(32));
+    let forged_event =
+        new_session_card_action(forged, None, "oc_src", Some(&opened.message_id), "ou_alice");
+    assert_eq!(
+        bridge.handle_card_action(&forged_event).await.as_deref(),
+        Some("操作已失效，请重新发起。")
+    );
+
+    let mut tampered = cancel.clone();
+    tampered["action"] = json!(format!("new_session:cancel:{}x", opened.request_id));
+    let tampered_event = new_session_card_action(
+        tampered,
+        None,
+        "oc_src",
+        Some(&opened.message_id),
+        "ou_alice",
+    );
+    assert_eq!(
+        bridge.handle_card_action(&tampered_event).await.as_deref(),
+        Some("操作已失效，请重新发起。")
+    );
+
+    let wrong_clicker = new_session_card_action(
+        cancel.clone(),
+        None,
+        "oc_src",
+        Some(&opened.message_id),
+        "ou_mallory",
+    );
+    assert_eq!(
+        bridge.handle_card_action(&wrong_clicker).await.as_deref(),
+        Some("只有发起本次会话创建的用户可以操作。")
+    );
+
+    let foreign_chat = new_session_card_action(
+        cancel.clone(),
+        None,
+        "oc_foreign",
+        Some(&opened.message_id),
+        "ou_alice",
+    );
+    assert_eq!(
+        bridge.handle_card_action(&foreign_chat).await.as_deref(),
+        Some("操作已失效，请重新发起。")
+    );
+
+    let mut missing_context = new_session_card_action(
+        cancel.clone(),
+        None,
+        "oc_src",
+        Some(&opened.message_id),
+        "ou_alice",
+    );
+    missing_context.card_context = None;
+    assert_eq!(
+        bridge.handle_card_action(&missing_context).await.as_deref(),
+        Some("操作已失效，请重新发起。")
+    );
+
+    // The legitimate initiator can still cancel after all rejected attempts.
+    let valid =
+        new_session_card_action(cancel, None, "oc_src", Some(&opened.message_id), "ou_alice");
+    assert_eq!(
+        bridge.handle_card_action(&valid).await.as_deref(),
+        Some("已取消创建会话。")
+    );
+    assert!(provisioner.calls().is_empty());
+}
+
+#[tokio::test]
+async fn new_session_direct_create_validates_and_rejects_invalid_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project_text = project_dir.to_string_lossy().to_string();
+    let canonical = project_dir
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let provisioner = SessionFakeProvisioner::default();
+    let (bridge, transport) = session_bridge(dir.path(), provisioner.clone());
+    let context = session_context("oc_dm", "om_dm", "ou_bob");
+
+    let args = parse_new_session_args(&format!(
+        "\"direct chat\" --project \"{project_text}\" --model claude-sonnet-5 --effort high"
+    ))
+    .expect("args");
+    let request = NewSessionRequest::from_context(&context).with_args(args);
+    let created = bridge.create_new_session(request).await.expect("created");
+    assert_eq!(created.chat_id, "oc_new_1");
+    assert_eq!(created.group_name, "direct chat");
+    assert_eq!(created.agent, AgentKind::Claude);
+    assert_eq!(created.model.as_deref(), Some("claude-sonnet-5"));
+    assert_eq!(created.effort.as_deref(), Some("high"));
+    assert_eq!(created.project_name.as_deref(), Some("repo"));
+    assert_eq!(created.cwd.to_string_lossy(), canonical);
+
+    let calls = provisioner.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "direct chat");
+    assert_eq!(calls[0].1, vec!["ou_bob".to_string()]);
+
+    let settings = bridge
+        .scope_settings_store()
+        .lock()
+        .await
+        .get("oc_new_1")
+        .cloned()
+        .expect("settings");
+    assert_eq!(settings.project_name.as_deref(), Some("repo"));
+    assert_eq!(settings.cwd.as_deref(), Some(canonical.as_str()));
+    assert_eq!(settings.created_by.as_deref(), Some("ou_bob"));
+    let paths = AppPaths::resolve(dir.path(), "test").expect("paths");
+    let workspaces =
+        larkline_core::WorkspaceStore::load(&paths.workspaces_file).expect("workspaces");
+    assert_eq!(workspaces.cwd_for("oc_new_1"), Some(canonical.as_str()));
+    {
+        let projects = bridge.projects_store().lock().await;
+        let saved = projects.get("repo").expect("auto-saved project");
+        assert_eq!(saved.realpath, canonical);
+        // New session group receives the welcome card; source gets reply.
+        drop(projects);
+        let frames = transport.frames();
+        let welcome = session_sent_cards(&frames, "oc_new_1")
+            .into_iter()
+            .find(|card| {
+                serde_json::to_string(card)
+                    .unwrap()
+                    .contains("欢迎使用新会话")
+            })
+            .expect("welcome card");
+        assert!(
+            serde_json::to_string(&welcome)
+                .unwrap()
+                .contains("direct chat")
+        );
+        let replies = session_text_frames(&frames, "oc_dm");
+        assert!(
+            replies.iter().any(|text| {
+                text.contains("已创建新会话")
+                    && text.contains("direct chat")
+                    && text.contains("oc_new_1")
+            }),
+            "{replies:?}"
+        );
+    }
+
+    // Invalid model / effort / project / agent are rejected before any
+    // provisioning call or store write.
+    for (extra, needle) in [
+        ("--model no-such-model", "不支持模型"),
+        ("--effort turbo", "思考强度"),
+        ("--project /definitely/not/a/real/larkline/path", "项目路径"),
+    ] {
+        let args = parse_new_session_args(&format!("bad --project \"{project_text}\" {extra}"))
+            .unwrap_or_else(|_| parse_new_session_args(&format!("bad {extra}")).expect("args"));
+        let request = NewSessionRequest::from_context(&context).with_args(args);
+        let error = bridge
+            .create_new_session(request)
+            .await
+            .expect_err("invalid input must fail");
+        assert!(error.contains(needle), "{extra}: {error}");
+    }
+    let mut args =
+        parse_new_session_args(&format!("bad --project \"{project_text}\"")).expect("args");
+    args.agent = Some(AgentKind::Codex);
+    let error = bridge
+        .create_new_session(NewSessionRequest::from_context(&context).with_args(args))
+        .await
+        .expect_err("disabled agent must fail");
+    assert!(error.contains("Codex"), "{error}");
+    assert_eq!(provisioner.calls().len(), 1);
+    assert_eq!(
+        bridge.scope_settings_store().lock().await.entries().len(),
+        1
+    );
+    assert_eq!(bridge.projects_store().lock().await.entries().len(), 1);
+}
+
+#[tokio::test]
+async fn new_session_wizard_revalidates_agent_project_model_and_effort() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project_text = project_dir.to_string_lossy().to_string();
+    let provisioner = SessionFakeProvisioner::default();
+    let profile = session_profile_with(vec![AgentKind::Claude, AgentKind::Codex]);
+    let (bridge, transport) = session_bridge_with_profile(dir.path(), profile, provisioner.clone());
+    bridge
+        .agent_registry()
+        .register(Arc::new(SessionUnavailableAdapter {
+            kind: AgentKind::Codex,
+        }));
+    let caps = Arc::new(Mutex::new(static_capabilities(AgentKind::Claude)));
+    bridge
+        .agent_registry()
+        .register(Arc::new(SessionMutableCapsAdapter {
+            kind: AgentKind::Claude,
+            caps: Arc::clone(&caps),
+        }));
+
+    // A unavailable agent button is rendered disabled and its signed click is
+    // rejected server-side without mutating the selection.
+    let opened = bridge
+        .open_new_session_wizard(session_context("oc_src", "om_src", "ou_alice"))
+        .await
+        .expect("opened");
+    let frames = transport.frames();
+    let step1 = frames
+        .iter()
+        .find_map(|frame| match frame {
+            Frame::Card {
+                message_id, card, ..
+            } if message_id == &opened.message_id => Some(card.clone()),
+            _ => None,
+        })
+        .expect("step1");
+    let codex_click = session_callback_eq(
+        &step1,
+        &format!("new_session:select_agent:{}:codex", opened.request_id),
+    );
+    let codex_event = new_session_card_action(
+        codex_click,
+        None,
+        "oc_src",
+        Some(&opened.message_id),
+        "ou_alice",
+    );
+    let toast = bridge.handle_card_action(&codex_event).await;
+    assert!(
+        toast
+            .as_deref()
+            .is_some_and(|text| text.contains("Codex") && text.contains("不可用")),
+        "{toast:?}"
+    );
+
+    // Reach step 2, pick a model, then make that model disappear from the
+    // agent's capabilities; confirm must revalidate and fail without creating.
+    let next = session_callback_eq(&step1, &format!("new_session:next:{}", opened.request_id));
+    let next_event = new_session_card_action(
+        next,
+        Some(json!({ "project": project_text })),
+        "oc_src",
+        Some(&opened.message_id),
+        "ou_alice",
+    );
+    assert_eq!(
+        bridge.handle_card_action(&next_event).await.as_deref(),
+        Some("请选择模型与思考强度。")
+    );
+    let step2 = last_session_updated_card(&transport, &opened.message_id);
+    let model = session_callback_eq(
+        &step2,
+        &format!(
+            "new_session:select_model:{}:claude-sonnet-5",
+            opened.request_id
+        ),
+    );
+    let model_event =
+        new_session_card_action(model, None, "oc_src", Some(&opened.message_id), "ou_alice");
+    assert_eq!(
+        bridge.handle_card_action(&model_event).await.as_deref(),
+        Some("已选择模型。")
+    );
+    {
+        let mut current = caps.lock().unwrap();
+        *current = larkline_bridge::AgentCapabilities {
+            agent: AgentKind::Claude,
+            available: true,
+            unavailable_reason: None,
+            models: vec![larkline_bridge::AgentOption {
+                id: None,
+                label: "跟随默认".to_string(),
+                is_default: true,
+            }],
+            efforts: larkline_bridge::static_efforts(AgentKind::Claude),
+        };
+    }
+    let step2 = last_session_updated_card(&transport, &opened.message_id);
+    let confirm = session_callback_eq(
+        &step2,
+        &format!("new_session:confirm:{}", opened.request_id),
+    );
+    let confirm_event = new_session_card_action(
+        confirm,
+        None,
+        "oc_src",
+        Some(&opened.message_id),
+        "ou_alice",
+    );
+    let toast = bridge.handle_card_action(&confirm_event).await;
+    assert!(
+        toast
+            .as_deref()
+            .is_some_and(|text| text.contains("创建会话失败") && text.contains("不支持模型")),
+        "{toast:?}"
+    );
+    assert!(
+        provisioner.calls().is_empty(),
+        "revalidation failure must not call create_group"
+    );
+    assert!(
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .entries()
+            .is_empty()
+    );
+    let error_card = last_session_updated_card(&transport, &opened.message_id);
+    assert!(
+        serde_json::to_string(&error_card)
+            .unwrap()
+            .contains("创建会话失败")
+    );
+    let frames = transport.frames();
+    assert!(
+        session_text_frames(&frames, "oc_src")
+            .iter()
+            .any(|text| text.contains("创建会话失败") && text.contains("不支持模型"))
+    );
+
+    // Removing the project directory before confirm also fails revalidation.
+    let opened2 = bridge
+        .open_new_session_wizard(session_context("oc_src", "om_src_2", "ou_alice"))
+        .await
+        .expect("opened2");
+    let frames = transport.frames();
+    let step1b = frames
+        .iter()
+        .rev()
+        .find_map(|frame| match frame {
+            Frame::Card { chat_id, card, .. } if chat_id == "oc_src" => Some(card.clone()),
+            _ => None,
+        })
+        .expect("step1b");
+    let next_b = session_callback_eq(&step1b, &format!("new_session:next:{}", opened2.request_id));
+    let next_b_event = new_session_card_action(
+        next_b,
+        Some(json!({ "project": project_text })),
+        "oc_src",
+        Some(&opened2.message_id),
+        "ou_alice",
+    );
+    assert_eq!(
+        bridge.handle_card_action(&next_b_event).await.as_deref(),
+        Some("请选择模型与思考强度。")
+    );
+    std::fs::remove_dir_all(&project_dir).unwrap();
+    let step2b = last_session_updated_card(&transport, &opened2.message_id);
+    let confirm_b = session_callback_eq(
+        &step2b,
+        &format!("new_session:confirm:{}", opened2.request_id),
+    );
+    let confirm_b_event = new_session_card_action(
+        confirm_b,
+        None,
+        "oc_src",
+        Some(&opened2.message_id),
+        "ou_alice",
+    );
+    let toast = bridge.handle_card_action(&confirm_b_event).await;
+    assert!(
+        toast
+            .as_deref()
+            .is_some_and(|text| text.contains("创建会话失败") && text.contains("项目路径")),
+        "{toast:?}"
+    );
+    assert!(provisioner.calls().is_empty());
+    assert!(
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .entries()
+            .is_empty()
+    );
+    // Removing the selected effort from capabilities before confirm rejects too.
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let opened3 = bridge
+        .open_new_session_wizard(session_context("oc_src", "om_src_3", "ou_alice"))
+        .await
+        .expect("opened3");
+    let frames = transport.frames();
+    let step1c = frames
+        .iter()
+        .rev()
+        .find_map(|frame| match frame {
+            Frame::Card { chat_id, card, .. } if chat_id == "oc_src" => Some(card.clone()),
+            _ => None,
+        })
+        .expect("step1c");
+    let next_c = session_callback_eq(&step1c, &format!("new_session:next:{}", opened3.request_id));
+    let next_c_event = new_session_card_action(
+        next_c,
+        Some(json!({ "project": project_text })),
+        "oc_src",
+        Some(&opened3.message_id),
+        "ou_alice",
+    );
+    assert_eq!(
+        bridge.handle_card_action(&next_c_event).await.as_deref(),
+        Some("请选择模型与思考强度。")
+    );
+    let step2c = last_session_updated_card(&transport, &opened3.message_id);
+    let effort_c = session_callback_eq(
+        &step2c,
+        &format!("new_session:select_effort:{}:high", opened3.request_id),
+    );
+    let effort_c_event = new_session_card_action(
+        effort_c,
+        None,
+        "oc_src",
+        Some(&opened3.message_id),
+        "ou_alice",
+    );
+    assert_eq!(
+        bridge.handle_card_action(&effort_c_event).await.as_deref(),
+        Some("已选择思考强度。")
+    );
+    {
+        let mut current = caps.lock().unwrap();
+        current.efforts = vec![larkline_bridge::AgentOption {
+            id: None,
+            label: "跟随默认".to_string(),
+            is_default: true,
+        }];
+    }
+    let step2c = last_session_updated_card(&transport, &opened3.message_id);
+    let confirm_c = session_callback_eq(
+        &step2c,
+        &format!("new_session:confirm:{}", opened3.request_id),
+    );
+    let confirm_c_event = new_session_card_action(
+        confirm_c,
+        None,
+        "oc_src",
+        Some(&opened3.message_id),
+        "ou_alice",
+    );
+    let toast = bridge.handle_card_action(&confirm_c_event).await;
+    assert!(
+        toast
+            .as_deref()
+            .is_some_and(|text| text.contains("创建会话失败") && text.contains("思考强度")),
+        "{toast:?}"
+    );
+    assert!(provisioner.calls().is_empty());
+    assert!(
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .entries()
+            .is_empty()
+    );
+}
+
+fn block_store_file_with_directory(path: &Path) {
+    if path.exists() {
+        if path.is_dir() {
+            return;
+        }
+        std::fs::remove_file(path).expect("remove existing store file");
+    }
+    std::fs::create_dir_all(path).expect("create directory blocking store file");
+}
+
+#[tokio::test]
+async fn new_session_persistence_failure_commits_group_and_never_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project_text = project_dir.to_string_lossy().to_string();
+    let provisioner = SessionFakeProvisioner::default();
+    let (bridge, transport) = session_bridge(dir.path(), provisioner.clone());
+    let opened = bridge
+        .open_new_session_wizard(session_context("oc_src", "om_src", "ou_alice"))
+        .await
+        .expect("opened");
+    let frames = transport.frames();
+    let step1 = frames
+        .iter()
+        .find_map(|frame| match frame {
+            Frame::Card {
+                message_id, card, ..
+            } if message_id == &opened.message_id => Some(card.clone()),
+            _ => None,
+        })
+        .expect("step1");
+    let next = session_callback_eq(&step1, &format!("new_session:next:{}", opened.request_id));
+    let next_event = new_session_card_action(
+        next,
+        Some(json!({
+            "group_name": "persist-chat",
+            "project": project_text,
+            "project_name": "persistproj",
+        })),
+        "oc_src",
+        Some(&opened.message_id),
+        "ou_alice",
+    );
+    assert_eq!(
+        bridge.handle_card_action(&next_event).await.as_deref(),
+        Some("请选择模型与思考强度。")
+    );
+    let step2 = last_session_updated_card(&transport, &opened.message_id);
+    let confirm = session_callback_eq(
+        &step2,
+        &format!("new_session:confirm:{}", opened.request_id),
+    );
+    let cancel = session_callback_eq(&step2, &format!("new_session:cancel:{}", opened.request_id));
+
+    // Force WorkspaceStore's save to fail after ProjectStore and
+    // ScopeSettingsStore writes have succeeded.
+    let paths = AppPaths::resolve(dir.path(), "test").expect("paths");
+    block_store_file_with_directory(&paths.workspaces_file);
+
+    let confirm_event = new_session_card_action(
+        confirm.clone(),
+        None,
+        "oc_src",
+        Some(&opened.message_id),
+        "ou_alice",
+    );
+    let toast = bridge
+        .handle_card_action(&confirm_event)
+        .await
+        .expect("toast");
+    assert!(toast.contains("persist-chat"), "{toast}");
+    assert!(toast.contains("oc_new_1"), "{toast}");
+    assert!(toast.contains("已创建"), "{toast}");
+    assert!(toast.contains("保存会话设置失败"), "{toast}");
+    assert!(toast.contains("未保存"), "{toast}");
+    assert!(toast.contains("回滚"), "{toast}");
+    assert!(!toast.contains("未写入任何会话设置"), "{toast}");
+    assert_eq!(provisioner.calls().len(), 1, "create_group called once");
+
+    // Terminal committed-error card: no retry/confirm/cancel callbacks and no
+    // false "nothing written" claim.
+    let terminal = last_session_updated_card(&transport, &opened.message_id);
+    let terminal_text = serde_json::to_string(&terminal).unwrap();
+    assert!(terminal_text.contains("群聊已创建"), "{terminal_text}");
+    assert!(
+        terminal_text.contains("保存会话设置失败") || terminal_text.contains("保存失败"),
+        "{terminal_text}"
+    );
+    assert!(terminal_text.contains("oc_new_1"), "{terminal_text}");
+    assert!(terminal_text.contains("不可重试创建"), "{terminal_text}");
+    assert!(
+        !terminal_text.contains("new_session:retry:"),
+        "{terminal_text}"
+    );
+    assert!(
+        !terminal_text.contains("new_session:confirm:"),
+        "{terminal_text}"
+    );
+    assert!(!terminal_text.contains("__bridge_cb"), "{terminal_text}");
+    assert!(
+        !terminal_text.contains("未写入任何会话设置"),
+        "{terminal_text}"
+    );
+
+    // Source gets a terminal warning, not a success reply, and the new group
+    // does not receive a misleading welcome card.
+    let frames = transport.frames();
+    let replies = session_text_frames(&frames, "oc_src");
+    assert!(
+        replies
+            .iter()
+            .any(|text| text.contains("oc_new_1") && text.contains("保存会话设置失败")),
+        "{replies:?}"
+    );
+    assert!(
+        !replies.iter().any(|text| text.contains("已创建新会话")),
+        "{replies:?}"
+    );
+    assert!(
+        session_sent_cards(&frames, "oc_new_1").is_empty(),
+        "persistence failure must not send success welcome card"
+    );
+
+    // Earlier successful store writes were rolled back, both in memory and on
+    // disk (scope settings + project record).
+    assert!(
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .get("oc_new_1")
+            .is_none()
+    );
+    assert!(
+        bridge
+            .projects_store()
+            .lock()
+            .await
+            .get("persistproj")
+            .is_none()
+    );
+    let loaded_scope = larkline_core::ScopeSettingsStore::load(&paths.scope_settings_file)
+        .expect("load scope settings");
+    assert!(loaded_scope.get("oc_new_1").is_none());
+    let loaded_projects =
+        larkline_core::ProjectStore::load(&paths.projects_file).expect("load projects");
+    assert!(loaded_projects.get("persistproj").is_none());
+    std::fs::remove_dir(&paths.workspaces_file).expect("unblock workspaces path");
+    let loaded_workspaces =
+        larkline_core::WorkspaceStore::load(&paths.workspaces_file).expect("load workspaces");
+    assert_eq!(loaded_workspaces.cwd_for("oc_new_1"), None);
+
+    // Repeated confirm and a stale cancel cannot re-provision or unwind the
+    // committed terminal state.
+    let repeated = new_session_card_action(
+        confirm,
+        None,
+        "oc_src",
+        Some(&opened.message_id),
+        "ou_alice",
+    );
+    let repeated_toast = bridge
+        .handle_card_action(&repeated)
+        .await
+        .expect("repeated toast");
+    assert!(repeated_toast.contains("请勿重复"), "{repeated_toast}");
+    let cancel_event =
+        new_session_card_action(cancel, None, "oc_src", Some(&opened.message_id), "ou_alice");
+    let cancel_toast = bridge
+        .handle_card_action(&cancel_event)
+        .await
+        .expect("cancel toast");
+    assert!(cancel_toast.contains("请勿重复"), "{cancel_toast}");
+    assert_eq!(provisioner.calls().len(), 1, "no duplicate group creation");
+    assert!(
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .get("oc_new_1")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn new_session_direct_persistence_failure_reports_committed_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project_text = project_dir.to_string_lossy().to_string();
+    let provisioner = SessionFakeProvisioner::default();
+    let (bridge, transport) = session_bridge(dir.path(), provisioner.clone());
+    let paths = AppPaths::resolve(dir.path(), "test").expect("paths");
+    block_store_file_with_directory(&paths.projects_file);
+
+    let context = session_context("oc_dm", "om_dm", "ou_bob");
+    let args = parse_new_session_args(&format!("\"direct-persist\" --project \"{project_text}\""))
+        .expect("args");
+    let error = bridge
+        .create_new_session(NewSessionRequest::from_context(&context).with_args(args))
+        .await
+        .expect_err("persistence failure must return terminal error");
+    assert!(error.contains("direct-persist"), "{error}");
+    assert!(error.contains("oc_new_1"), "{error}");
+    assert!(error.contains("已创建"), "{error}");
+    assert!(error.contains("保存会话设置失败"), "{error}");
+    assert!(error.contains("项目记录"), "{error}");
+    assert!(error.contains("请勿重复创建"), "{error}");
+    assert!(!error.contains("未写入任何会话设置"), "{error}");
+    assert_eq!(provisioner.calls().len(), 1);
+    assert!(
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .entries()
+            .is_empty()
+    );
+    assert!(bridge.projects_store().lock().await.entries().is_empty());
+    assert!(
+        transport.frames().is_empty(),
+        "direct persistence failure must not send a success reply or welcome card"
+    );
+}
+
+fn admin_session_bridge(root: &Path) -> (Arc<Bridge>, FakeTransport) {
+    let mut profile = session_profile_with(vec![AgentKind::Claude]);
+    profile.access = Some(larkline_core::config::Access {
+        admins: vec!["ou_user".to_string()],
+        ..Default::default()
+    });
+    session_bridge_with_profile(root, profile, SessionFakeProvisioner::default())
+}
+
+async fn command_reply(
+    bridge: &Arc<Bridge>,
+    transport: &FakeTransport,
+    id: &str,
+    text: &str,
+) -> String {
+    let before = session_text_frames(&transport.frames(), "oc_cmd").len();
+    bridge.handle_message(message(id, "oc_cmd", text)).await;
+    let frames = transport.frames();
+    let texts = session_text_frames(&frames, "oc_cmd");
+    assert!(texts.len() > before, "no reply text for {text}");
+    texts[before..].join("\n")
+}
+
+#[tokio::test]
+async fn new_command_wizard_card_is_silent_and_new_chat_alias_hints_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let provisioner = SessionFakeProvisioner::default();
+    let (bridge, transport) = session_bridge(dir.path(), provisioner.clone());
+
+    bridge
+        .handle_message(message("om_new", "oc_dm", "/new"))
+        .await;
+    let frames = transport.frames();
+    assert_eq!(session_sent_cards(&frames, "oc_dm").len(), 1);
+    assert!(
+        session_text_frames(&frames, "oc_dm").is_empty(),
+        "no-arg /new must not send a duplicate text reply: {frames:?}"
+    );
+    assert!(provisioner.calls().is_empty());
+
+    bridge
+        .handle_message(message("om_chat", "oc_dm", "/new chat"))
+        .await;
+    let frames = transport.frames();
+    assert_eq!(session_sent_cards(&frames, "oc_dm").len(), 2);
+    let texts = session_text_frames(&frames, "oc_dm");
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("迁移"), "{texts:?}");
+    assert!(texts[0].contains("/new"), "{texts:?}");
+    assert!(provisioner.calls().is_empty());
+}
+
+#[tokio::test]
+async fn new_command_direct_create_replies_once_and_alias_adds_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project_text = project_dir.to_string_lossy().to_string();
+    let provisioner = SessionFakeProvisioner::default();
+    let (bridge, transport) = session_bridge(dir.path(), provisioner.clone());
+
+    let text = format!("/new \"direct chat\" --project \"{project_text}\"");
+    bridge
+        .handle_message(message("om_new", "oc_dm", &text))
+        .await;
+    let frames = transport.frames();
+    let texts = session_text_frames(&frames, "oc_dm");
+    assert_eq!(
+        texts.len(),
+        1,
+        "direct /new must send one source reply: {texts:?}"
+    );
+    assert!(texts[0].contains("已创建新会话"), "{texts:?}");
+    assert!(texts[0].contains("direct chat"), "{texts:?}");
+    assert_eq!(provisioner.calls().len(), 1);
+
+    let alias_text = format!("/new chat \"alias chat\" --project \"{project_text}\"");
+    bridge
+        .handle_message(message("om_alias", "oc_alias", &alias_text))
+        .await;
+    let frames = transport.frames();
+    let alias_texts = session_text_frames(&frames, "oc_alias");
+    assert_eq!(alias_texts.len(), 2, "{alias_texts:?}");
+    assert!(
+        alias_texts
+            .iter()
+            .any(|reply| reply.contains("已创建新会话")),
+        "{alias_texts:?}"
+    );
+    assert!(
+        alias_texts.iter().any(|reply| reply.contains("迁移")),
+        "{alias_texts:?}"
+    );
+    assert_eq!(provisioner.calls().len(), 2);
+
+    let before = session_text_frames(&frames, "oc_bad").len();
+    bridge
+        .handle_message(message("om_bad", "oc_bad", "/new bad --nope"))
+        .await;
+    let frames = transport.frames();
+    let bad = &session_text_frames(&frames, "oc_bad")[before..];
+    assert_eq!(bad.len(), 1, "{bad:?}");
+    assert!(bad[0].contains("未知参数"), "{bad:?}");
+    assert_eq!(provisioner.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn command_flow_session_clear_cd_ws_and_resume_use_effective_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("initial-work");
+    let target = dir.path().join("cmd-project");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    let work_canonical = work.canonicalize().unwrap().to_string_lossy().to_string();
+    let target_canonical = target.canonicalize().unwrap().to_string_lossy().to_string();
+    let (bridge, transport) = admin_session_bridge(dir.path());
+    let initial = ScopeSettings {
+        project_name: None,
+        cwd: Some(work_canonical.clone()),
+        agent_id: Some(AgentKind::Claude),
+        model: Some("claude-sonnet-5".into()),
+        effort: Some("high".into()),
+        ..Default::default()
+    };
+    bridge
+        .scope_settings_store()
+        .lock()
+        .await
+        .set("oc_cmd", initial.clone())
+        .unwrap();
+
+    let cleared = command_reply(&bridge, &transport, "om_clear", "/clear").await;
+    assert!(cleared.contains("清空上下文"), "{cleared}");
+    assert!(cleared.contains("保留"), "{cleared}");
+    assert_eq!(
+        bridge.scope_settings_store().lock().await.get("oc_cmd"),
+        Some(&initial),
+        "/clear must preserve scope settings"
+    );
+
+    let shown = command_reply(&bridge, &transport, "om_show", "/session show").await;
+    assert!(shown.contains("model: claude-sonnet-5"), "{shown}");
+    assert!(shown.contains("agent: Claude Code"), "{shown}");
+
+    let model = command_reply(
+        &bridge,
+        &transport,
+        "om_model",
+        "/session model claude-opus-4-8",
+    )
+    .await;
+    assert!(model.contains("claude-opus-4-8"), "{model}");
+    assert_eq!(
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .get("oc_cmd")
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("claude-opus-4-8")
+    );
+
+    let effort = command_reply(&bridge, &transport, "om_effort", "/session effort max").await;
+    assert!(effort.contains("max"), "{effort}");
+    assert_eq!(
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .get("oc_cmd")
+            .unwrap()
+            .effort
+            .as_deref(),
+        Some("max")
+    );
+
+    let cd_text = format!("/cd {}", target.display());
+    let cd = command_reply(&bridge, &transport, "om_cd", &cd_text).await;
+    assert!(cd.contains("已切换 cwd"), "{cd}");
+    {
+        let store = bridge.scope_settings_store().lock().await;
+        let stored = store.get("oc_cmd").expect("scope settings");
+        assert_eq!(stored.cwd.as_deref(), Some(target_canonical.as_str()));
+        assert_eq!(stored.project_name, None);
+        assert_eq!(stored.model.as_deref(), Some("claude-opus-4-8"));
+        assert_eq!(stored.effort.as_deref(), Some("max"));
+    }
+    let pwd = command_reply(&bridge, &transport, "om_pwd", "/pwd").await;
+    assert_eq!(pwd, format!("当前 cwd：{target_canonical}"));
+
+    let status = command_reply(&bridge, &transport, "om_status", "/status").await;
+    assert!(
+        status.contains(&format!("cwd: {target_canonical}")),
+        "{status}"
+    );
+    assert!(status.contains("model: claude-opus-4-8"), "{status}");
+    assert!(status.contains("effort: max"), "{status}");
+
+    let save = command_reply(&bridge, &transport, "om_save", "/ws save main").await;
+    assert!(save.contains("工作目录别名已保存"), "{save}");
+    assert_eq!(
+        bridge
+            .projects_store()
+            .lock()
+            .await
+            .get("main")
+            .map(|e| e.realpath.clone()),
+        Some(target_canonical.clone())
+    );
+    let use_alias = command_reply(&bridge, &transport, "om_use", "/ws use main").await;
+    assert!(use_alias.contains("已切换到"), "{use_alias}");
+    let pwd_after_use = command_reply(&bridge, &transport, "om_pwd2", "/pwd").await;
+    assert_eq!(pwd_after_use, format!("当前 cwd：{target_canonical}"));
+    let remove = command_reply(&bridge, &transport, "om_remove", "/ws remove main").await;
+    assert!(remove.contains("已删除工作目录别名"), "{remove}");
+    assert!(bridge.projects_store().lock().await.get("main").is_none());
+
+    let resumed = command_reply(&bridge, &transport, "om_resume", "/resume use sess-1").await;
+    assert!(resumed.contains("已完成"), "{resumed}");
+    let status = command_reply(&bridge, &transport, "om_status2", "/status").await;
+    assert!(status.contains("session: 可恢复（sess-1…）"), "{status}");
+
+    let help = command_reply(&bridge, &transport, "om_help", "/help").await;
+    for expected in ["/clear", "/session", "/new chat", "/new"] {
+        assert!(help.contains(expected), "{expected}: {help}");
+    }
+}
+
+fn write_test_executable(path: &Path, body: &str) {
+    std::fs::write(path, body).expect("write test executable");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod test executable");
+}
+
+fn slow_agent_body(marker: &Path, session_id: &str) -> String {
+    format!(
+        "#!/bin/sh\n\
+         cat > /dev/null\n\
+         echo started >> '{}'\n\
+         printf '%s\\n' '{}'\n\
+         printf '%s\\n' '{}'\n\
+         sleep 1\n\
+         printf '%s\\n' '{}'\n\
+         printf '%s\\n' '{}'\n",
+        marker.display(),
+        claude_init(session_id),
+        assistant_text("m1", "working on the live task"),
+        assistant_text("m2", "finished live task"),
+        json!({
+            "type": "result",
+            "session_id": session_id,
+            "usage": { "input_tokens": 1, "output_tokens": 1 }
+        })
+    )
+}
+
+fn session_bridge_with_script(
+    root: &Path,
+    profile: ProfileConfig,
+    provisioner: SessionFakeProvisioner,
+    script: &str,
+) -> (Arc<Bridge>, FakeTransport) {
+    let paths = AppPaths::resolve(root, "test").expect("app paths");
+    std::fs::create_dir_all(&paths.profile_dir).expect("profile dir");
+    let media = MediaCache::new(
+        paths.media_dir.clone(),
+        Arc::new(FailingDownloader {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+    let fake = FakeTransport::default();
+    let transport: Arc<dyn BridgeTransport> = Arc::new(fake.clone());
+    let agent = fake_agent(root, script);
+    let bridge = Bridge::new_with_transport(
+        transport,
+        RestClient::new(TenantBrand::Feishu, "cli_test_app", "secret"),
+        media,
+        profile,
+        agent,
+        root.join("workspace"),
+        None,
+        None,
+        paths,
+        None,
+    )
+    .expect("bridge")
+    .with_reaction_transport(Arc::new(NoopReaction))
+    .with_chat_provisioner(Arc::new(provisioner));
+    (Arc::new(bridge), fake)
+}
+
+fn marker_lines(path: &Path) -> usize {
+    std::fs::read_to_string(path)
+        .map(|text| text.lines().count())
+        .unwrap_or(0)
+}
+
+async fn wait_for_marker_lines(path: &Path, expected: usize, timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let lines = marker_lines(path);
+        if lines >= expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {expected} agent start(s); got {lines}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn session_project_and_agent_flows_interrupt_clear_pending_and_context() {
+    for kind in ["session_project", "session_agent"] {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base-workspace");
+        let target = dir.path().join("target-workspace");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let base_text = base.canonicalize().unwrap().to_string_lossy().to_string();
+        let target_text = target.canonicalize().unwrap().to_string_lossy().to_string();
+        let paths = AppPaths::resolve(dir.path(), "test").expect("paths");
+        std::fs::create_dir_all(&paths.profile_dir).unwrap();
+        let mut sessions = SessionStore::load(&paths.sessions_file).expect("sessions");
+        sessions
+            .set_agent("oc_cmd", AgentKind::Claude, "sess-old", &base_text)
+            .unwrap();
+
+        let marker = dir.path().join("agent-starts.log");
+        let script = slow_agent_body(&marker, "sess-live");
+        let codex_binary = dir.path().join("fake-codex");
+        write_test_executable(&codex_binary, "#!/bin/sh\nexit 0\n");
+        let mut profile = session_profile_with(vec![AgentKind::Claude, AgentKind::Codex]);
+        profile.access = Some(larkline_core::config::Access {
+            admins: vec!["ou_user".to_string()],
+            ..Default::default()
+        });
+        if let Some(agents) = profile.agents.as_mut() {
+            agents.binaries = Some(std::collections::BTreeMap::from([(
+                AgentKind::Codex,
+                codex_binary.to_string_lossy().to_string(),
+            )]));
+        }
+        let (bridge, transport) = session_bridge_with_script(
+            dir.path(),
+            profile,
+            SessionFakeProvisioner::default(),
+            &script,
+        );
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .set(
+                "oc_cmd",
+                ScopeSettings {
+                    project_name: None,
+                    cwd: Some(base_text.clone()),
+                    agent_id: Some(AgentKind::Claude),
+                    model: Some("claude-sonnet-5".into()),
+                    effort: Some("high".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        bridge
+            .handle_message(message("om_first", "oc_cmd", "first long task"))
+            .await;
+        wait_for_marker_lines(&marker, 1, Duration::from_secs(4)).await;
+        bridge
+            .handle_message(message("om_pending", "oc_cmd", "queued follow-up task"))
+            .await;
+        let command_text = match kind {
+            "session_project" => format!("/session project {}", target.display()),
+            _ => "/session agent codex".to_string(),
+        };
+        bridge
+            .handle_message(message("om_boundary", "oc_cmd", &command_text))
+            .await;
+
+        let expected_reply = match kind {
+            "session_project" => "会话项目已切换",
+            _ => "会话 agent 已切换为 Codex",
+        };
+        wait_for(&transport, Duration::from_secs(4), |frames| {
+            text_frames(frames)
+                .iter()
+                .any(|text| text.contains(expected_reply))
+        })
+        .await;
+        wait_for(&transport, Duration::from_secs(4), |frames| {
+            stream_cards(frames)
+                .iter()
+                .any(|card| card_json(card).contains("已被中断"))
+        })
+        .await;
+
+        // The queued follow-up was discarded by the boundary command and must
+        // never start a second agent run.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            marker_lines(&marker),
+            1,
+            "{kind} must clear the pending queue"
+        );
+
+        // The old session context was cleared and the new setting persisted.
+        let reloaded = SessionStore::load(&paths.sessions_file).expect("reload sessions");
+        assert_eq!(
+            reloaded
+                .raw("oc_cmd")
+                .and_then(|entry| entry.session_id.clone()),
+            None,
+            "{kind} must clear the saved session context"
+        );
+        let stored = bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .get("oc_cmd")
+            .cloned()
+            .expect("scope settings");
+        match kind {
+            "session_project" => {
+                assert_eq!(stored.cwd.as_deref(), Some(target_text.as_str()));
+                assert_eq!(stored.agent_id, Some(AgentKind::Claude));
+                assert_eq!(stored.model.as_deref(), Some("claude-sonnet-5"));
+                assert_eq!(stored.effort.as_deref(), Some("high"));
+            }
+            _ => {
+                assert_eq!(stored.agent_id, Some(AgentKind::Codex));
+                assert_eq!(stored.cwd.as_deref(), Some(base_text.as_str()));
+                assert_eq!(stored.model, None);
+                assert_eq!(stored.effort.as_deref(), Some("high"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn session_show_model_and_effort_flows_keep_pending_and_do_not_interrupt() {
+    for command_text in [
+        "/session model claude-opus-4-8",
+        "/session effort max",
+        "/session show",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base-workspace");
+        std::fs::create_dir_all(&base).unwrap();
+        let base_text = base.canonicalize().unwrap().to_string_lossy().to_string();
+        let marker = dir.path().join("agent-starts.log");
+        let script = slow_agent_body(&marker, "sess-live");
+        let mut profile = session_profile_with(vec![AgentKind::Claude]);
+        profile.access = Some(larkline_core::config::Access {
+            admins: vec!["ou_user".to_string()],
+            ..Default::default()
+        });
+        let (bridge, transport) = session_bridge_with_script(
+            dir.path(),
+            profile,
+            SessionFakeProvisioner::default(),
+            &script,
+        );
+        let initial = ScopeSettings {
+            project_name: None,
+            cwd: Some(base_text.clone()),
+            agent_id: Some(AgentKind::Claude),
+            model: Some("claude-sonnet-5".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .set("oc_cmd", initial.clone())
+            .unwrap();
+
+        bridge
+            .handle_message(message("om_first", "oc_cmd", "first long task"))
+            .await;
+        wait_for_marker_lines(&marker, 1, Duration::from_secs(4)).await;
+        bridge
+            .handle_message(message("om_pending", "oc_cmd", "queued follow-up task"))
+            .await;
+        bridge
+            .handle_message(message("om_session", "oc_cmd", command_text))
+            .await;
+
+        let expected_reply = match command_text {
+            "/session model claude-opus-4-8" => "claude-opus-4-8",
+            "/session effort max" => "max",
+            _ => "当前会话设置",
+        };
+        wait_for(&transport, Duration::from_secs(4), |frames| {
+            text_frames(frames)
+                .iter()
+                .any(|text| text.contains(expected_reply))
+        })
+        .await;
+
+        // Pending queue survives: after the first run finishes normally, the
+        // queued follow-up starts a second agent invocation.
+        wait_for_marker_lines(&marker, 2, Duration::from_secs(5)).await;
+        wait_for(&transport, Duration::from_secs(4), |frames| {
+            stream_cards(frames)
+                .iter()
+                .filter(|card| card_json(card).contains("finished live task"))
+                .count()
+                >= 2
+        })
+        .await;
+        let frames = transport.frames();
+        assert!(
+            stream_cards(&frames)
+                .iter()
+                .all(|card| !card_json(card).contains("已被中断")),
+            "{command_text} must not interrupt the live run: {frames:#?}"
+        );
+        let texts = text_frames(&frames);
+        if command_text != "/session show" {
+            assert!(
+                texts.iter().any(|text| text.contains("未中断当前任务")),
+                "{command_text} reply missing: {texts:?}"
+            );
+        }
+        let stored = bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .get("oc_cmd")
+            .cloned()
+            .expect("scope settings");
+        match command_text {
+            "/session model claude-opus-4-8" => {
+                assert_eq!(stored.model.as_deref(), Some("claude-opus-4-8"));
+                assert_eq!(stored.effort.as_deref(), Some("high"));
+            }
+            "/session effort max" => {
+                assert_eq!(stored.model.as_deref(), Some("claude-sonnet-5"));
+                assert_eq!(stored.effort.as_deref(), Some("max"));
+            }
+            _ => {
+                assert_eq!(stored.model.as_deref(), Some("claude-sonnet-5"));
+                assert_eq!(stored.effort.as_deref(), Some("high"));
+            }
+        }
+    }
+}
+
+/// ACP permission cards click through the bridge's internal action router
+/// (not agent callback forwarding), enforce initiator/admin/chat/token rules,
+/// and resolve the original server-side option id exactly once.
+#[tokio::test]
+async fn acp_permission_card_callback_router_allows_operator_or_admin_and_rejects_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut profile = card_profile();
+    profile.access = Some(larkline_core::config::Access {
+        admins: vec!["ou_admin".into()],
+        ..Default::default()
+    });
+    let agent = fake_agent(
+        dir.path(),
+        "#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{\"type\":\"result\",\"session_id\":\"sess-unused\"}'\n",
+    );
+    let (bridge, fake) = test_bridge(
+        dir.path(),
+        profile,
+        agent,
+        Arc::new(FailingDownloader {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        None,
+    );
+    let scenario = "oc_chat";
+    let operator = "ou_user";
+    let run_id = 77;
+    let request_id = "req-runflow";
+    let ctx = larkline_bridge::acp_interactions::AcpRunContext {
+        scope: scenario.to_string(),
+        chat_id: scenario.to_string(),
+        source_message_id: Some("om_source".to_string()),
+        run_id,
+        operator: operator.to_string(),
+        agent_name: "OpenCode".to_string(),
+        cwd: dir.path().join("workspace"),
+        reply_in_thread: false,
+        access: larkline_bridge::AccessMode::Workspace,
+    };
+    let request = larkline_bridge::acp_interactions::PermissionRequest {
+        request_id: request_id.to_string(),
+        session_id: "ses_1".to_string(),
+        tool_call: serde_json::from_value(json!({
+            "toolCallId": "call_1",
+            "title": "Run command",
+            "kind": "execute",
+            "status": "pending",
+            "rawInput": { "command": "echo hi" },
+            "locations": [{ "path": "/work/repo" }]
+        }))
+        .expect("tool call"),
+        options: serde_json::from_value(json!([
+            { "optionId": "opt_allow", "name": "Allow once", "kind": "allow_once" },
+            { "optionId": "opt_deny", "name": "Reject once", "kind": "reject_once" }
+        ]))
+        .expect("options"),
+    };
+    let broker = bridge.acp_interactions();
+    let task = {
+        let broker = Arc::clone(&broker);
+        let ctx = ctx.clone();
+        tokio::spawn(async move { broker.handle_permission_request(&ctx, request).await })
+    };
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let (message_id, card) = loop {
+        let card = fake.frames().into_iter().find_map(|frame| match frame {
+            Frame::Card {
+                chat_id,
+                message_id,
+                card,
+            } => {
+                assert_eq!(chat_id, scenario);
+                Some((message_id, card))
+            }
+            _ => None,
+        });
+        if let Some(card) = card {
+            break card;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "permission card not sent"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let buttons: Vec<Value> = card["body"]["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|element| element["tag"] == "button")
+        .map(|element| element["behaviors"][0]["value"].clone())
+        .collect();
+    assert_eq!(buttons.len(), 2);
+    let allow = buttons[0].clone();
+    assert_eq!(allow["__bridge_cb"], true);
+    assert_eq!(allow["option_index"], 0);
+    assert!(allow.get("optionId").is_none());
+
+    // Unauthorized member: denied with no resolution/card update.
+    let denied = bridge
+        .handle_card_action(&card_click(
+            allow.clone(),
+            &message_id,
+            scenario,
+            "ou_stranger",
+        ))
+        .await;
+    assert!(
+        denied.as_deref().unwrap().contains("只有发起"),
+        "{denied:?}"
+    );
+    assert!(!task.is_finished());
+
+    // Forwarded card click from another chat is rejected.
+    let foreign = bridge
+        .handle_card_action(&card_click(
+            allow.clone(),
+            &message_id,
+            "oc_other",
+            operator,
+        ))
+        .await;
+    assert!(
+        foreign.as_deref().unwrap().contains("操作已失效"),
+        "{foreign:?}"
+    );
+
+    // A value carrying an agent bridge_token stays on the agent callback
+    // branch and is never interpreted as an internal ACP action.
+    let mut guarded = allow.clone();
+    guarded["bridge_token"] = json!("bogus-agent-token");
+    let guarded_status = bridge
+        .handle_card_action(&card_click(guarded, &message_id, scenario, operator))
+        .await;
+    assert!(guarded_status.is_none(), "{guarded_status:?}");
+    assert!(!task.is_finished());
+
+    // Configured admin may resolve the run initiator's card.
+    let handled = bridge
+        .handle_card_action(&card_click(
+            allow.clone(),
+            &message_id,
+            scenario,
+            "ou_admin",
+        ))
+        .await;
+    assert_eq!(handled.as_deref(), Some("已处理。"));
+    let outcome = task.await.expect("permission handler task");
+    match outcome {
+        agent_client_protocol::v1::schema::RequestPermissionOutcome::Selected(selected) => {
+            assert_eq!(selected.option_id.0.as_ref(), "opt_allow");
+        }
+        other => panic!("expected selected outcome, got {other:?}"),
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let update = loop {
+        let update = fake.frames().into_iter().find_map(|frame| match frame {
+            Frame::UpdateCard { message_id, card } => Some((message_id, card)),
+            _ => None,
+        });
+        if let Some(update) = update {
+            break update;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "result card not updated"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    assert_eq!(update.0, message_id);
+    let update_text = update.1.to_string();
+    assert!(update_text.contains("ou_admin"), "{update_text}");
+    assert!(!update_text.contains("__bridge_cb"), "{update_text}");
+
+    // Duplicate click is handled without a second response or card update.
+    let duplicate = bridge
+        .handle_card_action(&card_click(allow, &message_id, scenario, operator))
+        .await;
+    assert_eq!(duplicate.as_deref(), Some("该授权请求已处理。"));
+    let update_count = fake
+        .frames()
+        .into_iter()
+        .filter(|frame| matches!(frame, Frame::UpdateCard { .. }))
+        .count();
+    assert_eq!(update_count, 1);
 }

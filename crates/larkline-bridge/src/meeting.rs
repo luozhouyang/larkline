@@ -76,7 +76,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -94,11 +93,13 @@ use serde_json::{Map, Value};
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::agent_runner::{AgentProcess, AgentSpec};
+use crate::agent_registry::AgentRunRequest;
+use crate::agent_runner::AgentProcess;
 use crate::permissions::RunPermissions;
 use crate::render::RunView;
 use crate::run::{RUN_SLOT_TIMEOUT_REPLY, RUN_SLOT_WAIT, RUN_TIMEOUT};
 use crate::run_limit::RunLimiter;
+use crate::session_settings::EffectiveSessionSettings;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -1616,12 +1617,17 @@ pub struct ImReplyTarget<'a> {
 /// IM delivery. Implemented by the bridge; faked in the tests below.
 #[async_trait]
 pub trait MeetingHost: Send + Sync {
-    /// Working directory for a meeting-scoped agent run.
-    async fn workspace_cwd(&self, scope: &str) -> PathBuf;
-    /// Resumable agent session for the scope, if any.
-    async fn resume_session(&self, scope: &str, cwd: &str) -> Option<String>;
-    /// Persist the agent session id for the scope.
-    async fn save_session(&self, scope: &str, session_key: &str, cwd: &str);
+    /// Headless effective settings for a meeting-scoped run: robot default
+    /// agent/model/effort (never interactive scope overrides) and the
+    /// prepared working directory.
+    async fn headless_settings(&self, scope: &str) -> EffectiveSessionSettings;
+    /// Start one headless agent run through the host's registry. The default
+    /// bridge implementation routes through its shared `AgentRegistry`.
+    async fn start_headless_run(&self, request: AgentRunRequest) -> anyhow::Result<AgentProcess>;
+    /// Resumable agent session for the scope, bound to `agent` and `cwd`.
+    async fn resume_session(&self, scope: &str, agent: AgentKind, cwd: &str) -> Option<String>;
+    /// Persist the agent session id for the scope, bound to `agent` and `cwd`.
+    async fn save_session(&self, scope: &str, agent: AgentKind, session_key: &str, cwd: &str);
     /// Send a text message over IM. Accepts `oc_*` chat ids and `ou_*` open ids.
     async fn send_im_text(&self, to: &str, text: &str);
     /// Send an IM text reply through `target` (thread-aware when the host can).
@@ -1654,8 +1660,6 @@ pub trait MeetingHost: Send + Sync {
 /// Identity + binary needed to spawn a meeting run.
 #[derive(Debug, Clone)]
 pub struct AgentSettings {
-    pub kind: AgentKind,
-    pub binary: PathBuf,
     /// Profile-resolved access policy applied to every meeting run.
     pub permissions: RunPermissions,
     pub bot_open_id: Option<String>,
@@ -1852,13 +1856,13 @@ impl MeetingManager {
         if !larkline_lark::meeting::is_meeting_no(meeting_no) {
             return Err(format!("会议号必须是 9 位数字：{meeting_no}"));
         }
-        if let Some(session) = self.find_by_meeting_no(meeting_no) {
-            if !session.ended {
-                return Ok(JoinOutcome {
-                    session,
-                    already_joined: true,
-                });
-            }
+        if let Some(session) = self.find_by_meeting_no(meeting_no)
+            && !session.ended
+        {
+            return Ok(JoinOutcome {
+                session,
+                already_joined: true,
+            });
         }
 
         let joined = self
@@ -2320,29 +2324,41 @@ impl MeetingManager {
             },
             None => None,
         };
-        let cwd = self.host.workspace_cwd(scope).await;
+        let effective = self.host.headless_settings(scope).await;
+        let agent = effective.agent;
+        let cwd = effective.cwd.clone();
         let cwd_str = cwd.to_string_lossy().into_owned();
-        let resume = self.host.resume_session(scope, &cwd_str).await;
-        let spec = AgentSpec {
-            kind: self.agent.kind,
-            approvals: false,
-            binary: self.agent.binary.clone(),
+        let resume = self.host.resume_session(scope, agent, &cwd_str).await;
+        let request = AgentRunRequest {
+            kind: agent,
+            binary: None,
             cwd,
             prompt,
             session_id: resume.clone(),
-            model: None,
+            model: effective.model.clone(),
+            effort: effective.effort.clone(),
             permissions: self.agent.permissions,
+            approvals: false,
             images: Vec::new(),
             bot_open_id: self.agent.bot_open_id.clone(),
             bot_name: self.agent.bot_name.clone(),
+            acp_interaction: None,
         };
-        tracing::info!(scope, resume = resume.is_some(), cwd = %cwd_str, "starting meeting run");
+        tracing::info!(
+            scope,
+            agent = agent.binary_name(),
+            model = ?effective.model,
+            effort = ?effective.effort,
+            resume = resume.is_some(),
+            cwd = %cwd_str,
+            "starting meeting run"
+        );
 
         let mut view = RunView::default();
-        let mut process = match AgentProcess::spawn(spec).await {
+        let mut process = match self.host.start_headless_run(request).await {
             Ok(process) => process,
             Err(err) => {
-                tracing::warn!(scope, error = %err, "cannot spawn agent for meeting run");
+                tracing::warn!(scope, error = %err, "cannot start agent for meeting run");
                 return format!("无法启动 agent：{err}");
             }
         };
@@ -2376,7 +2392,7 @@ impl MeetingManager {
         }
 
         if let Some(key) = view.session_key().map(str::to_string) {
-            self.host.save_session(scope, &key, &cwd_str).await;
+            self.host.save_session(scope, agent, &key, &cwd_str).await;
         }
         view.best_answer().trim().to_string()
     }
@@ -2804,6 +2820,7 @@ mod tests {
     use super::*;
 
     use std::collections::VecDeque;
+    use std::path::PathBuf;
     use std::sync::Mutex as StdMutex;
 
     use larkline_core::config::Access;
@@ -2811,6 +2828,7 @@ mod tests {
     use larkline_lark::Channel;
     use serde_json::json;
 
+    use crate::agent_runner::AgentSpec;
     use crate::run::BridgeMeetingHost;
 
     // -----------------------------------------------------------------------
@@ -2909,13 +2927,20 @@ mod tests {
         }
     }
 
+    type FakeReply = (String, Option<String>, Option<String>, String);
+
     #[derive(Default)]
     struct FakeHost {
         im: StdMutex<Vec<(String, String)>>,
-        replies: StdMutex<Vec<(String, Option<String>, Option<String>, String)>>,
+        replies: StdMutex<Vec<FakeReply>>,
+        binary: StdMutex<Option<PathBuf>>,
     }
 
     impl FakeHost {
+        fn set_binary(&self, binary: PathBuf) {
+            *lock(&self.binary) = Some(binary);
+        }
+
         fn im(&self) -> Vec<(String, String)> {
             lock(&self.im).clone()
         }
@@ -2927,15 +2952,60 @@ mod tests {
 
     #[async_trait]
     impl MeetingHost for FakeHost {
-        async fn workspace_cwd(&self, _scope: &str) -> PathBuf {
-            std::env::temp_dir()
+        async fn headless_settings(&self, _scope: &str) -> EffectiveSessionSettings {
+            EffectiveSessionSettings {
+                project_name: None,
+                cwd: std::env::temp_dir(),
+                agent: AgentKind::Claude,
+                model: None,
+                effort: None,
+                headless: true,
+                notices: Vec::new(),
+            }
         }
 
-        async fn resume_session(&self, _scope: &str, _cwd: &str) -> Option<String> {
+        async fn start_headless_run(
+            &self,
+            request: AgentRunRequest,
+        ) -> anyhow::Result<AgentProcess> {
+            let binary = lock(&self.binary).clone().unwrap_or_else(|| {
+                // A missing binary makes the run fail fast, which is exactly
+                // what the delivery-path tests need offline.
+                PathBuf::from("/nonexistent/larkline-test-agent")
+            });
+            let spec = AgentSpec {
+                kind: request.kind,
+                approvals: request.approvals,
+                binary,
+                cwd: request.cwd,
+                prompt: request.prompt,
+                session_id: request.session_id,
+                model: request.model,
+                effort: request.effort,
+                permissions: request.permissions,
+                images: request.images,
+                bot_open_id: request.bot_open_id,
+                bot_name: request.bot_name,
+            };
+            AgentProcess::spawn(spec).await
+        }
+
+        async fn resume_session(
+            &self,
+            _scope: &str,
+            _agent: AgentKind,
+            _cwd: &str,
+        ) -> Option<String> {
             None
         }
 
-        async fn save_session(&self, _scope: &str, _session_key: &str, _cwd: &str) {
+        async fn save_session(
+            &self,
+            _scope: &str,
+            _agent: AgentKind,
+            _session_key: &str,
+            _cwd: &str,
+        ) {
             // Every fake run fails at spawn, so there is no session id to keep.
         }
 
@@ -2999,11 +3069,10 @@ mod tests {
         host: Arc<FakeHost>,
         binary: PathBuf,
     ) -> Arc<MeetingManager> {
+        host.set_binary(binary);
         Arc::new(MeetingManager::new(
             config,
             AgentSettings {
-                kind: AgentKind::Claude,
-                binary,
                 permissions: RunPermissions::default(),
                 bot_open_id: None,
                 bot_name: None,
@@ -3023,12 +3092,11 @@ mod tests {
         cap: u32,
     ) -> (Arc<MeetingManager>, Arc<RunLimiter>) {
         let limiter = Arc::new(RunLimiter::new(cap));
+        host.set_binary(binary);
         let manager = Arc::new(
             MeetingManager::new(
                 config,
                 AgentSettings {
-                    kind: AgentKind::Claude,
-                    binary,
                     permissions: RunPermissions::default(),
                     bot_open_id: None,
                     bot_name: None,
@@ -4294,8 +4362,6 @@ mod tests {
                     ..MeetingConfig::default()
                 },
                 AgentSettings {
-                    kind: AgentKind::Claude,
-                    binary: bridge.agent_binary.clone(),
                     permissions: RunPermissions::default(),
                     bot_open_id: None,
                     bot_name: None,

@@ -227,7 +227,10 @@ impl CotStream {
     /// agent events.
     pub fn observe(&mut self, event: &AgentEvent) -> Vec<CotEvent> {
         match event {
-            AgentEvent::System { .. } | AgentEvent::Usage { .. } => Vec::new(),
+            AgentEvent::System { .. }
+            | AgentEvent::Usage { .. }
+            | AgentEvent::InteractionPending { .. }
+            | AgentEvent::InteractionResolved { .. } => Vec::new(),
             AgentEvent::Thinking { delta } => self.observe_thinking(delta),
             _ if self.mode == CotRunMode::ReasoningOnly => Vec::new(),
             AgentEvent::ToolUse { id, name, input } => self.observe_tool_use(id, name, input),
@@ -831,18 +834,17 @@ impl CotRun {
             && self.mode == CotRunMode::ReasoningOnly
             && self.pending_plan.is_some()
             && matches!(event, AgentEvent::Thinking { .. })
+            && let Some(plan) = self.pending_plan.take()
         {
-            if let Some(plan) = self.pending_plan.take() {
-                let publisher =
-                    CotPublisher::start(self.transport.clone(), self.params.clone(), plan).await;
-                if publisher.is_enabled() {
-                    self.publisher = Some(publisher);
-                } else {
-                    tracing::warn!(
-                        reason = ?publisher.degraded_reason(),
-                        "cannot create the reasoning COT bubble"
-                    );
-                }
+            let publisher =
+                CotPublisher::start(self.transport.clone(), self.params.clone(), plan).await;
+            if publisher.is_enabled() {
+                self.publisher = Some(publisher);
+            } else {
+                tracing::warn!(
+                    reason = ?publisher.degraded_reason(),
+                    "cannot create the reasoning COT bubble"
+                );
             }
         }
         if let Some(publisher) = self.publisher.as_mut() {

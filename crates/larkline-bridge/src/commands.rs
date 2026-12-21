@@ -14,7 +14,9 @@
 //! | `/exit` | `handleExit` | CLI guidance (`larkline kill` / `larkline stop`); never fakes a shutdown |
 //! | `/invite` | `handleInvite` | access-list mutation under the config lock; `all group` is guidance only |
 //! | `/ps` | `handlePs` | live run scopes and queued batches from bridge state |
-//! | `/new`, `/reset` | `handleNew` | interrupts the live run, bumps the scope session generation, clears the session |
+//! | `/clear`, `/reset` | `handleNew` | interrupts the live run, bumps the scope session generation, clears the context while keeping settings |
+//! | `/new` | `handleNewChat` | opens the session-creation wizard or creates a group from arguments; `/new chat` is a compatibility alias |
+//! | `/session` | — | shows or changes the scope's effective project/agent/model/effort |
 //! | `/reconnect` | `handleReconnect` | guidance (the SDK exposes no reconnect handle) |
 //! | `/remove` | `handleRemove` | access-list mutation under the config lock |
 //! | `/resume` | `handleResume` | `/resume use <id>` (and `/resume <id>`) persist a session for the scope |
@@ -47,8 +49,12 @@ use std::sync::Arc;
 
 use lark_channel::message::{MessageChatType, MessageSenderType, NormalizedMessage};
 use larkline_core::config::{Access, AgentKind, ProfileConfig, SecretInput, TenantBrand};
-use larkline_core::{Keystore, store};
+use larkline_core::{Keystore, ScopeSettings, store, validate_project_name};
 
+use crate::agent_settings::{
+    format_options, normalize_selection_value, resolve_selection_with_fallback, validate_selection,
+};
+use crate::new_session::{NewSessionContext, NewSessionRequest, parse_new_session_args};
 use crate::run::{
     Bridge, message_sender_id, profile_default_workspace, scope_key, validate_cd_target,
 };
@@ -64,15 +70,15 @@ pub const DOC_REPLY: &str =
 /// Reply after `/resume use <id>` applied a session (TS `RESUME_APPLIED_REPLY`).
 pub const RESUME_APPLIED_REPLY: &str = "已完成，请继续发送下一条消息。";
 
-/// Reply for `/timeout` display mode, copied verbatim from the TS handler
-/// (the note about `/new` is stale there too: `/new` keeps the override).
+/// Reply for `/timeout` display mode, copied from the TS handler with the
+/// note updated for the new command semantics: `/clear` keeps the override.
 const TIMEOUT_USAGE: &str = "\n\n用法:\n\
 - `/timeout 15` 当前 session 设 15 分钟\n\
 - `/timeout off` 当前 session 关闭探活\n\
 - `/timeout default` 清除 session 覆盖,回退全局\n\
 - `/timeout comment:<scopeHash> 15` 管理员设置 comment scope\n\
 \n\
-_注:`/new` 会清掉当前 session 的覆盖,回到全局_";
+_注:`/clear` 清空上下文时会保留当前 session 的探活覆盖_";
 
 const INVITE_USAGE: &str = "用法：\n\
 • `/invite user @某人` — 加入允许私聊\n\
@@ -138,7 +144,23 @@ impl CommandOutcome {
         }
     }
 
-    /// The text to send back to the chat.
+    /// An outcome where the command already sent its own user-visible output
+    /// (for example the `/new` wizard card) and `run.rs` must not send a
+    /// duplicate text reply.
+    pub fn silent(effect: CommandEffect) -> Self {
+        Self {
+            reply: String::new(),
+            effect,
+        }
+    }
+
+    /// Whether the command produced no text that still needs to be sent.
+    pub fn is_silent(&self) -> bool {
+        self.reply.is_empty()
+    }
+
+    /// The text to send back to the chat (empty when the command already
+    /// replied through a card or another side effect).
     pub fn into_reply(self) -> String {
         self.reply
     }
@@ -156,8 +178,31 @@ pub enum CommandEffect {
         session_id: String,
         cwd: String,
     },
-    /// `/new` / `/reset` interrupted the live run and cleared the session.
+    /// `/clear` / `/reset` interrupted the live run and cleared the context
+    /// while keeping scope settings, projects and timeout overrides.
     SessionReset { scope: String },
+    /// `/new` created a new group chat and wrote its session settings.
+    SessionCreated { scope: String, chat_id: String },
+    /// No-argument `/new` sent the creation wizard card.
+    SessionWizardOpened { scope: String, request_id: String },
+    /// `/session project`, `/cd` or `/ws use` changed the scope location.
+    SessionProjectChanged {
+        scope: String,
+        cwd: String,
+        project_name: Option<String>,
+    },
+    /// `/session agent` switched the scope's agent and cleared its context.
+    SessionAgentChanged { scope: String, agent: AgentKind },
+    /// `/session model` changed the scope's model without clearing context.
+    SessionModelChanged {
+        scope: String,
+        model: Option<String>,
+    },
+    /// `/session effort` changed the scope's effort without clearing context.
+    SessionEffortChanged {
+        scope: String,
+        effort: Option<String>,
+    },
     /// `/timeout …` wrote (`Some`) or cleared (`None`) an override.
     TimeoutOverride { scope: String, minutes: Option<u64> },
     /// `/ws use` moved a scope to another cwd and reset its session.
@@ -214,11 +259,13 @@ pub async fn handle(
         "/doctor" => handle_doctor(bridge, message).await,
         "/exit" => handle_exit(args),
         "/invite" => handle_invite(bridge, message, args).await,
-        "/new" | "/reset" => handle_new(bridge, message).await,
+        "/clear" | "/reset" => handle_clear(bridge, message).await,
+        "/new" => handle_new_session_command(bridge, message, args).await,
         "/ps" => handle_ps(bridge),
         "/reconnect" => handle_reconnect(args),
         "/remove" => handle_remove(bridge, message, args).await,
         "/resume" => handle_resume(bridge, message, args).await,
+        "/session" => handle_session(bridge, message, args).await,
         "/timeout" => handle_timeout(bridge, message, args).await,
         "/ws" => handle_ws(bridge, message, invoked, args).await,
         _ => return None,
@@ -232,6 +279,7 @@ fn is_owned_command(command: &str) -> bool {
         command,
         "/account"
             | "/cd"
+            | "/clear"
             | "/doc"
             | "/doctor"
             | "/exit"
@@ -242,6 +290,7 @@ fn is_owned_command(command: &str) -> bool {
             | "/remove"
             | "/reset"
             | "/resume"
+            | "/session"
             | "/timeout"
             | "/ws"
     )
@@ -263,15 +312,217 @@ fn is_admin_command(command: &str) -> bool {
     )
 }
 
+/// `/session` usage text.
+const SESSION_USAGE: &str = "用法：`/session [show|project <名称|路径>|agent <claude|codex|opencode>|model <模型|default>|effort <思考强度|default>]`";
+
+/// Migration hint for the legacy `/new chat` compatibility alias.
+const NEW_CHAT_ALIAS_NOTE: &str =
+    "提示：`/new chat` 已迁移为 `/new`（保留兼容别名），后续请直接使用 `/new`。";
+
 // ---------------------------------------------------------------------------
-// /cd and /new
+// Scope settings helpers shared by /cd, /ws, /session and /clear
+// ---------------------------------------------------------------------------
+
+/// Read-modify-write one scope's persisted settings, preserving every field
+/// the caller does not explicitly change. On a save error the in-memory entry
+/// is restored to its previous value so a failed write never leaves a partial
+/// settings change visible.
+async fn update_scope_settings(
+    bridge: &Bridge,
+    scope: &str,
+    edit: impl FnOnce(&mut ScopeSettings),
+) -> Result<(), String> {
+    let mut store = bridge.scope_settings_store().lock().await;
+    let previous = store.get(scope).cloned();
+    let mut entry = previous.clone().unwrap_or_default();
+    edit(&mut entry);
+    if let Err(err) = store.set(scope, entry) {
+        let _ = match previous {
+            Some(prev) => store.set(scope, prev),
+            None => store.remove(scope).map(|_| ()),
+        };
+        return Err(format!("保存会话设置失败：{err}"));
+    }
+    Ok(())
+}
+
+async fn restore_scope_settings(bridge: &Bridge, scope: &str, previous: Option<ScopeSettings>) {
+    let mut store = bridge.scope_settings_store().lock().await;
+    let result = match previous {
+        Some(prev) => store.set(scope, prev),
+        None => store.remove(scope).map(|_| ()),
+    };
+    if let Err(err) = result {
+        tracing::warn!(
+            scope,
+            error = %err,
+            "cannot persist rolled-back scope settings; in-memory state restored"
+        );
+    }
+}
+
+async fn restore_workspace_cwd(bridge: &Bridge, scope: &str, previous: Option<String>) {
+    let mut store = bridge.workspace_store().lock().await;
+    let result = match previous {
+        Some(cwd) => store.set(scope, &cwd),
+        None => store.clear(scope).map(|_| ()),
+    };
+    if let Err(err) = result {
+        tracing::warn!(
+            scope,
+            error = %err,
+            "cannot persist rolled-back workspace cwd; in-memory state restored"
+        );
+    }
+}
+
+async fn restore_named_alias(bridge: &Bridge, key: &str, previous: Option<String>) {
+    let mut store = bridge.workspace_store().lock().await;
+    let result = match previous {
+        Some(cwd) => store.save_named(key, &cwd),
+        None => store.remove_named(key).map(|_| ()),
+    };
+    if let Err(err) = result {
+        tracing::warn!(
+            key,
+            error = %err,
+            "cannot persist rolled-back workspace alias; in-memory state restored"
+        );
+    }
+}
+
+async fn restore_project(
+    bridge: &Bridge,
+    name: &str,
+    previous: Option<larkline_core::ProjectEntry>,
+) {
+    let mut store = bridge.projects_store().lock().await;
+    let result = match previous {
+        Some(entry) => store.upsert(&entry.name, &entry.path, &entry.realpath, entry.updated_at),
+        None => store.remove(name).map(|_| ()),
+    };
+    if let Err(err) = result {
+        tracing::warn!(
+            name,
+            error = %err,
+            "cannot persist rolled-back project entry; in-memory state restored"
+        );
+    }
+}
+
+/// Persist a scope location to both `ScopeSettings` and the legacy
+/// `WorkspaceStore` so older state readers and the effective resolver agree.
+/// If the second write fails, the first store is compensated (both in memory
+/// and on disk when the path is writable) before returning the error.
+async fn apply_scope_location(
+    bridge: &Bridge,
+    scope: &str,
+    canonical: &Path,
+    project_name: Option<String>,
+) -> Result<(), String> {
+    let previous_settings = bridge
+        .scope_settings_store()
+        .lock()
+        .await
+        .get(scope)
+        .cloned();
+    let previous_workspace = bridge
+        .workspace_store()
+        .lock()
+        .await
+        .entry(scope)
+        .map(|entry| entry.cwd.clone());
+    let cwd_text = canonical.to_string_lossy().to_string();
+    update_scope_settings(bridge, scope, |settings| {
+        settings.cwd = Some(cwd_text);
+        settings.project_name = project_name;
+    })
+    .await?;
+    let workspace_saved = bridge.workspace_store().lock().await.set(scope, canonical);
+    if let Err(err) = workspace_saved {
+        restore_scope_settings(bridge, scope, previous_settings).await;
+        restore_workspace_cwd(bridge, scope, previous_workspace).await;
+        return Err(format!("保存工作目录失败：{err}"));
+    }
+    Ok(())
+}
+
+fn short_session_id(id: &str) -> String {
+    let short: String = id.chars().take(8).collect();
+    format!("{short}…")
+}
+
+/// Human-readable shared-runtime state for `/status` / `/doctor`.
+pub(crate) fn runtime_status_label(started: Option<bool>) -> &'static str {
+    match started {
+        Some(true) => "running",
+        Some(false) => "未启动",
+        None => "不适用（CLI 按次启动）",
+    }
+}
+
+/// Render cached config options (`id=current`) for `/status` / `/doctor`.
+pub(crate) fn config_options_label(
+    snapshot: &crate::agent_registry::AgentRuntimeSnapshot,
+) -> String {
+    if snapshot.config_options.is_empty() {
+        return "(未缓存)".to_string();
+    }
+    snapshot
+        .config_options
+        .iter()
+        .map(|option| format!("{}={}", option.id, option.current.as_deref().unwrap_or("?")))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Render the runtime's current model/effort selection for status replies.
+pub(crate) fn runtime_config_label(
+    snapshot: &crate::agent_registry::AgentRuntimeSnapshot,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(model) = snapshot.current_model.as_deref() {
+        parts.push(format!("model={model}"));
+    }
+    if let Some(effort) = snapshot.current_effort.as_deref() {
+        parts.push(format!("effort={effort}"));
+    }
+    if parts.is_empty() {
+        "(未缓存)".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+pub(crate) fn short_path_label(path: &Path, max_chars: usize) -> String {
+    larkline_agent::types::truncate_chars(&path.to_string_lossy(), max_chars)
+}
+
+async fn context_status(bridge: &Bridge, scope: &str, agent: AgentKind, cwd: &str) -> String {
+    let sessions = bridge.sessions.lock().await;
+    let Some(entry) = sessions.raw(scope) else {
+        return "无".to_string();
+    };
+    let Some(id) = entry.session_id.as_deref() else {
+        return "无".to_string();
+    };
+    let short = short_session_id(id);
+    if entry.agent_id == Some(agent) && entry.cwd.as_deref() == Some(cwd) {
+        format!("可恢复（{short}）")
+    } else {
+        format!("已保存但当前不匹配（{short}）")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// /cd and /clear
 // ---------------------------------------------------------------------------
 
 /// `/cd <absolute|~/subpath>`: admin-gated cwd change that resets the session.
 ///
 /// Port of the TS `handleCd`: validate first (never interrupt on a bad path),
-/// interrupt the live run, persist the scope cwd, clear the session, then reply
-/// with the TS text including "session 已重置".
+/// interrupt the live run, persist the scope cwd to both stores, clear the
+/// session, then reply with the TS text including "session 已重置".
 async fn handle_cd(
     bridge: &Arc<Bridge>,
     message: &NormalizedMessage,
@@ -282,10 +533,15 @@ async fn handle_cd(
         Ok(path) => path,
         Err(reply) => return CommandOutcome::reply(reply),
     };
-    bridge.interrupt_scope(&scope);
-    if let Err(err) = bridge.workspace_store().lock().await.set(&scope, &path) {
-        return CommandOutcome::reply(format!("保存工作目录失败：{err}"));
+    // Persist first: a failed settings/workspace write must not interrupt the
+    // live run or clear the current context.
+    if let Err(err) = apply_scope_location(bridge, &scope, &path, None).await {
+        return CommandOutcome::reply(err);
     }
+    bridge.interrupt_scope(&scope);
+    // Bump before the reset so an old run finalizing in between cannot save its
+    // session back under the new cwd.
+    bridge.bump_scope_generation(&scope);
     let mut reply = format!("✓ 已切换 cwd 到 `{}`\n（session 已重置）", path.display());
     if let Err(err) = bridge.reset_scope_session(&scope).await {
         reply.push_str(&format!("\n⚠️ session 重置失败：{err}"));
@@ -299,24 +555,552 @@ async fn handle_cd(
     )
 }
 
-/// `/new` / `/reset`: interrupt the live run before clearing the session.
+/// `/clear` (and legacy `/reset`): interrupt the live run and clear the
+/// scope's agent context while keeping scope settings, projects and timeout.
 ///
 /// The run generation is bumped before the clear, so the finishing run cannot
 /// save the session it just lost (`save_scope_session_if_current`).
-async fn handle_new(bridge: &Arc<Bridge>, message: &NormalizedMessage) -> CommandOutcome {
+async fn handle_clear(bridge: &Arc<Bridge>, message: &NormalizedMessage) -> CommandOutcome {
     let scope = scope_key(message);
     let was_running = bridge.interrupt_scope(&scope);
     match bridge.reset_scope_session(&scope).await {
         Ok(()) => CommandOutcome::applied(
             if was_running {
-                "已中断当前任务并开始新会话。"
+                "已中断当前任务并清空上下文，会话设置已保留。"
             } else {
-                "已开始新会话。"
+                "已清空上下文，会话设置已保留。"
             },
             CommandEffect::SessionReset { scope },
         ),
         Err(err) => CommandOutcome::reply(format!("重置失败：{err}")),
     }
+}
+
+// ---------------------------------------------------------------------------
+// /new
+// ---------------------------------------------------------------------------
+
+/// Rewrite the legacy `/new chat ...` alias to `/new ...` argument text.
+///
+/// Returns `None` when the first token is not exactly `chat` (so a group name
+/// such as `chatroom` is still parsed as a name).
+pub fn new_chat_alias_args(args: &str) -> Option<&str> {
+    let trimmed = args.trim_start();
+    let rest = trimmed.strip_prefix("chat")?;
+    if rest.is_empty() {
+        Some("")
+    } else if rest.starts_with(char::is_whitespace) {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
+fn with_new_chat_note(reply: impl Into<String>, aliased: bool) -> String {
+    let reply = reply.into();
+    if !aliased {
+        return reply;
+    }
+    if reply.is_empty() {
+        NEW_CHAT_ALIAS_NOTE.to_string()
+    } else {
+        format!("{reply}\n{NEW_CHAT_ALIAS_NOTE}")
+    }
+}
+
+/// `/new [群名] [--project ...] [--agent ...] [--model ...] [--effort ...]`.
+///
+/// With no arguments this opens the Task 6 two-step wizard card (the wizard
+/// sends the card itself, so the command outcome is silent). With arguments
+/// it validates and creates the new group chat directly; `create_new_session`
+/// sends the success reply to the source chat, so success is silent here too.
+/// Legacy `/new chat ...` is rewritten before parsing and appends a migration
+/// hint to the reply.
+async fn handle_new_session_command(
+    bridge: &Arc<Bridge>,
+    message: &NormalizedMessage,
+    args: &str,
+) -> CommandOutcome {
+    let aliased = new_chat_alias_args(args).is_some();
+    let rewritten = new_chat_alias_args(args).unwrap_or(args.trim());
+    let scope = scope_key(message);
+    if rewritten.trim().is_empty() {
+        let context = NewSessionContext::from_message(message);
+        return match bridge.open_new_session_wizard(context).await {
+            Ok(opened) => CommandOutcome::applied(
+                with_new_chat_note("", aliased),
+                CommandEffect::SessionWizardOpened {
+                    scope,
+                    request_id: opened.request_id,
+                },
+            ),
+            Err(error) => CommandOutcome::reply(with_new_chat_note(error, aliased)),
+        };
+    }
+    let parsed = match parse_new_session_args(rewritten) {
+        Ok(parsed) => parsed,
+        Err(error) => return CommandOutcome::reply(with_new_chat_note(error, aliased)),
+    };
+    let context = NewSessionContext::from_message(message);
+    let request = NewSessionRequest::from_context(&context).with_args(parsed);
+    match bridge.create_new_session(request).await {
+        Ok(created) => CommandOutcome::applied(
+            with_new_chat_note("", aliased),
+            CommandEffect::SessionCreated {
+                scope,
+                chat_id: created.chat_id,
+            },
+        ),
+        Err(error) => CommandOutcome::reply(with_new_chat_note(error, aliased)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// /session
+// ---------------------------------------------------------------------------
+
+/// Parsed `/session` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionCommand {
+    Show,
+    Project(String),
+    Agent(String),
+    Model(String),
+    Effort(String),
+    Usage,
+}
+
+/// Pure `/session` parser. Values (project names/paths, models) keep their
+/// internal whitespace; missing values or unknown subcommands return `Usage`.
+pub fn parse_session(args: &str) -> SessionCommand {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return SessionCommand::Show;
+    }
+    let (sub, rest) = match trimmed.find(char::is_whitespace) {
+        Some(index) => (&trimmed[..index], trimmed[index..].trim()),
+        None => (trimmed, ""),
+    };
+    match (sub, rest.is_empty()) {
+        ("show", true) => SessionCommand::Show,
+        ("show", false) => SessionCommand::Usage,
+        ("project", false) => SessionCommand::Project(rest.to_string()),
+        ("agent", false) => SessionCommand::Agent(rest.to_string()),
+        ("model", false) => SessionCommand::Model(rest.to_string()),
+        ("effort", false) => SessionCommand::Effort(rest.to_string()),
+        _ => SessionCommand::Usage,
+    }
+}
+
+/// Whether a handled command should keep the scope's pending queue.
+///
+/// `/session show|model|effort` (and usage) are read/non-interrupting
+/// settings commands: they never reset context or stop the live run, so queued
+/// messages stay queued. Boundary/location commands (`/clear`, `/cd`,
+/// `/session project|agent`, `/ws use`, `/new`, ...) keep the existing
+/// behavior and discard the scope's pending queue.
+pub fn preserves_pending(command: &str, args: &str) -> bool {
+    match command {
+        "/session" => matches!(
+            parse_session(args),
+            SessionCommand::Show
+                | SessionCommand::Model(_)
+                | SessionCommand::Effort(_)
+                | SessionCommand::Usage
+        ),
+        _ => false,
+    }
+}
+
+/// Parse an agent id/name accepted by `/session agent`.
+pub fn parse_session_agent(raw: &str) -> Option<AgentKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude-code" | "claude code" => Some(AgentKind::Claude),
+        "codex" => Some(AgentKind::Codex),
+        "opencode" | "open-code" => Some(AgentKind::Opencode),
+        _ => None,
+    }
+}
+
+async fn handle_session(
+    bridge: &Arc<Bridge>,
+    message: &NormalizedMessage,
+    args: &str,
+) -> CommandOutcome {
+    let parsed = parse_session(args);
+    let modifying = !matches!(parsed, SessionCommand::Show | SessionCommand::Usage);
+    if modifying
+        && !bridge
+            .can_run_admin_command(message_sender_id(message))
+            .await
+    {
+        tracing::info!(command = "/session", "admin-deny");
+        return CommandOutcome::reply(ADMIN_DENIED_REPLY);
+    }
+    let scope = scope_key(message);
+    match parsed {
+        SessionCommand::Show => handle_session_show(bridge, &scope).await,
+        SessionCommand::Project(value) => handle_session_project(bridge, &scope, &value).await,
+        SessionCommand::Agent(value) => handle_session_agent(bridge, &scope, &value).await,
+        SessionCommand::Model(value) => handle_session_model(bridge, &scope, &value).await,
+        SessionCommand::Effort(value) => handle_session_effort(bridge, &scope, &value).await,
+        SessionCommand::Usage => CommandOutcome::reply(SESSION_USAGE),
+    }
+}
+
+async fn handle_session_show(bridge: &Arc<Bridge>, scope: &str) -> CommandOutcome {
+    let effective = bridge.resolve_effective_settings(scope, false).await;
+    let cwd_text = effective.cwd.to_string_lossy().to_string();
+    let context = context_status(bridge, scope, effective.agent, &cwd_text).await;
+    let profile = bridge.live_profile();
+    let default_agent = profile.default_agent();
+    let enabled_agents = profile
+        .enabled_agents()
+        .iter()
+        .map(|agent| agent.display_name())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let session_id = {
+        let sessions = bridge.sessions.lock().await;
+        sessions
+            .raw(scope)
+            .filter(|entry| {
+                entry.agent_id == Some(effective.agent)
+                    && entry.cwd.as_deref() == Some(cwd_text.as_str())
+            })
+            .and_then(|entry| entry.session_id.clone())
+    };
+    let capabilities = bridge
+        .agent_registry()
+        .capabilities(effective.agent, Some(effective.cwd.as_path()))
+        .await;
+    let snapshot = bridge.agent_registry().runtime_snapshot(
+        effective.agent,
+        Some(effective.cwd.as_path()),
+        session_id.as_deref(),
+    );
+    let mut lines = vec![
+        "📋 当前会话设置".to_string(),
+        format!(
+            "项目: {}",
+            effective.project_name.as_deref().unwrap_or("(未设置)")
+        ),
+        format!("cwd: {}", effective.cwd.display()),
+        format!(
+            "agent: {} (`{}`)",
+            effective.agent.display_name(),
+            effective.agent.binary_name()
+        ),
+        format!(
+            "model: {}",
+            effective.model.as_deref().unwrap_or("跟随默认")
+        ),
+        format!(
+            "effort: {}",
+            effective.effort.as_deref().unwrap_or("跟随默认")
+        ),
+        format!("上下文: {context}"),
+        format!(
+            "runtime: {}",
+            runtime_status_label(snapshot.runtime_started)
+        ),
+        format!("model 可选: {}", format_options(&capabilities.models)),
+        format!("effort 可选: {}", format_options(&capabilities.efforts)),
+        format!("config options: {}", config_options_label(&snapshot)),
+        format!(
+            "机器人默认: agent {} / model {} / effort {}",
+            default_agent.display_name(),
+            profile.default_model().unwrap_or("跟随默认"),
+            profile.default_effort().unwrap_or("跟随默认"),
+        ),
+        format!("可用 agents: {enabled_agents}"),
+    ];
+    for notice in &effective.notices {
+        lines.push(format!("提示：{notice}"));
+    }
+    CommandOutcome::reply(lines.join("\n"))
+}
+
+async fn handle_session_project(bridge: &Arc<Bridge>, scope: &str, input: &str) -> CommandOutcome {
+    let input = input.trim();
+    if input.is_empty() {
+        return CommandOutcome::reply(SESSION_USAGE);
+    }
+    let saved = bridge.projects_store().lock().await.get(input).cloned();
+    let (canonical, project_name) = match saved {
+        Some(entry) => match validate_cd_target(&entry.realpath) {
+            Ok(path) => (path, Some(entry.name)),
+            Err(error) => {
+                return CommandOutcome::reply(format!("项目 `{}` 路径不可用：{error}", entry.name));
+            }
+        },
+        None => match validate_cd_target(input) {
+            Ok(path) => {
+                let cwd_text = path.to_string_lossy().to_string();
+                let matching_name = bridge
+                    .projects_store()
+                    .lock()
+                    .await
+                    .list()
+                    .iter()
+                    .find(|entry| entry.realpath == cwd_text || entry.path == input)
+                    .map(|entry| entry.name.clone());
+                (path, matching_name)
+            }
+            Err(error) => return CommandOutcome::reply(error),
+        },
+    };
+    // Persist before interrupting/resetting so a write failure preserves the
+    // running task and old context.
+    if let Err(err) = apply_scope_location(bridge, scope, &canonical, project_name.clone()).await {
+        return CommandOutcome::reply(err);
+    }
+    bridge.interrupt_scope(scope);
+    bridge.bump_scope_generation(scope);
+    let mut reply = format!(
+        "✓ 会话项目已切换：{} ({})\n（上下文已清空）",
+        project_name.as_deref().unwrap_or("自定义路径"),
+        canonical.display()
+    );
+    if let Err(err) = bridge.reset_scope_session(scope).await {
+        reply.push_str(&format!("\n⚠️ session 重置失败：{err}"));
+    }
+    CommandOutcome::applied(
+        reply,
+        CommandEffect::SessionProjectChanged {
+            scope: scope.to_string(),
+            cwd: canonical.display().to_string(),
+            project_name,
+        },
+    )
+}
+
+async fn handle_session_agent(bridge: &Arc<Bridge>, scope: &str, raw: &str) -> CommandOutcome {
+    let Some(kind) = parse_session_agent(raw) else {
+        return CommandOutcome::reply(format!(
+            "未知 agent：`{raw}`。可选：claude、codex、opencode。\n{SESSION_USAGE}"
+        ));
+    };
+    if let Err(error) = bridge.agent_registry().get(kind) {
+        return CommandOutcome::reply(format!("{} 当前不可用：{error}", kind.display_name()));
+    }
+    let availability = bridge.agent_registry().availability(kind).await;
+    if !availability.available {
+        let reason = availability
+            .reason
+            .unwrap_or_else(|| "二进制不可用".to_string());
+        return CommandOutcome::reply(format!("{} 当前不可用：{reason}", kind.display_name()));
+    }
+    let effective = bridge.resolve_effective_settings(scope, false).await;
+    let capabilities = bridge
+        .agent_registry()
+        .capabilities(kind, Some(effective.cwd.as_path()))
+        .await;
+    let stored = bridge
+        .scope_settings_store()
+        .lock()
+        .await
+        .get(scope)
+        .cloned()
+        .unwrap_or_default();
+    if !capabilities.available {
+        let reason = capabilities
+            .unavailable_reason
+            .unwrap_or_else(|| "不可用".to_string());
+        return CommandOutcome::reply(format!("{} 当前不可用：{reason}", kind.display_name()));
+    }
+    let fallback = resolve_selection_with_fallback(
+        &capabilities,
+        stored.model.as_deref(),
+        stored.effort.as_deref(),
+    );
+    let mut notices = fallback.notices.clone();
+    let profile_defaults = bridge.live_profile();
+    if stored.model.is_none()
+        && let Some(default_model) = profile_defaults.default_model()
+        && !capabilities.has_model(default_model)
+    {
+        notices.push(format!(
+            "机器人默认模型 `{default_model}` 对 {} 不可用，新会话将回落默认。",
+            kind.display_name()
+        ));
+    }
+    if stored.effort.is_none()
+        && let Some(default_effort) = profile_defaults.default_effort()
+        && !capabilities.has_effort(default_effort)
+    {
+        notices.push(format!(
+            "机器人默认思考强度 `{default_effort}` 对 {} 不可用，新会话将回落默认。",
+            kind.display_name()
+        ));
+    }
+    // Persist the new selection before any destructive step: a settings write
+    // failure leaves the old agent/context and live run untouched.
+    let previous_settings = bridge
+        .scope_settings_store()
+        .lock()
+        .await
+        .get(scope)
+        .cloned();
+    if let Err(err) = update_scope_settings(bridge, scope, |settings| {
+        settings.agent_id = Some(kind);
+        settings.model = fallback.selection.model.clone();
+        settings.effort = fallback.selection.effort.clone();
+    })
+    .await
+    {
+        return CommandOutcome::reply(err);
+    }
+    bridge.interrupt_scope(scope);
+    if let Err(err) = bridge.reset_scope_session(scope).await {
+        restore_scope_settings(bridge, scope, previous_settings).await;
+        return CommandOutcome::reply(format!("重置失败：{err}"));
+    }
+    let mut reply = format!(
+        "✓ 会话 agent 已切换为 {}（上下文已清空，下一次运行生效）",
+        kind.display_name()
+    );
+    for notice in &notices {
+        reply.push_str(&format!("\n提示：{notice}"));
+    }
+    CommandOutcome::applied(
+        reply,
+        CommandEffect::SessionAgentChanged {
+            scope: scope.to_string(),
+            agent: kind,
+        },
+    )
+}
+
+async fn best_effort_apply_opencode(
+    bridge: &Arc<Bridge>,
+    scope: &str,
+    settings: &crate::session_settings::EffectiveSessionSettings,
+    model: Option<&str>,
+    effort: Option<&str>,
+) {
+    if settings.agent != AgentKind::Opencode {
+        return;
+    }
+    let cwd_text = settings.cwd.to_string_lossy();
+    let session_id = {
+        let sessions = bridge.sessions.lock().await;
+        sessions
+            .raw(scope)
+            .filter(|entry| {
+                entry.agent_id == Some(settings.agent)
+                    && entry.cwd.as_deref() == Some(cwd_text.as_ref())
+            })
+            .and_then(|entry| entry.session_id.clone())
+    };
+    let Some(session_id) = session_id else {
+        return;
+    };
+    let adapter = match bridge.agent_registry().get(settings.agent) {
+        Ok(adapter) => adapter,
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "cannot apply /session config to OpenCode session"
+            );
+            return;
+        }
+    };
+    if let Err(error) = adapter
+        .apply_session_config(&session_id, &settings.cwd, model, effort)
+        .await
+    {
+        tracing::warn!(
+            error = %error,
+            "best-effort OpenCode apply_session_config failed; saved for next run"
+        );
+    }
+}
+
+async fn handle_session_model(bridge: &Arc<Bridge>, scope: &str, raw: &str) -> CommandOutcome {
+    let effective = bridge.resolve_effective_settings(scope, false).await;
+    let capabilities = bridge
+        .agent_registry()
+        .capabilities(effective.agent, Some(effective.cwd.as_path()))
+        .await;
+    let requested = normalize_selection_value(raw);
+    let validated = match validate_selection(&capabilities, requested.as_deref(), None) {
+        Ok(validated) => validated,
+        Err(error) => return CommandOutcome::reply(format!("无法修改模型：{error}")),
+    };
+    if let Err(err) = update_scope_settings(bridge, scope, |settings| {
+        settings.model = validated.model.clone();
+    })
+    .await
+    {
+        return CommandOutcome::reply(err);
+    }
+    let stored = bridge
+        .scope_settings_store()
+        .lock()
+        .await
+        .get(scope)
+        .cloned()
+        .unwrap_or_default();
+    best_effort_apply_opencode(
+        bridge,
+        scope,
+        &effective,
+        stored.model.as_deref(),
+        stored.effort.as_deref(),
+    )
+    .await;
+    let label = validated.model.as_deref().unwrap_or("跟随默认");
+    CommandOutcome::applied(
+        format!("✓ 会话模型已更新为 `{label}`（下一次运行生效，未中断当前任务）"),
+        CommandEffect::SessionModelChanged {
+            scope: scope.to_string(),
+            model: validated.model,
+        },
+    )
+}
+
+async fn handle_session_effort(bridge: &Arc<Bridge>, scope: &str, raw: &str) -> CommandOutcome {
+    let effective = bridge.resolve_effective_settings(scope, false).await;
+    let capabilities = bridge
+        .agent_registry()
+        .capabilities(effective.agent, Some(effective.cwd.as_path()))
+        .await;
+    let requested = normalize_selection_value(raw);
+    let validated = match validate_selection(&capabilities, None, requested.as_deref()) {
+        Ok(validated) => validated,
+        Err(error) => return CommandOutcome::reply(format!("无法修改思考强度：{error}")),
+    };
+    if let Err(err) = update_scope_settings(bridge, scope, |settings| {
+        settings.effort = validated.effort.clone();
+    })
+    .await
+    {
+        return CommandOutcome::reply(err);
+    }
+    let stored = bridge
+        .scope_settings_store()
+        .lock()
+        .await
+        .get(scope)
+        .cloned()
+        .unwrap_or_default();
+    best_effort_apply_opencode(
+        bridge,
+        scope,
+        &effective,
+        stored.model.as_deref(),
+        stored.effort.as_deref(),
+    )
+    .await;
+    let label = validated.effort.as_deref().unwrap_or("跟随默认");
+    CommandOutcome::applied(
+        format!("✓ 会话思考强度已更新为 `{label}`（下一次运行生效，未中断当前任务）"),
+        CommandEffect::SessionEffortChanged {
+            scope: scope.to_string(),
+            effort: validated.effort,
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -391,26 +1175,33 @@ async fn handle_doctor(bridge: &Arc<Bridge>, message: &NormalizedMessage) -> Com
     let profile = bridge.live_profile();
     let paths = bridge.app_paths();
     let scope = scope_key(message);
+    let effective = bridge.resolve_effective_settings(&scope, false).await;
+    let availability = bridge.agent_registry().availability(effective.agent).await;
+    let stored_session_id = {
+        let sessions = bridge.sessions.lock().await;
+        sessions
+            .raw(&scope)
+            .and_then(|entry| entry.session_id.clone())
+    };
+    let capabilities = bridge
+        .agent_registry()
+        .capabilities(effective.agent, Some(effective.cwd.as_path()))
+        .await;
+    let snapshot = bridge.agent_registry().runtime_snapshot(
+        effective.agent,
+        Some(effective.cwd.as_path()),
+        stored_session_id.as_deref(),
+    );
 
-    let requested_cwd = {
-        bridge
-            .workspace_store()
-            .lock()
-            .await
-            .workspace_for(&scope)
-            .map(str::to_string)
-    };
-    let workspace = match requested_cwd {
-        Some(path) => format!(
-            "workspace: {path} ({})",
-            if Path::new(&path).is_dir() {
-                "ok"
-            } else {
-                "missing"
-            }
-        ),
-        None => "workspace: (未设置)".to_string(),
-    };
+    let workspace = format!(
+        "workspace: {} ({})",
+        effective.cwd.display(),
+        if effective.cwd.is_dir() {
+            "ok"
+        } else {
+            "missing"
+        }
+    );
     let workspace_default = if profile_default_workspace(&profile).is_some() {
         "set"
     } else {
@@ -423,11 +1214,20 @@ async fn handle_doctor(bridge: &Arc<Bridge>, message: &NormalizedMessage) -> Com
     let keystore = Keystore::new(paths.secrets_file.clone(), paths.keystore_salt_file.clone());
     let owner = bridge.owner_state().await;
     let limiter = bridge.run_limiter();
-    let binary = bridge.agent_binary.display();
-    let binary_state = if bridge.agent_binary.is_file() {
-        "found"
+    let agent_binary = if availability.available {
+        format!(
+            "agent binary: {} (found)",
+            availability
+                .binary
+                .as_deref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "(default)".to_string())
+        )
     } else {
-        "missing"
+        format!(
+            "agent binary: (missing) {}",
+            availability.reason.as_deref().unwrap_or("unavailable")
+        )
     };
 
     CommandOutcome::reply(
@@ -436,8 +1236,16 @@ async fn handle_doctor(bridge: &Arc<Bridge>, message: &NormalizedMessage) -> Com
             format!("profile: {}", paths.profile),
             format!(
                 "agent: {} ({})",
-                profile.agent_kind.display_name(),
-                agent_kind_label(profile.agent_kind)
+                effective.agent.display_name(),
+                agent_kind_label(effective.agent)
+            ),
+            format!(
+                "agent available: {}",
+                if availability.available { "yes" } else { "no" }
+            ),
+            format!(
+                "project: {}",
+                effective.project_name.as_deref().unwrap_or("(未设置)")
             ),
             app,
             secret_status(&profile).to_string(),
@@ -450,7 +1258,31 @@ async fn handle_doctor(bridge: &Arc<Bridge>, message: &NormalizedMessage) -> Com
                 },
                 keystore.secrets_file().display()
             ),
-            format!("agent binary: {binary} ({binary_state})"),
+            agent_binary,
+            format!(
+                "agent version: {}",
+                snapshot.version.as_deref().unwrap_or("未探测")
+            ),
+            format!(
+                "runtime: {}",
+                runtime_status_label(snapshot.runtime_started)
+            ),
+            format!(
+                "session: {} (cwd: {})",
+                stored_session_id
+                    .as_deref()
+                    .map(short_session_id)
+                    .unwrap_or_else(|| "(无)".to_string()),
+                short_path_label(&effective.cwd, 60)
+            ),
+            format!(
+                "model/effort: {} / {}",
+                effective.model.as_deref().unwrap_or("跟随默认"),
+                effective.effort.as_deref().unwrap_or("跟随默认")
+            ),
+            format!("model options: {}", format_options(&capabilities.models)),
+            format!("effort options: {}", format_options(&capabilities.efforts)),
+            format!("config options: {}", config_options_label(&snapshot)),
             workspace,
             format!("workspace default: {workspace_default}"),
             "admin: yes".to_string(),
@@ -488,6 +1320,7 @@ fn agent_kind_label(kind: AgentKind) -> &'static str {
     match kind {
         AgentKind::Claude => "claude",
         AgentKind::Codex => "codex",
+        AgentKind::Opencode => "opencode",
     }
 }
 
@@ -1033,8 +1866,10 @@ async fn apply_resume(
     message: &NormalizedMessage,
     raw_session_id: &str,
 ) -> CommandOutcome {
-    let profile = bridge.live_profile();
-    if profile.agent_kind == AgentKind::Codex {
+    let scope = scope_key(message);
+    let effective = bridge.resolve_effective_settings(&scope, false).await;
+    let agent = effective.agent;
+    if agent == AgentKind::Codex {
         return CommandOutcome::reply(
             "⚠️ 本构建未实现 Codex thread 历史与恢复（会话目录未移植）。\
 请直接发送消息开始新的 Codex 会话。",
@@ -1045,31 +1880,27 @@ async fn apply_resume(
         Ok(id) => id,
         Err(message) => return CommandOutcome::reply(message),
     };
-    let scope = scope_key(message);
-    let Some(cwd) = bridge
-        .workspace_store()
-        .lock()
-        .await
-        .workspace_for(&scope)
-        .map(str::to_string)
-    else {
-        return CommandOutcome::reply("请先使用 /cd <path> 选择工作目录，再查看或恢复会话。");
-    };
+    let cwd = effective.cwd.to_string_lossy().into_owned();
     if let Err(err) = validate_cd_target(&cwd) {
         return CommandOutcome::reply(format!("工作目录不可用：{err}"));
     }
 
-    // Persist the store's exact cwd string, not the canonicalized path: the
-    // run flow compares `resume_for()` against `workspace_for()` byte for byte,
-    // so storing a different spelling would make the session unresumable.
-    // A live run owns the old session; abort it so the next message starts in
-    // the resumed one. Queued messages stay queued (TS interrupts the run
-    // without cancelling its pending batch).
+    // Persist the effective cwd string, not a recanonicalized spelling: the
+    // run flow compares the session entry against the same effective cwd, so
+    // storing a different spelling would make the session unresumable. A live
+    // run owns the old session; abort it so the next message starts in the
+    // resumed one. Queued messages stay queued (TS interrupts the run without
+    // cancelling its pending batch).
     bridge.interrupt_scope(&scope);
     // Any finishing run from before this resume must not overwrite the
     // explicitly chosen session.
     bridge.bump_scope_generation(&scope);
-    if let Err(err) = bridge.sessions.lock().await.set(&scope, &session_id, &cwd) {
+    if let Err(err) = bridge
+        .sessions
+        .lock()
+        .await
+        .set_agent(&scope, agent, &session_id, &cwd)
+    {
         return CommandOutcome::reply(format!("保存会话失败：{err}"));
     }
     CommandOutcome::applied(
@@ -1088,46 +1919,118 @@ async fn list_resume(
     limit: usize,
 ) -> CommandOutcome {
     let scope = scope_key(message);
-    let Some(cwd) = bridge
-        .workspace_store()
-        .lock()
-        .await
-        .workspace_for(&scope)
-        .map(str::to_string)
-    else {
-        return CommandOutcome::reply("请先使用 /cd <path> 选择工作目录，再查看或恢复会话。");
-    };
+    let effective = bridge.resolve_effective_settings(&scope, false).await;
+    let agent = effective.agent;
+    let cwd = effective.cwd.to_string_lossy().into_owned();
     if message.chat_type != MessageChatType::P2p {
         return CommandOutcome::reply(
             "群聊中不展示历史会话详情。请私聊 bot 使用 `/resume` 查看和选择历史会话。",
         );
     }
 
-    let profile = bridge.live_profile();
-    if profile.agent_kind == AgentKind::Codex {
+    if agent == AgentKind::Codex {
         return CommandOutcome::reply(
             "⚠️ 本构建未实现 Codex thread 历史与恢复（会话目录未移植）。\
 请直接发送消息开始新的 Codex 会话。",
         );
     }
+    if agent == AgentKind::Opencode {
+        let current = bridge
+            .sessions
+            .lock()
+            .await
+            .raw(&scope)
+            .and_then(|entry| entry.session_id.clone());
+        let current = match current {
+            Some(id) => format!("`{}…`", id.chars().take(8).collect::<String>()),
+            None => "(无)".to_string(),
+        };
+        let mut lines = vec![
+            "📚 历史会话".to_string(),
+            format!("当前 agent：{}", agent.display_name()),
+            format!("当前 cwd：`{cwd}`"),
+            format!("当前 session：{current}"),
+        ];
+        match bridge
+            .agent_registry()
+            .list_sessions(agent, Path::new(&cwd))
+            .await
+        {
+            Ok(mut candidates) => {
+                candidates.sort_by(|left, right| match (left.updated_at, right.updated_at) {
+                    (Some(a), Some(b)) => b.cmp(&a),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => left.id.cmp(&right.id),
+                });
+                let shown = candidates.len().min(limit);
+                if shown == 0 {
+                    lines.push("没有找到该工作目录下的最近会话。".to_string());
+                } else {
+                    lines.push(format!("最近 {shown} 个会话："));
+                    for (index, session) in candidates.into_iter().take(limit).enumerate() {
+                        let title = session
+                            .title
+                            .as_deref()
+                            .map(sanitize_session_title)
+                            .filter(|title| !title.is_empty())
+                            .unwrap_or_else(|| "(无标题)".to_string());
+                        let updated = session
+                            .updated_at
+                            .map(format_session_time)
+                            .unwrap_or_else(|| "时间未知".to_string());
+                        lines.push(format!(
+                            "{}. `{}` — {title} · {updated}",
+                            index + 1,
+                            session.id
+                        ));
+                    }
+                }
+            }
+            Err(err) => lines.push(format!("无法列出历史会话：{err}")),
+        }
+        lines.push("用 `/resume use <session-id>` 恢复已知会话。".to_string());
+        return CommandOutcome::reply(lines.join("\n"));
+    }
 
-    let current = bridge
-        .sessions
-        .lock()
-        .await
-        .raw(&scope)
-        .and_then(|entry| entry.session_id.clone());
+    let current = {
+        let sessions = bridge.sessions.lock().await;
+        sessions
+            .raw(&scope)
+            .filter(|entry| {
+                entry.agent_id == Some(agent) && entry.cwd.as_deref() == Some(cwd.as_str())
+            })
+            .and_then(|entry| entry.session_id.clone())
+    };
     let current = match current {
         Some(id) => format!("`{}…`", id.chars().take(8).collect::<String>()),
         None => "(无)".to_string(),
     };
     CommandOutcome::reply(format!(
         "📚 历史会话\n\
+         当前 agent：{}\n\
          当前 cwd：`{cwd}`\n\
          当前 session：{current}\n\
          本构建没有移植历史会话读取，无法列出最近 {limit} 个会话。\n\
-         用 `/resume use <session-id>` 恢复已知会话。"
+         用 `/resume use <session-id>` 恢复已知会话。",
+        agent.display_name()
     ))
+}
+
+fn sanitize_session_title(title: &str) -> String {
+    let collapsed = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    larkline_agent::types::truncate_chars(&larkline_agent::acp::mask_emails(&collapsed), 80)
+}
+
+fn format_session_time(millis: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(millis)
+        .map(|timestamp| {
+            timestamp
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "时间未知".to_string())
 }
 
 fn normalize_session_id(raw: &str) -> Result<String, String> {
@@ -1358,9 +2261,14 @@ async fn handle_ws(
 
 async fn list_workspaces(bridge: &Arc<Bridge>, scope: &str, invoked: &str) -> CommandOutcome {
     let profile = bridge.app_paths().profile.clone();
-    let (current, named) = {
+    let current = bridge
+        .resolve_effective_settings(scope, false)
+        .await
+        .cwd
+        .to_string_lossy()
+        .to_string();
+    let named = {
         let store = bridge.workspace_store().lock().await;
-        let current = store.workspace_for(scope).map(str::to_string);
         let mut scoped: BTreeMap<String, String> = BTreeMap::new();
         // Aliases are scoped by profile + scope. The owner segment is kept for
         // file compatibility with the TypeScript store, but is not part of the
@@ -1379,24 +2287,40 @@ async fn list_workspaces(bridge: &Arc<Bridge>, scope: &str, invoked: &str) -> Co
                 scoped.insert(key, cwd);
             }
         }
-        (current, scoped)
+        scoped
     };
+    let projects: Vec<(String, String)> = bridge
+        .projects_store()
+        .lock()
+        .await
+        .list()
+        .into_iter()
+        .map(|entry| (entry.name.clone(), entry.realpath.clone()))
+        .collect();
 
     let mut lines = vec![
         "📂 工作目录".to_string(),
-        format!("当前 cwd：`{}`", current.as_deref().unwrap_or("(未设置)")),
+        format!("当前 cwd：`{current}`"),
         String::new(),
     ];
     if named.is_empty() {
         lines.push("暂无命名工作目录。".to_string());
     } else {
         for (name, cwd) in &named {
-            let marker = if current.as_deref() == Some(cwd.as_str()) {
+            let marker = if current == *cwd { "  ← 当前" } else { "" };
+            lines.push(format!("**{name}** → `{cwd}`{marker}"));
+        }
+    }
+    if !projects.is_empty() {
+        lines.push(String::new());
+        lines.push("已保存项目:".to_string());
+        for (name, realpath) in &projects {
+            let marker = if current == *realpath {
                 "  ← 当前"
             } else {
                 ""
             };
-            lines.push(format!("**{name}** → `{cwd}`{marker}"));
+            lines.push(format!("- **{name}** → `{realpath}`{marker}"));
         }
     }
     lines.push(String::new());
@@ -1418,21 +2342,53 @@ async fn save_workspace(
     if name.contains(WORKSPACE_NAME_SEPARATOR) {
         return CommandOutcome::reply("工作目录别名不能包含控制字符。");
     }
+    if let Err(err) = validate_project_name(name) {
+        return CommandOutcome::reply(format!("项目名称无效：{err}"));
+    }
     let scope = scope_key(message);
-    let Some(cwd) = bridge
-        .workspace_store()
-        .lock()
-        .await
-        .workspace_for(&scope)
-        .map(str::to_string)
-    else {
-        return CommandOutcome::reply("当前 chat 未设置 cwd，先用 `/cd` 设置再保存。");
-    };
+    let effective_cwd = bridge.resolve_effective_settings(&scope, false).await.cwd;
+    // Canonicalize when the directory exists; otherwise keep the resolved
+    // absolute path so legacy aliases still save before a workspace is created.
+    let canonical = validate_cd_target(&effective_cwd.to_string_lossy())
+        .unwrap_or_else(|_| effective_cwd.clone());
+    let cwd = canonical.to_string_lossy().to_string();
+    let previous_project = bridge.projects_store().lock().await.get(name).cloned();
+    if let Some(entry) = &previous_project
+        && entry.realpath != cwd
+    {
+        return CommandOutcome::reply(format!(
+            "项目名 `{name}` 已被其他路径占用（{}），请换一个名称。",
+            entry.realpath
+        ));
+    }
     let owner = bridge.owner_state().await.owner_id;
     let profile = bridge.app_paths().profile.clone();
     let key = scoped_workspace_key(&profile, owner.as_deref(), &scope, name);
-    if let Err(err) = bridge.workspace_store().lock().await.save_named(&key, &cwd) {
+    let previous_alias = bridge
+        .workspace_store()
+        .lock()
+        .await
+        .get_named(&key)
+        .map(str::to_string);
+    let alias_saved = bridge
+        .workspace_store()
+        .lock()
+        .await
+        .save_named(&key, &canonical);
+    if let Err(err) = alias_saved {
+        restore_named_alias(bridge, &key, previous_alias).await;
         return CommandOutcome::reply(format!("保存工作目录别名失败：{err}"));
+    }
+    let now = larkline_core::session::now_ms();
+    let project_saved = bridge
+        .projects_store()
+        .lock()
+        .await
+        .upsert(name, &cwd, &cwd, now);
+    if let Err(err) = project_saved {
+        restore_named_alias(bridge, &key, previous_alias).await;
+        restore_project(bridge, name, previous_project).await;
+        return CommandOutcome::reply(format!("保存项目失败：{err}"));
     }
     CommandOutcome::applied(
         format!("✓ 工作目录别名已保存：`{name}` → {cwd}"),
@@ -1470,15 +2426,13 @@ async fn use_workspace(
         Ok(path) => path,
         Err(reply) => return CommandOutcome::reply(reply),
     };
-    bridge.interrupt_scope(&scope);
-    if let Err(err) = bridge
-        .workspace_store()
-        .lock()
-        .await
-        .set(&scope, &canonical)
-    {
-        return CommandOutcome::reply(format!("保存工作目录失败：{err}"));
+    // Persist before interrupting/resetting so a write failure leaves the
+    // live run and old context untouched.
+    if let Err(err) = apply_scope_location(bridge, &scope, &canonical, None).await {
+        return CommandOutcome::reply(err);
     }
+    bridge.interrupt_scope(&scope);
+    bridge.bump_scope_generation(&scope);
     let reply = format!(
         "✓ 已切换到 `{name}` ({})\n（session 已重置）",
         canonical.display()
@@ -1512,30 +2466,82 @@ async fn remove_workspace(
     }
     let owner = bridge.owner_state().await.owner_id;
     let profile = bridge.app_paths().profile.clone();
-    let removed = {
-        let mut store = bridge.workspace_store().lock().await;
+    let aliases_to_remove: Vec<(String, Option<String>)> = {
+        let store = bridge.workspace_store().lock().await;
         let keys = scoped_alias_keys(&store, &profile, owner.as_deref(), scope, name);
-        let mut removed = false;
-        for key in keys {
-            match store.remove_named(&key) {
-                Ok(existed) => removed |= existed,
-                Err(err) => {
-                    return CommandOutcome::reply(format!("删除工作目录别名失败：{err}"));
-                }
-            }
+        let mut found: Vec<(String, Option<String>)> = keys
+            .into_iter()
+            .filter_map(|key| {
+                store
+                    .get_named(&key)
+                    .map(|cwd| (key, Some(cwd.to_string())))
+            })
+            .collect();
+        if found.is_empty()
+            && let Some(cwd) = store.get_named(name)
+        {
+            found.push((name.to_string(), Some(cwd.to_string())));
         }
-        if !removed {
-            match store.remove_named(name) {
-                Ok(existed) => removed = existed,
-                Err(err) => {
-                    return CommandOutcome::reply(format!("删除工作目录别名失败：{err}"));
-                }
-            }
-        }
-        removed
+        found
     };
-    if !removed {
+    if aliases_to_remove.is_empty() {
+        // Only an alias owned by this scope may be removed; never delete a
+        // global ProjectStore entry for a scoped /ws remove that found nothing.
         return CommandOutcome::reply(format!("未找到工作目录别名：`{name}`"));
+    }
+
+    let previous_project = bridge.projects_store().lock().await.get(name).cloned();
+    let should_remove_project = if previous_project.is_some() {
+        let remaining_alias = {
+            let store = bridge.workspace_store().lock().await;
+            store.list_named().iter().any(|(key, _)| {
+                if aliases_to_remove.iter().any(|(removed, _)| removed == key) {
+                    return false;
+                }
+                key == name
+                    || key
+                        .rsplit_once(WORKSPACE_NAME_SEPARATOR)
+                        .is_some_and(|(_, alias)| alias == name)
+            })
+        };
+        let referenced_by_other_scope = {
+            let scopes = bridge.scope_settings_store().lock().await;
+            scopes.entries().iter().any(|(entry_scope, settings)| {
+                entry_scope != scope && settings.project_name.as_deref() == Some(name)
+            })
+        };
+        let referenced_by_default = bridge.live_profile().default_project() == Some(name);
+        !remaining_alias && !referenced_by_other_scope && !referenced_by_default
+    } else {
+        false
+    };
+
+    let workspace_error = {
+        let mut store = bridge.workspace_store().lock().await;
+        let mut error = None;
+        for (key, _) in &aliases_to_remove {
+            if let Err(err) = store.remove_named(key) {
+                error = Some(err.to_string());
+                break;
+            }
+        }
+        error
+    };
+    if let Some(err) = workspace_error {
+        for (key, previous) in &aliases_to_remove {
+            restore_named_alias(bridge, key, previous.clone()).await;
+        }
+        return CommandOutcome::reply(format!("删除工作目录别名失败：{err}"));
+    }
+    if should_remove_project {
+        let project_removed = bridge.projects_store().lock().await.remove(name);
+        if let Err(err) = project_removed {
+            for (key, previous) in &aliases_to_remove {
+                restore_named_alias(bridge, key, previous.clone()).await;
+            }
+            restore_project(bridge, name, previous_project).await;
+            return CommandOutcome::reply(format!("删除项目失败：{err}"));
+        }
     }
     CommandOutcome::applied(
         format!("✓ 已删除工作目录别名：`{name}`"),
@@ -1652,6 +2658,27 @@ mod tests {
             )
             .expect("bridge"),
         )
+    }
+
+    fn fake_executable(path: &Path) {
+        fs::write(path, "#!/bin/sh\nexit 0\n").expect("write fake executable");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+                .expect("chmod fake executable");
+        }
+    }
+
+    /// Replace a state file with a directory so the store's next atomic rename
+    /// fails deterministically (the store is already loaded in memory).
+    fn sabotage_store_file(path: &Path) {
+        if path.is_dir() {
+            fs::remove_dir_all(path).expect("remove sabotage dir");
+        } else if path.exists() {
+            fs::remove_file(path).expect("remove state file");
+        }
+        fs::create_dir_all(path).expect("create sabotage directory");
     }
 
     /// Write a root config so access-list edits have a profile to land in.
@@ -1801,6 +2828,56 @@ mod tests {
         assert_eq!(parse_exit_target("  #2 ").as_deref(), Some("#2"));
         assert!(!parse_reconnect("").wait);
         assert!(parse_reconnect("--wait").wait);
+
+        assert_eq!(parse_session(""), SessionCommand::Show);
+        assert_eq!(parse_session("show"), SessionCommand::Show);
+        assert_eq!(parse_session("show extra"), SessionCommand::Usage);
+        assert_eq!(
+            parse_session("project repo one"),
+            SessionCommand::Project("repo one".into())
+        );
+        assert_eq!(
+            parse_session("project /tmp/a b"),
+            SessionCommand::Project("/tmp/a b".into())
+        );
+        assert_eq!(
+            parse_session("agent codex"),
+            SessionCommand::Agent("codex".into())
+        );
+        assert_eq!(
+            parse_session("model claude-sonnet-5"),
+            SessionCommand::Model("claude-sonnet-5".into())
+        );
+        assert_eq!(
+            parse_session("effort default"),
+            SessionCommand::Effort("default".into())
+        );
+        assert_eq!(parse_session("project"), SessionCommand::Usage);
+        assert_eq!(parse_session("agent"), SessionCommand::Usage);
+        assert_eq!(parse_session("nope"), SessionCommand::Usage);
+        assert_eq!(parse_session_agent("claude"), Some(AgentKind::Claude));
+        assert_eq!(parse_session_agent("CODEX"), Some(AgentKind::Codex));
+        assert_eq!(parse_session_agent("opencode"), Some(AgentKind::Opencode));
+        assert_eq!(parse_session_agent("bogus"), None);
+
+        assert_eq!(new_chat_alias_args("chat"), Some(""));
+        assert_eq!(new_chat_alias_args("chat my group"), Some("my group"));
+        assert_eq!(
+            new_chat_alias_args("chat --project /tmp/x"),
+            Some("--project /tmp/x")
+        );
+        assert_eq!(new_chat_alias_args("chatroom"), None);
+        assert_eq!(new_chat_alias_args("my group"), None);
+
+        assert!(preserves_pending("/session", ""));
+        assert!(preserves_pending("/session", "show"));
+        assert!(preserves_pending("/session", "model claude-sonnet-5"));
+        assert!(preserves_pending("/session", "effort high"));
+        assert!(!preserves_pending("/session", "project repo"));
+        assert!(!preserves_pending("/session", "agent codex"));
+        assert!(!preserves_pending("/clear", ""));
+        assert!(!preserves_pending("/cd", "/tmp"));
+        assert!(!preserves_pending("/ws", "use main"));
     }
 
     #[tokio::test]
@@ -2265,13 +3342,17 @@ mod tests {
         );
         assert_eq!(invalid.effect, CommandEffect::None);
 
-        // No admin gate: an ordinary profile can resume.
-        let ordinary = test_bridge(root.path(), plain_profile());
+        // No admin gate: an ordinary profile can resume (fresh state so no
+        // migrated ScopeSettings cwd is present).
+        let root2 = tempfile::tempdir().unwrap();
+        let ordinary_cwd = root2.path().join("resume-workspace");
+        fs::create_dir_all(&ordinary_cwd).unwrap();
+        let ordinary = test_bridge(root2.path(), plain_profile());
         ordinary
             .workspace_store()
             .lock()
             .await
-            .set("oc_1", &cwd)
+            .set("oc_1", &ordinary_cwd)
             .unwrap();
         let outcome = dispatch(
             &ordinary,
@@ -2296,6 +3377,22 @@ mod tests {
             .lock()
             .await
             .set("oc_1", "sess-old", &old_cwd)
+            .unwrap();
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .set(
+                "oc_1",
+                ScopeSettings {
+                    project_name: Some("old-project".into()),
+                    cwd: Some(old_cwd.clone()),
+                    agent_id: Some(AgentKind::Claude),
+                    model: Some("claude-sonnet-5".into()),
+                    effort: Some("high".into()),
+                    ..Default::default()
+                },
+            )
             .unwrap();
 
         // A live run is interrupted before the cwd/session swap.
@@ -2332,6 +3429,25 @@ mod tests {
                 .map(str::to_string),
             Some(canonical.to_string_lossy().into_owned())
         );
+        let synced = bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .get("oc_1")
+            .cloned()
+            .expect("scope settings");
+        assert_eq!(
+            synced.cwd.as_deref(),
+            Some(canonical.to_string_lossy().as_ref())
+        );
+        assert_eq!(synced.project_name, None);
+        assert_eq!(synced.agent_id, Some(AgentKind::Claude));
+        assert_eq!(synced.model.as_deref(), Some("claude-sonnet-5"));
+        assert_eq!(synced.effort.as_deref(), Some("high"));
+        assert_eq!(
+            bridge.resolve_effective_settings("oc_1", false).await.cwd,
+            canonical
+        );
         assert_eq!(
             bridge
                 .sessions
@@ -2357,7 +3473,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn new_interrupts_the_run_and_a_late_save_cannot_resurrect_the_session() {
+    async fn clear_and_reset_interrupt_clear_context_and_keep_settings() {
         let root = tempfile::tempdir().unwrap();
         let bridge = test_bridge(root.path(), plain_profile());
         let cwd = root.path().join("new-cwd");
@@ -2369,11 +3485,35 @@ mod tests {
             .await
             .set("oc_1", "sess-live", &cwd)
             .unwrap();
+        bridge
+            .sessions
+            .lock()
+            .await
+            .set_idle_timeout_minutes("oc_1", 15)
+            .unwrap();
+        let saved_settings = ScopeSettings {
+            project_name: Some("saved".into()),
+            cwd: Some(cwd.clone()),
+            agent_id: Some(AgentKind::Claude),
+            model: Some("claude-sonnet-5".into()),
+            effort: Some("high".into()),
+            created_at: Some(42),
+            created_by: Some("ou_admin".into()),
+        };
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .set("oc_1", saved_settings.clone())
+            .unwrap();
         let generation = bridge.scope_generation("oc_1");
 
         let live = bridge.spawn_tracked("oc_1", std::future::pending::<()>());
-        let outcome = dispatch(&bridge, &group("/new"), "/new").await;
-        assert_eq!(outcome.reply, "已中断当前任务并开始新会话。");
+        let outcome = dispatch(&bridge, &group("/clear"), "/clear").await;
+        assert_eq!(
+            outcome.reply,
+            "已中断当前任务并清空上下文，会话设置已保留。"
+        );
         assert!(matches!(
             outcome.effect,
             CommandEffect::SessionReset { ref scope } if scope == "oc_1"
@@ -2384,12 +3524,26 @@ mod tests {
             .expect_err("interrupt aborts a tracked run");
         assert!(error.is_cancelled());
         assert_eq!(bridge.sessions.lock().await.resume_for("oc_1", &cwd), None);
+        assert_eq!(
+            bridge.sessions.lock().await.idle_timeout_minutes("oc_1"),
+            Some(15)
+        );
+        assert_eq!(
+            bridge.scope_settings_store().lock().await.get("oc_1"),
+            Some(&saved_settings)
+        );
 
-        // A run that started before `/new` finishes later: its save is
+        // A run that started before `/clear` finishes later: its save is
         // rejected because the scope generation moved on.
         assert!(
             !bridge
-                .save_scope_session_if_current("oc_1", "sess-late", &cwd, generation)
+                .save_scope_session_if_current(
+                    "oc_1",
+                    AgentKind::Claude,
+                    "sess-late",
+                    &cwd,
+                    generation,
+                )
                 .await
         );
         assert_eq!(
@@ -2398,9 +3552,24 @@ mod tests {
             "a finished run must not resurrect the cleared session"
         );
 
-        // No live run: the plain TS reply.
-        let idle = dispatch(&bridge, &group("/new"), "/new").await;
-        assert_eq!(idle.reply, "已开始新会话。");
+        // `/reset` is the legacy alias for the same clear-context operation.
+        bridge
+            .sessions
+            .lock()
+            .await
+            .set_agent("oc_1", AgentKind::Claude, "sess-reset", &cwd)
+            .unwrap();
+        let idle = dispatch(&bridge, &group("/reset"), "/reset").await;
+        assert_eq!(idle.reply, "已清空上下文，会话设置已保留。");
+        assert!(matches!(
+            idle.effect,
+            CommandEffect::SessionReset { ref scope } if scope == "oc_1"
+        ));
+        assert_eq!(bridge.sessions.lock().await.resume_for("oc_1", &cwd), None);
+        assert_eq!(
+            bridge.scope_settings_store().lock().await.get("oc_1"),
+            Some(&saved_settings)
+        );
     }
 
     #[tokio::test]
@@ -2589,6 +3758,12 @@ mod tests {
             "{}",
             saved.reply
         );
+        {
+            let projects = bridge.projects_store().lock().await;
+            let entry = projects.get("main").expect("project synced from /ws save");
+            assert_eq!(entry.realpath, cwd.to_string_lossy());
+            assert_eq!(entry.path, cwd.to_string_lossy());
+        }
         match saved.effect {
             CommandEffect::WorkspaceAliasSaved {
                 ref name,
@@ -2608,6 +3783,7 @@ mod tests {
         let listed = dispatch(&bridge, &group("/ws list"), "/ws list").await;
         assert!(listed.reply.contains("当前 cwd："), "{}", listed.reply);
         assert!(listed.reply.contains("**main**"), "{}", listed.reply);
+        assert!(listed.reply.contains("已保存项目"), "{}", listed.reply);
         assert!(listed.reply.contains("← 当前"), "{}", listed.reply);
         assert_eq!(listed.effect, CommandEffect::None);
 
@@ -2630,6 +3806,12 @@ mod tests {
             bridge.workspace_store().lock().await.cwd_for("oc_1"),
             Some(cwd.to_string_lossy().as_ref())
         );
+        {
+            let scopes = bridge.scope_settings_store().lock().await;
+            let scoped = scopes.get("oc_1").expect("scope settings synced");
+            assert_eq!(scoped.cwd.as_deref(), Some(cwd.to_string_lossy().as_ref()));
+            assert_eq!(scoped.project_name, None);
+        }
         assert_eq!(
             bridge
                 .sessions
@@ -2711,6 +3893,7 @@ mod tests {
                 .list_named()
                 .contains_key(key)
         );
+        assert!(bridge.projects_store().lock().await.get("main").is_none());
         let missing = dispatch(&bridge, &group("/ws use missing"), "/ws use missing").await;
         assert!(
             missing.reply.contains("未找到工作目录别名"),
@@ -2721,5 +3904,1560 @@ mod tests {
         assert_eq!(usage.reply, "用法：`/ws save <name>`");
 
         assert_admin_denied(root.path(), "/ws").await;
+    }
+
+    #[tokio::test]
+    async fn session_show_is_open_but_modifications_require_admin() {
+        let root = tempfile::tempdir().unwrap();
+        let bridge = test_bridge(root.path(), plain_profile());
+        let cwd = root.path().join("show-ws");
+        fs::create_dir_all(&cwd).unwrap();
+        let cwd_text = cwd.canonicalize().unwrap().to_string_lossy().to_string();
+        let settings = ScopeSettings {
+            project_name: Some("demo".into()),
+            cwd: Some(cwd_text.clone()),
+            agent_id: Some(AgentKind::Claude),
+            model: Some("claude-sonnet-5".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .set("oc_1", settings.clone())
+            .unwrap();
+        bridge
+            .projects_store()
+            .lock()
+            .await
+            .upsert("demo", &cwd_text, &cwd_text, 1)
+            .unwrap();
+        bridge
+            .sessions
+            .lock()
+            .await
+            .set_agent("oc_1", AgentKind::Claude, "sess-123456789", &cwd_text)
+            .unwrap();
+
+        let shown = dispatch(&bridge, &group("/session"), "/session").await;
+        assert_eq!(shown.effect, CommandEffect::None);
+        for expected in [
+            "当前会话设置",
+            "项目: demo",
+            "agent: Claude Code",
+            "model: claude-sonnet-5",
+            "effort: high",
+            "上下文: 可恢复（sess-123…）",
+            "机器人默认: agent",
+            "可用 agents:",
+        ] {
+            assert!(
+                shown.reply.contains(expected),
+                "{expected}: {}",
+                shown.reply
+            );
+        }
+        assert!(!shown.reply.contains("sess-123456789"), "{}", shown.reply);
+
+        for text in [
+            "/session project /tmp",
+            "/session model default",
+            "/session effort default",
+            "/session agent codex",
+        ] {
+            let outcome = dispatch(&bridge, &group(text), text).await;
+            assert_eq!(outcome.reply, ADMIN_DENIED_REPLY, "{text}");
+            assert_eq!(outcome.effect, CommandEffect::None, "{text}");
+        }
+        assert_eq!(
+            bridge.scope_settings_store().lock().await.get("oc_1"),
+            Some(&settings)
+        );
+    }
+
+    #[tokio::test]
+    async fn session_project_switches_location_and_clears_context() {
+        let root = tempfile::tempdir().unwrap();
+        let bridge = test_bridge(root.path(), admin_profile());
+        let old = root.path().join("old-project");
+        let new = root.path().join("new-project");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        let old_text = old.canonicalize().unwrap().to_string_lossy().to_string();
+        let new_canonical = new.canonicalize().unwrap();
+        let new_text = new_canonical.to_string_lossy().to_string();
+        let initial = ScopeSettings {
+            project_name: Some("old".into()),
+            cwd: Some(old_text.clone()),
+            agent_id: Some(AgentKind::Claude),
+            model: Some("claude-sonnet-5".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .set("oc_1", initial.clone())
+            .unwrap();
+        bridge
+            .sessions
+            .lock()
+            .await
+            .set_agent("oc_1", AgentKind::Claude, "sess-old", &old_text)
+            .unwrap();
+
+        let text = format!("/session project {}", new.display());
+        let live = bridge.spawn_tracked("oc_1", std::future::pending::<()>());
+        let changed = dispatch(&bridge, &group(&text), &text).await;
+        assert!(
+            changed.reply.contains("会话项目已切换"),
+            "{}",
+            changed.reply
+        );
+        assert!(changed.reply.contains("上下文已清空"), "{}", changed.reply);
+        match changed.effect {
+            CommandEffect::SessionProjectChanged {
+                ref scope,
+                ref cwd,
+                project_name: None,
+            } => {
+                assert_eq!(scope, "oc_1");
+                assert_eq!(cwd, &new_text);
+            }
+            other => panic!("unexpected effect: {other:?}"),
+        }
+        let stored = bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .get("oc_1")
+            .cloned()
+            .expect("synced settings");
+        assert_eq!(stored.cwd.as_deref(), Some(new_text.as_str()));
+        assert_eq!(stored.project_name, None);
+        assert_eq!(stored.agent_id, Some(AgentKind::Claude));
+        assert_eq!(stored.model.as_deref(), Some("claude-sonnet-5"));
+        assert_eq!(stored.effort.as_deref(), Some("high"));
+        assert_eq!(
+            bridge.workspace_store().lock().await.cwd_for("oc_1"),
+            Some(new_text.as_str())
+        );
+        assert_eq!(
+            bridge.resolve_effective_settings("oc_1", false).await.cwd,
+            new_canonical
+        );
+        assert_eq!(
+            bridge
+                .sessions
+                .lock()
+                .await
+                .raw("oc_1")
+                .and_then(|e| e.session_id.clone()),
+            None
+        );
+        let error = tokio::time::timeout(Duration::from_secs(2), live)
+            .await
+            .expect("interrupted run finishes")
+            .expect_err("interrupt aborts a tracked run");
+        assert!(error.is_cancelled());
+
+        // A saved project name resolves through ProjectStore and keeps its name.
+        bridge
+            .projects_store()
+            .lock()
+            .await
+            .upsert("repo", &new_text, &new_text, 1)
+            .unwrap();
+        let by_name = dispatch(
+            &bridge,
+            &group("/session project repo"),
+            "/session project repo",
+        )
+        .await;
+        assert!(by_name.reply.contains("repo"), "{}", by_name.reply);
+        match by_name.effect {
+            CommandEffect::SessionProjectChanged {
+                project_name: Some(ref name),
+                ref cwd,
+                ..
+            } => {
+                assert_eq!(name, "repo");
+                assert_eq!(cwd, &new_text);
+            }
+            other => panic!("unexpected effect: {other:?}"),
+        }
+        let stored = bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .get("oc_1")
+            .cloned()
+            .expect("synced settings");
+        assert_eq!(stored.project_name.as_deref(), Some("repo"));
+        assert_eq!(stored.cwd.as_deref(), Some(new_text.as_str()));
+
+        // Invalid targets fail before touching settings or interrupting a run.
+        let live = bridge.spawn_tracked("oc_1", std::future::pending::<()>());
+        let invalid = dispatch(
+            &bridge,
+            &group("/session project relative-path"),
+            "/session project relative-path",
+        )
+        .await;
+        assert!(invalid.reply.contains("绝对路径"), "{}", invalid.reply);
+        assert_eq!(invalid.effect, CommandEffect::None);
+        assert_eq!(
+            bridge.scope_settings_store().lock().await.get("oc_1"),
+            Some(&stored)
+        );
+        assert!(!live.is_finished());
+        live.abort();
+        let _ = live.await;
+    }
+
+    #[tokio::test]
+    async fn session_agent_validates_and_resets_invalid_options() {
+        let root = tempfile::tempdir().unwrap();
+        fake_executable(&root.path().join("nonexistent-agent"));
+        let codex_binary = root.path().join("codex-bin");
+        fake_executable(&codex_binary);
+        let mut profile = admin_profile();
+        profile.agents = Some(larkline_core::AgentsConfig {
+            enabled: Some(vec![AgentKind::Claude, AgentKind::Codex]),
+            binaries: Some(BTreeMap::from([(
+                AgentKind::Codex,
+                codex_binary.to_string_lossy().to_string(),
+            )])),
+        });
+        let bridge = test_bridge(root.path(), profile);
+        let cwd = root.path().join("agent-ws");
+        fs::create_dir_all(&cwd).unwrap();
+        let cwd_text = cwd.canonicalize().unwrap().to_string_lossy().to_string();
+        let initial = ScopeSettings {
+            project_name: None,
+            cwd: Some(cwd_text.clone()),
+            agent_id: Some(AgentKind::Claude),
+            model: Some("claude-sonnet-5".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .set("oc_1", initial.clone())
+            .unwrap();
+        bridge
+            .sessions
+            .lock()
+            .await
+            .set_agent("oc_1", AgentKind::Claude, "sess-old", &cwd_text)
+            .unwrap();
+        let live = bridge.spawn_tracked("oc_1", std::future::pending::<()>());
+
+        let unknown = dispatch(
+            &bridge,
+            &group("/session agent bogus"),
+            "/session agent bogus",
+        )
+        .await;
+        assert!(unknown.reply.contains("未知 agent"), "{}", unknown.reply);
+        assert_eq!(unknown.effect, CommandEffect::None);
+        let disabled = dispatch(
+            &bridge,
+            &group("/session agent opencode"),
+            "/session agent opencode",
+        )
+        .await;
+        assert!(disabled.reply.contains("OpenCode"), "{}", disabled.reply);
+        assert!(disabled.reply.contains("不可用"), "{}", disabled.reply);
+        assert_eq!(disabled.effect, CommandEffect::None);
+        assert_eq!(
+            bridge.scope_settings_store().lock().await.get("oc_1"),
+            Some(&initial)
+        );
+        assert!(!live.is_finished());
+
+        let switched = dispatch(
+            &bridge,
+            &group("/session agent codex"),
+            "/session agent codex",
+        )
+        .await;
+        assert!(switched.reply.contains("Codex"), "{}", switched.reply);
+        assert!(
+            switched.reply.contains("上下文已清空"),
+            "{}",
+            switched.reply
+        );
+        assert!(
+            switched.reply.contains("claude-sonnet-5"),
+            "{}",
+            switched.reply
+        );
+        assert!(switched.reply.contains("回落默认"), "{}", switched.reply);
+        match switched.effect {
+            CommandEffect::SessionAgentChanged { ref scope, agent } => {
+                assert_eq!(scope, "oc_1");
+                assert_eq!(agent, AgentKind::Codex);
+            }
+            other => panic!("unexpected effect: {other:?}"),
+        }
+        let stored = bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .get("oc_1")
+            .cloned()
+            .expect("synced settings");
+        assert_eq!(stored.agent_id, Some(AgentKind::Codex));
+        assert_eq!(stored.model, None);
+        assert_eq!(stored.effort.as_deref(), Some("high"));
+        assert_eq!(stored.cwd.as_deref(), Some(cwd_text.as_str()));
+        assert_eq!(
+            bridge
+                .sessions
+                .lock()
+                .await
+                .raw("oc_1")
+                .and_then(|e| e.session_id.clone()),
+            None
+        );
+        let error = tokio::time::timeout(Duration::from_secs(2), live)
+            .await
+            .expect("interrupted run finishes")
+            .expect_err("interrupt aborts a tracked run");
+        assert!(error.is_cancelled());
+
+        // Unavailable agent (missing binary) keeps settings and does not interrupt.
+        let root2 = tempfile::tempdir().unwrap();
+        fake_executable(&root2.path().join("nonexistent-agent"));
+        let mut profile2 = admin_profile();
+        profile2.agents = Some(larkline_core::AgentsConfig {
+            enabled: Some(vec![AgentKind::Claude, AgentKind::Codex]),
+            binaries: Some(BTreeMap::from([(
+                AgentKind::Codex,
+                root2
+                    .path()
+                    .join("missing-codex")
+                    .to_string_lossy()
+                    .to_string(),
+            )])),
+        });
+        let bridge2 = test_bridge(root2.path(), profile2);
+        let cwd2 = root2.path().join("ws");
+        fs::create_dir_all(&cwd2).unwrap();
+        let cwd2_text = cwd2.canonicalize().unwrap().to_string_lossy().to_string();
+        let initial2 = ScopeSettings {
+            project_name: None,
+            cwd: Some(cwd2_text.clone()),
+            agent_id: Some(AgentKind::Claude),
+            model: None,
+            effort: None,
+            ..Default::default()
+        };
+        bridge2
+            .scope_settings_store()
+            .lock()
+            .await
+            .set("oc_1", initial2.clone())
+            .unwrap();
+        let live2 = bridge2.spawn_tracked("oc_1", std::future::pending::<()>());
+        let unavailable = dispatch(
+            &bridge2,
+            &group("/session agent codex"),
+            "/session agent codex",
+        )
+        .await;
+        assert!(unavailable.reply.contains("Codex"), "{}", unavailable.reply);
+        assert!(
+            unavailable.reply.contains("不可用"),
+            "{}",
+            unavailable.reply
+        );
+        assert_eq!(unavailable.effect, CommandEffect::None);
+        assert_eq!(
+            bridge2.scope_settings_store().lock().await.get("oc_1"),
+            Some(&initial2)
+        );
+        assert!(!live2.is_finished());
+        live2.abort();
+        let _ = live2.await;
+    }
+
+    #[tokio::test]
+    async fn session_model_and_effort_validate_without_interrupting() {
+        let root = tempfile::tempdir().unwrap();
+        fake_executable(&root.path().join("nonexistent-agent"));
+        let bridge = test_bridge(root.path(), admin_profile());
+        let cwd = root.path().join("model-ws");
+        fs::create_dir_all(&cwd).unwrap();
+        let cwd_text = cwd.canonicalize().unwrap().to_string_lossy().to_string();
+        let initial = ScopeSettings {
+            project_name: None,
+            cwd: Some(cwd_text.clone()),
+            agent_id: Some(AgentKind::Claude),
+            model: Some("claude-sonnet-5".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .set("oc_1", initial.clone())
+            .unwrap();
+        bridge
+            .sessions
+            .lock()
+            .await
+            .set_agent("oc_1", AgentKind::Claude, "sess-keep", &cwd_text)
+            .unwrap();
+        let generation = bridge.scope_generation("oc_1");
+        let live = bridge.spawn_tracked("oc_1", std::future::pending::<()>());
+
+        let bad_model = dispatch(
+            &bridge,
+            &group("/session model no-such-model"),
+            "/session model no-such-model",
+        )
+        .await;
+        assert!(
+            bad_model.reply.contains("不支持模型"),
+            "{}",
+            bad_model.reply
+        );
+        assert_eq!(bad_model.effect, CommandEffect::None);
+        let bad_effort = dispatch(
+            &bridge,
+            &group("/session effort turbo"),
+            "/session effort turbo",
+        )
+        .await;
+        assert!(
+            bad_effort.reply.contains("不支持思考强度"),
+            "{}",
+            bad_effort.reply
+        );
+        assert_eq!(bad_effort.effect, CommandEffect::None);
+        assert_eq!(
+            bridge.scope_settings_store().lock().await.get("oc_1"),
+            Some(&initial)
+        );
+        assert!(!live.is_finished());
+
+        let model = dispatch(
+            &bridge,
+            &group("/session model claude-opus-4-8"),
+            "/session model claude-opus-4-8",
+        )
+        .await;
+        assert!(model.reply.contains("claude-opus-4-8"), "{}", model.reply);
+        assert!(model.reply.contains("未中断当前任务"), "{}", model.reply);
+        assert!(matches!(
+            model.effect,
+            CommandEffect::SessionModelChanged { ref scope, model: Some(ref value) }
+                if scope == "oc_1" && value == "claude-opus-4-8"
+        ));
+        {
+            let store = bridge.scope_settings_store().lock().await;
+            let stored = store.get("oc_1").expect("settings");
+            assert_eq!(stored.model.as_deref(), Some("claude-opus-4-8"));
+            assert_eq!(stored.effort.as_deref(), Some("high"));
+            assert_eq!(stored.agent_id, Some(AgentKind::Claude));
+        }
+        assert!(!live.is_finished());
+        assert_eq!(
+            bridge
+                .sessions
+                .lock()
+                .await
+                .resume_for_agent("oc_1", AgentKind::Claude, &cwd_text)
+                .map(str::to_string),
+            Some("sess-keep".to_string())
+        );
+        assert_eq!(bridge.scope_generation("oc_1"), generation);
+
+        let default_model = dispatch(
+            &bridge,
+            &group("/session model default"),
+            "/session model default",
+        )
+        .await;
+        assert!(matches!(
+            default_model.effect,
+            CommandEffect::SessionModelChanged { model: None, .. }
+        ));
+        assert_eq!(
+            bridge
+                .scope_settings_store()
+                .lock()
+                .await
+                .get("oc_1")
+                .unwrap()
+                .model,
+            None
+        );
+
+        let effort = dispatch(
+            &bridge,
+            &group("/session effort max"),
+            "/session effort max",
+        )
+        .await;
+        assert!(effort.reply.contains("max"), "{}", effort.reply);
+        assert!(matches!(
+            effort.effect,
+            CommandEffect::SessionEffortChanged { ref scope, effort: Some(ref value) }
+                if scope == "oc_1" && value == "max"
+        ));
+        assert_eq!(
+            bridge
+                .scope_settings_store()
+                .lock()
+                .await
+                .get("oc_1")
+                .unwrap()
+                .effort
+                .as_deref(),
+            Some("max")
+        );
+        assert!(!live.is_finished());
+        assert_eq!(
+            bridge
+                .sessions
+                .lock()
+                .await
+                .resume_for_agent("oc_1", AgentKind::Claude, &cwd_text)
+                .map(str::to_string),
+            Some("sess-keep".to_string())
+        );
+        assert_eq!(bridge.scope_generation("oc_1"), generation);
+
+        let default_effort = dispatch(
+            &bridge,
+            &group("/session effort default"),
+            "/session effort default",
+        )
+        .await;
+        assert!(matches!(
+            default_effort.effect,
+            CommandEffect::SessionEffortChanged { effort: None, .. }
+        ));
+        assert_eq!(
+            bridge
+                .scope_settings_store()
+                .lock()
+                .await
+                .get("oc_1")
+                .unwrap()
+                .effort,
+            None
+        );
+        assert!(!live.is_finished());
+        live.abort();
+        let _ = live.await;
+    }
+
+    #[tokio::test]
+    async fn resume_uses_the_effective_agent_for_use_and_list() {
+        let root = tempfile::tempdir().unwrap();
+        let bridge = test_bridge(root.path(), admin_profile());
+        let cwd = root.path().join("resume-eff");
+        fs::create_dir_all(&cwd).unwrap();
+        let cwd_text = cwd.canonicalize().unwrap().to_string_lossy().to_string();
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .set(
+                "oc_1",
+                ScopeSettings {
+                    project_name: None,
+                    cwd: Some(cwd_text.clone()),
+                    agent_id: Some(AgentKind::Codex),
+                    model: None,
+                    effort: None,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let codex = dispatch(
+            &bridge,
+            &group("/resume use thread-1"),
+            "/resume use thread-1",
+        )
+        .await;
+        assert!(
+            codex.reply.contains("未实现 Codex thread"),
+            "{}",
+            codex.reply
+        );
+        assert_eq!(codex.effect, CommandEffect::None);
+        let codex_list = dispatch(&bridge, &p2p("/resume"), "/resume").await;
+        assert!(codex_list.reply.contains("Codex"), "{}", codex_list.reply);
+
+        {
+            let mut store = bridge.scope_settings_store().lock().await;
+            let mut settings = store.get("oc_1").cloned().expect("settings");
+            settings.agent_id = Some(AgentKind::Claude);
+            store.set("oc_1", settings).unwrap();
+        }
+        let claude = dispatch(
+            &bridge,
+            &group("/resume use sess-claude"),
+            "/resume use sess-claude",
+        )
+        .await;
+        assert_eq!(claude.reply, RESUME_APPLIED_REPLY);
+        assert!(matches!(
+            claude.effect,
+            CommandEffect::SessionResumed { ref scope, ref session_id, ref cwd }
+                if scope == "oc_1" && session_id == "sess-claude" && cwd == &cwd_text
+        ));
+        let sessions = bridge.sessions.lock().await;
+        assert_eq!(
+            sessions.raw("oc_1").and_then(|entry| entry.agent_id),
+            Some(AgentKind::Claude)
+        );
+        assert_eq!(
+            sessions.resume_for_agent("oc_1", AgentKind::Claude, &cwd_text),
+            Some("sess-claude")
+        );
+        drop(sessions);
+        let claude_list = dispatch(&bridge, &p2p("/resume 3"), "/resume 3").await;
+        assert!(
+            claude_list.reply.contains("当前 agent：Claude Code"),
+            "{}",
+            claude_list.reply
+        );
+        assert!(
+            claude_list.reply.contains("无法列出最近 3 个会话"),
+            "{}",
+            claude_list.reply
+        );
+    }
+
+    #[tokio::test]
+    async fn new_chat_alias_and_parse_errors_are_reported_without_network() {
+        let root = tempfile::tempdir().unwrap();
+        let bridge = test_bridge(root.path(), plain_profile());
+        let plain = dispatch(&bridge, &group("/new --nope"), "/new --nope").await;
+        assert!(plain.reply.contains("未知参数"), "{}", plain.reply);
+        assert!(!plain.reply.contains("迁移"), "{}", plain.reply);
+        assert_eq!(plain.effect, CommandEffect::None);
+        let alias = dispatch(&bridge, &group("/new chat --nope"), "/new chat --nope").await;
+        assert!(alias.reply.contains("未知参数"), "{}", alias.reply);
+        assert!(alias.reply.contains("迁移"), "{}", alias.reply);
+        assert!(alias.reply.contains("/new"), "{}", alias.reply);
+        assert_eq!(alias.effect, CommandEffect::None);
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_effective_agent_project_and_registry_availability() {
+        let root = tempfile::tempdir().unwrap();
+        let codex_binary = root.path().join("codex-doctor");
+        fake_executable(&codex_binary);
+        let target = root.path().join("effective-workspace");
+        fs::create_dir_all(&target).unwrap();
+        let canonical = target.canonicalize().unwrap();
+        let canonical_text = canonical.to_string_lossy().to_string();
+        let mut profile = admin_profile();
+        profile.agents = Some(larkline_core::AgentsConfig {
+            enabled: Some(vec![AgentKind::Claude, AgentKind::Codex]),
+            binaries: Some(BTreeMap::from([(
+                AgentKind::Codex,
+                codex_binary.to_string_lossy().to_string(),
+            )])),
+        });
+        let bridge = test_bridge(root.path(), profile);
+        bridge
+            .projects_store()
+            .lock()
+            .await
+            .upsert("demo", &canonical_text, &canonical_text, 1)
+            .unwrap();
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .set(
+                "oc_1",
+                ScopeSettings {
+                    project_name: Some("demo".into()),
+                    cwd: None,
+                    agent_id: Some(AgentKind::Codex),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let outcome = dispatch(&bridge, &group("/doctor"), "/doctor").await;
+        let reply = &outcome.reply;
+        assert!(reply.contains("agent: Codex (codex)"), "{reply}");
+        assert!(reply.contains("agent available: yes"), "{reply}");
+        assert!(!reply.contains("agent: Claude Code"), "{reply}");
+        assert!(reply.contains("project: demo"), "{reply}");
+        assert!(
+            reply.contains(&format!("workspace: {} (ok)", canonical.display())),
+            "{reply}"
+        );
+        assert!(reply.contains("(found)"), "{reply}");
+        assert_eq!(outcome.effect, CommandEffect::None);
+    }
+
+    #[tokio::test]
+    async fn migrated_scope_ws_use_and_session_project_override_legacy_cwd() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy_dir = root.path().join("legacy-work");
+        let alias_target = root.path().join("alias-target");
+        let session_target = root.path().join("session-target");
+        for dir in [&legacy_dir, &alias_target, &session_target] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let legacy_text = legacy_dir.to_string_lossy().to_string();
+        let paths = AppPaths::resolve(root.path(), "test").expect("paths");
+        fs::create_dir_all(&paths.profile_dir).unwrap();
+        fs::write(
+            &paths.workspaces_file,
+            serde_json::to_vec(&json!({
+                "chats": { "oc_1": { "cwd": legacy_text } },
+                "named": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let bridge = test_bridge(root.path(), admin_profile());
+        assert_eq!(
+            bridge
+                .scope_settings_store()
+                .lock()
+                .await
+                .get("oc_1")
+                .and_then(|settings| settings.cwd.clone()),
+            Some(legacy_text)
+        );
+
+        let alias_canonical = alias_target.canonicalize().unwrap();
+        let alias_text = alias_canonical.to_string_lossy().to_string();
+        bridge
+            .workspace_store()
+            .lock()
+            .await
+            .save_named("migrated-alias", &alias_canonical)
+            .unwrap();
+        let used = dispatch(
+            &bridge,
+            &group("/ws use migrated-alias"),
+            "/ws use migrated-alias",
+        )
+        .await;
+        assert!(used.reply.contains("已切换到"), "{}", used.reply);
+        {
+            let scopes = bridge.scope_settings_store().lock().await;
+            let scoped = scopes.get("oc_1").expect("scope settings");
+            assert_eq!(scoped.cwd.as_deref(), Some(alias_text.as_str()));
+            assert_eq!(scoped.project_name, None);
+        }
+        assert_eq!(
+            bridge.resolve_effective_settings("oc_1", false).await.cwd,
+            alias_canonical
+        );
+        assert_eq!(
+            bridge.workspace_store().lock().await.cwd_for("oc_1"),
+            Some(alias_text.as_str())
+        );
+
+        let session_canonical = session_target.canonicalize().unwrap();
+        let session_text = session_canonical.to_string_lossy().to_string();
+        let text = format!("/session project {}", session_target.display());
+        let changed = dispatch(&bridge, &group(&text), &text).await;
+        assert!(
+            changed.reply.contains("会话项目已切换"),
+            "{}",
+            changed.reply
+        );
+        {
+            let scopes = bridge.scope_settings_store().lock().await;
+            let scoped = scopes.get("oc_1").expect("scope settings");
+            assert_eq!(scoped.cwd.as_deref(), Some(session_text.as_str()));
+            assert_eq!(scoped.project_name, None);
+        }
+        assert_eq!(
+            bridge.resolve_effective_settings("oc_1", false).await.cwd,
+            session_canonical
+        );
+        assert_eq!(
+            bridge.workspace_store().lock().await.cwd_for("oc_1"),
+            Some(session_text.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn session_agent_write_failure_preserves_old_state_and_live_run() {
+        let root = tempfile::tempdir().unwrap();
+        fake_executable(&root.path().join("nonexistent-agent"));
+        let codex_binary = root.path().join("codex-bin");
+        fake_executable(&codex_binary);
+        let mut profile = admin_profile();
+        profile.agents = Some(larkline_core::AgentsConfig {
+            enabled: Some(vec![AgentKind::Claude, AgentKind::Codex]),
+            binaries: Some(BTreeMap::from([(
+                AgentKind::Codex,
+                codex_binary.to_string_lossy().to_string(),
+            )])),
+        });
+        let bridge = test_bridge(root.path(), profile);
+        let cwd = root.path().join("agent-failure-ws");
+        fs::create_dir_all(&cwd).unwrap();
+        let cwd_text = cwd.canonicalize().unwrap().to_string_lossy().to_string();
+        let initial = ScopeSettings {
+            project_name: None,
+            cwd: Some(cwd_text.clone()),
+            agent_id: Some(AgentKind::Claude),
+            model: Some("claude-sonnet-5".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .set("oc_1", initial.clone())
+            .unwrap();
+        bridge
+            .sessions
+            .lock()
+            .await
+            .set_agent("oc_1", AgentKind::Claude, "sess-old", &cwd_text)
+            .unwrap();
+        let generation = bridge.scope_generation("oc_1");
+        let live = bridge.spawn_tracked("oc_1", std::future::pending::<()>());
+        let paths = AppPaths::resolve(root.path(), "test").expect("paths");
+        sabotage_store_file(&paths.scope_settings_file);
+
+        let outcome = dispatch(
+            &bridge,
+            &group("/session agent codex"),
+            "/session agent codex",
+        )
+        .await;
+        assert!(
+            outcome.reply.contains("保存会话设置失败"),
+            "{}",
+            outcome.reply
+        );
+        assert_eq!(outcome.effect, CommandEffect::None);
+        assert_eq!(
+            bridge.scope_settings_store().lock().await.get("oc_1"),
+            Some(&initial)
+        );
+        assert_eq!(
+            bridge
+                .sessions
+                .lock()
+                .await
+                .raw("oc_1")
+                .and_then(|entry| entry.session_id.clone()),
+            Some("sess-old".to_string())
+        );
+        assert_eq!(bridge.scope_generation("oc_1"), generation);
+        assert!(
+            !live.is_finished(),
+            "write failure must not interrupt the run"
+        );
+        live.abort();
+        let _ = live.await;
+    }
+
+    #[tokio::test]
+    async fn location_commands_roll_back_settings_when_workspace_save_fails() {
+        for kind in ["cd", "session_project", "ws_use"] {
+            let root = tempfile::tempdir().unwrap();
+            let old = root.path().join("old-location");
+            let new = root.path().join("new-location");
+            fs::create_dir_all(&old).unwrap();
+            fs::create_dir_all(&new).unwrap();
+            let old_canonical = old.canonicalize().unwrap();
+            let old_text = old_canonical.to_string_lossy().to_string();
+            let new_canonical = new.canonicalize().unwrap();
+            let bridge = test_bridge(root.path(), admin_profile());
+            let initial = ScopeSettings {
+                project_name: Some("old-project".into()),
+                cwd: Some(old_text.clone()),
+                agent_id: Some(AgentKind::Claude),
+                model: Some("claude-sonnet-5".into()),
+                effort: Some("high".into()),
+                ..Default::default()
+            };
+            bridge
+                .scope_settings_store()
+                .lock()
+                .await
+                .set("oc_1", initial.clone())
+                .unwrap();
+            bridge
+                .workspace_store()
+                .lock()
+                .await
+                .set("oc_1", &old_canonical)
+                .unwrap();
+            bridge
+                .sessions
+                .lock()
+                .await
+                .set_agent("oc_1", AgentKind::Claude, "sess-old", &old_text)
+                .unwrap();
+            if kind == "ws_use" {
+                bridge
+                    .workspace_store()
+                    .lock()
+                    .await
+                    .save_named("main", &new_canonical)
+                    .unwrap();
+            }
+            let live = bridge.spawn_tracked("oc_1", std::future::pending::<()>());
+            let paths = AppPaths::resolve(root.path(), "test").expect("paths");
+            sabotage_store_file(&paths.workspaces_file);
+
+            let text = match kind {
+                "cd" => format!("/cd {}", new.display()),
+                "session_project" => format!("/session project {}", new.display()),
+                _ => "/ws use main".to_string(),
+            };
+            let outcome = dispatch(&bridge, &group(&text), &text).await;
+            assert!(
+                outcome.reply.contains("保存工作目录失败"),
+                "{kind}: {}",
+                outcome.reply
+            );
+            assert_eq!(outcome.effect, CommandEffect::None, "{kind}");
+            assert_eq!(
+                bridge.scope_settings_store().lock().await.get("oc_1"),
+                Some(&initial),
+                "{kind} must roll back scope settings"
+            );
+            assert_eq!(
+                bridge.workspace_store().lock().await.cwd_for("oc_1"),
+                Some(old_text.as_str()),
+                "{kind} must keep the old workspace cwd"
+            );
+            assert_eq!(
+                bridge
+                    .sessions
+                    .lock()
+                    .await
+                    .raw("oc_1")
+                    .and_then(|entry| entry.session_id.clone()),
+                Some("sess-old".to_string()),
+                "{kind} must preserve the session context"
+            );
+            assert!(
+                !live.is_finished(),
+                "{kind} persistence failure must not interrupt the run"
+            );
+            live.abort();
+            let _ = live.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_save_and_remove_roll_back_on_store_failures() {
+        // /ws save: project write fails after alias write; alias is rolled back.
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("ws-save-cwd");
+        fs::create_dir_all(&cwd).unwrap();
+        let bridge = test_bridge(root.path(), admin_profile());
+        bridge
+            .workspace_store()
+            .lock()
+            .await
+            .set("oc_1", cwd.canonicalize().unwrap())
+            .unwrap();
+        let paths = AppPaths::resolve(root.path(), "test").expect("paths");
+        sabotage_store_file(&paths.projects_file);
+        let outcome = dispatch(&bridge, &group("/ws save main"), "/ws save main").await;
+        assert!(outcome.reply.contains("保存项目失败"), "{}", outcome.reply);
+        assert_eq!(outcome.effect, CommandEffect::None);
+        let key = scoped_workspace_key("test", None, "oc_1", "main");
+        assert!(
+            bridge
+                .workspace_store()
+                .lock()
+                .await
+                .get_named(&key)
+                .is_none()
+        );
+        assert!(bridge.projects_store().lock().await.get("main").is_none());
+
+        // /ws save: workspace alias write fails first; project store untouched.
+        let root2 = tempfile::tempdir().unwrap();
+        let cwd2 = root2.path().join("ws-save-cwd2");
+        fs::create_dir_all(&cwd2).unwrap();
+        let bridge2 = test_bridge(root2.path(), admin_profile());
+        bridge2
+            .workspace_store()
+            .lock()
+            .await
+            .set("oc_1", cwd2.canonicalize().unwrap())
+            .unwrap();
+        let paths2 = AppPaths::resolve(root2.path(), "test").expect("paths");
+        sabotage_store_file(&paths2.workspaces_file);
+        let outcome2 = dispatch(&bridge2, &group("/ws save main"), "/ws save main").await;
+        assert!(
+            outcome2.reply.contains("保存工作目录别名失败"),
+            "{}",
+            outcome2.reply
+        );
+        assert_eq!(outcome2.effect, CommandEffect::None);
+        assert!(bridge2.projects_store().lock().await.get("main").is_none());
+        assert!(
+            bridge2
+                .workspace_store()
+                .lock()
+                .await
+                .get_named(&key)
+                .is_none()
+        );
+
+        // /ws remove: alias removed, then project removal fails; alias restored.
+        let root3 = tempfile::tempdir().unwrap();
+        let cwd3 = root3.path().join("ws-remove-cwd");
+        fs::create_dir_all(&cwd3).unwrap();
+        let bridge3 = test_bridge(root3.path(), admin_profile());
+        bridge3
+            .workspace_store()
+            .lock()
+            .await
+            .set("oc_1", cwd3.canonicalize().unwrap())
+            .unwrap();
+        let saved = dispatch(&bridge3, &group("/ws save main"), "/ws save main").await;
+        assert!(saved.reply.contains("已保存"), "{}", saved.reply);
+        let paths3 = AppPaths::resolve(root3.path(), "test").expect("paths");
+        sabotage_store_file(&paths3.projects_file);
+        let removed = dispatch(&bridge3, &group("/ws remove main"), "/ws remove main").await;
+        assert!(removed.reply.contains("删除项目失败"), "{}", removed.reply);
+        assert_eq!(removed.effect, CommandEffect::None);
+        assert!(
+            bridge3
+                .workspace_store()
+                .lock()
+                .await
+                .get_named(&key)
+                .is_some()
+        );
+        assert!(bridge3.projects_store().lock().await.get("main").is_some());
+    }
+
+    #[tokio::test]
+    async fn ws_save_collision_and_remove_ownership_checks() {
+        let root = tempfile::tempdir().unwrap();
+        let p1 = root.path().join("project-one");
+        let p2 = root.path().join("project-two");
+        fs::create_dir_all(&p1).unwrap();
+        fs::create_dir_all(&p2).unwrap();
+        let p1 = p1.canonicalize().unwrap();
+        let p2 = p2.canonicalize().unwrap();
+        let p1_text = p1.to_string_lossy().to_string();
+        let bridge = test_bridge(root.path(), admin_profile());
+
+        bridge
+            .workspace_store()
+            .lock()
+            .await
+            .set("oc_a", &p1)
+            .unwrap();
+        let saved_a = dispatch(
+            &bridge,
+            &message("group", "oc_a", "ou_admin", "/ws save shared"),
+            "/ws save shared",
+        )
+        .await;
+        assert!(saved_a.reply.contains("已保存"), "{}", saved_a.reply);
+        assert_eq!(
+            bridge
+                .projects_store()
+                .lock()
+                .await
+                .get("shared")
+                .map(|entry| entry.realpath.clone()),
+            Some(p1_text.clone())
+        );
+        let key_a = scoped_workspace_key("test", None, "oc_a", "shared");
+        let key_b = scoped_workspace_key("test", None, "oc_b", "shared");
+        let key_c = scoped_workspace_key("test", None, "oc_c", "shared");
+        assert!(
+            bridge
+                .workspace_store()
+                .lock()
+                .await
+                .get_named(&key_a)
+                .is_some()
+        );
+
+        // Same name at a different path from another scope is rejected.
+        bridge
+            .workspace_store()
+            .lock()
+            .await
+            .set("oc_b", &p2)
+            .unwrap();
+        let conflict = dispatch(
+            &bridge,
+            &message("group", "oc_b", "ou_admin", "/ws save shared"),
+            "/ws save shared",
+        )
+        .await;
+        assert!(
+            conflict.reply.contains("已被其他路径占用"),
+            "{}",
+            conflict.reply
+        );
+        assert_eq!(conflict.effect, CommandEffect::None);
+        assert!(
+            bridge
+                .workspace_store()
+                .lock()
+                .await
+                .get_named(&key_b)
+                .is_none()
+        );
+        assert_eq!(
+            bridge
+                .projects_store()
+                .lock()
+                .await
+                .get("shared")
+                .map(|entry| entry.realpath.clone()),
+            Some(p1_text.clone())
+        );
+
+        // Same name at the same path is idempotent for another scope.
+        bridge
+            .workspace_store()
+            .lock()
+            .await
+            .set("oc_b", &p1)
+            .unwrap();
+        let idempotent = dispatch(
+            &bridge,
+            &message("group", "oc_b", "ou_admin", "/ws save shared"),
+            "/ws save shared",
+        )
+        .await;
+        assert!(idempotent.reply.contains("已保存"), "{}", idempotent.reply);
+        assert!(
+            bridge
+                .workspace_store()
+                .lock()
+                .await
+                .get_named(&key_b)
+                .is_some()
+        );
+
+        // Removing from a scope without an alias must not delete the global project.
+        bridge
+            .workspace_store()
+            .lock()
+            .await
+            .set("oc_c", &p2)
+            .unwrap();
+        let foreign_remove = dispatch(
+            &bridge,
+            &message("group", "oc_c", "ou_admin", "/ws remove shared"),
+            "/ws remove shared",
+        )
+        .await;
+        assert!(
+            foreign_remove.reply.contains("未找到工作目录别名"),
+            "{}",
+            foreign_remove.reply
+        );
+        assert_eq!(foreign_remove.effect, CommandEffect::None);
+        assert!(
+            bridge
+                .workspace_store()
+                .lock()
+                .await
+                .get_named(&key_c)
+                .is_none()
+        );
+        assert!(bridge.projects_store().lock().await.get("shared").is_some());
+
+        // Removing one scope keeps the project while another scope still has the alias.
+        let remove_a = dispatch(
+            &bridge,
+            &message("group", "oc_a", "ou_admin", "/ws remove shared"),
+            "/ws remove shared",
+        )
+        .await;
+        assert!(
+            remove_a.reply.contains("已删除工作目录别名"),
+            "{}",
+            remove_a.reply
+        );
+        assert!(
+            bridge
+                .workspace_store()
+                .lock()
+                .await
+                .get_named(&key_a)
+                .is_none()
+        );
+        assert!(
+            bridge
+                .workspace_store()
+                .lock()
+                .await
+                .get_named(&key_b)
+                .is_some()
+        );
+        assert!(bridge.projects_store().lock().await.get("shared").is_some());
+
+        // A project referenced by another scope's settings is kept on alias removal.
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .set(
+                "oc_ref",
+                ScopeSettings {
+                    project_name: Some("shared".into()),
+                    cwd: Some(p1_text.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let remove_b = dispatch(
+            &bridge,
+            &message("group", "oc_b", "ou_admin", "/ws remove shared"),
+            "/ws remove shared",
+        )
+        .await;
+        assert!(
+            remove_b.reply.contains("已删除工作目录别名"),
+            "{}",
+            remove_b.reply
+        );
+        assert!(
+            bridge
+                .workspace_store()
+                .lock()
+                .await
+                .get_named(&key_b)
+                .is_none()
+        );
+        assert!(bridge.projects_store().lock().await.get("shared").is_some());
+    }
+
+    use async_trait::async_trait;
+
+    struct FakeOpenCodeAdapter {
+        sessions: Vec<crate::agent_registry::AgentSessionSummary>,
+        list_error: Option<String>,
+        snapshot: crate::agent_registry::AgentRuntimeSnapshot,
+    }
+
+    #[async_trait]
+    impl crate::agent_registry::AgentAdapter for FakeOpenCodeAdapter {
+        fn kind(&self) -> AgentKind {
+            AgentKind::Opencode
+        }
+
+        async fn availability(&self) -> crate::agent_registry::AgentAvailability {
+            crate::agent_registry::AgentAvailability::available(std::path::PathBuf::from(
+                "/fake/opencode",
+            ))
+        }
+
+        async fn capabilities(
+            &self,
+            _project: Option<&Path>,
+        ) -> crate::agent_settings::AgentCapabilities {
+            let mut capabilities = crate::agent_settings::static_capabilities(AgentKind::Opencode);
+            capabilities.models = vec![
+                crate::agent_settings::default_option(),
+                crate::agent_settings::option("p/m2", "Model 2"),
+            ];
+            capabilities.efforts = vec![
+                crate::agent_settings::default_option(),
+                crate::agent_settings::option("high", "High"),
+            ];
+            capabilities
+        }
+
+        async fn start_run(
+            &self,
+            _request: crate::agent_registry::AgentRunRequest,
+        ) -> anyhow::Result<crate::agent_runner::AgentProcess> {
+            Err(anyhow::anyhow!("unused fake adapter start_run"))
+        }
+
+        async fn list_sessions(
+            &self,
+            _cwd: &Path,
+        ) -> anyhow::Result<Vec<crate::agent_registry::AgentSessionSummary>> {
+            if let Some(error) = self.list_error.as_deref() {
+                return Err(anyhow::anyhow!(error.to_string()));
+            }
+            Ok(self.sessions.clone())
+        }
+
+        fn runtime_snapshot(
+            &self,
+            _project: Option<&Path>,
+            _session_id: Option<&str>,
+        ) -> crate::agent_registry::AgentRuntimeSnapshot {
+            self.snapshot.clone()
+        }
+
+        async fn close(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn fake_summary(
+        id: &str,
+        title: Option<&str>,
+        updated_at: Option<i64>,
+    ) -> crate::agent_registry::AgentSessionSummary {
+        crate::agent_registry::AgentSessionSummary {
+            id: id.to_string(),
+            title: title.map(str::to_string),
+            updated_at,
+        }
+    }
+
+    fn fake_runtime_snapshot(running: bool) -> crate::agent_registry::AgentRuntimeSnapshot {
+        crate::agent_registry::AgentRuntimeSnapshot {
+            runtime_started: Some(running),
+            version: Some("opencode test 1.2.3".into()),
+            current_model: Some("p/m2".into()),
+            current_effort: Some("high".into()),
+            config_options: vec![
+                crate::agent_registry::AgentConfigOptionView {
+                    id: "model".into(),
+                    name: "Model".into(),
+                    current: Some("p/m2".into()),
+                },
+                crate::agent_registry::AgentConfigOptionView {
+                    id: "effort".into(),
+                    name: "Effort".into(),
+                    current: Some("high".into()),
+                },
+            ],
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_list_and_use_work_for_opencode_history() {
+        let root = tempfile::tempdir().unwrap();
+        let bridge = test_bridge(root.path(), admin_profile());
+        let cwd = root.path().join("oc-history");
+        fs::create_dir_all(&cwd).unwrap();
+        let cwd_text = cwd.canonicalize().unwrap().to_string_lossy().to_string();
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .set(
+                "oc_1",
+                ScopeSettings {
+                    project_name: None,
+                    cwd: Some(cwd_text.clone()),
+                    agent_id: Some(AgentKind::Opencode),
+                    model: None,
+                    effort: None,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        bridge
+            .agent_registry()
+            .register(Arc::new(FakeOpenCodeAdapter {
+                sessions: vec![
+                    fake_summary("ses_b", Some("Beta  title"), Some(1_000)),
+                    fake_summary("ses_a", Some("Alpha"), Some(2_000)),
+                    fake_summary("ses_c", None, None),
+                ],
+                list_error: None,
+                snapshot: fake_runtime_snapshot(false),
+            }));
+
+        let listed = dispatch(&bridge, &p2p("/resume 2"), "/resume 2").await;
+        assert!(
+            listed.reply.contains("当前 agent：OpenCode"),
+            "{}",
+            listed.reply
+        );
+        assert!(listed.reply.contains("最近 2 个会话"), "{}", listed.reply);
+        assert!(
+            listed.reply.contains("1. `ses_a` — Alpha"),
+            "{}",
+            listed.reply
+        );
+        assert!(
+            listed.reply.contains("2. `ses_b` — Beta title"),
+            "{}",
+            listed.reply
+        );
+        assert!(!listed.reply.contains("ses_c"), "{}", listed.reply);
+
+        let group_list = dispatch(&bridge, &group("/resume"), "/resume").await;
+        assert!(
+            group_list.reply.contains("群聊中不展示历史会话详情"),
+            "{}",
+            group_list.reply
+        );
+
+        let applied = dispatch(&bridge, &group("/resume use ses_c"), "/resume use ses_c").await;
+        assert_eq!(applied.reply, RESUME_APPLIED_REPLY);
+        assert_eq!(
+            bridge
+                .sessions
+                .lock()
+                .await
+                .resume_for_agent("oc_1", AgentKind::Opencode, &cwd_text),
+            Some("ses_c")
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_list_for_opencode_surfaces_adapter_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let bridge = test_bridge(root.path(), admin_profile());
+        let cwd = root.path().join("oc-history-error");
+        fs::create_dir_all(&cwd).unwrap();
+        let cwd_text = cwd.canonicalize().unwrap().to_string_lossy().to_string();
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .set(
+                "oc_1",
+                ScopeSettings {
+                    project_name: None,
+                    cwd: Some(cwd_text),
+                    agent_id: Some(AgentKind::Opencode),
+                    model: None,
+                    effort: None,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        bridge
+            .agent_registry()
+            .register(Arc::new(FakeOpenCodeAdapter {
+                sessions: Vec::new(),
+                list_error: Some("OpenCode 不可用：missing binary".into()),
+                snapshot: fake_runtime_snapshot(false),
+            }));
+        let listed = dispatch(&bridge, &p2p("/resume"), "/resume").await;
+        assert!(
+            listed.reply.contains("无法列出历史会话"),
+            "{}",
+            listed.reply
+        );
+        assert!(listed.reply.contains("missing binary"), "{}", listed.reply);
+    }
+
+    #[tokio::test]
+    async fn session_show_model_validation_and_doctor_expose_dynamic_options_and_runtime_status() {
+        let root = tempfile::tempdir().unwrap();
+        let bridge = test_bridge(root.path(), admin_profile());
+        let cwd = root.path().join("oc-status");
+        fs::create_dir_all(&cwd).unwrap();
+        let cwd_text = cwd.canonicalize().unwrap().to_string_lossy().to_string();
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .set(
+                "oc_1",
+                ScopeSettings {
+                    project_name: None,
+                    cwd: Some(cwd_text.clone()),
+                    agent_id: Some(AgentKind::Opencode),
+                    model: Some("p/m2".into()),
+                    effort: Some("high".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        bridge
+            .sessions
+            .lock()
+            .await
+            .set_agent("oc_1", AgentKind::Opencode, "sess-123456789", &cwd_text)
+            .unwrap();
+        bridge
+            .agent_registry()
+            .register(Arc::new(FakeOpenCodeAdapter {
+                sessions: Vec::new(),
+                list_error: None,
+                snapshot: fake_runtime_snapshot(true),
+            }));
+
+        let shown = dispatch(&bridge, &group("/session"), "/session").await;
+        for expected in [
+            "runtime: running",
+            "model 可选: 跟随默认（不指定）, `p/m2`",
+            "effort 可选: 跟随默认（不指定）, `high`",
+            "config options: model=p/m2, effort=high",
+        ] {
+            assert!(
+                shown.reply.contains(expected),
+                "{expected}: {}",
+                shown.reply
+            );
+        }
+        assert!(!shown.reply.contains("sess-123456789"));
+
+        let changed = dispatch(
+            &bridge,
+            &group("/session model p/m2"),
+            "/session model p/m2",
+        )
+        .await;
+        assert!(
+            changed.reply.contains("会话模型已更新为"),
+            "{}",
+            changed.reply
+        );
+        let rejected = dispatch(
+            &bridge,
+            &group("/session model unknown"),
+            "/session model unknown",
+        )
+        .await;
+        assert!(
+            rejected.reply.contains("无法修改模型"),
+            "{}",
+            rejected.reply
+        );
+        assert!(
+            rejected.reply.contains("OpenCode 不支持模型"),
+            "{}",
+            rejected.reply
+        );
+
+        let doctor = dispatch(&bridge, &group("/doctor"), "/doctor").await;
+        for expected in [
+            "agent: OpenCode (opencode)",
+            "agent version: opencode test 1.2.3",
+            "runtime: running",
+            "session: sess-123… (cwd:",
+            "model/effort: p/m2 / high",
+            "model options:",
+            "config options: model=p/m2, effort=high",
+        ] {
+            assert!(
+                doctor.reply.contains(expected),
+                "{expected}: {}",
+                doctor.reply
+            );
+        }
     }
 }

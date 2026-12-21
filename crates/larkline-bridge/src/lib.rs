@@ -4,15 +4,22 @@
 //! (policy), render a card, spawn the agent, translate its events into card
 //! updates, and persist the session so the next message can resume.
 
+pub mod acp_client;
+pub mod acp_interactions;
+pub mod agent_registry;
 pub mod agent_runner;
+pub mod agent_settings;
 pub mod callback;
 pub mod callback_store;
+pub mod chat_provisioner;
 pub mod commands;
 pub mod comments;
 pub mod cot;
 pub mod keepalive;
 pub mod media;
 pub mod meeting;
+pub mod new_session;
+pub mod opencode;
 pub mod owner;
 pub mod pending;
 pub mod pending_store;
@@ -22,9 +29,27 @@ pub mod render;
 pub mod reply;
 pub mod run;
 pub mod run_limit;
+pub mod session_settings;
 pub mod text_render;
 pub mod transport;
 
+pub use acp_interactions::{
+    ACP_ELICITATION_ACTION_PREFIX, ACP_ELICITATION_CANCEL, ACP_ELICITATION_DECLINE,
+    ACP_ELICITATION_SUBMIT, ACP_INTERACTION_TIMEOUT, AcpAdminChecker, AcpInteractionHandler,
+    AcpInteractions, AcpRunContext, AcpRunInteraction, ElicitationOutcome, ElicitationRequest,
+    ElicitationRequestRejection, InteractionState, PermissionOutcome, PermissionPolicyDecision,
+    PermissionRequest, ToolCategory, acp_elicitation_action, acp_permission_action,
+    is_acp_elicitation_action, is_acp_permission_action, select_permission_decision,
+};
+pub use agent_registry::{
+    AgentAdapter, AgentAvailability, AgentRegistry, AgentRunRequest, AgentSessionSummary,
+};
+pub use agent_settings::{
+    AgentCapabilities, AgentOption, AgentSelectionValidation, FallbackSelection, SelectionError,
+    ValidatedSelection, claude_efforts, claude_models, codex_efforts, codex_models,
+    normalize_selection_value, resolve_selection_with_fallback, static_capabilities,
+    static_efforts, static_models, validate_selection,
+};
 pub use callback::{
     CallbackAuth, CallbackExpected, CallbackKey, CallbackPayload, CallbackRejection,
     CallbackSignInput, CallbackTokens,
@@ -51,6 +76,10 @@ pub use pending_store::{DEFAULT_PENDING_TTL, LoadedPending, PendingLoadStats, Pe
 pub use permissions::{AccessMode, ClaudePermissionMode, RunPermissions};
 pub use run::{Bridge, scope_key};
 pub use run_limit::{MAX_CONCURRENT_RUNS, RunLimiter, RunPermit};
+pub use session_settings::{
+    EffectiveSessionSettings, MigrateReport, ProjectConflict, SettingsSources,
+    migrate_legacy_state, profile_default_workspace, resolve_effective_settings,
+};
 pub use text_render::{TextFormat, TextRenderOptions, mask_emails, render_text};
 pub use transport::{BridgeStream, BridgeTransport, ReactionTransport, StreamTarget};
 

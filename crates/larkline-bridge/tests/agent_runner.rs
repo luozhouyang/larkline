@@ -41,6 +41,7 @@ async fn streams_and_folds_a_fake_claude_run() {
         prompt: "hello".into(),
         session_id: None,
         model: None,
+        effort: None,
         // One-shot stream test: bypass permissions keeps the plain stdin
         // path. Workspace/acceptEdits now keeps stdin open for approval frames
         // and would deadlock this fake's `cat > /dev/null`.
@@ -88,6 +89,7 @@ async fn missing_binary_is_reported() {
         prompt: "hello".into(),
         session_id: None,
         model: None,
+        effort: None,
         permissions: RunPermissions::default(),
         images: Vec::new(),
         bot_open_id: None,
@@ -131,6 +133,7 @@ async fn answers_a_claude_permission_request_over_stdin() {
         prompt: "hello".into(),
         session_id: None,
         model: None,
+        effort: None,
         permissions: RunPermissions {
             default_access: AccessMode::Workspace,
             max_access: AccessMode::Workspace,
@@ -266,6 +269,7 @@ async fn codex_app_server_approval_round_trip() {
         prompt: "please run pwd".into(),
         session_id: None,
         model: Some("gpt-5".into()),
+        effort: None,
         permissions: RunPermissions {
             default_access: AccessMode::Workspace,
             max_access: AccessMode::Workspace,
@@ -380,6 +384,7 @@ for line in sys.stdin:
         prompt: "hello again".into(),
         session_id: Some("missing-thread".into()),
         model: None,
+        effort: None,
         permissions: RunPermissions {
             default_access: AccessMode::Workspace,
             max_access: AccessMode::Workspace,

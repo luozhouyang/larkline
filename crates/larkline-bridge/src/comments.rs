@@ -111,7 +111,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::agent_runner::{AgentProcess, AgentSpec};
+use crate::agent_registry::AgentRunRequest;
 use crate::permissions::RunPermissions;
 use crate::render::RunView;
 use crate::run::{Bridge, RUN_SLOT_TIMEOUT_REPLY, RUN_SLOT_WAIT, RUN_TIMEOUT, ReactionState};
@@ -372,15 +372,14 @@ pub fn comment_skip(
     if bot_open_id == Some(event.operator_open_id.as_str()) {
         return Some(CommentSkip::SelfReply);
     }
-    if let Some(access) = profile.access.as_ref() {
-        if !access.allowed_users.is_empty()
-            && !access
-                .allowed_users
-                .iter()
-                .any(|id| id == &event.operator_open_id)
-        {
-            return Some(CommentSkip::NotAllowlisted);
-        }
+    if let Some(access) = profile.access.as_ref()
+        && !access.allowed_users.is_empty()
+        && !access
+            .allowed_users
+            .iter()
+            .any(|id| id == &event.operator_open_id)
+    {
+        return Some(CommentSkip::NotAllowlisted);
     }
     None
 }
@@ -993,8 +992,13 @@ fn spawn_comment_run(
     Arc::clone(&bridge).spawn_tracked(&thread_scope, async move {
         let _run_guard = run_guard;
         let reaction = CommentTypingReaction::start(bridge.rest().clone(), &mention);
+        let document_scope = comment_document_scope_id(&mention.file_token);
+        let agent = bridge
+            .resolve_effective_settings(&document_scope, true)
+            .await
+            .agent;
         let view = run_comment_agent(&bridge, &event, &mention, &task_scope).await;
-        let text = comment_reply_text(&view, bridge.profile.agent_kind.display_name());
+        let text = comment_reply_text(&view, agent.display_name());
         post_comment_reply(&bridge, &mention, &text).await;
         reaction.finish().await;
     })
@@ -1082,15 +1086,18 @@ async fn run_comment_agent_with_wait(
     };
     let document_scope = comment_document_scope_id(&mention.file_token);
     let legacy_scope = legacy_comment_document_scope_id(&mention.file_token);
-    // Same cwd rules as the IM path, keyed by the document scope so a
-    // document's runs stay in one directory.
-    let cwd = bridge.workspace_cwd(&document_scope).await;
+    // Headless settings: robot defaults (ignoring interactive per-scope
+    // overrides), with cwd still keyed by the document scope so a document's
+    // runs stay in one directory.
+    let effective = bridge.resolve_headless_settings(&document_scope).await;
+    let agent = effective.agent;
+    let cwd = effective.cwd.clone();
     let cwd_str = cwd.to_string_lossy().into_owned();
     let resume = {
         let sessions = bridge.sessions.lock().await;
         sessions
-            .resume_for(&document_scope, &cwd_str)
-            .or_else(|| sessions.resume_for(&legacy_scope, &cwd_str))
+            .resume_for_agent(&document_scope, agent, &cwd_str)
+            .or_else(|| sessions.resume_for_agent(&legacy_scope, agent, &cwd_str))
             .map(str::to_string)
     };
 
@@ -1102,32 +1109,37 @@ async fn run_comment_agent_with_wait(
     let section = CommentPromptSection::new(mention, thread_scope);
     let prompt = build_comment_agent_prompt(&context, &section, &build_comment_prompt(mention));
 
-    let spec = AgentSpec {
-        kind: bridge.profile.agent_kind,
-        approvals: false,
-        binary: bridge.agent_binary.clone(),
+    let request = AgentRunRequest {
+        kind: agent,
+        binary: None,
         cwd,
         prompt,
         session_id: resume.clone(),
-        model: None,
+        model: effective.model.clone(),
+        effort: effective.effort.clone(),
         permissions: RunPermissions::from_profile(&bridge.live_profile()),
+        approvals: false,
         images: Vec::new(),
         bot_open_id: bridge.bot_open_id.clone(),
         bot_name: bridge.bot_name.clone(),
+        acp_interaction: None,
     };
     tracing::info!(
         thread = %thread_scope,
         document = %document_scope,
+        agent = agent.binary_name(),
+        model = ?effective.model,
+        effort = ?effective.effort,
         resume = resume.is_some(),
         cwd = %cwd_str,
         "starting comment run"
     );
 
     let mut view = RunView::default();
-    let mut process = match AgentProcess::spawn(spec).await {
+    let mut process = match bridge.agent_registry().start_run(request).await {
         Ok(process) => process,
         Err(error) => {
-            tracing::warn!(error = %error, "cannot spawn agent for comment run");
+            tracing::warn!(error = %error, "cannot start agent for comment run");
             view.apply(&AgentEvent::Error {
                 message: error.to_string(),
                 termination_reason: TerminationReason::Failed,
@@ -1166,11 +1178,12 @@ async fn run_comment_agent_with_wait(
 
     if let Some(key) = view.session_key() {
         let key = key.to_string();
-        if let Err(error) = bridge
-            .sessions
-            .lock()
-            .await
-            .set(&document_scope, &key, &cwd_str)
+        if let Err(error) =
+            bridge
+                .sessions
+                .lock()
+                .await
+                .set_agent(&document_scope, agent, &key, &cwd_str)
         {
             tracing::warn!(error = %error, "cannot persist comment session");
         }

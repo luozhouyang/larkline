@@ -100,8 +100,8 @@ use larkline_agent::{
     TerminationReason, build_agent_prompt_with_attachments,
 };
 use larkline_core::{
-    AppPaths, CoreError, MessageReplyMode, Preferences, ProfileConfig, SessionStore, TenantBrand,
-    WorkspaceStore,
+    AppPaths, CoreError, MessageReplyMode, Preferences, ProfileConfig, ProjectStore,
+    ScopeSettingsStore, SessionStore, TenantBrand, WorkspaceStore,
     config::{AgentKind, ProfileMode, ReasoningDisplay},
 };
 use larkline_lark::cot::{CotClient, CotTransport};
@@ -111,7 +111,12 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify};
 use tokio::task::{AbortHandle, JoinHandle};
 
-use crate::agent_runner::{AgentProcess, AgentSpec};
+use crate::acp_interactions::{
+    ACP_INTERACTION_TIMEOUT, AcpAdminChecker, AcpInteractionHandler, AcpInteractions,
+    AcpRunContext, AcpRunInteraction, is_acp_elicitation_action, is_acp_permission_action,
+};
+use crate::agent_registry::{AgentRegistry, AgentRunRequest};
+use crate::agent_runner::AgentProcess;
 use crate::callback::{CallbackAuth, CallbackExpected, CallbackTokens};
 use crate::cot::{COT_DEGRADED_NOTICE, CotPlan, CotRun, CotRunParams};
 use crate::media::{
@@ -132,6 +137,7 @@ use crate::render::{
 };
 use crate::reply;
 use crate::run_limit::{RunLimiter, RunPermit};
+use crate::session_settings::{EffectiveSessionSettings, SettingsSources, migrate_legacy_state};
 use crate::text_render::{TextFormat, TextRenderOptions, render_text, render_text_without_footer};
 use crate::transport::{BridgeStream, BridgeTransport, ReactionTransport};
 
@@ -258,7 +264,9 @@ pub struct Bridge {
     pub bot_open_id: Option<String>,
     pub bot_name: Option<String>,
     paths: AppPaths,
-    tokens: CallbackTokens,
+    tokens: Arc<CallbackTokens>,
+    /// ACP permission/elicitation approval broker (cards, timeout, cleanup).
+    acp_interactions: Arc<AcpInteractions>,
     /// Verifier for agent-rendered (lark-cli signed) card callbacks. `None`
     /// when no callback key is configured: those clicks are then rejected.
     callback_auth: Option<CallbackAuth>,
@@ -277,6 +285,19 @@ pub struct Bridge {
     /// [`scope_key`] and [`crate::comments`].
     pub(crate) sessions: Mutex<SessionStore>,
     workspaces: Mutex<WorkspaceStore>,
+    /// Saved project aliases (projects.json). Shared with the run flow and
+    /// command handlers so effective settings resolve the same project table.
+    projects: Mutex<ProjectStore>,
+    /// Per-scope session settings (scope-settings.json): project/cwd,
+    /// agent, model and effort overrides.
+    scope_settings: Mutex<ScopeSettingsStore>,
+    /// Agent adapters and binary overrides for this bridge. All run flows
+    /// (IM, comments, meetings) start agents through this registry.
+    agent_registry: Arc<AgentRegistry>,
+    /// Creates Feishu group chats for `/new` sessions. Injectable for tests.
+    chat_provisioner: Arc<dyn crate::chat_provisioner::ChatProvisioner>,
+    /// In-memory `/new` wizard state keyed by request id.
+    new_session_wizards: Arc<crate::new_session::NewSessionBroker>,
     /// Inbound attachment downloader + bounded on-disk cache
     /// (`<profile>/media/`). Downloads are best-effort and never fail a run.
     media: MediaCache,
@@ -291,10 +312,10 @@ pub struct Bridge {
     /// Id for the next run; guards [`Bridge::finish_run`] against a late guard
     /// from an aborted run clearing its successor's block.
     next_run_id: AtomicU64,
-    /// Per-scope session generation. `/new`, `/cd` and other session resets
-    /// bump it, and a finishing run only persists its session when the
-    /// generation it started with is still current. This stops a slow run from
-    /// resurrecting the session `/new` just cleared.
+    /// Per-scope session generation. `/clear`, `/cd`, `/session project|agent`
+    /// and other session resets bump it, and a finishing run only persists its
+    /// session when the generation it started with is still current. This stops
+    /// a slow run from resurrecting the context a command just cleared.
     run_generations: StdMutex<HashMap<String, u64>>,
     /// In-meeting agent runtime; `Some` only while `extra.meeting.enabled` is
     /// on and [`Bridge::start_meeting`] ran inside a Tokio runtime.
@@ -321,6 +342,22 @@ pub struct Bridge {
     restored_pending: AtomicUsize,
     /// How long one permission prompt waits for a user decision.
     approval_timeout: Duration,
+}
+
+/// Admin checker for ACP permission callbacks backed by the bridge's live
+/// admin gate (configured admins / legacy allowed users / runtime owner).
+struct BridgeAcpAdminChecker {
+    bridge: std::sync::Weak<Bridge>,
+}
+
+#[async_trait]
+impl AcpAdminChecker for BridgeAcpAdminChecker {
+    async fn is_admin(&self, sender_id: &str) -> bool {
+        match self.bridge.upgrade() {
+            Some(bridge) => bridge.can_run_admin_command(sender_id).await,
+            None => false,
+        }
+    }
 }
 
 /// The running VC-bot manager and the handle that stops its poll task.
@@ -475,6 +512,12 @@ enum CardFormat {
     Rich,
     /// Lightweight streaming markdown card: one markdown element, no controls.
     Markdown,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CardStyle {
+    format: CardFormat,
+    agent: AgentKind,
 }
 
 impl CardFormat {
@@ -639,6 +682,8 @@ struct IdleWatchdog {
     timeout: Option<Duration>,
     /// `tool_use` ids without a matching `tool_result` yet.
     in_flight_tools: HashSet<String>,
+    /// Pending ACP interaction ids (permission/elicitation cards).
+    pending_interactions: HashSet<String>,
     /// When the watchdog would fire; `None` while paused or disabled.
     deadline: Option<tokio::time::Instant>,
 }
@@ -649,6 +694,7 @@ impl IdleWatchdog {
             minutes,
             timeout: idle_timeout_duration(minutes, unit),
             in_flight_tools: HashSet::new(),
+            pending_interactions: HashSet::new(),
             deadline: None,
         };
         watchdog.rearm(now);
@@ -678,13 +724,19 @@ impl IdleWatchdog {
             AgentEvent::ToolResult { id, .. } => {
                 self.in_flight_tools.remove(id);
             }
+            AgentEvent::InteractionPending { request_id } => {
+                self.pending_interactions.insert(request_id.clone());
+            }
+            AgentEvent::InteractionResolved { request_id } => {
+                self.pending_interactions.remove(request_id);
+            }
             _ => {}
         }
         self.rearm(now);
     }
 
     fn rearm(&mut self, now: tokio::time::Instant) {
-        self.deadline = if self.in_flight_tools.is_empty() {
+        self.deadline = if self.in_flight_tools.is_empty() && self.pending_interactions.is_empty() {
             // `checked_add` keeps a hand-edited, absurd override from
             // panicking: an unrepresentable deadline behaves as disabled.
             self.timeout.and_then(|timeout| now.checked_add(timeout))
@@ -737,6 +789,43 @@ impl Drop for RunGuard {
     fn drop(&mut self) {
         drop(self.permit.take());
         self.bridge.finish_run(&self.scope, self.id);
+    }
+}
+
+/// Cancels pending ACP permission cards if a run task is aborted before its
+/// normal end-of-run cleanup runs.
+struct AcpRunCancelGuard {
+    broker: Arc<AcpInteractions>,
+    ctx: AcpRunContext,
+    armed: bool,
+}
+
+impl AcpRunCancelGuard {
+    fn new(broker: Arc<AcpInteractions>, ctx: AcpRunContext) -> Self {
+        Self {
+            broker,
+            ctx,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for AcpRunCancelGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let broker = Arc::clone(&self.broker);
+        let ctx = self.ctx.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                broker.cancel_run(&ctx).await;
+            });
+        }
     }
 }
 
@@ -794,6 +883,44 @@ impl Bridge {
             bot_name,
             paths,
             app_secret,
+            None,
+        )
+    }
+
+    /// Build a bridge for a process with a transient default-agent override
+    /// (the CLI's `run --agent <kind>` flag).
+    ///
+    /// `profile` already reflects the override for effective run settings and
+    /// registry selection, while `migration_default_agent` is the profile's
+    /// persisted default agent captured before the override. Legacy
+    /// agent-less sessions are migrated with the persisted default, so a
+    /// one-shot `--agent` cannot permanently rewrite their ownership.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_migration_default_agent(
+        channel: Channel,
+        profile: ProfileConfig,
+        agent_binary: PathBuf,
+        cwd: PathBuf,
+        bot_open_id: Option<String>,
+        bot_name: Option<String>,
+        paths: AppPaths,
+        app_secret: Option<&str>,
+        migration_default_agent: AgentKind,
+    ) -> anyhow::Result<Self> {
+        let media = MediaCache::for_channel(&paths, &channel);
+        let transport: Arc<dyn BridgeTransport> = Arc::new(channel.clone());
+        Self::build(
+            transport,
+            channel.rest().clone(),
+            media,
+            profile,
+            agent_binary,
+            cwd,
+            bot_open_id,
+            bot_name,
+            paths,
+            app_secret,
+            Some(migration_default_agent),
         )
     }
 
@@ -828,6 +955,7 @@ impl Bridge {
             bot_name,
             paths,
             app_secret,
+            None,
         )
     }
 
@@ -843,8 +971,9 @@ impl Bridge {
         bot_name: Option<String>,
         paths: AppPaths,
         app_secret: Option<&str>,
+        migration_default_agent: Option<AgentKind>,
     ) -> anyhow::Result<Self> {
-        let sessions = SessionStore::load(&paths.sessions_file)
+        let mut sessions = SessionStore::load(&paths.sessions_file)
             .with_context(|| format!("cannot load {}", paths.sessions_file.display()))?;
 
         // `workspaces.default` in the profile is authoritative. The CLI
@@ -858,6 +987,82 @@ impl Bridge {
         };
         let workspaces = WorkspaceStore::load_with_default(&paths.workspaces_file, &default_dir)
             .with_context(|| format!("cannot load {}", paths.workspaces_file.display()))?;
+        let mut projects = ProjectStore::load(&paths.projects_file)
+            .with_context(|| format!("cannot load {}", paths.projects_file.display()))?;
+        let mut scope_settings = ScopeSettingsStore::load(&paths.scope_settings_file)
+            .with_context(|| format!("cannot load {}", paths.scope_settings_file.display()))?;
+
+        // Migrate legacy workspace aliases/per-chat cwds and agent-less
+        // sessions in one place. Stores persist their own mutations; sessions
+        // are filled in memory, so flush all three when anything changed.
+        //
+        // Migrate legacy sessions against the persisted default agent, not a
+        // transient process-level `--agent` override (which is only reflected
+        // in `profile` for effective run selection/registry setup).
+        let mut migration_profile;
+        let migration_profile = match migration_default_agent {
+            Some(agent) => {
+                migration_profile = profile.clone();
+                migration_profile.agent_kind = agent;
+                if let Some(defaults) = migration_profile.defaults.as_mut() {
+                    defaults.agent = None;
+                }
+                &migration_profile
+            }
+            None => &profile,
+        };
+        let migration = migrate_legacy_state(
+            migration_profile,
+            &workspaces,
+            &mut projects,
+            &mut scope_settings,
+            &mut sessions,
+        );
+        if migration.changed() {
+            projects
+                .save()
+                .with_context(|| format!("cannot save {}", paths.projects_file.display()))?;
+            scope_settings
+                .save()
+                .with_context(|| format!("cannot save {}", paths.scope_settings_file.display()))?;
+            sessions
+                .save()
+                .with_context(|| format!("cannot save {}", paths.sessions_file.display()))?;
+        }
+        if migration.has_changes()
+            || !migration.project_conflicts.is_empty()
+            || !migration.warnings.is_empty()
+        {
+            tracing::info!(
+                projects_added = migration.projects_added.len(),
+                conflicts = migration.project_conflicts.len(),
+                scopes_updated = migration.scopes_updated.len(),
+                sessions_updated = migration.sessions_updated,
+                warnings = migration.warnings.len(),
+                "migrated legacy bridge state"
+            );
+        }
+
+        // Configure the shared agent registry: enabled agents, explicit
+        // profile binary overrides, then the legacy/default binary passed by
+        // the CLI or tests for the profile's effective default agent.
+        let agent_registry = Arc::new(AgentRegistry::new());
+        agent_registry.set_enabled_agents(profile.enabled_agents());
+        if let Some(agents) = profile.agents.as_ref()
+            && let Some(binaries) = agents.binaries.as_ref()
+        {
+            agent_registry.set_binary_overrides(
+                binaries
+                    .iter()
+                    .map(|(kind, path)| (*kind, PathBuf::from(path))),
+            );
+        }
+        let default_agent = profile.default_agent();
+        if agent_registry.binary_override(default_agent).is_none()
+            && !agent_binary.as_os_str().is_empty()
+        {
+            agent_registry.set_binary_override(default_agent, agent_binary.clone());
+        }
 
         // Restore messages queued by the previous process. The access policy is
         // re-checked so a user removed from the allowlist cannot replay a
@@ -933,6 +1138,16 @@ impl Bridge {
         // call; the transport is injectable so tests stay offline.
         let cot_transport: Arc<dyn CotTransport> = Arc::new(CotClient::new(rest.clone()));
         let reaction_transport: Arc<dyn ReactionTransport> = Arc::new(rest.clone());
+        let chat_provisioner: Arc<dyn crate::chat_provisioner::ChatProvisioner> = Arc::new(
+            crate::chat_provisioner::RestChatProvisioner::new(rest.clone()),
+        );
+        let new_session_wizards = Arc::new(crate::new_session::NewSessionBroker::default());
+        let tokens = Arc::new(CallbackTokens::new());
+        let acp_interactions = Arc::new(AcpInteractions::new(
+            Arc::clone(&transport),
+            Arc::clone(&tokens),
+            ACP_INTERACTION_TIMEOUT,
+        ));
 
         Ok(Self {
             transport,
@@ -943,13 +1158,19 @@ impl Bridge {
             bot_open_id,
             bot_name,
             paths,
-            tokens: CallbackTokens::new(),
+            tokens,
+            acp_interactions,
             callback_auth,
             live_profile: StdMutex::new(live_profile),
             run_limit,
             owner,
             sessions: Mutex::new(sessions),
             workspaces: Mutex::new(workspaces),
+            projects: Mutex::new(projects),
+            scope_settings: Mutex::new(scope_settings),
+            agent_registry,
+            chat_provisioner,
+            new_session_wizards,
             media,
             active: StdMutex::new(HashMap::new()),
             pending: StdMutex::new(pending),
@@ -995,7 +1216,28 @@ impl Bridge {
     /// denial without waiting.
     pub fn with_approval_timeout(mut self, timeout: Duration) -> Self {
         self.approval_timeout = timeout;
+        self.acp_interactions = Arc::new(AcpInteractions::new(
+            Arc::clone(&self.transport),
+            Arc::clone(&self.tokens),
+            timeout,
+        ));
         self
+    }
+
+    /// Override how long a pending ACP permission card waits before it is
+    /// auto-rejected. Production uses five minutes.
+    pub fn with_acp_interaction_timeout(mut self, timeout: Duration) -> Self {
+        self.acp_interactions = Arc::new(AcpInteractions::new(
+            Arc::clone(&self.transport),
+            Arc::clone(&self.tokens),
+            timeout,
+        ));
+        self
+    }
+
+    /// Shared ACP permission interaction broker (card callbacks/cleanup).
+    pub fn acp_interactions(&self) -> Arc<AcpInteractions> {
+        Arc::clone(&self.acp_interactions)
     }
 
     /// Replace the working-reaction transport.
@@ -1064,8 +1306,6 @@ impl Bridge {
         // The CLI routes `vc.bot.*` frames off its long connection, so the push
         // lane is wired; `received` only moves once a frame actually arrives.
         let agent = AgentSettings {
-            kind: profile.agent_kind,
-            binary: self.agent_binary.clone(),
             permissions: RunPermissions::from_profile(&profile),
             bot_open_id: self
                 .bot_open_id
@@ -1171,6 +1411,53 @@ impl Bridge {
     /// change is persisted immediately; runs read the same store.
     pub(crate) fn workspace_store(&self) -> &Mutex<WorkspaceStore> {
         &self.workspaces
+    }
+
+    /// Saved project aliases store (projects.json).
+    pub fn projects_store(&self) -> &Mutex<ProjectStore> {
+        &self.projects
+    }
+
+    /// Per-scope session settings store (scope-settings.json).
+    pub fn scope_settings_store(&self) -> &Mutex<ScopeSettingsStore> {
+        &self.scope_settings
+    }
+
+    /// Shared agent registry: adapters and binary overrides used by every run
+    /// flow (IM, comments, meetings).
+    pub fn agent_registry(&self) -> &Arc<AgentRegistry> {
+        &self.agent_registry
+    }
+
+    /// Replace the group-chat provisioner used by `/new` session creation.
+    ///
+    /// Production uses `RestChatProvisioner` over the bridge's REST client;
+    /// tests inject a fake so no network call is made.
+    pub fn with_chat_provisioner(
+        mut self,
+        provisioner: Arc<dyn crate::chat_provisioner::ChatProvisioner>,
+    ) -> Self {
+        self.chat_provisioner = provisioner;
+        self
+    }
+
+    pub(crate) fn callback_tokens(&self) -> &CallbackTokens {
+        self.tokens.as_ref()
+    }
+
+    pub(crate) fn chat_provisioner(&self) -> Arc<dyn crate::chat_provisioner::ChatProvisioner> {
+        Arc::clone(&self.chat_provisioner)
+    }
+
+    pub(crate) fn new_session_broker(&self) -> &crate::new_session::NewSessionBroker {
+        &self.new_session_wizards
+    }
+
+    /// Close every instantiated agent adapter. Called by the CLI on shutdown
+    /// after the meeting manager has stopped.
+    pub async fn shutdown_agents(&self) {
+        self.acp_interactions.cancel_all().await;
+        self.agent_registry.close_all().await;
     }
 
     /// Scopes with a live run, sorted. Used by `/ps` and `/status`.
@@ -1362,8 +1649,9 @@ impl Bridge {
             let bridge = Arc::clone(self);
             let meeting_scope = scope.clone();
             tokio::spawn(async move {
-                if let Some(reply) = bridge.handle_command(&message, &text).await {
-                    if let Err(err) = reply::send_text(
+                if let Some(reply) = bridge.handle_command(&message, &text).await
+                    && !reply.is_empty()
+                    && let Err(err) = reply::send_text(
                         &*bridge.transport,
                         &meeting_scope,
                         &message.chat_id,
@@ -1371,18 +1659,37 @@ impl Bridge {
                         reply,
                     )
                     .await
-                    {
-                        tracing::warn!(error = %err, "cannot send /meeting reply");
-                    }
+                {
+                    tracing::warn!(error = %err, "cannot send /meeting reply");
                 }
             });
             return;
         }
 
         if let Some(reply) = self.handle_command(&message, &text).await {
-            // Commands bypass the debounce queue and drop anything that was
-            // waiting for this scope (TS: `pending.cancel(scope)`).
-            self.discard_pending(&scope);
+            // Boundary/location commands bypass the debounce queue and drop
+            // anything waiting for this scope (TS: `pending.cancel(scope)`).
+            // Non-interrupting `/session show|model|effort` keep queued
+            // messages because they neither interrupt the run nor reset its
+            // context.
+            let command = text.split_whitespace().next().unwrap_or_default();
+            let args = text.get(command.len()..).unwrap_or_default().trim();
+            if crate::commands::preserves_pending(command, args) {
+                tracing::debug!(
+                    command,
+                    scope = %scope,
+                    "keeping pending queue for non-interrupting command"
+                );
+            } else {
+                self.discard_pending(&scope);
+            }
+            // A command that already sent its own output (the no-argument
+            // `/new` wizard card, or a direct `/new <args>` creation whose
+            // success reply was sent by the provisioner) returns an empty
+            // reply: do not send an empty text message in its place.
+            if reply.is_empty() {
+                return;
+            }
             // Topic scopes reply to the triggering message with
             // `reply_in_thread`; everything else stays a top-level send.
             if let Err(err) = reply::send_text(
@@ -1649,8 +1956,8 @@ impl Bridge {
             tx: interaction_tx,
         });
         // Snapshot the session generation while the run is still atomically
-        // registered: a `/new` that lands after this point bumps the
-        // generation and the finishing run must not re-save its session.
+        // registered: a `/clear`/`/session` that lands after this point bumps
+        // the generation and the finishing run must not re-save its session.
         let generation = self.scope_generation(&scope);
         let handle = tokio::spawn(async move {
             let _ = ready.await;
@@ -1802,10 +2109,10 @@ impl Bridge {
                 let mut active = lock(&self.active);
                 // Re-check the id: a run may have finished and a successor
                 // registered between the decision above and this lock.
-                if active.get(scope).is_some_and(|run| run.id == id) {
-                    if let Some(run) = active.remove(scope) {
-                        run.abort.abort();
-                    }
+                if active.get(scope).is_some_and(|run| run.id == id)
+                    && let Some(run) = active.remove(scope)
+                {
+                    run.abort.abort();
                 }
                 (true, false)
             }
@@ -1827,22 +2134,23 @@ impl Bridge {
         runtime.spawn(async move {
             tokio::time::sleep(STOP_WATCHDOG).await;
             let active = lock(&bridge.active);
-            if let Some(run) = active.get(&scope) {
-                if run.id == id && !run.abort.is_finished() {
-                    tracing::warn!(
-                        scope,
-                        run_id = id,
-                        "cooperative stop did not finalize in time; aborting the run"
-                    );
-                    run.abort.abort();
-                }
+            if let Some(run) = active.get(&scope)
+                && run.id == id
+                && !run.abort.is_finished()
+            {
+                tracing::warn!(
+                    scope,
+                    run_id = id,
+                    "cooperative stop did not finalize in time; aborting the run"
+                );
+                run.abort.abort();
             }
         });
     }
 
-    /// Scope-level session generation, bumped by `/new`, `/cd` and other
-    /// session resets. A run captures it at claim time and only saves a session
-    /// while the generation is unchanged.
+    /// Scope-level session generation, bumped by `/clear`, `/cd`,
+    /// `/session project|agent` and other session resets. A run captures it at
+    /// claim time and only saves a session while the generation is unchanged.
     pub(crate) fn scope_generation(&self, scope: &str) -> u64 {
         lock(&self.run_generations).get(scope).copied().unwrap_or(0)
     }
@@ -1938,8 +2246,8 @@ impl Bridge {
         let command = text.split_whitespace().next().unwrap_or_default();
         let args = text.get(command.len()..).unwrap_or_default().trim();
         // Commands must target exactly the scope the message belongs to: in a
-        // topic group `/stop` aborts that topic's run and `/new` clears that
-        // topic's session, never a sibling topic's.
+        // topic group `/stop` aborts that topic's run and `/clear` clears that
+        // topic's context, never a sibling topic's.
         let scope = scope_key(message);
 
         // Commands ported later live in `commands.rs`; it returns `None` for
@@ -1994,14 +2302,17 @@ impl Bridge {
             "/config" => Some(self.handle_config(message, args).await),
             "/help" => Some(
                 "可用命令：\n\
-                 /new 或 /reset 中断当前任务并开启新会话\n\
-                 /cd <绝对路径|~/子路径> 切换工作目录（需管理员，会重置 session）\n\
+                 /new [群名] [--project <项目名|路径>] [--agent <claude|codex|opencode>] [--model <模型>] [--effort <思考强度>] 新建会话（创建新群聊；无参数打开向导）\n\
+                 /new chat [群名] 兼容别名（已迁移，等价于 /new，提示使用 /new）\n\
+                 /clear 或 /reset 中断当前任务并清空上下文（保留会话设置、项目与 timeout）\n\
+                 /session [show|project <名称|路径>|agent <claude|codex|opencode>|model <模型|default>|effort <思考强度|default>] 查看/修改当前会话设置（修改需管理员；project/agent 会重置 session）\n\
+                 /cd <绝对路径|~/子路径> 切换工作目录（需管理员，会重置 session，保留 agent/model/effort）\n\
                  /pwd 显示当前工作目录\n\
-                 /ws [list|save <name>|use <name>|remove <name>] 命名工作目录别名（/work 同义，需管理员）\n\
+                 /ws [list|save <name>|use <name>|remove <name>] 命名工作目录/项目别名（/work 同义，需管理员）\n\
                  /resume [use <session-id>] 查看/恢复会话\n\
                  /timeout [<1-120>|off|default] 当前 session 探活（指定 comment scope 需管理员）\n\
                  /status 显示当前状态\n\
-                 /config 查看/修改回复偏好（修改需管理员）\n\
+                 /config 查看/修改机器人级回复偏好（修改需管理员）\n\
                  /doctor 自检（需管理员）\n\
                  /account 当前应用（需管理员）\n\
                  /ps 运行/队列状态（需管理员）\n\
@@ -2013,32 +2324,65 @@ impl Bridge {
                  /stop 中断当前任务\n\
                  /stop <scope> 中断指定运行（如 comment:… / meeting:…，需管理员）\n\
                  /meeting 会议智能体（入会/离会/纪要，需管理员）\n\
-                 /help 显示帮助"
+                 /help 显示帮助\n\
+                 OpenCode 说明：需安装支持 `opencode acp --help` 的 OpenCode；provider 登录需在终端执行 `opencode auth login`（飞书内无法完成）。\n\
+                 OpenCode 的模型/思考强度来自当前项目 configOptions（首次运行后缓存，/session model|effort 与 /new 校验使用动态列表）。\n\
+                 同名斜杠命令：与 larkline 命令同名的 `/...` 会被 larkline 优先处理，无法调用 OpenCode 同名命令或 skill；其他 `/` 开头消息会透传给 OpenCode。"
                     .to_string(),
             ),
             _ => None,
         }
     }
 
-    /// `/cd <absolute path>`: canonicalize and persist a per-scope cwd.
-    /// `/pwd`: the effective cwd for this scope.
+    /// `/pwd`: the effective cwd for this scope (project/ScopeSettings/
+    /// legacy workspace/profile default all resolved through one path).
     async fn handle_pwd(&self, scope: &str) -> String {
-        let workspaces = self.workspaces.lock().await;
-        let cwd = effective_cwd(&workspaces, scope, &self.paths.default_workspace_dir);
-        format!("当前 cwd：{}", cwd.display())
+        let settings = self.resolve_effective_settings(scope, false).await;
+        format!("当前 cwd：{}", settings.cwd.display())
     }
 
-    /// `/status`: profile/agent/app/cwd/reply-mode/resumable-session summary.
+    /// `/status`: effective project/agent/model/effort plus profile/app/cwd/
+    /// reply-mode/agent-context/active-scope summary.
     async fn handle_status(&self, scope: &str) -> String {
-        let cwd = {
-            let workspaces = self.workspaces.lock().await;
-            effective_cwd(&workspaces, scope, &self.paths.default_workspace_dir)
-        };
-        let cwd_str = cwd.to_string_lossy().into_owned();
+        let settings = self.resolve_effective_settings(scope, false).await;
+        let cwd_str = settings.cwd.to_string_lossy().into_owned();
         let resume = {
             let sessions = self.sessions.lock().await;
-            sessions.resume_for(scope, &cwd_str).map(str::to_string)
+            sessions
+                .resume_for_agent(scope, settings.agent, &cwd_str)
+                .map(str::to_string)
         };
+        let availability = self.agent_registry().availability(settings.agent).await;
+        let capabilities = self
+            .agent_registry()
+            .capabilities(settings.agent, Some(settings.cwd.as_path()))
+            .await;
+        let snapshot = self.agent_registry().runtime_snapshot(
+            settings.agent,
+            Some(settings.cwd.as_path()),
+            resume.as_deref(),
+        );
+        let agent_binary = if availability.available {
+            availability
+                .binary
+                .as_deref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "(default)".to_string())
+        } else {
+            format!(
+                "(missing) {}",
+                availability.reason.as_deref().unwrap_or("unavailable")
+            )
+        };
+        let agent_version = snapshot
+            .version
+            .clone()
+            .unwrap_or_else(|| "未探测".to_string());
+        let runtime = crate::commands::runtime_status_label(snapshot.runtime_started);
+        let model_options = crate::agent_settings::format_options(&capabilities.models);
+        let effort_options = crate::agent_settings::format_options(&capabilities.efforts);
+        let runtime_config = crate::commands::runtime_config_label(&snapshot);
+        let config_options = crate::commands::config_options_label(&snapshot);
 
         let profile = self.live_profile();
         let app = profile.app();
@@ -2048,7 +2392,7 @@ impl Bridge {
             .unwrap_or("(未配置)");
         let session = match resume {
             Some(id) => format!("可恢复（{}…）", id.chars().take(8).collect::<String>()),
-            None => "不可恢复（当前 cwd 下没有会话）".to_string(),
+            None => "不可恢复（当前 cwd/agent 下没有会话）".to_string(),
         };
         // Expose every live run scope, including the comment / meeting scopes
         // that `/stop <scope>` can target. Without this, those ids would be
@@ -2060,11 +2404,30 @@ impl Bridge {
         } else {
             active_scopes.join(", ")
         };
+        let enabled_agents = profile
+            .enabled_agents()
+            .iter()
+            .map(|agent| agent.display_name())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let default_agent = profile.default_agent();
 
         format!(
             "📊 当前状态\n\
              profile: {}\n\
              agent: {}\n\
+             model: {}\n\
+             effort: {}\n\
+             project: {}\n\
+             bot defaults: agent {} / model {} / effort {}\n\
+             available agents: {enabled_agents}\n\
+             agent binary: {agent_binary}\n\
+             agent version: {agent_version}\n\
+             runtime: {runtime}\n\
+             model options: {model_options}\n\
+             effort options: {effort_options}\n\
+             runtime config: {runtime_config}\n\
+             config options: {config_options}\n\
              app id: {app_id}\n\
              tenant: {tenant}\n\
              cwd: {}\n\
@@ -2073,8 +2436,14 @@ impl Bridge {
              active run: {}\n\
              active scopes: {active_scopes}",
             self.paths.profile,
-            profile.agent_kind.display_name(),
-            cwd.display(),
+            settings.agent.display_name(),
+            settings.model.as_deref().unwrap_or("跟随默认"),
+            settings.effort.as_deref().unwrap_or("跟随默认"),
+            settings.project_name.as_deref().unwrap_or("(未设置)"),
+            default_agent.display_name(),
+            profile.default_model().unwrap_or("跟随默认"),
+            profile.default_effort().unwrap_or("跟随默认"),
+            settings.cwd.display(),
             reply_mode_label(profile.message_reply()),
             if active_run { "yes" } else { "no" },
         )
@@ -2156,6 +2525,48 @@ impl Bridge {
             return None;
         }
 
+        // Internal `/new` wizard buttons are signed with CallbackTokens and
+        // never forwarded to the agent. They never carry `bridge_token`, so a
+        // value with that marker stays on the agent-rendered branch below even
+        // if its payload happens to contain an `action` field starting with
+        // `new_session:`.
+        if value.get(BRIDGE_TOKEN_FIELD).is_none()
+            && let Some(action_name) = value.get("action").and_then(Value::as_str)
+        {
+            if crate::new_session::is_new_session_action(action_name) {
+                let clicker = action.operator.open_id.as_deref().unwrap_or_default();
+                return self
+                    .handle_new_session_callback_with_form(
+                        &action.action.value,
+                        action.action.form_value.as_ref(),
+                        action.card_context.as_ref(),
+                        clicker,
+                    )
+                    .await;
+            }
+            if is_acp_permission_action(action_name) {
+                let clicker = action.operator.open_id.as_deref().unwrap_or_default();
+                return self
+                    .handle_acp_permission_callback(
+                        &action.action.value,
+                        action.card_context.as_ref(),
+                        clicker,
+                    )
+                    .await;
+            }
+            if is_acp_elicitation_action(action_name) {
+                let clicker = action.operator.open_id.as_deref().unwrap_or_default();
+                return self
+                    .handle_acp_elicitation_callback(
+                        &action.action.value,
+                        action.action.form_value.as_ref(),
+                        action.card_context.as_ref(),
+                        clicker,
+                    )
+                    .await;
+            }
+        }
+
         // A `bridge_token` selects the agent-rendered contract. Checked before
         // the native fields because an agent payload may legitimately carry
         // state fields named `action`/`scope`; those must not be mistaken for
@@ -2181,15 +2592,14 @@ impl Bridge {
                 .as_ref()
                 .and_then(|context| context.open_chat_id.as_deref())
                 .filter(|chat| !chat.is_empty())
+                && !scope_belongs_to_chat(scope, clicked_chat)
             {
-                if !scope_belongs_to_chat(scope, clicked_chat) {
-                    tracing::warn!(
-                        scope,
-                        clicked_chat,
-                        "rejected card callback clicked from another chat"
-                    );
-                    return Some("操作已失效，请重新发起。".to_string());
-                }
+                tracing::warn!(
+                    scope,
+                    clicked_chat,
+                    "rejected card callback clicked from another chat"
+                );
+                return Some("操作已失效，请重新发起。".to_string());
             }
             let token = value
                 .get("token")
@@ -2231,6 +2641,62 @@ impl Bridge {
         }
 
         None
+    }
+
+    /// Handle a signed ACP permission card callback.
+    ///
+    /// Routing only reaches here when the value carries no `bridge_token`
+    /// marker, so an agent-rendered callback cannot be reinterpreted as an ACP
+    /// internal action. The broker re-verifies the token/action fields, the
+    /// carrier chat, the pending state/option index, and the initiator-or-admin
+    /// operator rule before resolving the ACP request.
+    async fn handle_acp_permission_callback(
+        self: &Arc<Self>,
+        value: &Value,
+        card_context: Option<&lark_channel::event::CardActionContext>,
+        clicker: &str,
+    ) -> Option<String> {
+        let object = value.as_object()?;
+        let action_name = object.get("action").and_then(Value::as_str)?;
+        let checker = BridgeAcpAdminChecker {
+            bridge: Arc::downgrade(self),
+        };
+        self.acp_interactions
+            .resolve_permission_callback(action_name, object, card_context, clicker, &checker)
+            .await
+    }
+
+    /// Handle a signed ACP elicitation form callback (submit/decline/cancel).
+    ///
+    /// Routing only reaches here when the value carries no `bridge_token`
+    /// marker, so an agent-rendered callback cannot be reinterpreted as an ACP
+    /// internal action. The broker re-verifies the token/action type/fields,
+    /// the carrier chat, pending state, and initiator-or-admin rule. Submit
+    /// callbacks validate and merge CardActionPayload.form_value through the
+    /// shared schema validator; invalid submissions update the card with
+    /// feedback and never send an ACP response.
+    async fn handle_acp_elicitation_callback(
+        self: &Arc<Self>,
+        value: &Value,
+        form_value: Option<&Value>,
+        card_context: Option<&lark_channel::event::CardActionContext>,
+        clicker: &str,
+    ) -> Option<String> {
+        let object = value.as_object()?;
+        let action_name = object.get("action").and_then(Value::as_str)?;
+        let checker = BridgeAcpAdminChecker {
+            bridge: Arc::downgrade(self),
+        };
+        self.acp_interactions
+            .resolve_elicitation_callback(
+                action_name,
+                object,
+                form_value,
+                card_context,
+                clicker,
+                &checker,
+            )
+            .await
     }
 
     /// Handle an allow/deny click on an approval card.
@@ -2485,15 +2951,18 @@ impl Bridge {
     /// run still has a chance to start. Comment runs pass their document
     /// scope as the key, so the same rules apply per document; IM runs pass
     /// the session scope (chat id or `chatId:threadId`).
+    #[allow(dead_code)]
     pub(crate) async fn workspace_cwd(&self, scope: &str) -> PathBuf {
-        let (cwd, default) = {
+        let cwd = {
             let workspaces = self.workspaces.lock().await;
-            (
-                effective_cwd(&workspaces, scope, &self.paths.default_workspace_dir),
-                default_cwd(&workspaces, &self.paths.default_workspace_dir),
-            )
+            effective_cwd(&workspaces, scope, &self.paths.default_workspace_dir)
         };
+        self.ensure_run_cwd(cwd).await
+    }
 
+    /// Ensure a resolved run cwd exists, falling back to the workspace default
+    /// when it cannot be created (deleted, permissions, replaced by a file).
+    async fn ensure_run_cwd(&self, cwd: PathBuf) -> PathBuf {
         match fs::create_dir_all(&cwd) {
             Ok(()) => cwd,
             Err(err) => {
@@ -2502,45 +2971,119 @@ impl Bridge {
                     error = %err,
                     "cannot create workspace; falling back to the default"
                 );
-                if cwd != default {
-                    if let Err(err) = fs::create_dir_all(&default) {
-                        tracing::warn!(
-                            cwd = %default.display(),
-                            error = %err,
-                            "cannot create the default workspace"
-                        );
-                    }
+                let default = {
+                    let workspaces = self.workspaces.lock().await;
+                    default_cwd(&workspaces, &self.paths.default_workspace_dir)
+                };
+                if cwd != default
+                    && let Err(err) = fs::create_dir_all(&default)
+                {
+                    tracing::warn!(
+                        cwd = %default.display(),
+                        error = %err,
+                        "cannot create the default workspace"
+                    );
                 }
                 default
             }
         }
     }
 
-    /// Resumable session id for a run scope, if it was recorded in `cwd`.
-    async fn resume_scope_session(&self, scope: &str, cwd: &str) -> Option<String> {
+    /// Resolve effective settings for `scope` against a specific profile
+    /// snapshot and the bridge's shared stores.
+    async fn resolve_effective_settings_with_profile(
+        &self,
+        profile: &ProfileConfig,
+        scope: &str,
+        headless: bool,
+    ) -> EffectiveSessionSettings {
+        let settings = {
+            let workspaces = self.workspaces.lock().await;
+            let projects = self.projects.lock().await;
+            let scope_settings = self.scope_settings.lock().await;
+            let sources = SettingsSources::new(
+                profile,
+                &workspaces,
+                &projects,
+                &scope_settings,
+                &self.paths.default_workspace_dir,
+            );
+            sources.resolve(scope, headless, None)
+        };
+        for notice in &settings.notices {
+            tracing::warn!(
+                scope,
+                headless,
+                notice = %notice,
+                "effective session settings fell back to a default"
+            );
+        }
+        settings
+    }
+
+    /// Resolve effective settings for `scope` from the current live profile.
+    pub(crate) async fn resolve_effective_settings(
+        &self,
+        scope: &str,
+        headless: bool,
+    ) -> EffectiveSessionSettings {
+        let profile = self.live_profile();
+        self.resolve_effective_settings_with_profile(&profile, scope, headless)
+            .await
+    }
+
+    /// Headless settings (comments/meetings): robot defaults, ignoring
+    /// interactive scope overrides, with the run cwd prepared on disk.
+    pub(crate) async fn resolve_headless_settings(&self, scope: &str) -> EffectiveSessionSettings {
+        let mut settings = self.resolve_effective_settings(scope, true).await;
+        settings.cwd = self.ensure_run_cwd(settings.cwd).await;
+        settings
+    }
+
+    /// Resumable session id for a run scope bound to `agent` and `cwd`.
+    async fn resume_scope_session(
+        &self,
+        scope: &str,
+        agent: AgentKind,
+        cwd: &str,
+    ) -> Option<String> {
         self.sessions
             .lock()
             .await
-            .resume_for(scope, cwd)
+            .resume_for_agent(scope, agent, cwd)
             .map(str::to_string)
     }
 
-    /// Persist the agent's session id under the run scope.
+    /// Persist the agent's session id under the run scope, bound to `agent`.
     #[cfg(test)]
-    async fn save_scope_session(&self, scope: &str, session_key: &str, cwd: &str) {
-        if let Err(err) = self.sessions.lock().await.set(scope, session_key, cwd) {
+    async fn save_scope_session(
+        &self,
+        scope: &str,
+        agent: AgentKind,
+        session_key: &str,
+        cwd: &str,
+    ) {
+        if let Err(err) = self
+            .sessions
+            .lock()
+            .await
+            .set_agent(scope, agent, session_key, cwd)
+        {
             tracing::warn!(error = %err, "cannot persist session");
         }
     }
 
     /// Persist a run's session only while its scope generation is current.
     ///
-    /// `/new` (and `/cd`, `/ws use`, `/resume`) bumps the generation so a run
-    /// that was already streaming when the user reset the session cannot write
-    /// it back afterwards. Returns whether the session was saved.
+    /// `/clear`, `/cd`, `/session project|agent`, `/ws use` and `/resume` bump
+    /// the generation so a run that was already streaming when the user reset
+    /// the context cannot write it back afterwards. The session is bound to the
+    /// effective `agent` and `cwd`, so another agent never resumes it. Returns
+    /// whether the session was saved.
     pub(crate) async fn save_scope_session_if_current(
         &self,
         scope: &str,
+        agent: AgentKind,
         session_key: &str,
         cwd: &str,
         generation: u64,
@@ -2554,7 +3097,12 @@ impl Bridge {
             );
             return false;
         }
-        if let Err(err) = self.sessions.lock().await.set(scope, session_key, cwd) {
+        if let Err(err) = self
+            .sessions
+            .lock()
+            .await
+            .set_agent(scope, agent, session_key, cwd)
+        {
             tracing::warn!(error = %err, "cannot persist session");
             return false;
         }
@@ -2582,13 +3130,19 @@ impl Bridge {
             .map(|message| message.message_id.clone())
             .unwrap_or_else(|| first.message_id.clone());
         let started = Instant::now();
-        // Snapshot the effective cwd for the whole run: session resume/record
-        // and the agent process must agree even if `/cd` lands mid-run. Topic
-        // scopes get their own cwd entry in the workspace store.
-        let cwd = self.workspace_cwd(&scope).await;
+        // Resolve effective settings once for the whole batch: agent, model,
+        // effort and cwd are snapshotted so a mid-run /cd or /session change
+        // cannot split one batch's session record from its agent process.
+        let mut profile = self.live_profile();
+        let effective = self
+            .resolve_effective_settings_with_profile(&profile, &scope, false)
+            .await;
+        let agent = effective.agent;
+        // Card/COT/approval contexts use the effective agent display name.
+        profile.agent_kind = agent;
+        let cwd = self.ensure_run_cwd(effective.cwd.clone()).await;
         let cwd_str = cwd.to_string_lossy().into_owned();
-        let resume = self.resume_scope_session(&scope, &cwd_str).await;
-        let profile = self.live_profile();
+        let resume = self.resume_scope_session(&scope, agent, &cwd_str).await;
 
         // Resolve every resource on the batch before spawning: downloads are
         // best-effort (a failed attachment is logged and skipped), and the
@@ -2626,10 +3180,10 @@ impl Bridge {
         // the first reasoning event. A rejected create disables the COT path
         // and the run falls back to the progress card (TS
         // `fallback-existing-reply`).
-        if let Some(run) = cot.as_mut() {
-            if !run.start().await {
-                cot = None;
-            }
+        if let Some(run) = cot.as_mut()
+            && !run.start().await
+        {
+            cot = None;
         }
         let cot_path = cot.is_some();
         let card_format = if cot_path {
@@ -2696,23 +3250,60 @@ impl Bridge {
             }
         }
 
-        let spec = AgentSpec {
-            kind: profile.agent_kind,
-            approvals: true,
-            binary: self.agent_binary.clone(),
-            cwd,
+        tracing::info!(
+            scope = %scope,
+            agent = agent.binary_name(),
+            model = ?effective.model,
+            effort = ?effective.effort,
+            cwd = %cwd_str,
+            resume = resume.is_some(),
+            "starting agent run"
+        );
+        let run_permissions = RunPermissions::from_profile(&profile);
+        let acp_ctx = AcpRunContext {
+            scope: scope.clone(),
+            chat_id: chat_id.clone(),
+            source_message_id: Some(last_message_id.clone()),
+            run_id,
+            operator: operator.clone(),
+            agent_name: agent.display_name().to_string(),
+            cwd: cwd.clone(),
+            reply_in_thread: first
+                .thread_id
+                .as_deref()
+                .is_some_and(|thread| !thread.is_empty()),
+            access: run_permissions.effective_access(),
+        };
+        let mut acp_guard =
+            AcpRunCancelGuard::new(Arc::clone(&self.acp_interactions), acp_ctx.clone());
+        let request = AgentRunRequest {
+            kind: agent,
+            binary: None,
+            cwd: cwd.clone(),
             prompt,
             session_id: resume,
-            model: None,
-            permissions: RunPermissions::from_profile(&profile),
+            model: effective.model.clone(),
+            effort: effective.effort.clone(),
+            permissions: run_permissions,
+            approvals: true,
             images: accepted_image_paths(&attachments),
             bot_open_id: self.bot_open_id.clone(),
             bot_name: self.bot_name.clone(),
+            acp_interaction: Some(AcpRunInteraction {
+                ctx: acp_ctx.clone(),
+                handler: Arc::clone(&self.acp_interactions) as Arc<dyn AcpInteractionHandler>,
+            }),
         };
 
-        let mut process = match AgentProcess::spawn(spec).await {
+        let mut process = match self.agent_registry.start_run(request).await {
             Ok(process) => process,
             Err(err) => {
+                tracing::warn!(
+                    scope = %scope,
+                    agent = agent.binary_name(),
+                    error = %err,
+                    "cannot start agent run"
+                );
                 let message = err.to_string();
                 view.apply(&AgentEvent::Error {
                     message: message.clone(),
@@ -2733,8 +3324,10 @@ impl Bridge {
                     reply_mode,
                     started,
                     false,
+                    agent,
                 )
                 .await;
+                acp_guard.disarm();
                 return Err(err);
             }
         };
@@ -2824,6 +3417,7 @@ impl Bridge {
                             render_view,
                             started,
                             format,
+                            agent,
                         )
                         .await
                     {
@@ -2847,7 +3441,7 @@ impl Bridge {
                             message_id.as_deref(),
                             render_view,
                             started,
-                            format,
+                            CardStyle { format, agent },
                         )
                         .await;
                         last_update = Instant::now();
@@ -2948,26 +3542,26 @@ impl Bridge {
                         if let Some(tail) = tail.as_mut() {
                             tail.pending_approval = Some(label.clone());
                         }
-                        if let Some(format) = card_format {
-                            if !paused {
-                                let render_view = tail.as_ref().unwrap_or(&view);
-                                self.refresh_card(
-                                    &scope,
-                                    &mut streaming,
-                                    message_id.as_deref(),
-                                    render_view,
-                                    started,
-                                    format,
-                                )
-                                .await;
-                                last_update = Instant::now();
-                            }
+                        if let Some(format) = card_format
+                            && !paused
+                        {
+                            let render_view = tail.as_ref().unwrap_or(&view);
+                            self.refresh_card(
+                                &scope,
+                                &mut streaming,
+                                message_id.as_deref(),
+                                render_view,
+                                started,
+                                CardStyle { format, agent },
+                            )
+                            .await;
+                            last_update = Instant::now();
                         }
                         // Claude can grant a session rule only when the CLI
                         // supplied one; Codex supports acceptForSession for
                         // command/file/permission requests.
-                        let allow_session = profile.agent_kind == AgentKind::Codex
-                            || !request.suggestions.is_empty();
+                        let allow_session =
+                            agent == AgentKind::Codex || !request.suggestions.is_empty();
                         let approval_message = if operator.is_empty() {
                             None
                         } else {
@@ -2977,7 +3571,7 @@ impl Bridge {
                                 &last_message_id,
                                 run_id,
                                 &operator,
-                                &format!("{} · {}", profile.agent_kind.display_name(), cwd_str),
+                                &format!("{} · {}", agent.display_name(), cwd_str),
                                 &request,
                                 allow_session,
                             )
@@ -3048,17 +3642,16 @@ impl Bridge {
                             "approval decided"
                         );
                         let card = approval_decided_card(&request.tool_name, status);
-                        if let Ok(card) = lark_channel::Card::from_value(card) {
-                            if let Err(err) = self
+                        if let Ok(card) = lark_channel::Card::from_value(card)
+                            && let Err(err) = self
                                 .transport
                                 .update_card_message(&approval_message, &card)
                                 .await
-                            {
-                                tracing::warn!(
-                                    error = %err,
-                                    "cannot update the decided approval card"
-                                );
-                            }
+                        {
+                            tracing::warn!(
+                                error = %err,
+                                "cannot update the decided approval card"
+                            );
                         }
                         view.pending_approval = None;
                         if let Some(tail) = tail.as_mut() {
@@ -3073,20 +3666,20 @@ impl Bridge {
                             stop_run = true;
                             break;
                         }
-                        if let Some(format) = card_format {
-                            if !paused {
-                                let render_view = tail.as_ref().unwrap_or(&view);
-                                self.refresh_card(
-                                    &scope,
-                                    &mut streaming,
-                                    message_id.as_deref(),
-                                    render_view,
-                                    started,
-                                    format,
-                                )
-                                .await;
-                                last_update = Instant::now();
-                            }
+                        if let Some(format) = card_format
+                            && !paused
+                        {
+                            let render_view = tail.as_ref().unwrap_or(&view);
+                            self.refresh_card(
+                                &scope,
+                                &mut streaming,
+                                message_id.as_deref(),
+                                render_view,
+                                started,
+                                CardStyle { format, agent },
+                            )
+                            .await;
+                            last_update = Instant::now();
                         }
                         if view.finished {
                             stop_run = true;
@@ -3140,25 +3733,31 @@ impl Bridge {
                     if view.finished {
                         break;
                     }
-                    if let Some(format) = card_format {
-                        if !paused && last_update.elapsed() >= CARD_UPDATE_INTERVAL {
-                            let render_view = tail.as_ref().unwrap_or(&view);
-                            self.refresh_card(
-                                &scope,
-                                &mut streaming,
-                                message_id.as_deref(),
-                                render_view,
-                                started,
-                                format,
-                            )
-                            .await;
-                            last_update = Instant::now();
-                        }
+                    if let Some(format) = card_format
+                        && !paused
+                        && last_update.elapsed() >= CARD_UPDATE_INTERVAL
+                    {
+                        let render_view = tail.as_ref().unwrap_or(&view);
+                        self.refresh_card(
+                            &scope,
+                            &mut streaming,
+                            message_id.as_deref(),
+                            render_view,
+                            started,
+                            CardStyle { format, agent },
+                        )
+                        .await;
+                        last_update = Instant::now();
                     }
                     pending = EventSource::next_events(&mut process);
                 }
             }
         }
+
+        // Any ACP approval card still pending when the run loop exits is
+        // invalidated immediately, before the final reply is rendered.
+        self.acp_interactions.cancel_run(&acp_ctx).await;
+        acp_guard.disarm();
 
         // Approval runs keep stdin open for control responses; close it so a
         // finished Claude process can exit before `finalize` reports.
@@ -3176,10 +3775,10 @@ impl Bridge {
         }
 
         if let Some(key) = view.session_key().map(str::to_string) {
-            // Saves from runs that started before a `/new` (or another session
-            // reset) are dropped, so a slow finish cannot resurrect the session
-            // the user just cleared.
-            self.save_scope_session_if_current(&scope, &key, &cwd_str, generation)
+            // Saves from runs that started before a `/clear` (or another
+            // context reset) are dropped, so a slow finish cannot resurrect the
+            // context the user just cleared.
+            self.save_scope_session_if_current(&scope, agent, &key, &cwd_str, generation)
                 .await;
         }
 
@@ -3225,6 +3824,7 @@ impl Bridge {
             reply_mode,
             started,
             paused,
+            agent,
         )
         .await;
         Ok(())
@@ -3244,8 +3844,10 @@ impl Bridge {
         reply_mode: MessageReplyMode,
         started: Instant,
         paused: bool,
+        agent: AgentKind,
     ) {
-        let profile = self.live_profile();
+        let mut profile = self.live_profile();
+        profile.agent_kind = agent;
         // Text mode has no progress message at all: post the full rendered
         // answer (including terminal notices such as "⏹ 已被中断").
         if reply_mode == MessageReplyMode::Text {
@@ -3281,7 +3883,7 @@ impl Bridge {
                             }
                         }
                         if self
-                            .update_card(scope, message_id, view, started, format)
+                            .update_card(scope, message_id, view, started, format, agent)
                             .await
                         {
                             return;
@@ -3291,7 +3893,7 @@ impl Bridge {
                         // Whole-card PUT with streaming mode off and no stop
                         // button (build_card omits the button when `stop` is
                         // None). set_card applies the card safe-age guard.
-                        let card = self.final_card(view, started);
+                        let card = self.final_card(view, started, agent);
                         match handle.set_card(&card).await {
                             Ok(true) => return,
                             Ok(false) => {
@@ -3307,7 +3909,7 @@ impl Bridge {
                             }
                         }
                         if self
-                            .update_card(scope, message_id, view, started, format)
+                            .update_card(scope, message_id, view, started, format, agent)
                             .await
                         {
                             return;
@@ -3316,7 +3918,7 @@ impl Bridge {
                 }
             } else if started.elapsed() < self.card_safe_age
                 && self
-                    .update_card(scope, message_id, view, started, format)
+                    .update_card(scope, message_id, view, started, format, agent)
                     .await
             {
                 return;
@@ -3340,7 +3942,7 @@ impl Bridge {
                 // keeps its note, and the complete answer goes out as a fresh
                 // card. A card send failure falls back to markdown rather than
                 // losing the answer.
-                let card = self.final_card(view, started);
+                let card = self.final_card(view, started, agent);
                 match reply::send_card(&*self.transport, scope, chat_id, source_message_id, &card)
                     .await
                 {
@@ -3408,32 +4010,33 @@ impl Bridge {
         message_id: Option<&str>,
         view: &RunView,
         started: Instant,
-        format: CardFormat,
+        style: CardStyle,
     ) {
-        if let Some(handle) = streaming.as_mut() {
-            if handle.is_live() {
-                let card = larkline_lark::enable_streaming(
-                    self.live_card_for(scope, view, started, format),
-                )
-                .expect("builder-produced run card is valid");
-                match handle.set_card(&card).await {
-                    Ok(true) => return,
-                    Ok(false) => {
-                        tracing::debug!(
-                            "streaming card window closed; falling back to message updates"
-                        );
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            "streaming card update failed; falling back to message updates"
-                        );
-                    }
+        let CardStyle { format, agent } = style;
+        if let Some(handle) = streaming.as_mut()
+            && handle.is_live()
+        {
+            let card = larkline_lark::enable_streaming(
+                self.live_card_for(scope, view, started, format, agent),
+            )
+            .expect("builder-produced run card is valid");
+            match handle.set_card(&card).await {
+                Ok(true) => return,
+                Ok(false) => {
+                    tracing::debug!(
+                        "streaming card window closed; falling back to message updates"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "streaming card update failed; falling back to message updates"
+                    );
                 }
             }
         }
         if started.elapsed() < self.card_safe_age {
-            self.update_card(scope, message_id, view, started, format)
+            self.update_card(scope, message_id, view, started, format, agent)
                 .await;
         }
     }
@@ -3449,9 +4052,11 @@ impl Bridge {
         message_id: Option<&str>,
         view: &RunView,
         started: Instant,
-        format: CardFormat,
+        style: CardStyle,
     ) {
-        let profile = self.live_profile();
+        let CardStyle { format, agent } = style;
+        let mut profile = self.live_profile();
+        profile.agent_kind = agent;
         let card = match format {
             CardFormat::Rich => paused_rich_card(&profile, view, started),
             CardFormat::Markdown => build_markdown_card(&profile, view, true),
@@ -3469,12 +4074,11 @@ impl Bridge {
                 ),
             }
         }
-        if !written {
-            if let Some(message_id) = message_id {
-                if let Err(err) = self.transport.update_card_message(message_id, &card).await {
-                    tracing::warn!(error = %err, "paused message-card update failed");
-                }
-            }
+        if !written
+            && let Some(message_id) = message_id
+            && let Err(err) = self.transport.update_card_message(message_id, &card).await
+        {
+            tracing::warn!(error = %err, "paused message-card update failed");
         }
         tracing::info!(
             scope,
@@ -3641,8 +4245,8 @@ impl Bridge {
                     // A click can race the timeout; prefer a decision already
                     // sitting in the channel before writing the denial.
                     while let Ok(decision) = rx.try_recv() {
-                        if let InteractionDecision::Approval { request_id, choice, by } = decision {
-                            if request_id == request.request_id {
+                        if let InteractionDecision::Approval { request_id, choice, by } = decision
+                            && request_id == request.request_id {
                                 return self
                                     .finish_approval(
                                         process,
@@ -3653,7 +4257,6 @@ impl Bridge {
                                     )
                                     .await;
                             }
-                        }
                     }
                     if let Err(err) = process
                         .respond_to_permission(
@@ -3743,13 +4346,11 @@ impl Bridge {
             tracing::warn!("question card is not a valid CardKit document");
             return None;
         };
-        if update {
-            if let Some(message_id) = question.card_message_id.as_deref() {
-                if let Err(err) = self.transport.update_card_message(message_id, &card).await {
-                    tracing::warn!(error = %err, "cannot update the question card");
-                }
-                return Some(message_id.to_string());
+        if update && let Some(message_id) = question.card_message_id.as_deref() {
+            if let Err(err) = self.transport.update_card_message(message_id, &card).await {
+                tracing::warn!(error = %err, "cannot update the question card");
             }
+            return Some(message_id.to_string());
         }
         match reply::send_card(
             &*self.transport,
@@ -4388,13 +4989,15 @@ impl Bridge {
         view: &RunView,
         started: Instant,
         format: CardFormat,
+        agent: AgentKind,
     ) -> bool {
-        let profile = self.live_profile();
+        let mut profile = self.live_profile();
+        profile.agent_kind = agent;
         let next_view = RunView {
             continuation_note: Some(STREAM_CONTINUATION_NOTE.to_string()),
             ..RunView::default()
         };
-        let next_card = self.live_card_for(scope, &next_view, started, format);
+        let next_card = self.live_card_for(scope, &next_view, started, format, agent);
         let next = match reply::start_streaming_card(
             &*self.transport,
             scope,
@@ -4433,12 +5036,11 @@ impl Bridge {
                 ),
             }
         }
-        if !written {
-            if let Some(old_id) = message_id.as_deref() {
-                if let Err(err) = self.transport.update_card_message(old_id, &head).await {
-                    tracing::warn!(error = %err, "rollover message-card update failed");
-                }
-            }
+        if !written
+            && let Some(old_id) = message_id.as_deref()
+            && let Err(err) = self.transport.update_card_message(old_id, &head).await
+        {
+            tracing::warn!(error = %err, "rollover message-card update failed");
         }
 
         *message_id = Some(next.message_id().to_string());
@@ -4463,8 +5065,10 @@ impl Bridge {
         view: &RunView,
         started: Instant,
         format: CardFormat,
+        agent: AgentKind,
     ) -> lark_channel::Card {
-        let profile = self.live_profile();
+        let mut profile = self.live_profile();
+        profile.agent_kind = agent;
         match format {
             CardFormat::Rich => {
                 let token = if view.finished {
@@ -4485,8 +5089,10 @@ impl Bridge {
     }
 
     /// Card for the last frame (streaming mode off, no stop button).
-    fn final_card(&self, view: &RunView, started: Instant) -> lark_channel::Card {
-        build_card(&self.live_profile(), view, card_status(view), started, None)
+    fn final_card(&self, view: &RunView, started: Instant, agent: AgentKind) -> lark_channel::Card {
+        let mut profile = self.live_profile();
+        profile.agent_kind = agent;
+        build_card(&profile, view, card_status(view), started, None)
     }
 
     async fn update_card(
@@ -4496,11 +5102,12 @@ impl Bridge {
         view: &RunView,
         started: Instant,
         format: CardFormat,
+        agent: AgentKind,
     ) -> bool {
         let Some(message_id) = message_id else {
             return false;
         };
-        let card = self.live_card_for(scope, view, started, format);
+        let card = self.live_card_for(scope, view, started, format, agent);
         match self.transport.update_card_message(message_id, &card).await {
             Ok(()) => true,
             Err(err) => {
@@ -4621,28 +5228,48 @@ pub(crate) struct BridgeMeetingHost {
 
 #[async_trait]
 impl MeetingHost for BridgeMeetingHost {
-    async fn workspace_cwd(&self, scope: &str) -> PathBuf {
+    async fn headless_settings(&self, scope: &str) -> EffectiveSessionSettings {
         match self.bridge.upgrade() {
-            Some(bridge) => Bridge::workspace_cwd(&bridge, scope).await,
-            None => std::env::temp_dir(),
+            Some(bridge) => bridge.resolve_headless_settings(scope).await,
+            None => EffectiveSessionSettings {
+                project_name: None,
+                cwd: std::env::temp_dir(),
+                agent: AgentKind::Claude,
+                model: None,
+                effort: None,
+                headless: true,
+                notices: Vec::new(),
+            },
         }
     }
 
-    async fn resume_session(&self, scope: &str, cwd: &str) -> Option<String> {
+    async fn start_headless_run(&self, request: AgentRunRequest) -> anyhow::Result<AgentProcess> {
+        match self.bridge.upgrade() {
+            Some(bridge) => bridge.agent_registry.start_run(request).await,
+            None => Err(anyhow::anyhow!("bridge is no longer available")),
+        }
+    }
+
+    async fn resume_session(&self, scope: &str, agent: AgentKind, cwd: &str) -> Option<String> {
         let bridge = self.bridge.upgrade()?;
         bridge
             .sessions
             .lock()
             .await
-            .resume_for(scope, cwd)
+            .resume_for_agent(scope, agent, cwd)
             .map(str::to_string)
     }
 
-    async fn save_session(&self, scope: &str, session_key: &str, cwd: &str) {
+    async fn save_session(&self, scope: &str, agent: AgentKind, session_key: &str, cwd: &str) {
         let Some(bridge) = self.bridge.upgrade() else {
             return;
         };
-        if let Err(err) = bridge.sessions.lock().await.set(scope, session_key, cwd) {
+        if let Err(err) = bridge
+            .sessions
+            .lock()
+            .await
+            .set_agent(scope, agent, session_key, cwd)
+        {
             tracing::warn!(error = %err, "cannot persist meeting session");
         }
     }
@@ -5405,21 +6032,9 @@ fn truncate_chars(value: &str, max: usize) -> String {
     }
 }
 
-/// Profile-configured default cwd (`workspaces.default`), if any.
-///
-/// The profile schema keeps untyped fields in `extra`; empty/blank values are
-/// ignored, matching the TypeScript normalizer.
-pub(crate) fn profile_default_workspace(profile: &ProfileConfig) -> Option<PathBuf> {
-    profile
-        .extra
-        .get("workspaces")
-        .and_then(Value::as_object)
-        .and_then(|workspaces| workspaces.get("default"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-}
+/// Profile-configured default cwd (`workspaces.default`), shared with the
+/// effective-settings resolver in `session_settings`.
+pub(crate) use crate::session_settings::profile_default_workspace;
 
 /// Validate and canonicalize a `/cd` argument.
 ///
@@ -5685,9 +6300,10 @@ mod tests {
     use lark_channel::event::{
         CardActionContext, CardActionOperator, CardActionPayload, EventContext,
     };
-    use larkline_core::RootConfig;
     use larkline_core::config::{Access, AgentKind};
+    use larkline_core::{RootConfig, ScopeSettings, SessionDefaults};
 
+    use crate::agent_registry::{AgentAdapter, AgentAvailability};
     use crate::callback::{CallbackKey, CallbackSignInput};
     use crate::owner::OwnerSource;
     use crate::render::Terminal;
@@ -6217,6 +6833,80 @@ mod tests {
             returned,
         );
         assert!(watchdog.deadline().is_some());
+    }
+
+    #[test]
+    fn idle_watchdog_pauses_while_an_acp_interaction_is_pending() {
+        let start = tokio::time::Instant::now();
+        let mut watchdog = IdleWatchdog::new(Some(1), Duration::from_secs(60), start);
+        watchdog.observe(
+            &AgentEvent::InteractionPending {
+                request_id: "acp-1-1".into(),
+            },
+            start,
+        );
+        assert_eq!(watchdog.deadline(), None);
+        // Streaming text or tool updates while an approval card is pending
+        // must not re-arm the idle timer.
+        let later = start + Duration::from_secs(30);
+        watchdog.observe(
+            &AgentEvent::Text {
+                delta: "still streaming while waiting".into(),
+            },
+            later,
+        );
+        assert_eq!(watchdog.deadline(), None);
+        watchdog.observe(
+            &AgentEvent::ToolUse {
+                id: "t1".into(),
+                name: "Read".into(),
+                input: json!({}),
+            },
+            later,
+        );
+        assert_eq!(watchdog.deadline(), None);
+        watchdog.observe(
+            &AgentEvent::InteractionResolved {
+                request_id: "acp-1-1".into(),
+            },
+            later,
+        );
+        // The tool is still in flight, so resolving alone does not re-arm.
+        assert_eq!(watchdog.deadline(), None);
+        let returned = later + Duration::from_secs(5);
+        watchdog.observe(
+            &AgentEvent::ToolResult {
+                id: "t1".into(),
+                output: "ok".into(),
+                is_error: false,
+            },
+            returned,
+        );
+        assert_eq!(
+            watchdog.deadline(),
+            Some(returned + Duration::from_secs(60))
+        );
+
+        // Pending then resolved without a tool re-arms from the resolution.
+        watchdog.observe(
+            &AgentEvent::InteractionPending {
+                request_id: "acp-1-2".into(),
+            },
+            returned,
+        );
+        assert_eq!(watchdog.deadline(), None);
+        let resolved = returned + Duration::from_secs(7);
+        watchdog.observe(
+            &AgentEvent::InteractionResolved {
+                request_id: "acp-1-2".into(),
+            },
+            resolved,
+        );
+        assert_eq!(
+            watchdog.deadline(),
+            Some(resolved + Duration::from_secs(60))
+        );
+        assert!(watchdog.pending_interactions.is_empty());
     }
 
     #[test]
@@ -7314,6 +8004,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn elicitation_callbacks_respect_bridge_token_guard_and_never_forward_internal_actions() {
+        let root = tempfile::tempdir().unwrap();
+        let bridge = test_bridge(root.path(), callback_profile("s3cret"));
+        let token = sign_callback("s3cret", "nonce_elicitation_action_name");
+        let agent_event = card_action_event(json!({
+            "__bridge_cb": true,
+            "bridge_token": token,
+            "action": "acp_elicitation:submit:7:req-1:ou_1",
+            "action_type": "submit",
+            "scope": "oc_1",
+            "operator": "ou_1",
+            "run_id": 7,
+            "request_id": "req-1"
+        }));
+        assert!(bridge.handle_card_action(&agent_event).await.is_none());
+        let batch = take_batch(&bridge);
+        assert_eq!(batch.len(), 1);
+        assert!(
+            batch[0]
+                .text
+                .contains("acp_elicitation:submit:7:req-1:ou_1"),
+            "{}",
+            batch[0].text
+        );
+
+        let internal = card_action_event(json!({
+            "__bridge_cb": true,
+            "action": "acp_elicitation:submit:7:req-1:ou_1",
+            "action_type": "submit",
+            "scope": "oc_1",
+            "operator": "ou_1",
+            "run_id": 7,
+            "request_id": "req-1",
+            "token": "forged"
+        }));
+        let status = bridge.handle_card_action(&internal).await;
+        assert_eq!(status.as_deref(), Some("操作已失效，请重新发起。"));
+        assert!(take_batch(&bridge).is_empty());
+    }
+
+    #[tokio::test]
     async fn agent_callback_with_a_forged_token_is_dropped() {
         let root = tempfile::tempdir().unwrap();
         let bridge = test_bridge(root.path(), callback_profile("s3cret"));
@@ -7591,32 +8322,32 @@ mod tests {
         let scope_b = scope_key(&topic_message("oc_1", "omt_b", "om_b", "ou_1", "b"));
 
         bridge
-            .save_scope_session(&scope_a, "sess-a", "/work/topic-a")
+            .save_scope_session(&scope_a, AgentKind::Claude, "sess-a", "/work/topic-a")
             .await;
         bridge
-            .save_scope_session(&scope_b, "sess-b", "/work/topic-b")
+            .save_scope_session(&scope_b, AgentKind::Claude, "sess-b", "/work/topic-b")
             .await;
         bridge
-            .save_scope_session("oc_1", "sess-chat", "/work/chat")
+            .save_scope_session("oc_1", AgentKind::Claude, "sess-chat", "/work/chat")
             .await;
 
         assert_eq!(
             bridge
-                .resume_scope_session(&scope_a, "/work/topic-a")
+                .resume_scope_session(&scope_a, AgentKind::Claude, "/work/topic-a")
                 .await
                 .as_deref(),
             Some("sess-a")
         );
         assert_eq!(
             bridge
-                .resume_scope_session(&scope_b, "/work/topic-b")
+                .resume_scope_session(&scope_b, AgentKind::Claude, "/work/topic-b")
                 .await
                 .as_deref(),
             Some("sess-b")
         );
         assert_eq!(
             bridge
-                .resume_scope_session("oc_1", "/work/chat")
+                .resume_scope_session("oc_1", AgentKind::Claude, "/work/chat")
                 .await
                 .as_deref(),
             Some("sess-chat")
@@ -7624,41 +8355,57 @@ mod tests {
         // A topic never resumes a sibling's session (or the chat-level one),
         // and a stale cwd still invalidates the entry.
         assert_eq!(
-            bridge.resume_scope_session(&scope_a, "/work/topic-b").await,
+            bridge
+                .resume_scope_session(&scope_a, AgentKind::Claude, "/work/topic-b")
+                .await,
             None
         );
         assert_eq!(
-            bridge.resume_scope_session(&scope_b, "/work/chat").await,
+            bridge
+                .resume_scope_session(&scope_b, AgentKind::Claude, "/work/chat")
+                .await,
             None
         );
         assert_eq!(
-            bridge.resume_scope_session("oc_1", "/work/topic-a").await,
+            bridge
+                .resume_scope_session("oc_1", AgentKind::Claude, "/work/topic-a")
+                .await,
             None
         );
     }
 
     #[tokio::test]
-    async fn new_command_clears_only_the_topic_session() {
+    async fn clear_command_clears_only_the_topic_session() {
         let root = tempfile::tempdir().unwrap();
         let bridge = test_bridge(root.path(), profile());
         let scope_a = scope_key(&topic_message("oc_1", "omt_a", "om_a", "ou_1", "a"));
         let scope_b = scope_key(&topic_message("oc_1", "omt_b", "om_b", "ou_1", "b"));
-        bridge.save_scope_session(&scope_a, "sess-a", "/work").await;
-        bridge.save_scope_session(&scope_b, "sess-b", "/work").await;
+        bridge
+            .save_scope_session(&scope_a, AgentKind::Claude, "sess-a", "/work")
+            .await;
+        bridge
+            .save_scope_session(&scope_b, AgentKind::Claude, "sess-b", "/work")
+            .await;
 
         let reply = bridge
             .handle_command(
-                &topic_message("oc_1", "omt_a", "om_new", "ou_1", "/new"),
-                "/new",
+                &topic_message("oc_1", "omt_a", "om_new", "ou_1", "/clear"),
+                "/clear",
             )
             .await
             .expect("handled");
-        assert!(reply.contains("新会话"), "{reply}");
+        assert!(reply.contains("清空上下文"), "{reply}");
+        assert!(reply.contains("保留"), "{reply}");
 
-        assert_eq!(bridge.resume_scope_session(&scope_a, "/work").await, None);
         assert_eq!(
             bridge
-                .resume_scope_session(&scope_b, "/work")
+                .resume_scope_session(&scope_a, AgentKind::Claude, "/work")
+                .await,
+            None
+        );
+        assert_eq!(
+            bridge
+                .resume_scope_session(&scope_b, AgentKind::Claude, "/work")
                 .await
                 .as_deref(),
             Some("sess-b")
@@ -7916,8 +8663,10 @@ mod tests {
             ..Access::default()
         });
         let paths = AppPaths::resolve(root.path(), "test").unwrap();
-        let mut root_config = RootConfig::default();
-        root_config.active_profile = "test".into();
+        let mut root_config = RootConfig {
+            active_profile: "test".into(),
+            ..RootConfig::default()
+        };
         root_config.profiles.insert("test".into(), profile.clone());
         larkline_core::store::save_root(&paths.config_file, &root_config).unwrap();
         let bridge = test_bridge(root.path(), profile);
@@ -7973,8 +8722,10 @@ mod tests {
             ..Access::default()
         });
         let paths = AppPaths::resolve(root.path(), "test").unwrap();
-        let mut root_config = RootConfig::default();
-        root_config.active_profile = "test".into();
+        let mut root_config = RootConfig {
+            active_profile: "test".into(),
+            ..RootConfig::default()
+        };
         root_config.profiles.insert("test".into(), profile.clone());
         larkline_core::store::save_root(&paths.config_file, &root_config).unwrap();
         let bridge = test_bridge(root.path(), profile);
@@ -8012,8 +8763,10 @@ mod tests {
             ..Access::default()
         });
         let paths = AppPaths::resolve(root.path(), "test").unwrap();
-        let mut root_config = RootConfig::default();
-        root_config.active_profile = "test".into();
+        let mut root_config = RootConfig {
+            active_profile: "test".into(),
+            ..RootConfig::default()
+        };
         root_config.profiles.insert("test".into(), profile.clone());
         larkline_core::store::save_root(&paths.config_file, &root_config).unwrap();
         let bridge = test_bridge(root.path(), profile);
@@ -8162,8 +8915,10 @@ mod tests {
         source: Arc<FakeOwnerSource>,
     ) -> Arc<Bridge> {
         let paths = AppPaths::resolve(root, "test").unwrap();
-        let mut root_config = RootConfig::default();
-        root_config.active_profile = "test".into();
+        let mut root_config = RootConfig {
+            active_profile: "test".into(),
+            ..RootConfig::default()
+        };
         root_config.profiles.insert("test".into(), profile.clone());
         larkline_core::store::save_root(&paths.config_file, &root_config).unwrap();
         test_bridge_with_owner(root, profile, source)
@@ -8657,7 +9412,12 @@ mod tests {
             .sessions
             .lock()
             .await
-            .set("oc_1", "sess-123456789", &cwd.to_string_lossy())
+            .set_agent(
+                "oc_1",
+                AgentKind::Claude,
+                "sess-123456789",
+                &cwd.to_string_lossy(),
+            )
             .unwrap();
 
         let reply = bridge
@@ -8667,6 +9427,11 @@ mod tests {
         for expected in [
             "profile: test",
             "agent: Claude Code",
+            "model: 跟随默认",
+            "effort: 跟随默认",
+            "project: (未设置)",
+            "bot defaults: agent Claude Code",
+            "available agents:",
             "app id: (未配置)",
             "tenant: (未配置)",
             "reply mode: markdown",
@@ -8722,6 +9487,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn status_and_help_expose_opencode_runtime_snapshot_and_limitations() {
+        let root = tempfile::tempdir().unwrap();
+        let bridge = test_bridge(root.path(), profile());
+        let cwd = root.path().join("workspace");
+        fs::create_dir_all(&cwd).unwrap();
+        let cwd_text = cwd.canonicalize().unwrap().to_string_lossy().to_string();
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .set(
+                "oc_1",
+                ScopeSettings {
+                    cwd: Some(cwd_text.clone()),
+                    agent_id: Some(AgentKind::Opencode),
+                    model: Some("p/m2".into()),
+                    effort: Some("high".into()),
+                    ..ScopeSettings::default()
+                },
+            )
+            .unwrap();
+        bridge
+            .sessions
+            .lock()
+            .await
+            .set_agent("oc_1", AgentKind::Opencode, "sess-abcdef123456", &cwd_text)
+            .unwrap();
+        bridge.agent_registry().register(Arc::new(SpyAdapter {
+            kind: AgentKind::Opencode,
+            requests: Arc::new(StdMutex::new(Vec::new())),
+            closes: Arc::new(AtomicUsize::new(0)),
+            snapshot: crate::agent_registry::AgentRuntimeSnapshot {
+                runtime_started: Some(true),
+                version: Some("opencode test 1.2.3".into()),
+                current_model: Some("p/m2".into()),
+                current_effort: Some("high".into()),
+                config_options: vec![crate::agent_registry::AgentConfigOptionView {
+                    id: "model".into(),
+                    name: "Model".into(),
+                    current: Some("p/m2".into()),
+                }],
+            },
+        }));
+
+        let status = bridge
+            .handle_command(&message("om_status", "ou_1", "user", "/status"), "/status")
+            .await
+            .expect("handled");
+        for expected in [
+            "agent: OpenCode",
+            "model: p/m2",
+            "effort: high",
+            "agent version: opencode test 1.2.3",
+            "runtime: running",
+            "runtime config: model=p/m2, effort=high",
+            "config options: model=p/m2",
+            "session: 可恢复（sess-abc…）",
+        ] {
+            assert!(status.contains(expected), "{expected} missing: {status}");
+        }
+
+        let help = bridge
+            .handle_command(&message("om_help", "ou_1", "user", "/help"), "/help")
+            .await
+            .expect("handled");
+        for expected in [
+            "OpenCode 说明",
+            "opencode auth login",
+            "同名斜杠命令",
+            "/new chat",
+            "/session",
+            "/clear",
+        ] {
+            assert!(help.contains(expected), "{expected} missing: {help}");
+        }
+    }
+
+    #[tokio::test]
     async fn reset_command_clears_only_the_current_scope_session() {
         let root = tempfile::tempdir().unwrap();
         let bridge = test_bridge(root.path(), profile());
@@ -8730,23 +9573,38 @@ mod tests {
             .sessions
             .lock()
             .await
-            .set("oc_1", "sess-a", &cwd)
+            .set_agent("oc_1", AgentKind::Claude, "sess-a", &cwd)
             .unwrap();
         bridge
             .sessions
             .lock()
             .await
-            .set("oc_2", "sess-b", &cwd)
+            .set_agent("oc_2", AgentKind::Claude, "sess-b", &cwd)
             .unwrap();
 
         let reply = bridge
-            .handle_command(&message("om_1", "ou_1", "user", "/reset"), "/reset")
+            .handle_command(&message("om_1", "ou_1", "user", "/clear"), "/clear")
             .await
             .expect("handled");
-        assert!(reply.contains("新会话"), "{reply}");
-        assert_eq!(bridge.resume_scope_session("oc_1", &cwd).await, None);
+        assert!(reply.contains("清空上下文"), "{reply}");
+        assert!(reply.contains("保留"), "{reply}");
+
+        let reset = bridge
+            .handle_command(&message("om_2", "ou_1", "user", "/reset"), "/reset")
+            .await
+            .expect("handled");
+        assert!(reset.contains("清空上下文"), "{reset}");
         assert_eq!(
-            bridge.resume_scope_session("oc_2", &cwd).await.as_deref(),
+            bridge
+                .resume_scope_session("oc_1", AgentKind::Claude, &cwd)
+                .await,
+            None
+        );
+        assert_eq!(
+            bridge
+                .resume_scope_session("oc_2", AgentKind::Claude, &cwd)
+                .await
+                .as_deref(),
             Some("sess-b")
         );
     }
@@ -8762,7 +9620,10 @@ mod tests {
 
         for command in [
             "/new",
+            "/new chat",
+            "/clear",
             "/reset",
+            "/session",
             "/cd",
             "/pwd",
             "/ws",
@@ -8785,11 +9646,16 @@ mod tests {
         ] {
             assert!(reply.contains(command), "{command} missing: {reply}");
         }
-        // The parity fixes are visible in the help text too: `/cd` is
-        // admin-gated, supports `~`, and resets the session; `/new` interrupts.
+        // The new semantics are visible in help too: `/clear` clears context
+        // while keeping settings, `/new` creates a session (and is not the old
+        // clear-context command), and `/session` exposes scope settings.
         assert!(reply.contains("/cd <绝对路径|~/子路径>"), "{reply}");
         assert!(reply.contains("会重置 session"), "{reply}");
-        assert!(reply.contains("中断当前任务并开启新会话"), "{reply}");
+        assert!(reply.contains("清空上下文"), "{reply}");
+        assert!(reply.contains("保留会话设置"), "{reply}");
+        assert!(reply.contains("/new chat"), "{reply}");
+        assert!(reply.contains("/session ["), "{reply}");
+        assert!(reply.contains("兼容别名"), "{reply}");
     }
 
     #[tokio::test]
@@ -9130,5 +9996,518 @@ mod tests {
         assert!(truncated);
         assert!(large.contains("完整参数超过飞书卡片上限"));
         assert!(large.len() <= 12_000 + 80);
+    }
+
+    struct SpyAdapter {
+        kind: AgentKind,
+        requests: Arc<StdMutex<Vec<AgentRunRequest>>>,
+        closes: Arc<AtomicUsize>,
+        snapshot: crate::agent_registry::AgentRuntimeSnapshot,
+    }
+
+    #[async_trait]
+    impl AgentAdapter for SpyAdapter {
+        fn kind(&self) -> AgentKind {
+            self.kind
+        }
+
+        async fn availability(&self) -> AgentAvailability {
+            AgentAvailability::available(PathBuf::from("/fake/spy-agent"))
+        }
+
+        async fn capabilities(
+            &self,
+            _project: Option<&Path>,
+        ) -> crate::agent_settings::AgentCapabilities {
+            crate::agent_settings::static_capabilities(self.kind)
+        }
+
+        async fn start_run(&self, request: AgentRunRequest) -> anyhow::Result<AgentProcess> {
+            self.requests.lock().unwrap().push(request);
+            Err(anyhow::anyhow!("spy adapter start"))
+        }
+
+        fn runtime_snapshot(
+            &self,
+            _project: Option<&Path>,
+            _session_id: Option<&str>,
+        ) -> crate::agent_registry::AgentRuntimeSnapshot {
+            self.snapshot.clone()
+        }
+
+        async fn close(&self) -> anyhow::Result<()> {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_migrates_legacy_state_once_and_discovers_legacy_cd() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy_dir = root.path().join("legacy-work");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_cwd = legacy_dir.to_string_lossy().into_owned();
+        let paths = AppPaths::resolve(root.path(), "test").expect("app paths");
+        fs::create_dir_all(&paths.profile_dir).unwrap();
+        fs::write(
+            &paths.workspaces_file,
+            serde_json::to_vec(&json!({
+                "chats": { "oc_legacy": { "cwd": legacy_cwd } },
+                "named": { "legacy-project": legacy_cwd }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &paths.sessions_file,
+            serde_json::to_vec(&json!({
+                "oc_legacy": {
+                    "sessionId": "sess-legacy",
+                    "cwd": legacy_cwd,
+                    "updatedAt": 1
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let bridge = test_bridge(root.path(), profile());
+        assert_eq!(
+            bridge
+                .projects_store()
+                .lock()
+                .await
+                .get("legacy-project")
+                .map(|entry| entry.path.clone()),
+            Some(legacy_cwd.clone())
+        );
+        assert_eq!(
+            bridge
+                .scope_settings_store()
+                .lock()
+                .await
+                .get("oc_legacy")
+                .and_then(|settings| settings.cwd.clone()),
+            Some(legacy_cwd.clone())
+        );
+        assert_eq!(
+            bridge
+                .sessions
+                .lock()
+                .await
+                .raw("oc_legacy")
+                .and_then(|entry| entry.agent_id),
+            Some(AgentKind::Claude)
+        );
+
+        let projects_before = fs::read(&paths.projects_file).unwrap();
+        let scopes_before = fs::read(&paths.scope_settings_file).unwrap();
+        let sessions_before = fs::read(&paths.sessions_file).unwrap();
+        let second = test_bridge(root.path(), profile());
+        assert_eq!(fs::read(&paths.projects_file).unwrap(), projects_before);
+        assert_eq!(fs::read(&paths.scope_settings_file).unwrap(), scopes_before);
+        assert_eq!(fs::read(&paths.sessions_file).unwrap(), sessions_before);
+        assert_eq!(
+            second
+                .sessions
+                .lock()
+                .await
+                .raw("oc_legacy")
+                .and_then(|entry| entry.agent_id),
+            Some(AgentKind::Claude)
+        );
+
+        // Old `/cd` only writes the legacy WorkspaceStore; the effective
+        // resolver still discovers that cwd until Task 7 syncs ScopeSettings.
+        let old_cd = root.path().join("old-cd-target");
+        fs::create_dir_all(&old_cd).unwrap();
+        second
+            .workspaces
+            .lock()
+            .await
+            .set("oc_oldcd", &old_cd)
+            .unwrap();
+        let settings = second.resolve_effective_settings("oc_oldcd", false).await;
+        assert_eq!(settings.cwd, old_cd);
+        assert_eq!(second.workspace_cwd("oc_oldcd").await, old_cd);
+    }
+
+    #[tokio::test]
+    async fn transient_run_agent_override_does_not_rewrite_legacy_session_agent() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy_cwd = root.path().join("legacy-cwd");
+        fs::create_dir_all(&legacy_cwd).unwrap();
+        let legacy_cwd_str = legacy_cwd.to_string_lossy().into_owned();
+        let paths = AppPaths::resolve(root.path(), "test").expect("app paths");
+        fs::create_dir_all(&paths.profile_dir).unwrap();
+        fs::write(
+            &paths.sessions_file,
+            serde_json::to_vec(&json!({
+                "oc_legacy": {
+                    "sessionId": "sess-legacy",
+                    "cwd": legacy_cwd_str,
+                    "updatedAt": 1
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let persisted_profile = profile();
+        let persisted_default_agent = persisted_profile.default_agent();
+        assert_eq!(persisted_default_agent, AgentKind::Claude);
+
+        // Mirror the CLI's `--agent codex` transient override: the in-memory
+        // profile selects Codex for this process only.
+        let mut overridden_profile = persisted_profile.clone();
+        overridden_profile.agent_kind = AgentKind::Codex;
+        overridden_profile
+            .defaults
+            .get_or_insert_with(Default::default)
+            .agent = Some(AgentKind::Codex);
+
+        let fake_binary = root.path().join("fake-codex-bin");
+        let channel = Channel::new("cli_test_app", "secret", TenantBrand::Feishu);
+        let bridge = Bridge::new_with_migration_default_agent(
+            channel,
+            overridden_profile,
+            fake_binary.clone(),
+            root.path().join("workspace"),
+            None,
+            None,
+            paths.clone(),
+            None,
+            persisted_default_agent,
+        )
+        .expect("bridge");
+
+        // Legacy agent-less session migrates to the persisted default
+        // (Claude), not the transient CLI override (Codex), both in memory and
+        // on disk.
+        assert_eq!(
+            bridge
+                .sessions
+                .lock()
+                .await
+                .raw("oc_legacy")
+                .and_then(|entry| entry.agent_id),
+            Some(AgentKind::Claude)
+        );
+        let on_disk = SessionStore::load(&paths.sessions_file).expect("reload sessions");
+        assert_eq!(
+            on_disk.raw("oc_legacy").and_then(|entry| entry.agent_id),
+            Some(AgentKind::Claude)
+        );
+        assert_eq!(
+            bridge
+                .resume_scope_session("oc_legacy", AgentKind::Claude, &legacy_cwd_str)
+                .await
+                .as_deref(),
+            Some("sess-legacy")
+        );
+        assert_eq!(
+            bridge
+                .resume_scope_session("oc_legacy", AgentKind::Codex, &legacy_cwd_str)
+                .await,
+            None
+        );
+
+        // The override still drives effective selection and registry binary
+        // configuration for this process.
+        let effective = bridge.resolve_effective_settings("oc_any", false).await;
+        assert_eq!(effective.agent, AgentKind::Codex);
+        assert_eq!(
+            bridge.agent_registry().binary_override(AgentKind::Codex),
+            Some(fake_binary)
+        );
+    }
+
+    #[tokio::test]
+    async fn scope_session_saves_are_bound_to_agent_and_generation() {
+        let root = tempfile::tempdir().unwrap();
+        let bridge = test_bridge(root.path(), profile());
+        bridge
+            .save_scope_session("oc_agent", AgentKind::Claude, "sess-claude", "/work")
+            .await;
+        assert_eq!(
+            bridge
+                .resume_scope_session("oc_agent", AgentKind::Claude, "/work")
+                .await
+                .as_deref(),
+            Some("sess-claude")
+        );
+        assert_eq!(
+            bridge
+                .resume_scope_session("oc_agent", AgentKind::Codex, "/work")
+                .await,
+            None,
+            "a session saved by Claude must not resume under Codex"
+        );
+        assert_eq!(
+            bridge
+                .sessions
+                .lock()
+                .await
+                .raw("oc_agent")
+                .and_then(|entry| entry.agent_id),
+            Some(AgentKind::Claude)
+        );
+
+        let generation = bridge.scope_generation("oc_agent");
+        assert!(
+            bridge
+                .save_scope_session_if_current(
+                    "oc_agent",
+                    AgentKind::Codex,
+                    "sess-codex",
+                    "/work",
+                    generation,
+                )
+                .await
+        );
+        assert_eq!(
+            bridge
+                .resume_scope_session("oc_agent", AgentKind::Codex, "/work")
+                .await
+                .as_deref(),
+            Some("sess-codex")
+        );
+        assert_eq!(
+            bridge
+                .resume_scope_session("oc_agent", AgentKind::Claude, "/work")
+                .await,
+            None
+        );
+
+        bridge.bump_scope_generation("oc_agent");
+        assert!(
+            !bridge
+                .save_scope_session_if_current(
+                    "oc_agent",
+                    AgentKind::Claude,
+                    "sess-late",
+                    "/work",
+                    generation,
+                )
+                .await,
+            "a stale generation must not overwrite the newer session"
+        );
+        assert_eq!(
+            bridge
+                .resume_scope_session("oc_agent", AgentKind::Codex, "/work")
+                .await
+                .as_deref(),
+            Some("sess-codex")
+        );
+    }
+
+    fn profile_with_defaults() -> ProfileConfig {
+        let mut profile = profile();
+        profile.defaults = Some(SessionDefaults {
+            agent: Some(AgentKind::Claude),
+            project: None,
+            model: Some("claude-opus-4-8".into()),
+            effort: Some("high".into()),
+        });
+        profile
+    }
+
+    #[tokio::test]
+    async fn headless_settings_use_robot_defaults_not_scope_overrides() {
+        let root = tempfile::tempdir().unwrap();
+        let bridge = test_bridge(root.path(), profile_with_defaults());
+        let override_cwd = root.path().join("scope-override-cwd");
+        fs::create_dir_all(&override_cwd).unwrap();
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .set(
+                "oc_headless",
+                ScopeSettings {
+                    cwd: Some(override_cwd.to_string_lossy().into_owned()),
+                    agent_id: Some(AgentKind::Codex),
+                    model: Some("gpt-5-codex".into()),
+                    effort: Some("low".into()),
+                    ..ScopeSettings::default()
+                },
+            )
+            .unwrap();
+
+        let interactive = bridge
+            .resolve_effective_settings("oc_headless", false)
+            .await;
+        assert_eq!(interactive.agent, AgentKind::Codex);
+        assert_eq!(interactive.model.as_deref(), Some("gpt-5-codex"));
+        assert_eq!(interactive.effort.as_deref(), Some("low"));
+        assert_eq!(interactive.cwd, override_cwd);
+
+        let headless = bridge.resolve_headless_settings("oc_headless").await;
+        assert!(headless.headless);
+        assert_eq!(headless.agent, AgentKind::Claude);
+        assert_eq!(headless.model.as_deref(), Some("claude-opus-4-8"));
+        assert_eq!(headless.effort.as_deref(), Some("high"));
+        assert_ne!(headless.cwd, override_cwd);
+    }
+
+    #[tokio::test]
+    async fn meeting_host_resolves_headless_defaults_and_starts_via_registry() {
+        let root = tempfile::tempdir().unwrap();
+        let bridge = test_bridge(root.path(), profile_with_defaults());
+        bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .set(
+                "meeting:70001",
+                ScopeSettings {
+                    agent_id: Some(AgentKind::Codex),
+                    model: Some("gpt-5-codex".into()),
+                    effort: Some("low".into()),
+                    ..ScopeSettings::default()
+                },
+            )
+            .unwrap();
+        let requests = Arc::new(StdMutex::new(Vec::new()));
+        bridge.agent_registry().register(Arc::new(SpyAdapter {
+            kind: AgentKind::Claude,
+            requests: Arc::clone(&requests),
+            closes: Arc::new(AtomicUsize::new(0)),
+            snapshot: crate::agent_registry::AgentRuntimeSnapshot::default(),
+        }));
+        let host = BridgeMeetingHost {
+            bridge: Arc::downgrade(&bridge),
+        };
+        let settings = host.headless_settings("meeting:70001").await;
+        assert_eq!(settings.agent, AgentKind::Claude);
+        assert_eq!(settings.model.as_deref(), Some("claude-opus-4-8"));
+        assert_eq!(settings.effort.as_deref(), Some("high"));
+
+        let request = AgentRunRequest {
+            kind: settings.agent,
+            binary: None,
+            cwd: settings.cwd.clone(),
+            prompt: "meeting question".into(),
+            session_id: None,
+            model: settings.model.clone(),
+            effort: settings.effort.clone(),
+            permissions: RunPermissions::default(),
+            approvals: false,
+            images: Vec::new(),
+            bot_open_id: None,
+            bot_name: None,
+            acp_interaction: None,
+        };
+        match host.start_headless_run(request).await {
+            Ok(_) => panic!("spy adapter unexpectedly started a process"),
+            Err(err) => assert!(err.to_string().contains("spy adapter start"), "{err}"),
+        }
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].kind, AgentKind::Claude);
+        assert_eq!(requests[0].model.as_deref(), Some("claude-opus-4-8"));
+        assert_eq!(requests[0].effort.as_deref(), Some("high"));
+    }
+
+    #[tokio::test]
+    async fn shutdown_agents_closes_registered_adapters() {
+        let root = tempfile::tempdir().unwrap();
+        let bridge = test_bridge(root.path(), profile());
+        let closes = Arc::new(AtomicUsize::new(0));
+        bridge.agent_registry().register(Arc::new(SpyAdapter {
+            kind: AgentKind::Claude,
+            requests: Arc::new(StdMutex::new(Vec::new())),
+            closes: Arc::clone(&closes),
+            snapshot: crate::agent_registry::AgentRuntimeSnapshot::default(),
+        }));
+        bridge.shutdown_agents().await;
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn migrated_scope_cd_overrides_scope_settings_and_converges_pwd_and_status() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy_dir = root.path().join("legacy-work");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_text = legacy_dir
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let paths = AppPaths::resolve(root.path(), "test").expect("app paths");
+        fs::create_dir_all(&paths.profile_dir).unwrap();
+        fs::write(
+            &paths.workspaces_file,
+            serde_json::to_vec(&json!({
+                "chats": { "oc_1": { "cwd": legacy_text } },
+                "named": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut admin = profile();
+        admin.access = Some(Access {
+            admins: vec!["ou_admin".into()],
+            ..Access::default()
+        });
+        let bridge = test_bridge(root.path(), admin);
+        // Migration copied the legacy workspace cwd into ScopeSettings.
+        assert_eq!(
+            bridge
+                .scope_settings_store()
+                .lock()
+                .await
+                .get("oc_1")
+                .and_then(|settings| settings.cwd.clone()),
+            Some(legacy_text.clone())
+        );
+
+        let target = root.path().join("new-work");
+        fs::create_dir_all(&target).unwrap();
+        let canonical = target.canonicalize().unwrap();
+        let canonical_text = canonical.to_string_lossy().to_string();
+        let text = format!("/cd {}", target.display());
+        let reply = bridge
+            .handle_command(&message("om_cd", "ou_admin", "user", &text), &text)
+            .await
+            .expect("handled");
+        assert!(reply.contains("已切换 cwd"), "{reply}");
+
+        let scoped = bridge
+            .scope_settings_store()
+            .lock()
+            .await
+            .get("oc_1")
+            .cloned()
+            .expect("scope settings");
+        assert_eq!(scoped.cwd.as_deref(), Some(canonical_text.as_str()));
+        assert_eq!(scoped.project_name, None);
+        assert_eq!(
+            bridge.resolve_effective_settings("oc_1", false).await.cwd,
+            canonical
+        );
+        assert_eq!(
+            bridge.workspaces.lock().await.cwd_for("oc_1"),
+            Some(canonical_text.as_str())
+        );
+
+        let pwd = bridge
+            .handle_command(&message("om_pwd", "ou_admin", "user", "/pwd"), "/pwd")
+            .await
+            .expect("handled");
+        assert_eq!(pwd, format!("当前 cwd：{}", canonical.display()));
+
+        let status = bridge
+            .handle_command(
+                &message("om_status", "ou_admin", "user", "/status"),
+                "/status",
+            )
+            .await
+            .expect("handled");
+        assert!(
+            status.contains(&format!("cwd: {}", canonical.display())),
+            "{status}"
+        );
     }
 }
