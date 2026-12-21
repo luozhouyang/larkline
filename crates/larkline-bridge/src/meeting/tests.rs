@@ -6,7 +6,7 @@ use std::sync::Mutex as StdMutex;
 
 use larkline_core::config::Access;
 use larkline_core::{AppPaths, TenantBrand};
-use larkline_lark::Channel;
+use larkline_lark::{Channel, EventsPage, MeetingActivityItem};
 use serde_json::json;
 
 use crate::run::BridgeMeetingHost;

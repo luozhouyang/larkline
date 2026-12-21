@@ -19,14 +19,7 @@ pub const CREATE_CHAT_PATH: &str = "/open-apis/im/v1/chats";
 /// the URL and `RestClient::post` forwards it through `request(Method::POST, ..)`.
 pub const CREATE_CHAT_PATH_WITH_QUERY: &str = "/open-apis/im/v1/chats?user_id_type=open_id";
 
-/// A group chat created by a [`ChatProvisioner`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CreatedChat {
-    pub chat_id: String,
-    /// The chat name echoed back to the caller (the requested name when the
-    /// API response does not include one).
-    pub name: String,
-}
+pub use larkline_core::domain::chat::CreatedChat;
 
 /// Creates the Feishu group chat backing a new session.
 #[async_trait]

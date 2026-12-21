@@ -1,6 +1,9 @@
 use super::*;
 use async_trait::async_trait;
+use larkline_core::ProfileConfig;
+use larkline_core::config::{CotMessagesMode, ReasoningDisplay};
 use larkline_lark::RestError;
+use serde_json::{Value, json};
 use std::sync::Mutex;
 
 fn params(run_id: &str) -> CotRunParams {

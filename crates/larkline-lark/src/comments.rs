@@ -14,7 +14,7 @@
 //!   reaction id.
 
 use reqwest::Method;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::rest::{RestClient, RestError, RestResult};
@@ -26,114 +26,9 @@ const COMMENT_HAS_NO_THREAD: i64 = 1069302;
 const LIST_PAGE_SIZE: &str = "100";
 const MAX_LIST_PAGES: usize = 10;
 
-/// A comment on a cloud-doc file, as addressed by the drive comment API.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommentRef {
-    pub file_token: String,
-    /// `doc`, `docx`, `sheet` or `file`: the types the comment API supports.
-    pub file_type: String,
-    pub comment_id: String,
-}
-
-impl CommentRef {
-    pub fn new(
-        file_token: impl Into<String>,
-        file_type: impl Into<String>,
-        comment_id: impl Into<String>,
-    ) -> Self {
-        Self {
-            file_token: file_token.into(),
-            file_type: file_type.into(),
-            comment_id: comment_id.into(),
-        }
-    }
-}
-
-/// A comment thread: the quoted selection plus every reply in order.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Comment {
-    #[serde(default)]
-    pub comment_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quote: Option<String>,
-    #[serde(default)]
-    pub is_whole: bool,
-    #[serde(default)]
-    pub replies: Vec<CommentReply>,
-}
-
-/// One reply inside a comment thread.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommentReply {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reply_id: Option<String>,
-    #[serde(default)]
-    pub content: ReplyContent,
-}
-
-impl CommentReply {
-    /// Flatten text runs and doc links; @-mention elements carry no text and
-    /// are dropped, matching `replyElementsToText` in the TypeScript bridge.
-    pub fn text(&self) -> String {
-        self.content
-            .elements
-            .iter()
-            .filter_map(|element| match element {
-                ReplyElement::TextRun { text_run } => Some(text_run.text.as_str()),
-                ReplyElement::DocsLink { docs_link } => Some(docs_link.url.as_str()),
-                ReplyElement::Person { .. } | ReplyElement::Other => None,
-            })
-            .collect::<String>()
-            .trim()
-            .to_string()
-    }
-}
-
-/// The rich-text body of a comment reply.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReplyContent {
-    #[serde(default)]
-    pub elements: Vec<ReplyElement>,
-}
-
-/// One element of a comment reply body.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ReplyElement {
-    TextRun {
-        #[serde(default)]
-        text_run: TextRun,
-    },
-    DocsLink {
-        #[serde(default)]
-        docs_link: DocsLink,
-    },
-    Person {
-        #[serde(default)]
-        person: CommentPerson,
-    },
-    /// Element kinds added to Feishu after this crate was written.
-    #[serde(other)]
-    Other,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TextRun {
-    #[serde(default)]
-    pub text: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DocsLink {
-    #[serde(default)]
-    pub url: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommentPerson {
-    #[serde(default)]
-    pub user_id: String,
-}
+pub use larkline_core::domain::comment::{
+    Comment, CommentPerson, CommentRef, CommentReply, DocsLink, ReplyContent, ReplyElement, TextRun,
+};
 
 /// Fetch one comment with its replies.
 ///

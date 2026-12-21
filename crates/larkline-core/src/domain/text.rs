@@ -12,9 +12,8 @@
 //! formatting, reasoning truncation, terminal notices and email masking match
 //! the TS renderer.
 
-use larkline_agent::TerminationReason;
-
-use larkline_core::domain::presentation::RunView;
+use super::event::TerminationReason;
+use super::presentation::RunView;
 
 /// TS `DEFAULT_REASONING_MAX_CHARS` in `text-renderer.ts`.
 pub const DEFAULT_REASONING_MAX_CHARS: usize = 3_000;
@@ -410,7 +409,8 @@ fn truncate_output(text: String, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use larkline_agent::AgentEvent;
+    use crate::domain::event::AgentEvent;
+
     use serde_json::json;
 
     fn applied(events: &[AgentEvent]) -> RunView {

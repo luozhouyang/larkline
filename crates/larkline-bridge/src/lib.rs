@@ -16,7 +16,6 @@ pub mod policy;
 pub mod render;
 pub mod run;
 pub mod run_limit;
-pub mod text_render;
 
 pub use acp_interactions::{
     ACP_ELICITATION_ACTION_PREFIX, ACP_ELICITATION_CANCEL, ACP_ELICITATION_DECLINE,
@@ -43,6 +42,8 @@ pub use larkline_core::domain::settings::{
     EffectiveSessionSettings, MigrateReport, ProjectConflict, SettingsSources,
     migrate_legacy_state, profile_default_workspace, resolve_effective_settings,
 };
+pub use larkline_core::domain::text as text_render;
+pub use larkline_core::domain::text::{TextFormat, TextRenderOptions, mask_emails, render_text};
 pub use larkline_lark::callback::{
     CallbackAuth, CallbackExpected, CallbackKey, CallbackPayload, CallbackRejection,
     CallbackSignInput, CallbackTokens,
@@ -68,7 +69,6 @@ pub use meeting::{
 pub use pending_store::{DEFAULT_PENDING_TTL, LoadedPending, PendingLoadStats, PendingStore};
 pub use run::{Bridge, scope_key};
 pub use run_limit::{MAX_CONCURRENT_RUNS, RunLimiter, RunPermit};
-pub use text_render::{TextFormat, TextRenderOptions, mask_emails, render_text};
 
 /// Serializes fake-agent script creation and spawning in unit tests.
 ///

@@ -47,56 +47,14 @@ use larkline_lark::callback::CallbackTokens;
 use larkline_lark::reply;
 use larkline_lark::transport::BridgeTransport;
 
-/// Prefix of every ACP permission callback action name.
-pub const ACP_PERMISSION_ACTION_PREFIX: &str = "acp_permission:";
-/// Prefix of every ACP elicitation callback action name.
-pub const ACP_ELICITATION_ACTION_PREFIX: &str = "acp_elicitation:";
-/// Callback action types for elicitation form cards.
-pub const ACP_ELICITATION_SUBMIT: &str = "submit";
-pub const ACP_ELICITATION_DECLINE: &str = "decline";
-pub const ACP_ELICITATION_CANCEL: &str = "cancel";
-/// Default time a pending ACP approval card waits before auto-rejection.
-pub const ACP_INTERACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Maximum number of resolved tombstones kept for duplicate-click responses.
 const MAX_RESOLVED_TOMBSTONES: usize = 256;
-
-/// Build the signed action name for one ACP permission button.
-///
-/// The full action string binds every security-relevant field (run id,
-/// request id, option index, operator), so swapping any unsigned field in the
-/// card value makes the reconstructed action differ from the token scope.
-pub fn acp_permission_action(
-    run_id: u64,
-    request_id: &str,
-    option_index: usize,
-    operator: &str,
-) -> String {
-    format!("{ACP_PERMISSION_ACTION_PREFIX}{option_index}:{run_id}:{request_id}:{operator}")
-}
-
-/// Whether a callback action belongs to an ACP permission card.
-pub fn is_acp_permission_action(action: &str) -> bool {
-    action.starts_with(ACP_PERMISSION_ACTION_PREFIX)
-}
-
-/// Build the signed action name for one ACP elicitation button.
-///
-/// The action binds the action type (submit/decline/cancel), run id, request
-/// id, and initiating operator. Swapping any unsigned card field makes the
-/// reconstructed action differ from the token scope.
-pub fn acp_elicitation_action(
-    action_type: &str,
-    run_id: u64,
-    request_id: &str,
-    operator: &str,
-) -> String {
-    format!("{ACP_ELICITATION_ACTION_PREFIX}{action_type}:{run_id}:{request_id}:{operator}")
-}
-
-/// Whether a callback action belongs to an ACP elicitation card.
-pub fn is_acp_elicitation_action(action: &str) -> bool {
-    action.starts_with(ACP_ELICITATION_ACTION_PREFIX)
-}
+pub use larkline_core::domain::interaction::{
+    ACP_ELICITATION_ACTION_PREFIX, ACP_ELICITATION_CANCEL, ACP_ELICITATION_DECLINE,
+    ACP_ELICITATION_SUBMIT, ACP_INTERACTION_TIMEOUT, ACP_PERMISSION_ACTION_PREFIX,
+    acp_elicitation_action, acp_permission_action, is_acp_elicitation_action,
+    is_acp_permission_action,
+};
 
 // Compatibility re-exports for interaction contract types now owned by larkline-agent.
 pub use larkline_agent::acp_interaction::{

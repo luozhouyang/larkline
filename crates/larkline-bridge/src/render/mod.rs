@@ -62,7 +62,6 @@ pub const SHORT_REASONING_MAX_CHARS: usize = 600;
 /// Number of tool calls in one group that triggers the collapsed summary.
 pub const COLLAPSE_TOOL_THRESHOLD: usize = 3;
 /// Header summary cap (TS `HEADER_SUMMARY_MAX`).
-pub const TOOL_HEADER_SUMMARY_MAX_CHARS: usize = 80;
 /// Per-field input cap in a tool body (TS `BODY_FIELD_MAX`).
 pub const TOOL_INPUT_FIELD_MAX_CHARS: usize = 600;
 /// Tool output cap (TS `OUTPUT_MAX`).
@@ -538,65 +537,6 @@ fn terminal_notice(view: &RunView) -> Option<Value> {
             .filter(|message| !message.trim().is_empty())
             .map(|message| notation(format!("⚠️ agent 失败：{message}"))),
         Terminal::Running | Terminal::Done => None,
-    }
-}
-
-/// Per-tool header line (TS `toolHeaderText`).
-///
-/// Public because the COT publisher reuses it for `brief` tool titles
-/// (TS `cotBriefToolTitle`) before stripping the `**` markers.
-pub fn tool_header_text(tool: &ToolCall) -> String {
-    let icon = match tool.status {
-        ToolStatus::Done => "✅",
-        ToolStatus::Error => "❌",
-        ToolStatus::Running => "⏳",
-    };
-    let summary = summarize_tool_input(tool);
-    if summary.is_empty() {
-        format!("{icon} **{}**", tool.name)
-    } else {
-        format!("{icon} **{}** — {summary}", tool.name)
-    }
-}
-
-fn summarize_tool_input(tool: &ToolCall) -> String {
-    let pick = |key: &str, max: usize| -> String {
-        let Some(value) = tool.input.get(key) else {
-            return String::new();
-        };
-        let one_line = value.split_whitespace().collect::<Vec<_>>().join(" ");
-        truncate(&one_line, max)
-    };
-    match tool.name.as_str() {
-        "Bash" => pick("command", TOOL_HEADER_SUMMARY_MAX_CHARS),
-        "Read" | "Edit" | "Write" | "NotebookEdit" => {
-            pick("file_path", TOOL_HEADER_SUMMARY_MAX_CHARS)
-        }
-        "Grep" => {
-            let pattern = pick("pattern", 40);
-            let path = pick("path", 30);
-            if path.is_empty() {
-                pattern
-            } else {
-                format!("{pattern} in {path}")
-            }
-        }
-        "Glob" => pick("pattern", TOOL_HEADER_SUMMARY_MAX_CHARS),
-        "WebFetch" => pick("url", TOOL_HEADER_SUMMARY_MAX_CHARS),
-        "WebSearch" => pick("query", 60),
-        "Agent" | "Task" => {
-            let description = pick("description", TOOL_HEADER_SUMMARY_MAX_CHARS);
-            if description.is_empty() {
-                pick("subagent_type", TOOL_HEADER_SUMMARY_MAX_CHARS)
-            } else {
-                description
-            }
-        }
-        _ => ["command", "file_path", "path", "query"]
-            .iter()
-            .map(|key| pick(key, TOOL_HEADER_SUMMARY_MAX_CHARS))
-            .find(|value| !value.is_empty())
-            .unwrap_or_default(),
     }
 }
 

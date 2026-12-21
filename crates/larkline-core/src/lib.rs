@@ -12,6 +12,7 @@ pub mod error;
 pub mod keystore;
 pub mod lock;
 pub mod paths;
+pub mod pending_store;
 pub mod ports;
 pub mod project;
 pub mod scope_settings;

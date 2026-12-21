@@ -179,43 +179,9 @@ pub(super) async fn handle_doctor(
     )
 }
 
-pub(super) fn secret_status(profile: &ProfileConfig) -> &'static str {
-    let Some(app) = profile.app() else {
-        return "app secret: missing";
-    };
-    if !app.secret.is_set() {
-        return "app secret: missing";
-    }
-    match &app.secret {
-        SecretInput::Plain(_) => "app secret: configured (plaintext)",
-        SecretInput::Reference(_) => "app secret: configured (keystore reference)",
-    }
-}
-
-pub(super) fn agent_kind_label(kind: AgentKind) -> &'static str {
-    match kind {
-        AgentKind::Claude => "claude",
-        AgentKind::Codex => "codex",
-        AgentKind::Opencode => "opencode",
-    }
-}
-
-pub(super) fn tenant_label(tenant: TenantBrand) -> &'static str {
-    match tenant {
-        TenantBrand::Feishu => "feishu",
-        TenantBrand::Lark => "lark",
-    }
-}
-
 // ---------------------------------------------------------------------------
 // /exit and /reconnect — process control guidance
 // ---------------------------------------------------------------------------
-
-/// Pure `/exit` parser: the target, or `None` for the usage reply.
-pub fn parse_exit_target(args: &str) -> Option<String> {
-    let target = args.trim();
-    (!target.is_empty()).then(|| target.to_string())
-}
 
 pub(super) fn handle_exit(args: &str) -> CommandOutcome {
     match parse_exit_target(args) {
@@ -308,106 +274,6 @@ pub(super) fn handle_ps(bridge: &Arc<Bridge>) -> CommandOutcome {
 // /invite and /remove — access lists
 // ---------------------------------------------------------------------------
 
-/// One access-list target extracted from a message mention.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommandTarget {
-    pub open_id: String,
-    pub name: Option<String>,
-}
-
-impl CommandTarget {
-    fn label(&self) -> String {
-        self.name
-            .clone()
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| self.open_id.clone())
-    }
-}
-
-/// Access-list kind addressed by `/invite` and `/remove`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AccessKind {
-    User,
-    Admin,
-    Group,
-}
-
-impl AccessKind {
-    fn label(self) -> &'static str {
-        match self {
-            AccessKind::User => "用户白名单",
-            AccessKind::Admin => "管理员",
-            AccessKind::Group => "响应群名单",
-        }
-    }
-}
-
-/// Parsed `/invite` form.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InviteCommand {
-    /// `/invite all group`
-    AllGroups,
-    /// `/invite group`
-    Group,
-    /// `/invite user|admin @…`
-    Targets {
-        kind: AccessKind,
-        targets: Vec<CommandTarget>,
-    },
-    /// Missing or unknown kind.
-    Usage,
-}
-
-/// Parsed `/remove` form.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RemoveCommand {
-    Group,
-    Targets {
-        kind: AccessKind,
-        targets: Vec<CommandTarget>,
-    },
-    Usage,
-}
-
-pub(super) fn lower_tokens(args: &str) -> Vec<String> {
-    args.split_whitespace()
-        .map(|token| token.to_ascii_lowercase())
-        .collect()
-}
-
-pub(super) fn kind_from_tokens(tokens: &[String]) -> Option<AccessKind> {
-    tokens.iter().find_map(|token| match token.as_str() {
-        "user" => Some(AccessKind::User),
-        "admin" => Some(AccessKind::Admin),
-        "group" => Some(AccessKind::Group),
-        _ => None,
-    })
-}
-
-/// Pure `/invite` parser. Mentions are resolved by the caller because only a
-/// [`NormalizedMessage`] knows them.
-pub fn parse_invite(args: &str, targets: Vec<CommandTarget>) -> InviteCommand {
-    let tokens = lower_tokens(args);
-    if tokens.iter().any(|token| token == "all") && tokens.iter().any(|token| token == "group") {
-        return InviteCommand::AllGroups;
-    }
-    match kind_from_tokens(&tokens) {
-        None => InviteCommand::Usage,
-        Some(AccessKind::Group) => InviteCommand::Group,
-        Some(kind) => InviteCommand::Targets { kind, targets },
-    }
-}
-
-/// Pure `/remove` parser.
-pub fn parse_remove(args: &str, targets: Vec<CommandTarget>) -> RemoveCommand {
-    let tokens = lower_tokens(args);
-    match kind_from_tokens(&tokens) {
-        None => RemoveCommand::Usage,
-        Some(AccessKind::Group) => RemoveCommand::Group,
-        Some(kind) => RemoveCommand::Targets { kind, targets },
-    }
-}
-
 /// Human-visible mentions on a message, excluding the bot itself.
 pub(super) fn mention_targets(message: &NormalizedMessage) -> Vec<CommandTarget> {
     message
@@ -421,18 +287,6 @@ pub(super) fn mention_targets(message: &NormalizedMessage) -> Vec<CommandTarget>
             })
         })
         .collect()
-}
-
-/// Validate a target id before it enters a persisted access list.
-pub(super) fn normalize_target_id(raw: &str) -> Option<String> {
-    let id = raw.trim();
-    if id.is_empty()
-        || id.chars().count() > 128
-        || id.chars().any(|ch| ch.is_whitespace() || ch.is_control())
-    {
-        return None;
-    }
-    Some(id.to_string())
 }
 
 pub(super) async fn handle_invite(
@@ -601,57 +455,6 @@ pub(super) async fn remove_targets(
     }
 }
 
-pub(super) fn access_targets_reply(label: &str, added: &[String], already: &[String]) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if !added.is_empty() {
-        parts.push(format!("✅ 已把 {} 加入{label}。", added.join("、")));
-    }
-    if !already.is_empty() {
-        parts.push(format!("_{} 已经在{label}里，跳过。_", already.join("、")));
-    }
-    if parts.is_empty() {
-        "未做任何修改。".to_string()
-    } else {
-        parts.join("\n")
-    }
-}
-
-pub(super) fn access_remove_reply(label: &str, removed: &[String], not_there: &[String]) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if !removed.is_empty() {
-        parts.push(format!("✅ 已把 {} 移出{label}。", removed.join("、")));
-    }
-    if !not_there.is_empty() {
-        parts.push(format!(
-            "{} 本来就不在{label}里，无需移除。",
-            not_there.join("、")
-        ));
-    }
-    if parts.is_empty() {
-        "未做任何修改。".to_string()
-    } else {
-        parts.join("\n")
-    }
-}
-
-pub(super) fn kind_name(kind: AccessKind) -> &'static str {
-    match kind {
-        AccessKind::User => "user",
-        AccessKind::Admin => "admin",
-        AccessKind::Group => "group",
-    }
-}
-
-pub(super) fn dedupe(list: &[String]) -> Vec<String> {
-    let mut unique: Vec<String> = Vec::with_capacity(list.len());
-    for id in list {
-        if !unique.iter().any(|existing| existing == id) {
-            unique.push(id.clone());
-        }
-    }
-    unique
-}
-
 /// Mutate the profile access lists under the config lock, then reload the live
 /// profile. Mirrors `saveAccessConfig` in `src/config/config-ops.ts`.
 pub(super) fn mutate_access(
@@ -694,43 +497,6 @@ pub(super) fn access_effect(bridge: &Bridge) -> CommandEffect {
 // ---------------------------------------------------------------------------
 // /resume
 // ---------------------------------------------------------------------------
-
-/// Parsed `/resume` form.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ResumeCommand {
-    /// List recent sessions. The port cannot list history, but the limit is
-    /// still parsed so `/resume 3` behaves like the TS list form.
-    List { limit: usize },
-    /// Apply a known session id.
-    Use { session_id: String },
-}
-
-/// Pure `/resume` parser.
-///
-/// TS only applies a session for `/resume use <nonce>`; the Rust port also
-/// accepts `/resume <session-id>` because that is the documented recovery path
-/// here. Numeric arguments keep the TS list semantics (1-20, else 5).
-pub fn parse_resume(args: &str) -> ResumeCommand {
-    let mut parts = args.split_whitespace();
-    let sub = parts.next().unwrap_or_default();
-    let rest = parts.collect::<Vec<_>>().join(" ");
-    if sub == "use" {
-        if !rest.trim().is_empty() {
-            return ResumeCommand::Use {
-                session_id: rest.trim().to_string(),
-            };
-        }
-        return ResumeCommand::List { limit: 5 };
-    }
-    match sub.parse::<u32>() {
-        Ok(n) if (1..=20).contains(&n) => ResumeCommand::List { limit: n as usize },
-        Ok(_) => ResumeCommand::List { limit: 5 },
-        Err(_) if !sub.is_empty() => ResumeCommand::Use {
-            session_id: sub.to_string(),
-        },
-        Err(_) => ResumeCommand::List { limit: 5 },
-    }
-}
 
 pub(super) async fn handle_resume(
     bridge: &Arc<Bridge>,
@@ -915,53 +681,9 @@ pub(super) fn format_session_time(millis: i64) -> String {
         .unwrap_or_else(|| "时间未知".to_string())
 }
 
-pub(super) fn normalize_session_id(raw: &str) -> Result<String, String> {
-    let id = raw.trim();
-    if id.is_empty() {
-        return Err("用法：`/resume use <session-id>`".to_string());
-    }
-    if id.chars().count() > 256
-        || id.starts_with('-')
-        || id.chars().any(|ch| ch.is_whitespace() || ch.is_control())
-    {
-        return Err(format!("无效的 session id：`{id}`"));
-    }
-    Ok(id.to_string())
-}
-
 // ---------------------------------------------------------------------------
 // /timeout
 // ---------------------------------------------------------------------------
-
-/// Parsed `/timeout` request, including the scope it targets.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TimeoutRequest {
-    pub scope: String,
-    /// Empty means "show the effective value"; otherwise `off`, `default` or
-    /// a minute count.
-    pub value: String,
-    /// True when the request named an explicit `comment:<hash>` scope.
-    pub targeted: bool,
-}
-
-/// Pure `/timeout` parser, a direct port of `parseTimeoutTarget`.
-pub fn parse_timeout(args: &str, current_scope: &str) -> TimeoutRequest {
-    let input = args.trim().to_ascii_lowercase();
-    let parts: Vec<&str> = input.split_whitespace().collect();
-    let first = parts.first().copied().unwrap_or_default();
-    if first.starts_with("comment:") {
-        return TimeoutRequest {
-            scope: first.to_string(),
-            value: parts[1..].join(" "),
-            targeted: true,
-        };
-    }
-    TimeoutRequest {
-        scope: current_scope.to_string(),
-        value: input,
-        targeted: false,
-    }
-}
 
 pub(super) async fn handle_timeout(
     bridge: &Arc<Bridge>,
@@ -1085,43 +807,9 @@ pub(super) async fn handle_timeout(
     }
 }
 
-pub(super) fn global_idle_timeout_minutes(profile: &ProfileConfig) -> u64 {
-    profile
-        .preferences
-        .as_ref()
-        .and_then(|preferences| preferences.run_idle_timeout_minutes)
-        .filter(|minutes| *minutes > 0)
-        .map(|minutes| minutes.clamp(1, 120))
-        .unwrap_or(0)
-}
-
 // ---------------------------------------------------------------------------
 // /ws and /work — named workspaces
 // ---------------------------------------------------------------------------
-
-/// Parsed `/ws` form.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WsCommand {
-    List,
-    Save(String),
-    Use(String),
-    Remove(String),
-    Usage,
-}
-
-/// Pure `/ws` parser, port of `handleWs`.
-pub fn parse_ws(args: &str) -> WsCommand {
-    let mut parts = args.split_whitespace();
-    let sub = parts.next().unwrap_or_default();
-    let name = parts.collect::<Vec<_>>().join(" ");
-    match sub {
-        "" | "list" => WsCommand::List,
-        "save" => WsCommand::Save(name),
-        "use" => WsCommand::Use(name),
-        "remove" | "rm" => WsCommand::Remove(name),
-        _ => WsCommand::Usage,
-    }
-}
 
 pub(super) async fn handle_ws(
     bridge: &Arc<Bridge>,
@@ -1435,55 +1123,4 @@ pub(super) async fn remove_workspace(
             name: name.to_string(),
         },
     )
-}
-
-/// The name part of a scoped alias key (`profile\x1fowner\x1fscope\x1fname`).
-pub(super) fn scoped_alias_name<'a>(profile: &str, scope: &str, key: &'a str) -> Option<&'a str> {
-    let rest = key.strip_prefix(profile)?;
-    let rest = rest.strip_prefix(WORKSPACE_NAME_SEPARATOR)?;
-    let (_owner, rest) = rest.split_once(WORKSPACE_NAME_SEPARATOR)?;
-    let (key_scope, name) = rest.split_once(WORKSPACE_NAME_SEPARATOR)?;
-    (key_scope == scope && !name.is_empty()).then_some(name)
-}
-
-/// Candidate keys for one scoped alias.
-///
-/// The exact owner-scoped key is preferred, then the `owner-unknown` key, then
-/// any other owner segment for the same profile/scope/name. The last case keeps
-/// aliases saved by the TypeScript bridge (which always knows `botOwnerId`)
-/// resolvable here, where the owner is resolved lazily.
-pub(super) fn scoped_alias_keys(
-    store: &larkline_core::WorkspaceStore,
-    profile: &str,
-    owner: Option<&str>,
-    scope: &str,
-    name: &str,
-) -> Vec<String> {
-    let mut keys = vec![
-        scoped_workspace_key(profile, owner, scope, name),
-        scoped_workspace_key(profile, None, scope, name),
-    ];
-    keys.dedup();
-    for key in store.list_named().keys() {
-        if scoped_alias_name(profile, scope, key) == Some(name) && !keys.contains(key) {
-            keys.push(key.clone());
-        }
-    }
-    keys
-}
-
-pub(super) fn scoped_workspace_prefix(profile: &str, owner: Option<&str>, scope: &str) -> String {
-    format!(
-        "{profile}{WORKSPACE_NAME_SEPARATOR}{}{WORKSPACE_NAME_SEPARATOR}{scope}{WORKSPACE_NAME_SEPARATOR}",
-        owner.unwrap_or("owner-unknown")
-    )
-}
-
-pub(super) fn scoped_workspace_key(
-    profile: &str,
-    owner: Option<&str>,
-    scope: &str,
-    name: &str,
-) -> String {
-    format!("{}{name}", scoped_workspace_prefix(profile, owner, scope))
 }

@@ -293,6 +293,56 @@ fn path_string(path: &Path) -> Result<String> {
     Ok(value.to_string())
 }
 
+/// Separator used inside scoped alias keys (`profile\x1fowner\x1fscope\x1fname`).
+pub const WORKSPACE_NAME_SEPARATOR: char = '\u{1f}';
+
+/// The name part of a scoped alias key (`profile\x1fowner\x1fscope\x1fname`).
+pub fn scoped_alias_name<'a>(profile: &str, scope: &str, key: &'a str) -> Option<&'a str> {
+    let rest = key.strip_prefix(profile)?;
+    let rest = rest.strip_prefix(WORKSPACE_NAME_SEPARATOR)?;
+    let (_owner, rest) = rest.split_once(WORKSPACE_NAME_SEPARATOR)?;
+    let (key_scope, name) = rest.split_once(WORKSPACE_NAME_SEPARATOR)?;
+    (key_scope == scope && !name.is_empty()).then_some(name)
+}
+
+/// Candidate keys for one scoped alias.
+///
+/// The exact owner-scoped key is preferred, then the `owner-unknown` key, then
+/// any other owner segment for the same profile/scope/name. The last case keeps
+/// aliases saved by the TypeScript bridge (which always knows `botOwnerId`)
+/// resolvable here, where the owner is resolved lazily.
+pub fn scoped_alias_keys(
+    store: &WorkspaceStore,
+    profile: &str,
+    owner: Option<&str>,
+    scope: &str,
+    name: &str,
+) -> Vec<String> {
+    let mut keys = vec![
+        scoped_workspace_key(profile, owner, scope, name),
+        scoped_workspace_key(profile, None, scope, name),
+    ];
+    keys.dedup();
+    let named = store.list_named();
+    for key in named.keys() {
+        if scoped_alias_name(profile, scope, key.as_str()) == Some(name) && !keys.contains(key) {
+            keys.push(key.clone());
+        }
+    }
+    keys
+}
+
+pub fn scoped_workspace_prefix(profile: &str, owner: Option<&str>, scope: &str) -> String {
+    format!(
+        "{profile}{WORKSPACE_NAME_SEPARATOR}{}{WORKSPACE_NAME_SEPARATOR}{scope}{WORKSPACE_NAME_SEPARATOR}",
+        owner.unwrap_or("owner-unknown")
+    )
+}
+
+pub fn scoped_workspace_key(profile: &str, owner: Option<&str>, scope: &str, name: &str) -> String {
+    format!("{}{name}", scoped_workspace_prefix(profile, owner, scope))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -49,23 +49,17 @@
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use larkline_core::domain::run_limit::RunQuota;
 use tokio::sync::Notify;
 
 /// Hard upper bound, matching `ProfileConfig::max_concurrent_runs` and
-/// `getMaxConcurrentRuns` in the TypeScript config schema.
-pub const MAX_CONCURRENT_RUNS: u32 = 50;
-
-#[derive(Debug, Default)]
-struct State {
-    cap: usize,
-    active: usize,
-}
+pub use larkline_core::domain::run_limit::MAX_CONCURRENT_RUNS;
 
 /// Slot pool shared by every bridge agent run: IM batches started by the
 /// queue driver, comment runs and meeting runs.
 #[derive(Debug)]
 pub struct RunLimiter {
-    state: StdMutex<State>,
+    state: StdMutex<RunQuota>,
     /// Wakes queue-driver and bounded-wait callers whenever a slot is
     /// released or the cap is raised, including a run future dropped before
     /// it could build its `RunGuard` (e.g. `/stop` races the first poll). The
@@ -78,29 +72,26 @@ impl RunLimiter {
     /// New limiter for a profile cap (clamped to `1..=50`).
     pub fn new(cap: u32) -> Self {
         Self {
-            state: StdMutex::new(State {
-                cap: clamp_cap(cap),
-                active: 0,
-            }),
+            state: StdMutex::new(RunQuota::new(cap)),
             released: Notify::new(),
         }
     }
 
     /// Current cap after clamping; `/config` changes replace it.
     pub fn cap(&self) -> usize {
-        lock(&self.state).cap
+        lock(&self.state).cap()
     }
 
     /// Runs currently holding a slot.
     pub fn active(&self) -> usize {
-        lock(&self.state).active
+        lock(&self.state).active()
     }
 
     /// Slots available right now (`0` when the cap is exhausted or lowered
     /// below the number of live runs).
     pub fn available(&self) -> usize {
         let state = lock(&self.state);
-        state.cap.saturating_sub(state.active)
+        state.available()
     }
 
     /// Take a slot without waiting, like `ProcessPool.tryAcquire()`.
@@ -109,10 +100,9 @@ impl RunLimiter {
     /// must leave its batch in the pending queue.
     pub fn try_acquire(self: &Arc<Self>) -> Option<RunPermit> {
         let mut state = lock(&self.state);
-        if state.active >= state.cap {
+        if !state.try_acquire() {
             return None;
         }
-        state.active += 1;
         Some(RunPermit {
             limiter: Arc::clone(self),
         })
@@ -173,18 +163,13 @@ impl RunLimiter {
     /// Raising the cap wakes bounded-wait callers immediately; lowering it
     /// does not wake anyone (there is no new capacity to hand out).
     pub fn set_cap(&self, cap: u32) -> bool {
-        let cap = clamp_cap(cap);
         let mut state = lock(&self.state);
-        if state.cap == cap {
-            return false;
-        }
-        let raised = cap > state.cap;
-        state.cap = cap;
+        let (changed, raised) = state.set_cap(cap);
         drop(state);
         if raised {
             self.released.notify_waiters();
         }
-        true
+        changed
     }
 }
 
@@ -199,16 +184,12 @@ pub struct RunPermit {
 impl Drop for RunPermit {
     fn drop(&mut self) {
         let mut state = lock(&self.limiter.state);
-        state.active = state.active.saturating_sub(1);
+        state.release();
         drop(state);
         // Notify after the count is visible: a woken driver must see the
         // released capacity even if this permit never reached a RunGuard.
         self.limiter.released.notify_one();
     }
-}
-
-fn clamp_cap(cap: u32) -> usize {
-    cap.clamp(1, MAX_CONCURRENT_RUNS) as usize
 }
 
 fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {

@@ -65,22 +65,6 @@ pub(super) async fn handle_clear(
 // /new
 // ---------------------------------------------------------------------------
 
-/// Rewrite the legacy `/new chat ...` alias to `/new ...` argument text.
-///
-/// Returns `None` when the first token is not exactly `chat` (so a group name
-/// such as `chatroom` is still parsed as a name).
-pub fn new_chat_alias_args(args: &str) -> Option<&str> {
-    let trimmed = args.trim_start();
-    let rest = trimmed.strip_prefix("chat")?;
-    if rest.is_empty() {
-        Some("")
-    } else if rest.starts_with(char::is_whitespace) {
-        Some(rest.trim_start())
-    } else {
-        None
-    }
-}
-
 pub(super) fn with_new_chat_note(reply: impl Into<String>, aliased: bool) -> String {
     let reply = reply.into();
     if !aliased {
@@ -110,7 +94,7 @@ pub(super) async fn handle_new_session_command(
     let rewritten = new_chat_alias_args(args).unwrap_or(args.trim());
     let scope = scope_key(message);
     if rewritten.trim().is_empty() {
-        let context = NewSessionContext::from_message(message);
+        let context = crate::new_session::new_session_context_from_message(message);
         return match bridge.open_new_session_wizard(context).await {
             Ok(opened) => CommandOutcome::applied(
                 with_new_chat_note("", aliased),
@@ -126,7 +110,7 @@ pub(super) async fn handle_new_session_command(
         Ok(parsed) => parsed,
         Err(error) => return CommandOutcome::reply(with_new_chat_note(error, aliased)),
     };
-    let context = NewSessionContext::from_message(message);
+    let context = crate::new_session::new_session_context_from_message(message);
     let request = NewSessionRequest::from_context(&context).with_args(parsed);
     match bridge.create_new_session(request).await {
         Ok(created) => CommandOutcome::applied(
@@ -143,69 +127,6 @@ pub(super) async fn handle_new_session_command(
 // ---------------------------------------------------------------------------
 // /session
 // ---------------------------------------------------------------------------
-
-/// Parsed `/session` subcommand.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SessionCommand {
-    Show,
-    Project(String),
-    Agent(String),
-    Model(String),
-    Effort(String),
-    Usage,
-}
-
-/// Pure `/session` parser. Values (project names/paths, models) keep their
-/// internal whitespace; missing values or unknown subcommands return `Usage`.
-pub fn parse_session(args: &str) -> SessionCommand {
-    let trimmed = args.trim();
-    if trimmed.is_empty() {
-        return SessionCommand::Show;
-    }
-    let (sub, rest) = match trimmed.find(char::is_whitespace) {
-        Some(index) => (&trimmed[..index], trimmed[index..].trim()),
-        None => (trimmed, ""),
-    };
-    match (sub, rest.is_empty()) {
-        ("show", true) => SessionCommand::Show,
-        ("show", false) => SessionCommand::Usage,
-        ("project", false) => SessionCommand::Project(rest.to_string()),
-        ("agent", false) => SessionCommand::Agent(rest.to_string()),
-        ("model", false) => SessionCommand::Model(rest.to_string()),
-        ("effort", false) => SessionCommand::Effort(rest.to_string()),
-        _ => SessionCommand::Usage,
-    }
-}
-
-/// Whether a handled command should keep the scope's pending queue.
-///
-/// `/session show|model|effort` (and usage) are read/non-interrupting
-/// settings commands: they never reset context or stop the live run, so queued
-/// messages stay queued. Boundary/location commands (`/clear`, `/cd`,
-/// `/session project|agent`, `/ws use`, `/new`, ...) keep the existing
-/// behavior and discard the scope's pending queue.
-pub fn preserves_pending(command: &str, args: &str) -> bool {
-    match command {
-        "/session" => matches!(
-            parse_session(args),
-            SessionCommand::Show
-                | SessionCommand::Model(_)
-                | SessionCommand::Effort(_)
-                | SessionCommand::Usage
-        ),
-        _ => false,
-    }
-}
-
-/// Parse an agent id/name accepted by `/session agent`.
-pub fn parse_session_agent(raw: &str) -> Option<AgentKind> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "claude" | "claude-code" | "claude code" => Some(AgentKind::Claude),
-        "codex" => Some(AgentKind::Codex),
-        "opencode" | "open-code" => Some(AgentKind::Opencode),
-        _ => None,
-    }
-}
 
 pub(super) async fn handle_session(
     bridge: &Arc<Bridge>,
@@ -607,23 +528,3 @@ pub(super) async fn handle_session_effort(
 // ---------------------------------------------------------------------------
 // /account
 // ---------------------------------------------------------------------------
-
-/// Parsed `/account` form.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AccountCommand {
-    Show,
-    Change,
-    Usage,
-}
-
-/// Pure `/account` parser. The TS handler is case-sensitive.
-pub fn parse_account(args: &str) -> AccountCommand {
-    match args.split_whitespace().next().unwrap_or_default() {
-        "" => AccountCommand::Show,
-        // `submit`/`cancel` only exist for the CardKit form, which this build
-        // does not render; treat them as "change" so the caller sees honest
-        // onboarding guidance rather than silence.
-        "change" | "submit" | "cancel" => AccountCommand::Change,
-        _ => AccountCommand::Usage,
-    }
-}

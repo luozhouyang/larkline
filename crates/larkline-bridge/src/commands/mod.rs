@@ -48,10 +48,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use lark_channel::message::{MessageChatType, MessageSenderType, NormalizedMessage};
-use larkline_core::config::{Access, AgentKind, ProfileConfig, SecretInput, TenantBrand};
+use larkline_core::config::{Access, AgentKind};
 use larkline_core::{Keystore, ScopeSettings, store, validate_project_name};
 
-use crate::new_session::{NewSessionContext, NewSessionRequest, parse_new_session_args};
+use crate::new_session::{NewSessionRequest, parse_new_session_args};
 use crate::run::{
     Bridge, message_sender_id, profile_default_workspace, scope_key, validate_cd_target,
 };
@@ -114,7 +114,9 @@ const RECONNECT_UNAVAILABLE: &str = "⚠️ 当前构建无法在进程内重连
 请在工作机上执行 `larkline restart`（托管服务），或停止前台进程后重新运行 `larkline run`。";
 
 /// Guard against a copied separator in a user-supplied alias.
-const WORKSPACE_NAME_SEPARATOR: char = '\u{1f}';
+use larkline_core::workspace::{
+    WORKSPACE_NAME_SEPARATOR, scoped_alias_keys, scoped_alias_name, scoped_workspace_key,
+};
 
 /// A user-visible reply plus the bridge state mutation it caused.
 ///
@@ -232,10 +234,7 @@ pub async fn handle(
     // `/work` is an alias for `/ws`; the usage text follows the spelling the
     // user actually sent.
     let invoked = command;
-    let canonical = match command {
-        "/work" => "/ws",
-        other => other,
-    };
+    let canonical = canonical_command(command);
     if !is_owned_command(canonical) {
         return None;
     }
@@ -273,48 +272,7 @@ pub async fn handle(
     Some(outcome)
 }
 
-/// Commands this module dispatches.
-fn is_owned_command(command: &str) -> bool {
-    matches!(
-        command,
-        "/account"
-            | "/cd"
-            | "/clear"
-            | "/doc"
-            | "/doctor"
-            | "/exit"
-            | "/invite"
-            | "/new"
-            | "/ps"
-            | "/reconnect"
-            | "/remove"
-            | "/reset"
-            | "/resume"
-            | "/session"
-            | "/timeout"
-            | "/ws"
-    )
-}
-
-/// Whether the TypeScript dispatcher gates `command` as an admin command.
-fn is_admin_command(command: &str) -> bool {
-    matches!(
-        command,
-        "/account"
-            | "/cd"
-            | "/doctor"
-            | "/exit"
-            | "/invite"
-            | "/ps"
-            | "/reconnect"
-            | "/remove"
-            | "/ws"
-    )
-}
-
 /// `/session` usage text.
-const SESSION_USAGE: &str = "用法：`/session [show|project <名称|路径>|agent <claude|codex|opencode>|model <模型|default>|effort <思考强度|default>]`";
-
 /// Migration hint for the legacy `/new chat` compatibility alias.
 const NEW_CHAT_ALIAS_NOTE: &str =
     "提示：`/new chat` 已迁移为 `/new`（保留兼容别名），后续请直接使用 `/new`。";
@@ -522,7 +480,17 @@ mod admin;
 mod session;
 
 use admin::*;
-pub use session::preserves_pending;
+pub use larkline_core::domain::command::{
+    AccessKind, AccountCommand, CommandTarget, InviteCommand, RemoveCommand, ResumeCommand,
+    TimeoutRequest, WsCommand, access_remove_reply, access_targets_reply, agent_kind_label, dedupe,
+    global_idle_timeout_minutes, kind_from_tokens, kind_name, lower_tokens, normalize_session_id,
+    normalize_target_id, parse_account, parse_exit_target, parse_invite, parse_remove,
+    parse_resume, parse_timeout, parse_ws, secret_status, tenant_label,
+};
+pub use larkline_core::domain::command::{
+    SESSION_USAGE, SessionCommand, canonical_command, is_admin_command, is_owned_command,
+    new_chat_alias_args, parse_session, parse_session_agent, preserves_pending,
+};
 use session::*;
 
 #[cfg(test)]

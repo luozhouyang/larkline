@@ -10,69 +10,44 @@
 //! Bot senders are ignored unless explicitly mentioned, which is what keeps
 //! two bots from talking to each other forever.
 
+//! Message admission wrapper over [`larkline_core::domain::policy`].
+
 use lark_channel::message::MessageChatType;
 use lark_channel::message::MessageSenderType;
 use lark_channel::message::NormalizedMessage;
 use larkline_core::ProfileConfig;
+use larkline_core::domain::message::ChatType;
+use larkline_core::domain::policy::{self, PolicyMention, PolicyMessage};
 
 pub fn allowed(
     profile: &ProfileConfig,
     message: &NormalizedMessage,
     bot_open_id: Option<&str>,
 ) -> bool {
-    let sender_type = message.sender.sender_type;
-    let sender = if message.sender.open_id.is_empty() {
-        message.sender_id.as_str()
-    } else {
-        message.sender.open_id.as_str()
+    let mentions: Vec<PolicyMention<'_>> = message
+        .mentions
+        .iter()
+        .map(|mention| PolicyMention {
+            open_id: mention.open_id.as_str(),
+            is_bot: mention.mentioned_type == MessageSenderType::Bot,
+        })
+        .collect();
+    let chat_type = match message.chat_type {
+        MessageChatType::P2p => ChatType::P2p,
+        MessageChatType::Group => ChatType::Group,
+        MessageChatType::Unknown => ChatType::Unknown,
     };
-
-    if sender_type == MessageSenderType::Bot && !mentions_bot(message, bot_open_id) {
-        return false;
-    }
-
-    let access = profile.access.as_ref();
-    let allowed_users = access.map(|a| a.allowed_users.as_slice()).unwrap_or(&[]);
-    if !allowed_users.is_empty() && !allowed_users.iter().any(|id| id == sender) {
-        return false;
-    }
-
-    match message.chat_type {
-        MessageChatType::P2p => true,
-        MessageChatType::Group => {
-            if require_mention(profile) {
-                mentions_bot(message, bot_open_id)
-            } else {
-                true
-            }
-        }
-        MessageChatType::Unknown => false,
-    }
-}
-
-fn require_mention(profile: &ProfileConfig) -> bool {
-    if let Some(access) = profile.access.as_ref()
-        && let Some(value) = access.require_mention_in_group
-    {
-        return value;
-    }
-    profile
-        .preferences
-        .as_ref()
-        .and_then(|p| p.require_mention_in_group)
-        .unwrap_or(true)
-}
-
-/// True when the message @-mentions the bridge bot.
-///
-/// `bot_open_id` is the precise check. Before the handshake resolves it, fall
-/// back to "mentions a bot" so the bridge still answers instead of going
-/// silent in groups.
-fn mentions_bot(message: &NormalizedMessage, bot_open_id: Option<&str>) -> bool {
-    message.mentions.iter().any(|mention| match bot_open_id {
-        Some(id) => mention.open_id == id,
-        None => mention.mentioned_type == MessageSenderType::Bot,
-    })
+    policy::allowed(
+        profile,
+        PolicyMessage {
+            sender_id: message.sender_id.as_str(),
+            sender_open_id: message.sender.open_id.as_str(),
+            sender_is_bot: message.sender.sender_type == MessageSenderType::Bot,
+            chat_type,
+            mentions: &mentions,
+        },
+        bot_open_id,
+    )
 }
 
 #[cfg(test)]

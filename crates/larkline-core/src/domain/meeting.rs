@@ -1,0 +1,1476 @@
+//! In-meeting agent configuration (`profile.extra["meeting"]`).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
+
+use crate::config::ProfileConfig;
+
+/// Key under `profile.extra` that carries the meeting config object.
+pub const MEETING_CONFIG_KEY: &str = "meeting";
+/// Default trigger prefix (`MEETING_DEFAULTS.trigger`).
+pub const DEFAULT_TRIGGER: &str = "@bot";
+/// Default base poll interval in milliseconds.
+pub const DEFAULT_POLL_INTERVAL_MS: u64 = 3_000;
+
+/// Where the agent's answer goes when it responds to meeting content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RespondIn {
+    #[default]
+    Meeting,
+    Im,
+    Both,
+}
+
+impl RespondIn {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Meeting => "meeting",
+            Self::Im => "im",
+            Self::Both => "both",
+        }
+    }
+
+    fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("im") => Self::Im,
+            Some("both") => Self::Both,
+            _ => Self::Meeting,
+        }
+    }
+}
+
+/// Where the end-of-meeting summary is delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SummaryTarget {
+    #[default]
+    Origin,
+    Owner,
+}
+
+impl SummaryTarget {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Origin => "origin",
+            Self::Owner => "owner",
+        }
+    }
+
+    fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("owner") => Self::Owner,
+            _ => Self::Origin,
+        }
+    }
+}
+
+/// `meeting.transcript` sub-object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingTranscriptConfig {
+    /// Rolling transcript lines kept as agent context (10..=2000).
+    pub keep: usize,
+    /// Debounce window before a sentence counts as final; `0` = emit every
+    /// update immediately.
+    pub stabilize_ms: u64,
+}
+
+impl Default for MeetingTranscriptConfig {
+    fn default() -> Self {
+        Self {
+            keep: 200,
+            stabilize_ms: 0,
+        }
+    }
+}
+
+/// In-meeting agent settings, read from `profile.extra["meeting"]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MeetingConfig {
+    pub enabled: bool,
+    pub auto_join_on_invite: bool,
+    pub transcript: MeetingTranscriptConfig,
+    pub respond_in: RespondIn,
+    pub trigger: String,
+    pub poll_interval_ms: u64,
+    pub summary_on_end: bool,
+    pub summary_target: SummaryTarget,
+    /// Rust-only override for the bot open id (self-echo filtering).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bot_open_id: Option<String>,
+    /// Rust-only override for the bot display name (`@<botName>` trigger).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bot_name: Option<String>,
+    /// Rust-only owner DM target for `summaryTarget: "owner"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary_owner_open_id: Option<String>,
+}
+
+impl Default for MeetingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto_join_on_invite: false,
+            transcript: MeetingTranscriptConfig::default(),
+            respond_in: RespondIn::Meeting,
+            trigger: DEFAULT_TRIGGER.to_string(),
+            poll_interval_ms: DEFAULT_POLL_INTERVAL_MS,
+            summary_on_end: false,
+            summary_target: SummaryTarget::Origin,
+            bot_open_id: None,
+            bot_name: None,
+            summary_owner_open_id: None,
+        }
+    }
+}
+
+impl MeetingConfig {
+    /// Parse and normalize the `meeting` object. Mirrors `normalizeMeeting`:
+    /// missing/mistyped fields fall back to defaults, numbers are clamped.
+    pub fn from_value(value: Option<&Value>) -> Self {
+        let empty = Map::new();
+        let raw = value.and_then(Value::as_object).unwrap_or(&empty);
+        let transcript = raw.get("transcript").and_then(Value::as_object);
+        let defaults = Self::default();
+
+        let transcript = MeetingTranscriptConfig {
+            keep: clamp_number(
+                transcript.and_then(|t| t.get("keep")),
+                10,
+                2_000,
+                defaults.transcript.keep as u64,
+            ) as usize,
+            stabilize_ms: clamp_number(
+                transcript.and_then(|t| t.get("stabilizeMs")),
+                0,
+                30_000,
+                defaults.transcript.stabilize_ms,
+            ),
+        };
+
+        Self {
+            enabled: bool_field(raw, "enabled"),
+            auto_join_on_invite: bool_field(raw, "autoJoinOnInvite"),
+            transcript,
+            respond_in: RespondIn::parse(raw.get("respondIn").and_then(Value::as_str)),
+            trigger: string_field(raw, "trigger").unwrap_or(defaults.trigger),
+            poll_interval_ms: clamp_number(
+                raw.get("pollIntervalMs"),
+                1_000,
+                60_000,
+                defaults.poll_interval_ms,
+            ),
+            summary_on_end: bool_field(raw, "summaryOnEnd"),
+            summary_target: SummaryTarget::parse(raw.get("summaryTarget").and_then(Value::as_str)),
+            bot_open_id: string_field(raw, "botOpenId"),
+            bot_name: string_field(raw, "botName"),
+            summary_owner_open_id: string_field(raw, "summaryOwnerOpenId"),
+        }
+    }
+}
+
+/// Read the effective meeting config from a profile's `extra` map.
+pub fn config_from_profile(profile: &ProfileConfig) -> MeetingConfig {
+    MeetingConfig::from_value(profile.extra.get(MEETING_CONFIG_KEY))
+}
+
+/// Whether `/meeting` is enabled for this profile.
+pub fn meeting_enabled(profile: &ProfileConfig) -> bool {
+    config_from_profile(profile).enabled
+}
+
+fn bool_field(object: &Map<String, Value>, key: &str) -> bool {
+    object.get(key).and_then(Value::as_bool) == Some(true)
+}
+
+fn string_field(object: &Map<String, Value>, key: &str) -> Option<String> {
+    object
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// Like the TypeScript `clampNumber`: accepts numbers or numeric strings,
+/// floors, clamps, and falls back for anything non-finite.
+fn clamp_number(value: Option<&Value>, min: u64, max: u64, fallback: u64) -> u64 {
+    let Some(value) = value else {
+        return fallback;
+    };
+    let parsed = match value {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    match parsed {
+        Some(number) if number.is_finite() && number >= 0.0 => (number as u64).clamp(min, max),
+        _ => fallback,
+    }
+}
+
+/// Early-bird group to request the allowlisted beta (error 20017).
+pub const MEETING_BETA_CHAT_URL: &str =
+    "https://go.larkoffice.com/join-chat/2f4nb0e1-fe00-4f67-bed7-25beaf533fbd";
+
+/// App-identity scopes the feature needs (`src/meeting/preflight.ts`).
+pub const MEETING_REQUIRED_SCOPES: [(&str, &str); 3] = [
+    ("vc:meeting.bot.join:write", "让 bot 入会 / 离会"),
+    ("vc:meeting.message:write", "在会中发消息（回答会发不出去）"),
+    (
+        "vc:meeting.meetingevent:read",
+        "读会中事件（字幕/弹幕/进退会）",
+    ),
+];
+
+/// Events the app must subscribe to in the console for push to arrive.
+pub const MEETING_REQUIRED_EVENTS: [&str; 3] = [
+    "vc.bot.meeting_invited_v1",
+    "vc.bot.meeting_activity_v1",
+    "vc.bot.meeting_ended_v1",
+];
+
+/// Words that mean "stop the current run" when sent after the trigger.
+const STOP_WORDS: [&str; 7] = ["stop", "停", "停止", "中断", "取消", "cancel", "abort"];
+
+/// Backoff ceiling for idle/error poll rounds.
+pub const MAX_POLL_BACKOFF_MS: u64 = 10_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PollSchedule {
+    idle_rounds: i32,
+}
+
+impl PollSchedule {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Account for one fetched page.
+    pub fn on_page(&mut self, items: usize, has_more: bool) {
+        self.idle_rounds = if items > 0 {
+            0
+        } else {
+            (self.idle_rounds + 1).min(3)
+        };
+        if has_more {
+            self.idle_rounds = -1;
+        }
+    }
+
+    /// Account for a failed poll (network or API error): back off like an idle
+    /// round.
+    pub fn on_error(&mut self) {
+        self.idle_rounds = (self.idle_rounds + 1).min(3);
+    }
+
+    pub fn idle_rounds(&self) -> i32 {
+        self.idle_rounds
+    }
+
+    pub fn delay_ms(&self, base_ms: u64) -> u64 {
+        if self.idle_rounds < 0 {
+            return 0;
+        }
+        let factor = 1u64 << (self.idle_rounds.min(16) as u32);
+        base_ms.saturating_mul(factor).min(MAX_POLL_BACKOFF_MS)
+    }
+}
+
+/// Port of `MeetingPreflightStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeetingPreflightStatus {
+    Ok,
+    ScopeMissing,
+    NotInBeta,
+    Unknown,
+}
+
+impl MeetingPreflightStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::ScopeMissing => "scope-missing",
+            Self::NotInBeta => "not-in-beta",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Port of `MeetingPreflight` (the `lark-cli` probe itself is not run here).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeetingPreflight {
+    pub status: MeetingPreflightStatus,
+    pub message: String,
+    pub missing_scopes: Vec<String>,
+    pub console_url: Option<String>,
+    pub beta_chat_url: Option<String>,
+}
+
+/// Classify an already-parsed `lark-cli vc +meeting-list-active` response.
+pub fn classify_preflight(payload: &Value) -> MeetingPreflight {
+    let base = |status, message: String| MeetingPreflight {
+        status,
+        message,
+        missing_scopes: Vec::new(),
+        console_url: None,
+        beta_chat_url: None,
+    };
+    let Some(object) = payload.as_object() else {
+        return base(
+            MeetingPreflightStatus::Unknown,
+            "无法解析 lark-cli 输出".to_string(),
+        );
+    };
+    if object.get("ok").and_then(Value::as_bool) == Some(true) {
+        return base(MeetingPreflightStatus::Ok, "应用身份权限已就绪".to_string());
+    }
+
+    let error = object.get("error").and_then(Value::as_object);
+    let code = error
+        .and_then(|error| error.get("code"))
+        .and_then(Value::as_i64);
+    let subtype = error
+        .and_then(|error| error.get("subtype"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let message = error
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("权限检查失败")
+        .to_string();
+    let console_url = error
+        .and_then(|error| error.get("console_url"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let missing_scopes: Vec<String> = error
+        .and_then(|error| error.get("missing_scopes"))
+        .and_then(Value::as_array)
+        .map(|scopes| {
+            scopes
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if code == Some(20_017)
+        || message.to_ascii_lowercase().contains("errnotingray")
+        || subtype.to_ascii_lowercase().contains("notingray")
+    {
+        return MeetingPreflight {
+            status: MeetingPreflightStatus::NotInBeta,
+            message: "智能体入会能力尚未对本应用开通（内测灰度）".to_string(),
+            missing_scopes: Vec::new(),
+            console_url,
+            beta_chat_url: Some(MEETING_BETA_CHAT_URL.to_string()),
+        };
+    }
+    if subtype == "app_scope_not_applied" || code == Some(99_991_672) || !missing_scopes.is_empty()
+    {
+        return MeetingPreflight {
+            status: MeetingPreflightStatus::ScopeMissing,
+            message,
+            missing_scopes: if missing_scopes.is_empty() {
+                vec![MEETING_REQUIRED_SCOPES[0].0.to_string()]
+            } else {
+                missing_scopes
+            },
+            console_url,
+            beta_chat_url: None,
+        };
+    }
+    MeetingPreflight {
+        status: MeetingPreflightStatus::Unknown,
+        message,
+        missing_scopes: Vec::new(),
+        console_url,
+        beta_chat_url: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Trigger matching and prompt building (port of `src/meeting/orchestrator.ts`)
+// ---------------------------------------------------------------------------
+
+/// Scope id for a meeting's agent session — one conversation per meeting.
+pub fn meeting_scope_id(meeting_id: &str) -> String {
+    format!("meeting:{meeting_id}")
+}
+
+/// Match an in-meeting chat line against the accepted trigger prefixes and
+/// return what follows.
+///
+/// `None` means "not for me"; `Some("")` means "addressed but empty". Leading
+/// punctuation after the prefix is dropped, so `@bot, hi` behaves like
+/// `@bot hi`.
+pub fn match_trigger(text: &str, prefixes: &[String]) -> Option<String> {
+    let trimmed = text.trim();
+    let lower = trimmed.to_lowercase();
+    for prefix in prefixes {
+        let prefix = prefix.trim();
+        if prefix.is_empty() || !lower.starts_with(&prefix.to_lowercase()) {
+            continue;
+        }
+        let rest = trimmed.get(prefix.len()..).unwrap_or_default();
+        let rest = rest.trim_start_matches(|character: char| {
+            character.is_whitespace() || ",，、:：。.!！?？~～-".contains(character)
+        });
+        return Some(rest.trim().to_string());
+    }
+    None
+}
+
+/// Configured prefix plus `@<botName>`, de-duplicated.
+pub fn trigger_prefixes(configured: &str, bot_name: Option<&str>) -> Vec<String> {
+    let mut prefixes: Vec<String> = Vec::new();
+    for prefix in [
+        configured,
+        bot_name
+            .map(|name| format!("@{name}"))
+            .as_deref()
+            .unwrap_or(""),
+    ] {
+        let prefix = prefix.trim();
+        if !prefix.is_empty() && !prefixes.iter().any(|existing| existing == prefix) {
+            prefixes.push(prefix.to_string());
+        }
+    }
+    prefixes
+}
+
+pub fn is_stop_word(question: &str) -> bool {
+    let lowered = question.to_lowercase();
+    STOP_WORDS.iter().any(|word| *word == lowered)
+}
+
+/// Compose the agent prompt: meeting context first, then the actual ask.
+pub fn build_meeting_prompt(
+    question: &str,
+    transcript: &[String],
+    topic: Option<&str>,
+    asked_by: Option<&str>,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    parts.push("你正在参加一场飞书视频会议，以下是会议的实时字幕上下文。".to_string());
+    if let Some(topic) = topic.filter(|topic| !topic.trim().is_empty()) {
+        parts.push(format!("会议主题：{topic}"));
+    }
+    parts.push(String::new());
+    parts.push("=== 会议字幕（按时间顺序，可能不完整） ===".to_string());
+    parts.push(if transcript.is_empty() {
+        "（暂无字幕）".to_string()
+    } else {
+        transcript.join("\n")
+    });
+    parts.push("=== 字幕结束 ===".to_string());
+    parts.push(String::new());
+    parts.push(match asked_by.filter(|name| !name.trim().is_empty()) {
+        Some(name) => format!("参会人「{name}」在会中向你提问："),
+        None => "收到的请求：".to_string(),
+    });
+    parts.push(question.to_string());
+    parts.push(String::new());
+    parts.push(
+        "请基于上面的会议上下文作答。回答会被发到会议里，请简洁（尽量 200 字内），不要用 markdown 标题。"
+            .to_string(),
+    );
+    parts.join("\n")
+}
+
+/// Summary question used by `summaryOnEnd`.
+pub const SUMMARY_QUESTION: &str = "会议已结束。请基于以上会议字幕输出一份纪要：讨论了什么、达成的结论、待办（含负责人，如字幕里有）。";
+/// Notes question used by `/meeting notes`.
+pub const NOTES_QUESTION: &str =
+    "请基于以上会议字幕做一份简洁纪要：讨论了什么、结论、待办（如有）。";
+
+/// One resolved summary destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSummaryTarget {
+    pub to: String,
+    pub kind: SummaryTarget,
+    /// True when the preferred target was unavailable and the other was used.
+    pub fell_back: bool,
+}
+
+/// Pick where the summary goes: the configured preference first, the other one
+/// as a fallback, so a summary is never thrown away just because the preferred
+/// lane is missing.
+pub fn resolve_summary_target(
+    preference: SummaryTarget,
+    origin_chat_id: Option<&str>,
+    owner_open_id: Option<&str>,
+) -> Option<ResolvedSummaryTarget> {
+    let order = match preference {
+        SummaryTarget::Owner => [SummaryTarget::Owner, SummaryTarget::Origin],
+        SummaryTarget::Origin => [SummaryTarget::Origin, SummaryTarget::Owner],
+    };
+    for (index, kind) in order.into_iter().enumerate() {
+        let to = match kind {
+            SummaryTarget::Origin => origin_chat_id,
+            SummaryTarget::Owner => owner_open_id,
+        };
+        if let Some(to) = to.filter(|to| !to.trim().is_empty()) {
+            return Some(ResolvedSummaryTarget {
+                to: to.to_string(),
+                kind,
+                fell_back: index > 0,
+            });
+        }
+    }
+    None
+}
+
+/// `**会议纪要 · <title>**\n\n<answer>` — the IM summary body.
+pub fn format_summary(title: &str, answer: &str) -> String {
+    format!("**会议纪要 · {title}**\n\n{answer}")
+}
+
+/// Nested `meeting` object shared by join and event payloads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Meeting {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+}
+
+/// One raw in-meeting activity item.
+///
+/// Mirrors `RawActivityItem` in `src/meeting/api.ts` plus the `type` /
+/// `happen_time` fields the events endpoint returns. The per-type arrays
+/// (`transcript_received_items`, `chat_received_items`, …) and any future
+/// fields are preserved in [`extra`](Self::extra); some payload revisions nest
+/// them under [`payload`](Self::payload) instead.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MeetingActivityItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meeting: Option<Meeting>,
+    /// Numeric activity type (wire key `type`).
+    #[serde(
+        rename = "type",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_i64"
+    )]
+    pub r#type: Option<i64>,
+    /// When the activity happened, in epoch milliseconds.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_i64"
+    )]
+    pub happen_time: Option<i64>,
+    /// `transcript_received`, `chat_received`, `participant_joined`, …
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_event_type: Option<String>,
+    /// Legacy alias for `activity_event_type` used by some payload revisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_type: Option<String>,
+    /// Alternate container for the per-type `*_items` arrays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+    /// Any field not named above, including the per-type item arrays.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl MeetingActivityItem {
+    /// `activity_event_type`, falling back to the legacy `event_type` key.
+    ///
+    /// This is the `item.activity_event_type ?? item.event_type` probe from the
+    /// TypeScript bridge; an empty value is treated as absent.
+    pub fn activity_kind(&self) -> Option<&str> {
+        self.activity_event_type
+            .as_deref()
+            .or(self.event_type.as_deref())
+            .filter(|kind| !kind.is_empty())
+    }
+}
+
+/// Accept both JSON numbers and numeric strings for int64 fields. Feishu is
+/// inconsistent about encoding 64-bit timestamps; a single string-encoded
+/// `happen_time` must not fail the whole page.
+fn de_opt_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(deserializer)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| D::Error::custom(format!("expected an integer, got {number}"))),
+        Some(Value::String(text)) if text.trim().is_empty() => Ok(None),
+        Some(Value::String(text)) => text
+            .trim()
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| D::Error::custom(format!("expected an integer, got {text:?}"))),
+        Some(other) => Err(D::Error::custom(format!(
+            "expected an integer, got {other}"
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Normalized in-meeting events (port of `src/meeting/types.ts`)
+// ---------------------------------------------------------------------------
+
+/// A meeting participant, as much as the payload exposes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MeetingActor {
+    pub id: Option<String>,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptEvent {
+    pub speaker: MeetingActor,
+    pub text: String,
+    /// Stable per sentence — later items with the same id supersede earlier ones.
+    pub sentence_id: String,
+    pub start_ms: Option<i64>,
+    pub end_ms: Option<i64>,
+    pub language: Option<String>,
+    /// True when the speaker is our own bot (its speech is transcribed back).
+    pub self_echo: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatEvent {
+    pub from: MeetingActor,
+    pub content: String,
+    /// Feishu's in-meeting message type; `3` is a reaction rather than text.
+    pub message_type: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParticipantAction {
+    Joined,
+    Left,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParticipantEvent {
+    pub action: ParticipantAction,
+    pub user: MeetingActor,
+    pub leave_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareAction {
+    Started,
+    Ended,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareEvent {
+    pub action: ShareAction,
+    pub url: Option<String>,
+    pub title: Option<String>,
+}
+
+/// One normalized in-meeting event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MeetingEvent {
+    Transcript(TranscriptEvent),
+    Chat(ChatEvent),
+    Participant(ParticipantEvent),
+    Share(ShareEvent),
+}
+
+/// `activity_event_type` → the array field carrying its items.
+fn array_field(kind: &str) -> Option<&'static str> {
+    match kind {
+        "transcript_received" => Some("transcript_received_items"),
+        "chat_received" => Some("chat_received_items"),
+        "participant_joined" => Some("participant_joined_items"),
+        "participant_left" => Some("participant_left_items"),
+        "magic_share_started" => Some("magic_share_started_items"),
+        "magic_share_ended" => Some("magic_share_ended_items"),
+        _ => None,
+    }
+}
+
+fn str_field(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::String(text) if !text.trim().is_empty() => Some(text.clone()),
+        _ => None,
+    }
+}
+
+fn scalar_string(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Number(number)) => number.to_string(),
+        Some(Value::Bool(value)) => value.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn num_field(value: Option<&Value>) -> Option<i64> {
+    match value? {
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_f64().map(|value| value as i64)),
+        Value::String(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+/// Pull the actor out of an item. The wire format is inconsistent about the
+/// wrapper key (`speaker` / `user` / `operator` / `sender` / flat), so probe.
+fn probe_actor(object: &Map<String, Value>, keys: &[&str]) -> MeetingActor {
+    for key in keys {
+        let Some(Value::Object(wrapped)) = object.get(*key) else {
+            continue;
+        };
+        let id = str_field(wrapped.get("open_id"))
+            .or_else(|| str_field(wrapped.get("user_id")))
+            .or_else(|| str_field(wrapped.get("id")));
+        let name = str_field(wrapped.get("name")).or_else(|| str_field(wrapped.get("user_name")));
+        if id.is_some() || name.is_some() {
+            return MeetingActor { id, name };
+        }
+    }
+    MeetingActor {
+        id: str_field(object.get("open_id")).or_else(|| str_field(object.get("user_id"))),
+        name: str_field(object.get("name"))
+            .or_else(|| str_field(object.get("user_name")))
+            .or_else(|| str_field(object.get("speaker_name"))),
+    }
+}
+
+fn activity_array<'a>(item: &'a MeetingActivityItem, field: &str) -> Option<&'a [Value]> {
+    if let Some(Value::Array(values)) = item.extra.get(field) {
+        return Some(values);
+    }
+    match item.payload.as_ref()?.get(field) {
+        Some(Value::Array(values)) => Some(values),
+        _ => None,
+    }
+}
+
+/// Flatten one activity item into normalized events (the second unpack layer).
+///
+/// A single push can carry dozens of transcript lines — taking only the first
+/// would silently drop data, which is why this returns an array.
+pub fn unpack_activity(item: &MeetingActivityItem, bot_open_id: Option<&str>) -> Vec<MeetingEvent> {
+    let Some(kind) = item.activity_kind() else {
+        return Vec::new();
+    };
+    let Some(field) = array_field(kind) else {
+        return Vec::new();
+    };
+    let Some(entries) = activity_array(item, field) else {
+        return Vec::new();
+    };
+
+    let mut events = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(object) = entry.as_object() else {
+            continue;
+        };
+        match kind {
+            "transcript_received" => {
+                let text = str_field(object.get("text"))
+                    .or_else(|| str_field(object.get("content")))
+                    .unwrap_or_default();
+                let sentence_id = scalar_string(
+                    object
+                        .get("sentence_id")
+                        .or_else(|| object.get("sentenceId")),
+                );
+                if text.is_empty() || sentence_id.is_empty() {
+                    continue;
+                }
+                let speaker = probe_actor(object, &["speaker", "user", "sender"]);
+                let self_echo = match (bot_open_id, speaker.id.as_deref()) {
+                    (Some(bot), Some(id)) => bot == id,
+                    _ => false,
+                };
+                events.push(MeetingEvent::Transcript(TranscriptEvent {
+                    speaker,
+                    text,
+                    sentence_id,
+                    start_ms: num_field(
+                        object
+                            .get("start_time_ms")
+                            .or_else(|| object.get("start_ms")),
+                    ),
+                    end_ms: num_field(object.get("end_time_ms").or_else(|| object.get("end_ms"))),
+                    language: str_field(object.get("language")),
+                    self_echo,
+                }));
+            }
+            "chat_received" => {
+                let content = str_field(object.get("content"))
+                    .or_else(|| str_field(object.get("text")))
+                    .unwrap_or_default();
+                if content.is_empty() {
+                    continue;
+                }
+                events.push(MeetingEvent::Chat(ChatEvent {
+                    from: probe_actor(object, &["sender", "user", "from"]),
+                    content,
+                    message_type: num_field(object.get("message_type")),
+                }));
+            }
+            "participant_joined" | "participant_left" => {
+                events.push(MeetingEvent::Participant(ParticipantEvent {
+                    action: if kind == "participant_joined" {
+                        ParticipantAction::Joined
+                    } else {
+                        ParticipantAction::Left
+                    },
+                    user: probe_actor(object, &["user", "participant"]),
+                    leave_reason: str_field(object.get("leave_reason")),
+                }));
+            }
+            "magic_share_started" | "magic_share_ended" => {
+                events.push(MeetingEvent::Share(ShareEvent {
+                    action: if kind == "magic_share_started" {
+                        ShareAction::Started
+                    } else {
+                        ShareAction::Ended
+                    },
+                    url: str_field(object.get("url")),
+                    title: str_field(object.get("title")),
+                }));
+            }
+            _ => {}
+        }
+    }
+    events
+}
+
+// ---------------------------------------------------------------------------
+// Transcript, status and poll schedule
+// ---------------------------------------------------------------------------
+
+/// One committed transcript line in the rolling buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptLine {
+    pub sentence_id: String,
+    pub speaker: String,
+    pub text: String,
+}
+
+impl TranscriptLine {
+    pub fn render(&self) -> String {
+        format!("{}: {}", self.speaker, self.text)
+    }
+}
+
+/// Where in-meeting content is currently coming from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MeetingEventSource {
+    #[default]
+    Poll,
+    Push,
+}
+
+impl MeetingEventSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Poll => "poll",
+            Self::Push => "push",
+        }
+    }
+}
+
+/// Point-in-time view of one session (what `/meeting` prints and what an agent
+/// run is built from).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeetingSessionStatus {
+    pub meeting_id: String,
+    pub meeting_no: String,
+    pub topic: Option<String>,
+    pub started_at_ms: i64,
+    pub source: MeetingEventSource,
+    pub transcript_lines: usize,
+    pub participants: usize,
+    /// Pushes/polls ingested — a quick health signal.
+    pub ingested: u64,
+    /// Raw activity items per `activity_event_type`, including types we do not
+    /// handle (prefixed `?`). This distinguishes "Feishu never sent
+    /// transcripts" from "it sent them and we failed to parse".
+    pub event_counts: BTreeMap<String, u64>,
+    pub ended: bool,
+}
+
+/// An immutable copy of a session, safe to use while the manager keeps running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSnapshot {
+    pub meeting_id: String,
+    pub meeting_no: String,
+    pub topic: Option<String>,
+    pub origin_chat_id: Option<String>,
+    pub started_at_ms: i64,
+    pub source: MeetingEventSource,
+    pub participants: usize,
+    pub ended: bool,
+    pub transcript: Vec<TranscriptLine>,
+}
+
+impl SessionSnapshot {
+    /// Latest transcript as `说话人: 内容` lines, oldest first — agent context.
+    pub fn recent_transcript(&self, limit: Option<usize>) -> Vec<String> {
+        let start = match limit {
+            Some(limit) if limit < self.transcript.len() => self.transcript.len() - limit,
+            _ => 0,
+        };
+        self.transcript[start..]
+            .iter()
+            .map(TranscriptLine::render)
+            .collect()
+    }
+
+    /// `topic`, else the meeting number — used in confirmations and summaries.
+    pub fn title(&self) -> String {
+        self.topic
+            .clone()
+            .unwrap_or_else(|| self.meeting_no.clone())
+    }
+}
+
+/// Pure backoff state for the `bots/events` poller.
+///
+/// The TypeScript session keeps `idleRounds`: an empty page increments it
+/// (capped at 3), any item resets it to 0, and `hasMore` forces `-1`
+/// ("come back immediately"). The delay is `base * 2^idle`, capped at 10s.
+/// What one [`MeetingSession::ingest`] produced.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IngestReport {
+    /// The item was already seen (`event_id` or content key) and was dropped.
+    pub duplicate: bool,
+    /// Normalized events emitted now (transcripts under debounce are not
+    /// included until [`MeetingSession::flush_due_transcripts`]).
+    pub events: Vec<MeetingEvent>,
+    /// `activity_event_type` that produced no normalized event, if any.
+    pub unparsed_kind: Option<String>,
+}
+
+/// One live meeting: owns the transcript buffer, de-duplication, transcript
+/// stabilization and the poll schedule. Routing across meetings lives in
+/// [`MeetingManager`], so this type is cheap to unit-test with no network.
+#[derive(Debug)]
+pub struct MeetingSession {
+    meeting_id: String,
+    meeting_no: String,
+    topic: Option<String>,
+    origin_chat_id: Option<String>,
+    started_at_ms: i64,
+    config: MeetingConfig,
+    bot_open_id: Option<String>,
+
+    transcript: Vec<TranscriptLine>,
+    /// `sentence_id` → latest text, so a re-sent sentence overwrites in place.
+    sentences: HashMap<String, String>,
+    /// `event_id` of already-ingested activity items (push replay / poll overlap).
+    seen_events: HashSet<String>,
+    seen_order: VecDeque<String>,
+    /// Pending debounce timers when `stabilize_ms > 0`.
+    pending: HashMap<String, PendingTranscript>,
+    participants: BTreeSet<String>,
+    event_counts: BTreeMap<String, u64>,
+    ingested: u64,
+
+    cursor: Option<String>,
+    source: MeetingEventSource,
+    schedule: PollSchedule,
+    next_poll_at_ms: i64,
+    ended: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PendingTranscript {
+    event: TranscriptEvent,
+    deadline_ms: i64,
+}
+
+/// Construction input for [`MeetingSession`] (kept as a struct because the
+/// list of fields is long and mostly optional).
+#[derive(Debug, Clone)]
+pub struct MeetingSessionConfig {
+    pub meeting_id: String,
+    pub meeting_no: String,
+    pub topic: Option<String>,
+    pub origin_chat_id: Option<String>,
+    pub config: MeetingConfig,
+    pub bot_open_id: Option<String>,
+    pub started_at_ms: i64,
+}
+
+impl MeetingSession {
+    pub fn new(spec: MeetingSessionConfig) -> Self {
+        let MeetingSessionConfig {
+            meeting_id,
+            meeting_no,
+            topic,
+            origin_chat_id,
+            config,
+            bot_open_id,
+            started_at_ms,
+        } = spec;
+        Self {
+            meeting_id,
+            meeting_no,
+            topic,
+            origin_chat_id,
+            started_at_ms,
+            config,
+            bot_open_id,
+            transcript: Vec::new(),
+            sentences: HashMap::new(),
+            seen_events: HashSet::new(),
+            seen_order: VecDeque::new(),
+            pending: HashMap::new(),
+            participants: BTreeSet::new(),
+            event_counts: BTreeMap::new(),
+            ingested: 0,
+            cursor: None,
+            source: MeetingEventSource::Poll,
+            schedule: PollSchedule::new(),
+            next_poll_at_ms: started_at_ms,
+            ended: false,
+        }
+    }
+
+    pub fn meeting_id(&self) -> &str {
+        &self.meeting_id
+    }
+
+    pub fn meeting_no(&self) -> &str {
+        &self.meeting_no
+    }
+
+    pub fn topic(&self) -> Option<&str> {
+        self.topic.as_deref()
+    }
+
+    pub fn origin_chat_id(&self) -> Option<&str> {
+        self.origin_chat_id.as_deref()
+    }
+
+    pub fn is_ended(&self) -> bool {
+        self.ended
+    }
+
+    pub fn source(&self) -> MeetingEventSource {
+        self.source
+    }
+
+    pub fn status(&self) -> MeetingSessionStatus {
+        MeetingSessionStatus {
+            meeting_id: self.meeting_id.clone(),
+            meeting_no: self.meeting_no.clone(),
+            topic: self.topic.clone(),
+            started_at_ms: self.started_at_ms,
+            source: self.source,
+            transcript_lines: self.transcript.len(),
+            participants: self.participants.len(),
+            ingested: self.ingested,
+            event_counts: self.event_counts.clone(),
+            ended: self.ended,
+        }
+    }
+
+    pub fn snapshot(&self) -> SessionSnapshot {
+        SessionSnapshot {
+            meeting_id: self.meeting_id.clone(),
+            meeting_no: self.meeting_no.clone(),
+            topic: self.topic.clone(),
+            origin_chat_id: self.origin_chat_id.clone(),
+            started_at_ms: self.started_at_ms,
+            source: self.source,
+            participants: self.participants.len(),
+            ended: self.ended,
+            transcript: self.transcript.clone(),
+        }
+    }
+
+    /// Latest transcript as `说话人: 内容` lines, oldest first.
+    pub fn recent_transcript(&self, limit: Option<usize>) -> Vec<String> {
+        self.snapshot().recent_transcript(limit)
+    }
+
+    pub fn transcript_len(&self) -> usize {
+        self.transcript.len()
+    }
+
+    /// Ingest one raw activity item. Idempotent per `event_id`, so replayed
+    /// pushes and poll/push overlap collapse to one delivery.
+    pub fn ingest(&mut self, item: &MeetingActivityItem, now_ms: i64) -> IngestReport {
+        if self.ended {
+            return IngestReport::default();
+        }
+
+        let dedup_key = item
+            .event_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .or_else(|| content_dedup_key(item));
+        if let Some(key) = dedup_key {
+            if !self.seen_events.insert(key.clone()) {
+                return IngestReport {
+                    duplicate: true,
+                    ..IngestReport::default()
+                };
+            }
+            self.seen_order.push_back(key);
+            // Bound the dedup set; meetings are long-lived and ids never repeat
+            // once they have scrolled far enough out of the window.
+            while self.seen_events.len() > 5_000 && self.seen_order.len() > 4_000 {
+                match self.seen_order.pop_front() {
+                    Some(old) => {
+                        self.seen_events.remove(&old);
+                    }
+                    None => break,
+                }
+            }
+        }
+
+        self.ingested += 1;
+        let raw_kind = item
+            .activity_kind()
+            .filter(|kind| !kind.is_empty())
+            .unwrap_or("unknown")
+            .to_string();
+        let events = unpack_activity(item, self.bot_open_id.as_deref());
+        let key = if events.is_empty() {
+            format!("?{raw_kind}")
+        } else {
+            raw_kind.clone()
+        };
+        *self.event_counts.entry(key).or_insert(0) += 1;
+
+        let mut report = IngestReport {
+            unparsed_kind: events.is_empty().then_some(raw_kind),
+            ..IngestReport::default()
+        };
+        for event in events {
+            match event {
+                MeetingEvent::Transcript(transcript) => {
+                    if let Some(committed) = self.handle_transcript(transcript, now_ms) {
+                        report.events.push(MeetingEvent::Transcript(committed));
+                    }
+                }
+                MeetingEvent::Participant(participant) => {
+                    if let Some(id) = participant.user.id.as_deref() {
+                        match participant.action {
+                            ParticipantAction::Joined => {
+                                self.participants.insert(id.to_string());
+                            }
+                            ParticipantAction::Left => {
+                                self.participants.remove(id);
+                            }
+                        }
+                    }
+                    report.events.push(MeetingEvent::Participant(participant));
+                }
+                other => report.events.push(other),
+            }
+        }
+        report
+    }
+
+    /// Filter self-echo, de-duplicate exact repeats and either commit now
+    /// (`stabilize_ms == 0`) or schedule the debounce.
+    fn handle_transcript(
+        &mut self,
+        event: TranscriptEvent,
+        now_ms: i64,
+    ) -> Option<TranscriptEvent> {
+        // The bot's own speech comes back through the meeting's transcription;
+        // not filtering it here would let "answer whatever you hear" trigger.
+        if event.self_echo {
+            return None;
+        }
+        if self.sentences.get(&event.sentence_id) == Some(&event.text) {
+            return None; // exact repeat
+        }
+        self.sentences
+            .insert(event.sentence_id.clone(), event.text.clone());
+
+        if self.config.transcript.stabilize_ms == 0 {
+            self.commit_transcript(&event);
+            return Some(event);
+        }
+
+        // Debounce: a sentence is "final" once it stops growing for stabilizeMs.
+        self.pending.insert(
+            event.sentence_id.clone(),
+            PendingTranscript {
+                event: event.clone(),
+                deadline_ms: now_ms.saturating_add(self.config.transcript.stabilize_ms as i64),
+            },
+        );
+        None
+    }
+
+    /// Append (or replace) the sentence in the rolling buffer.
+    fn commit_transcript(&mut self, event: &TranscriptEvent) {
+        let line = TranscriptLine {
+            sentence_id: event.sentence_id.clone(),
+            speaker: event
+                .speaker
+                .name
+                .clone()
+                .or_else(|| event.speaker.id.clone())
+                .unwrap_or_else(|| "?".to_string()),
+            text: event.text.clone(),
+        };
+        // Same sentence growing -> replace in place, so the buffer holds one
+        // entry per sentence instead of every intermediate prefix.
+        match self
+            .transcript
+            .iter()
+            .position(|line| line.sentence_id == event.sentence_id)
+        {
+            Some(index) => self.transcript[index] = line,
+            None => self.transcript.push(line),
+        }
+        let keep = self.config.transcript.keep.max(1);
+        if self.transcript.len() > keep {
+            let excess = self.transcript.len() - keep;
+            self.transcript.drain(..excess);
+        }
+    }
+
+    /// Commit every debounced sentence whose quiet window has elapsed.
+    pub fn flush_due_transcripts(&mut self, now_ms: i64) -> Vec<TranscriptEvent> {
+        let mut due: Vec<(i64, String)> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.deadline_ms <= now_ms)
+            .map(|(id, pending)| (pending.deadline_ms, id.clone()))
+            .collect();
+        due.sort();
+        let mut committed = Vec::with_capacity(due.len());
+        for (_, sentence_id) in due {
+            if let Some(pending) = self.pending.remove(&sentence_id) {
+                self.commit_transcript(&pending.event);
+                committed.push(pending.event);
+            }
+        }
+        committed
+    }
+
+    /// Earliest debounce deadline, if any sentence is pending.
+    pub fn next_transcript_deadline_ms(&self) -> Option<i64> {
+        self.pending
+            .values()
+            .map(|pending| pending.deadline_ms)
+            .min()
+    }
+
+    pub fn pending_transcripts(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Polling was the primary lane; once push is observed for this meeting,
+    /// stop polling it (both lanes would deliver every event twice).
+    pub fn mark_push_active(&mut self) -> bool {
+        if self.source == MeetingEventSource::Push {
+            return false;
+        }
+        self.source = MeetingEventSource::Push;
+        true
+    }
+
+    /// Called when the meeting ends server-side: stop work, keep the transcript.
+    pub fn mark_ended(&mut self) {
+        self.ended = true;
+        self.pending.clear();
+    }
+
+    pub fn cursor(&self) -> Option<&str> {
+        self.cursor.as_deref()
+    }
+
+    pub fn poll_due(&self, now_ms: i64) -> bool {
+        !self.ended && self.source == MeetingEventSource::Poll && self.next_poll_at_ms <= now_ms
+    }
+
+    /// Next poll instant, if this session still polls.
+    pub fn next_poll_at_ms(&self) -> Option<i64> {
+        (!self.ended && self.source == MeetingEventSource::Poll).then_some(self.next_poll_at_ms)
+    }
+
+    /// Record a successful page: advance the cursor and schedule the next poll.
+    pub fn note_page(
+        &mut self,
+        now_ms: i64,
+        page_token: Option<String>,
+        items: usize,
+        has_more: bool,
+    ) {
+        // A `has_more` page that neither produced items nor moved the cursor
+        // would otherwise spin the tick loop; treat it as an idle round.
+        let next_cursor = page_token.or_else(|| self.cursor.clone());
+        let moved = next_cursor != self.cursor;
+        self.cursor = next_cursor;
+        let repeated_cursor = has_more && items == 0 && !moved;
+        self.schedule.on_page(items, has_more && !repeated_cursor);
+        self.next_poll_at_ms =
+            now_ms.saturating_add(self.schedule.delay_ms(self.poll_interval_ms()) as i64);
+    }
+
+    /// Record a failed poll and back off.
+    pub fn note_error(&mut self, now_ms: i64) {
+        self.schedule.on_error();
+        self.next_poll_at_ms =
+            now_ms.saturating_add(self.schedule.delay_ms(self.poll_interval_ms()) as i64);
+    }
+
+    pub fn schedule(&self) -> PollSchedule {
+        self.schedule
+    }
+
+    pub fn poll_interval_ms(&self) -> u64 {
+        self.config.poll_interval_ms
+    }
+}
+
+/// Stable key for an activity item that carries no `event_id`. Built from the
+/// type plus the identity-bearing fields of its items, so the same event
+/// arriving over both lanes collapses to one.
+fn content_dedup_key(item: &MeetingActivityItem) -> Option<String> {
+    let kind = item.activity_kind()?;
+    let arrays = item
+        .extra
+        .iter()
+        .map(|(key, value)| (key.as_str(), value))
+        .chain(
+            item.payload
+                .as_ref()
+                .and_then(Value::as_object)
+                .map(|payload| payload.iter().map(|(key, value)| (key.as_str(), value)))
+                .into_iter()
+                .flatten(),
+        );
+    let array = arrays
+        .filter(|(key, _)| key.ends_with("_items"))
+        .find_map(|(_, value)| value.as_array())?;
+    if array.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = array
+        .iter()
+        .map(|entry| {
+            let Some(object) = entry.as_object() else {
+                return String::new();
+            };
+            let sender_open_id = match object.get("sender") {
+                Some(Value::Object(sender)) => str_field(sender.get("open_id")).unwrap_or_default(),
+                _ => String::new(),
+            };
+            [
+                scalar_string(
+                    object
+                        .get("sentence_id")
+                        .or_else(|| object.get("message_id")),
+                ),
+                scalar_string(object.get("content").or_else(|| object.get("text"))),
+                scalar_string(
+                    object
+                        .get("start_time_ms")
+                        .or_else(|| object.get("create_time"))
+                        .or_else(|| object.get("time")),
+                ),
+                str_field(object.get("open_id")).unwrap_or(sender_open_id),
+            ]
+            .join("|")
+        })
+        .collect();
+    Some(format!("{kind}#{}", parts.join("~")))
+}
+
+/// One parsed `vc.bot.*` push frame.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MeetingPush {
+    Invited {
+        meeting_no: String,
+        inviter_id: Option<String>,
+    },
+    Activity(Vec<MeetingActivityItem>),
+    Ended {
+        meeting_id: String,
+    },
+}
+
+/// The `header.event_type` of a long-connection frame, if present.
+pub fn push_event_type(raw: &Value) -> Option<&str> {
+    raw.get("header")
+        .and_then(|header| header.get("event_type"))
+        .and_then(Value::as_str)
+        .or_else(|| raw.get("event_type").and_then(Value::as_str))
+}
+
+fn push_body(raw: &Value) -> &Value {
+    raw.get("event").unwrap_or(raw)
+}
+
+/// Parse a `vc.bot.*` frame; `None` for unrelated events.
+pub fn parse_meeting_push(raw: &Value) -> Option<MeetingPush> {
+    match push_event_type(raw)? {
+        "vc.bot.meeting_invited_v1" => {
+            let body = push_body(raw);
+            let meeting_no = body
+                .get("meeting")
+                .and_then(|meeting| meeting.get("meeting_no"))
+                .and_then(Value::as_str)?
+                .trim()
+                .to_string();
+            if meeting_no.is_empty() {
+                return None;
+            }
+            let inviter = body.get("operator").or_else(|| body.get("inviter"));
+            let inviter_id = inviter
+                .and_then(|inviter| inviter.get("open_id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            Some(MeetingPush::Invited {
+                meeting_no,
+                inviter_id,
+            })
+        }
+        "vc.bot.meeting_activity_v1" => {
+            let body = push_body(raw);
+            let items = body
+                .get("meeting_activity_items")
+                .and_then(Value::as_array)
+                .or_else(|| body.get("events").and_then(Value::as_array))?;
+            let parsed = items
+                .iter()
+                .filter_map(|item| serde_json::from_value::<MeetingActivityItem>(item.clone()).ok())
+                .collect();
+            Some(MeetingPush::Activity(parsed))
+        }
+        "vc.bot.meeting_ended_v1" => {
+            let meeting_id = push_body(raw)
+                .get("meeting")
+                .and_then(|meeting| meeting.get("id"))
+                .and_then(Value::as_str)?
+                .trim()
+                .to_string();
+            if meeting_id.is_empty() {
+                return None;
+            }
+            Some(MeetingPush::Ended { meeting_id })
+        }
+        _ => None,
+    }
+}

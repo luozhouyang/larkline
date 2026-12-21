@@ -17,8 +17,7 @@
 //! passed through unchanged as [`RestError::Api`]; [`is_not_in_gray`] detects
 //! the allowlisted-beta gate (code `20017`).
 
-use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::rest::{RestClient, RestError, RestResult};
@@ -159,69 +158,7 @@ impl JoinResult {
     }
 }
 
-/// Nested `meeting` object shared by join and event payloads.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Meeting {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub topic: Option<String>,
-}
-
-/// One raw in-meeting activity item.
-///
-/// Mirrors `RawActivityItem` in `src/meeting/api.ts` plus the `type` /
-/// `happen_time` fields the events endpoint returns. The per-type arrays
-/// (`transcript_received_items`, `chat_received_items`, …) and any future
-/// fields are preserved in [`extra`](Self::extra); some payload revisions nest
-/// them under [`payload`](Self::payload) instead.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct MeetingActivityItem {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub event_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub meeting: Option<Meeting>,
-    /// Numeric activity type (wire key `type`).
-    #[serde(
-        rename = "type",
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "de_opt_i64"
-    )]
-    pub r#type: Option<i64>,
-    /// When the activity happened, in epoch milliseconds.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "de_opt_i64"
-    )]
-    pub happen_time: Option<i64>,
-    /// `transcript_received`, `chat_received`, `participant_joined`, …
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub activity_event_type: Option<String>,
-    /// Legacy alias for `activity_event_type` used by some payload revisions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub event_type: Option<String>,
-    /// Alternate container for the per-type `*_items` arrays.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payload: Option<Value>,
-    /// Any field not named above, including the per-type item arrays.
-    #[serde(flatten)]
-    pub extra: Map<String, Value>,
-}
-
-impl MeetingActivityItem {
-    /// `activity_event_type`, falling back to the legacy `event_type` key.
-    ///
-    /// This is the `item.activity_event_type ?? item.event_type` probe from the
-    /// TypeScript bridge; an empty value is treated as absent.
-    pub fn activity_kind(&self) -> Option<&str> {
-        self.activity_event_type
-            .as_deref()
-            .or(self.event_type.as_deref())
-            .filter(|kind| !kind.is_empty())
-    }
-}
+pub use larkline_core::domain::meeting::{Meeting, MeetingActivityItem};
 
 /// One page of in-meeting activity events.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -316,31 +253,6 @@ fn object_or_empty(data: Value) -> Value {
         Value::Object(Map::new())
     } else {
         data
-    }
-}
-
-/// Accept both JSON numbers and numeric strings for int64 fields. Feishu is
-/// inconsistent about encoding 64-bit timestamps; a single string-encoded
-/// `happen_time` must not fail the whole page.
-fn de_opt_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    match Option::<Value>::deserialize(deserializer)? {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(number)) => number
-            .as_i64()
-            .map(Some)
-            .ok_or_else(|| D::Error::custom(format!("expected an integer, got {number}"))),
-        Some(Value::String(text)) if text.trim().is_empty() => Ok(None),
-        Some(Value::String(text)) => text
-            .trim()
-            .parse::<i64>()
-            .map(Some)
-            .map_err(|_| D::Error::custom(format!("expected an integer, got {text:?}"))),
-        Some(other) => Err(D::Error::custom(format!(
-            "expected an integer, got {other}"
-        ))),
     }
 }
 
