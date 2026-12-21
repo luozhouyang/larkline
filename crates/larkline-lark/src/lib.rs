@@ -5,15 +5,22 @@
 //! raw OpenAPI: reactions, chat metadata, file comments, VC bot endpoints and
 //! the QR app-registration device flow.
 
+pub mod callback;
+pub mod callback_store;
 pub mod cards;
+pub mod chat_provisioner;
 pub mod client;
 pub mod comments;
 pub mod cot;
+pub mod media;
 pub mod meeting;
+pub mod owner;
 pub mod qr;
 pub mod reactions;
+pub mod reply;
 pub mod rest;
 pub mod streaming;
+pub mod transport;
 
 pub use cards::{error_card, final_card, running_card};
 pub use client::{Channel, LarkResult, domain_for};
