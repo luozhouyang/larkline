@@ -27,19 +27,23 @@ pub enum TenantBrand {
     Lark,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentKind {
     #[default]
     Claude,
     Codex,
+    Opencode,
 }
 
 impl AgentKind {
+    pub const ALL: [AgentKind; 3] = [AgentKind::Claude, AgentKind::Codex, AgentKind::Opencode];
+
     pub fn binary_name(self) -> &'static str {
         match self {
             AgentKind::Claude => "claude",
             AgentKind::Codex => "codex",
+            AgentKind::Opencode => "opencode",
         }
     }
 
@@ -47,6 +51,7 @@ impl AgentKind {
         match self {
             AgentKind::Claude => "Claude Code",
             AgentKind::Codex => "Codex",
+            AgentKind::Opencode => "OpenCode",
         }
     }
 }
@@ -59,18 +64,13 @@ pub enum ProfileMode {
     Team,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MessageReplyMode {
     Card,
+    #[default]
     Markdown,
     Text,
-}
-
-impl Default for MessageReplyMode {
-    fn default() -> Self {
-        Self::Markdown
-    }
 }
 
 /// Whether a run publishes a chain-of-thought (COT) process message.
@@ -79,18 +79,13 @@ impl Default for MessageReplyMode {
 /// (`on`, `simple`) are accepted by [`deserialize_cot_messages`] and collapse
 /// onto [`CotMessagesMode::Detailed`] / [`CotMessagesMode::Brief`], exactly
 /// like `getCotMessages` in TypeScript.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CotMessagesMode {
+    #[default]
     Off,
     Brief,
     Detailed,
-}
-
-impl Default for CotMessagesMode {
-    fn default() -> Self {
-        Self::Off
-    }
 }
 
 impl CotMessagesMode {
@@ -220,6 +215,9 @@ pub struct Preferences {
     pub agent_stop_grace_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_idle_timeout_minutes: Option<u64>,
+    /// Legacy per-profile default model, superseded by `defaults.model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -236,6 +234,7 @@ impl Default for Preferences {
             require_mention_in_group: None,
             agent_stop_grace_ms: None,
             run_idle_timeout_minutes: None,
+            model: None,
             extra: Map::new(),
         }
     }
@@ -258,6 +257,30 @@ pub struct Access {
     pub extra: Map<String, Value>,
 }
 
+/// Per-profile agent selection and binary overrides (`agents`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentsConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<Vec<AgentKind>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binaries: Option<BTreeMap<AgentKind, String>>,
+}
+
+/// Per-profile defaults for new sessions (`defaults`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDefaults {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileConfig {
@@ -275,6 +298,10 @@ pub struct ProfileConfig {
     pub access: Option<Access>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents: Option<AgentsConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defaults: Option<SessionDefaults>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -289,6 +316,8 @@ impl Default for ProfileConfig {
             preferences: Some(Preferences::default()),
             access: Some(Access::default()),
             secrets: None,
+            agents: None,
+            defaults: None,
             extra: Map::new(),
         }
     }
@@ -374,6 +403,67 @@ impl ProfileConfig {
             .and_then(|p| p.agent_stop_grace_ms)
             .map(|n| n.clamp(100, 30_000))
             .unwrap_or(5_000)
+    }
+
+    /// Enabled agents for this profile, de-duplicated in configured order.
+    /// Missing `agents.enabled` enables every known agent.
+    pub fn enabled_agents(&self) -> Vec<AgentKind> {
+        match self
+            .agents
+            .as_ref()
+            .and_then(|agents| agents.enabled.as_ref())
+        {
+            Some(enabled) => {
+                let mut deduped = Vec::new();
+                for &agent in enabled {
+                    if !deduped.contains(&agent) {
+                        deduped.push(agent);
+                    }
+                }
+                deduped
+            }
+            None => AgentKind::ALL.to_vec(),
+        }
+    }
+
+    /// Default agent: `defaults.agent` when enabled, then legacy
+    /// `agentKind`, then the first enabled agent.
+    pub fn default_agent(&self) -> AgentKind {
+        let enabled = self.enabled_agents();
+        if let Some(agent) = self.defaults.as_ref().and_then(|defaults| defaults.agent)
+            && enabled.contains(&agent)
+        {
+            return agent;
+        }
+        if enabled.is_empty() || enabled.contains(&self.agent_kind) {
+            return self.agent_kind;
+        }
+        enabled[0]
+    }
+
+    /// Default model: `defaults.model`, falling back to legacy
+    /// `preferences.model`.
+    pub fn default_model(&self) -> Option<&str> {
+        self.defaults
+            .as_ref()
+            .and_then(|defaults| defaults.model.as_deref())
+            .or_else(|| {
+                self.preferences
+                    .as_ref()
+                    .and_then(|preferences| preferences.model.as_deref())
+            })
+    }
+
+    pub fn default_effort(&self) -> Option<&str> {
+        self.defaults
+            .as_ref()
+            .and_then(|defaults| defaults.effort.as_deref())
+    }
+
+    pub fn default_project(&self) -> Option<&str> {
+        self.defaults
+            .as_ref()
+            .and_then(|defaults| defaults.project.as_deref())
     }
 }
 
@@ -547,5 +637,162 @@ mod tests {
         }
         let missing: ProfileConfig = serde_json::from_value(json!({ "preferences": {} })).unwrap();
         assert_eq!(missing.reasoning_display(), ReasoningDisplay::Auto);
+    }
+
+    #[test]
+    fn opencode_agent_kind_serde_and_metadata() {
+        let encoded = serde_json::to_value(AgentKind::Opencode).unwrap();
+        assert_eq!(encoded, json!("opencode"));
+
+        let decoded: AgentKind = serde_json::from_value(json!("opencode")).unwrap();
+        assert_eq!(decoded, AgentKind::Opencode);
+        assert_eq!(decoded.binary_name(), "opencode");
+        assert_eq!(decoded.display_name(), "OpenCode");
+        assert_eq!(
+            AgentKind::ALL,
+            [AgentKind::Claude, AgentKind::Codex, AgentKind::Opencode]
+        );
+    }
+
+    #[test]
+    fn agents_and_defaults_parse_and_default_when_missing() {
+        let profile: ProfileConfig = serde_json::from_value(json!({
+            "agents": {
+                "enabled": ["opencode", "claude"],
+                "binaries": { "opencode": "/opt/opencode" }
+            },
+            "defaults": {
+                "agent": "opencode",
+                "project": "/tmp/ws",
+                "model": "model-x",
+                "effort": "high"
+            }
+        }))
+        .unwrap();
+        let agents = profile.agents.as_ref().unwrap();
+        assert_eq!(
+            agents.enabled,
+            Some(vec![AgentKind::Opencode, AgentKind::Claude])
+        );
+        assert_eq!(
+            agents.binaries.as_ref().unwrap().get(&AgentKind::Opencode),
+            Some(&"/opt/opencode".to_string())
+        );
+        let defaults = profile.defaults.as_ref().unwrap();
+        assert_eq!(defaults.agent, Some(AgentKind::Opencode));
+        assert_eq!(defaults.project.as_deref(), Some("/tmp/ws"));
+        assert_eq!(defaults.model.as_deref(), Some("model-x"));
+        assert_eq!(defaults.effort.as_deref(), Some("high"));
+
+        let back = serde_json::to_value(&profile).unwrap();
+        assert_eq!(back["agents"]["enabled"], json!(["opencode", "claude"]));
+        assert_eq!(
+            back["agents"]["binaries"]["opencode"],
+            json!("/opt/opencode")
+        );
+        assert_eq!(back["defaults"]["agent"], json!("opencode"));
+
+        let empty: ProfileConfig = serde_json::from_value(json!({})).unwrap();
+        assert!(empty.agents.is_none());
+        assert!(empty.defaults.is_none());
+        assert_eq!(empty.enabled_agents(), AgentKind::ALL.to_vec());
+        assert_eq!(empty.default_agent(), AgentKind::Claude);
+        assert_eq!(empty.default_model(), None);
+        assert_eq!(empty.default_effort(), None);
+        assert_eq!(empty.default_project(), None);
+
+        // Legacy JSON round-trips without injecting the new optional keys.
+        let legacy = json!({
+            "agentKind": "codex",
+            "preferences": { "model": "legacy-model", "futureKnob": true }
+        });
+        let legacy_profile: ProfileConfig = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy_profile.agent_kind, AgentKind::Codex);
+        let legacy_back = serde_json::to_value(&legacy_profile).unwrap();
+        assert!(legacy_back.get("agents").is_none());
+        assert!(legacy_back.get("defaults").is_none());
+        assert_eq!(legacy_back["preferences"]["futureKnob"], json!(true));
+        assert_eq!(legacy_profile.default_model(), Some("legacy-model"));
+    }
+
+    #[test]
+    fn enabled_agents_defaults_to_all_and_dedupes() {
+        let default_profile: ProfileConfig = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(default_profile.enabled_agents(), AgentKind::ALL.to_vec());
+
+        let profile: ProfileConfig = serde_json::from_value(json!({
+            "agents": { "enabled": ["opencode", "claude", "opencode", "codex", "claude"] }
+        }))
+        .unwrap();
+        assert_eq!(
+            profile.enabled_agents(),
+            vec![AgentKind::Opencode, AgentKind::Claude, AgentKind::Codex]
+        );
+
+        let none_enabled: ProfileConfig = serde_json::from_value(json!({
+            "agents": { "enabled": [] }
+        }))
+        .unwrap();
+        assert!(none_enabled.enabled_agents().is_empty());
+    }
+
+    #[test]
+    fn default_agent_follows_priority() {
+        let defaults_enabled: ProfileConfig = serde_json::from_value(json!({
+            "agentKind": "codex",
+            "agents": { "enabled": ["claude", "opencode"] },
+            "defaults": { "agent": "opencode" }
+        }))
+        .unwrap();
+        assert_eq!(defaults_enabled.default_agent(), AgentKind::Opencode);
+
+        let defaults_not_enabled: ProfileConfig = serde_json::from_value(json!({
+            "agentKind": "codex",
+            "agents": { "enabled": ["claude", "codex"] },
+            "defaults": { "agent": "opencode" }
+        }))
+        .unwrap();
+        assert_eq!(defaults_not_enabled.default_agent(), AgentKind::Codex);
+
+        let legacy_not_enabled: ProfileConfig = serde_json::from_value(json!({
+            "agentKind": "codex",
+            "agents": { "enabled": ["claude", "opencode"] }
+        }))
+        .unwrap();
+        assert_eq!(legacy_not_enabled.default_agent(), AgentKind::Claude);
+
+        let implicit_legacy: ProfileConfig = serde_json::from_value(json!({
+            "agents": { "enabled": ["opencode"] }
+        }))
+        .unwrap();
+        assert_eq!(implicit_legacy.default_agent(), AgentKind::Opencode);
+
+        let legacy: ProfileConfig =
+            serde_json::from_value(json!({ "agentKind": "codex" })).unwrap();
+        assert_eq!(legacy.default_agent(), AgentKind::Codex);
+    }
+
+    #[test]
+    fn default_model_and_session_defaults_fallbacks() {
+        let profile: ProfileConfig = serde_json::from_value(json!({
+            "preferences": { "model": "legacy-model" },
+            "defaults": {
+                "model": "new-model",
+                "effort": "medium",
+                "project": "/tmp/project"
+            }
+        }))
+        .unwrap();
+        assert_eq!(profile.default_model(), Some("new-model"));
+        assert_eq!(profile.default_effort(), Some("medium"));
+        assert_eq!(profile.default_project(), Some("/tmp/project"));
+
+        let legacy: ProfileConfig = serde_json::from_value(json!({
+            "preferences": { "model": "legacy-model" }
+        }))
+        .unwrap();
+        assert_eq!(legacy.default_model(), Some("legacy-model"));
+        assert_eq!(legacy.default_effort(), None);
+        assert_eq!(legacy.default_project(), None);
     }
 }

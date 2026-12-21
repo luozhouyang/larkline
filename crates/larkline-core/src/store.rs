@@ -266,27 +266,25 @@ pub fn resolve_secret_across_profiles(
             return Ok(Some(value));
         }
         // A profile may declare a non-keystore provider for this id.
-        if let Some(app) = profile.app() {
-            if let SecretInput::Reference(reference) = &app.secret {
-                if reference.id == id {
-                    if let Ok(value) = resolve_secret_input(root, profile, &app.secret, &keystore) {
-                        return Ok(Some(value));
-                    }
-                }
-            }
+        if let Some(app) = profile.app()
+            && let SecretInput::Reference(reference) = &app.secret
+            && reference.id == id
+            && let Ok(value) = resolve_secret_input(root, profile, &app.secret, &keystore)
+        {
+            return Ok(Some(value));
         }
     }
     Ok(None)
 }
 
 fn env_secret(reference: &SecretRef, provider: Option<&ProviderConfig>) -> Result<String> {
-    if let Some(allow) = provider.and_then(|p| p.allowlist.as_ref()) {
-        if !allow.iter().any(|allowed| allowed == &reference.id) {
-            return Err(CoreError::Message(format!(
-                "env secret {} is not in the provider allowlist",
-                reference.id
-            )));
-        }
+    if let Some(allow) = provider.and_then(|p| p.allowlist.as_ref())
+        && !allow.iter().any(|allowed| allowed == &reference.id)
+    {
+        return Err(CoreError::Message(format!(
+            "env secret {} is not in the provider allowlist",
+            reference.id
+        )));
     }
     std::env::var(&reference.id)
         .map_err(|_| CoreError::Message(format!("env var {} is not set", reference.id)))

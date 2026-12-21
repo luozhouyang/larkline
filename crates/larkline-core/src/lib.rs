@@ -11,18 +11,25 @@ pub mod error;
 pub mod keystore;
 pub mod lock;
 pub mod paths;
+pub mod project;
+pub mod scope_settings;
 pub mod session;
 pub mod store;
 pub mod workspace;
 
 pub use config::{
-    AgentKind, MessageReplyMode, Preferences, ProfileConfig, RootConfig, SecretInput, SecretRef,
-    TenantBrand,
+    AgentKind, AgentsConfig, MessageReplyMode, Preferences, ProfileConfig, RootConfig, SecretInput,
+    SecretRef, SessionDefaults, TenantBrand,
 };
 pub use error::{CoreError, Result};
 pub use keystore::Keystore;
 pub use lock::FileLock;
 pub use paths::AppPaths;
+pub use project::{
+    MAX_PROJECT_NAME_CHARS, ProjectEntry, ProjectStore, is_valid_project_name,
+    validate_project_name,
+};
+pub use scope_settings::{ScopeSettings, ScopeSettingsStore};
 pub use session::{SessionEntry, SessionStore};
 pub use workspace::{ChatWorkspace, WorkspaceStore};
 

@@ -10,6 +10,8 @@
 //!   profiles/<name>/
 //!     sessions.json
 //!     workspaces.json
+//!     projects.json
+//!     scope-settings.json
 //!     callback-nonces.json
 //!     secrets.enc
 //!     .keystore.salt
@@ -38,6 +40,12 @@ pub struct AppPaths {
     pub active_profile_file: PathBuf,
     pub sessions_file: PathBuf,
     pub workspaces_file: PathBuf,
+    /// Saved project registry (Rust-only; the TypeScript bridge never reads
+    /// or writes this file).
+    pub projects_file: PathBuf,
+    /// Per-scope session settings (Rust-only; the TypeScript bridge never
+    /// reads or writes this file).
+    pub scope_settings_file: PathBuf,
     /// Messages queued while a run was live, persisted so a process restart
     /// does not silently lose them. Rust-only: the TypeScript bridge never
     /// reads or writes this file.
@@ -80,6 +88,8 @@ impl AppPaths {
             active_profile_file: root_dir.join("active-profile"),
             sessions_file: profile_dir.join("sessions.json"),
             workspaces_file: profile_dir.join("workspaces.json"),
+            projects_file: profile_dir.join("projects.json"),
+            scope_settings_file: profile_dir.join("scope-settings.json"),
             pending_file: profile_dir.join("pending.json"),
             callback_nonces_file: profile_dir.join("callback-nonces.json"),
             secrets_file: profile_dir.join("secrets.enc"),
@@ -244,6 +254,14 @@ mod tests {
         assert_eq!(
             p.secrets_file,
             PathBuf::from("/home/u/.larkline/profiles/claude/secrets.enc")
+        );
+        assert_eq!(
+            p.projects_file,
+            PathBuf::from("/home/u/.larkline/profiles/claude/projects.json")
+        );
+        assert_eq!(
+            p.scope_settings_file,
+            PathBuf::from("/home/u/.larkline/profiles/claude/scope-settings.json")
         );
         assert_eq!(
             p.callback_nonces_file,
