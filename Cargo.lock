@@ -1341,23 +1341,26 @@ name = "larkline-agent"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "larkline-core",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
 name = "larkline-bridge"
 version = "0.1.0"
 dependencies = [
- "agent-client-protocol",
  "anyhow",
  "async-trait",
  "chrono",
- "getrandom 0.3.4",
- "hmac",
  "lark-channel",
  "larkline-agent",
  "larkline-core",
@@ -1402,6 +1405,7 @@ name = "larkline-core"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "async-trait",
  "base64 0.22.1",
  "dirs",
  "fs4",
@@ -1423,15 +1427,19 @@ name = "larkline-lark"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "getrandom 0.3.4",
+ "hmac",
  "lark-channel",
  "larkline-core",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

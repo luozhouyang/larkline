@@ -6,11 +6,13 @@
 
 pub mod atomic;
 pub mod config;
+pub mod domain;
 pub mod env;
 pub mod error;
 pub mod keystore;
 pub mod lock;
 pub mod paths;
+pub mod ports;
 pub mod project;
 pub mod scope_settings;
 pub mod session;
@@ -20,6 +22,15 @@ pub mod workspace;
 pub use config::{
     AgentKind, AgentsConfig, MessageReplyMode, Preferences, ProfileConfig, RootConfig, SecretInput,
     SecretRef, SessionDefaults, TenantBrand,
+};
+pub use domain::{
+    AccessMode, AgentAvailability, AgentCapabilities, AgentOption, AgentSelectionValidation,
+    CallbackError, CardActionEvent, CardBlock, CardButton, CardForm, CardSpec, ChatId, ChatType,
+    ClaudePermissionMode, DeliveryTarget, ElicitationDecision, FallbackSelection, FormFieldSpec,
+    InboundMessage, InteractionDecision, InteractionRequest, InteractionState, MessageId,
+    NoticeCard, OpenId, PermissionDecision, PlatformRawEvent, RunCardView, RunPermissions,
+    ScopeKey, SelectionError, ToolCategory, ValidatedSelection, clamp_access, static_capabilities,
+    static_models, validate_selection,
 };
 pub use error::{CoreError, Result};
 pub use keystore::Keystore;
