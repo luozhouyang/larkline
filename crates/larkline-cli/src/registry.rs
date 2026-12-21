@@ -460,6 +460,21 @@ mod tests {
         assert!(ps::read_registry_at(&registry_file).is_empty());
     }
 
+    #[test]
+    fn register_persists_opencode_agent_kind_for_ps_compatibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = options();
+        opts.agent_kind = AgentKind::Opencode;
+        let registration = Registration::register(dir.path(), opts).unwrap();
+        let registry_file = ps::registry_file_in(dir.path());
+        let entries = ps::read_registry_at(&registry_file);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].agent_kind, AgentKind::Opencode);
+        let text = fs::read_to_string(&registry_file).unwrap();
+        assert!(text.contains("\"agentKind\": \"opencode\""), "{text}");
+        registration.unregister().unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn register_prunes_dead_entries_from_the_file() {

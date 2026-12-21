@@ -72,7 +72,7 @@ pub struct ProcessEntry {
     pub tenant: TenantBrand,
     /// Profile the bridge runs for.
     pub profile_name: String,
-    /// `claude` or `codex`.
+    /// `claude`, `codex` or `opencode`.
     pub agent_kind: AgentKind,
     /// Path to the config file that was loaded.
     pub config_path: String,
@@ -165,10 +165,10 @@ pub fn read_registry_at(path: &Path) -> Vec<ProcessEntry> {
     if let Some(entries) = read_registry_file(path) {
         return entries;
     }
-    if let Some(legacy) = legacy_registry_file(path) {
-        if let Some(entries) = read_registry_file(&legacy) {
-            return entries;
-        }
+    if let Some(legacy) = legacy_registry_file(path)
+        && let Some(entries) = read_registry_file(&legacy)
+    {
+        return entries;
     }
     Vec::new()
 }

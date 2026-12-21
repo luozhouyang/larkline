@@ -13,15 +13,22 @@ use lark_channel::event::{
 };
 use lark_channel::lark_openapi::{TokioTungsteniteWebSocketTransport, WebSocketEventAck};
 use larkline_bridge::Bridge;
+use larkline_core::{AgentKind, ProfileConfig};
 use larkline_lark::Channel;
 
-use crate::cli::{Cli, RunArgs};
+use crate::cli::{AgentArg, Cli, RunArgs};
 use crate::context::AppContext;
 use crate::registry::{RegisterOptions, Registration};
 
 pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
     let ctx = AppContext::load(cli)?;
-    let profile = ctx.require_profile()?.clone();
+    let mut profile = ctx.require_profile()?.clone();
+    // Capture the persisted default agent before the transient `--agent`
+    // override is applied to the in-memory profile. Legacy session migration
+    // must bind old sessions to the profile's own default, not this process's
+    // one-shot override.
+    let persisted_default_agent = profile.default_agent();
+    let default_agent = apply_run_agent_override(&mut profile, args.agent);
     let app = profile
         .app()
         .cloned()
@@ -32,13 +39,15 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
 
     let secret = ctx.app_secret()?;
     let agent_binary = larkline_agent::ResolvedBinary {
-        path: crate::context::resolve_agent_binary(profile.agent_kind).with_context(|| {
-            format!(
-                "{} is not installed; install it or set {}_BIN",
-                profile.agent_kind.display_name(),
-                profile.agent_kind.binary_name().to_ascii_uppercase()
-            )
-        })?,
+        path: crate::context::resolve_agent_binary_for_profile(Some(&profile), default_agent)
+            .with_context(|| {
+                format!(
+                    "{} is not installed; install it, set {}_BIN, or configure agents.binaries.{}",
+                    default_agent.display_name(),
+                    default_agent.binary_name().to_ascii_uppercase(),
+                    default_agent.binary_name()
+                )
+            })?,
     };
 
     let cwd = args
@@ -48,12 +57,13 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
     std::fs::create_dir_all(&cwd).ok();
 
     println!(
-        "larkline {} — profile={} app={} tenant={:?} agent={} ({})",
+        "larkline {} — profile={} app={} tenant={:?} agent={} ({}) ({})",
         larkline_core::VERSION,
         ctx.profile_name(),
         app.id,
         app.tenant,
-        profile.agent_kind.display_name(),
+        default_agent.display_name(),
+        default_agent.binary_name(),
         agent_binary.path.display()
     );
     println!("workspace: {}", cwd.display());
@@ -81,7 +91,7 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
     }
 
     let channel = Channel::new(app.id.clone(), secret.clone(), app.tenant);
-    let bridge = Arc::new(Bridge::new(
+    let bridge = Arc::new(Bridge::new_with_migration_default_agent(
         channel.clone(),
         profile.clone(),
         agent_binary.path.clone(),
@@ -90,6 +100,7 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
         None,
         ctx.paths.clone(),
         Some(secret.as_str()),
+        persisted_default_agent,
     )?);
     println!("sessions: {}", bridge.sessions_path().display());
     let restored = bridge.restored_pending_count();
@@ -114,7 +125,7 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
             app_id: app.id.clone(),
             tenant: app.tenant,
             profile_name: ctx.profile_name().to_string(),
-            agent_kind: profile.agent_kind,
+            agent_kind: default_agent,
             config_path: ctx.config_file.clone(),
             version: larkline_core::VERSION.to_string(),
         },
@@ -215,7 +226,34 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
     // Leave the meetings we joined before dropping the bridge, so the bot does
     // not linger as a participant after the process exits.
     bridge.stop_meeting().await;
+    // Release every instantiated agent adapter (including any long-lived ACP
+    // child processes) before returning.
+    bridge.shutdown_agents().await;
     outcome
+}
+
+/// Pick the effective run agent: an explicit `--agent` overrides the profile
+/// default for this process only (not persisted), otherwise use the profile's
+/// `default_agent()`.
+pub(crate) fn apply_run_agent_override(
+    profile: &mut ProfileConfig,
+    agent: Option<AgentArg>,
+) -> AgentKind {
+    match agent {
+        Some(arg) => {
+            let kind = AgentKind::from(arg);
+            profile.agent_kind = kind;
+            profile.defaults.get_or_insert_with(Default::default).agent = Some(kind);
+            if let Some(agents) = profile.agents.as_mut()
+                && let Some(enabled) = agents.enabled.as_mut()
+                && !enabled.contains(&kind)
+            {
+                enabled.push(kind);
+            }
+            kind
+        }
+        None => profile.default_agent(),
+    }
 }
 
 /// Resolve on ctrl-c, or on SIGTERM where the platform has it.
@@ -247,5 +285,115 @@ async fn wait_for_shutdown() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use larkline_core::AgentsConfig;
+
+    #[test]
+    fn run_without_override_uses_profile_default_agent() {
+        let mut profile = ProfileConfig {
+            agent_kind: AgentKind::Opencode,
+            ..ProfileConfig::default()
+        };
+        assert_eq!(
+            apply_run_agent_override(&mut profile, None),
+            AgentKind::Opencode
+        );
+    }
+
+    #[test]
+    fn run_agent_override_wins_even_if_not_enabled() {
+        let mut profile = ProfileConfig {
+            agent_kind: AgentKind::Claude,
+            agents: Some(AgentsConfig {
+                enabled: Some(vec![AgentKind::Claude]),
+                binaries: None,
+            }),
+            ..ProfileConfig::default()
+        };
+        let chosen = apply_run_agent_override(&mut profile, Some(AgentArg::Opencode));
+        assert_eq!(chosen, AgentKind::Opencode);
+        assert_eq!(profile.default_agent(), AgentKind::Opencode);
+        assert!(profile.enabled_agents().contains(&AgentKind::Opencode));
+        assert_eq!(
+            profile.defaults.as_ref().and_then(|d| d.agent),
+            Some(AgentKind::Opencode)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dry_run_opencode_fake_binary_does_not_connect_or_invoke_agent() {
+        let _guard = crate::context::TEST_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        let marker = dir.path().join("agent-invoked");
+        let script = crate::context::write_executable_script(
+            dir.path(),
+            "opencode",
+            &format!("touch '{}'\nexit 0", marker.display()),
+        );
+
+        let create_cli = Cli::try_parse_from([
+            "larkline",
+            "--home",
+            home.to_str().unwrap(),
+            "profile",
+            "create",
+            "demo",
+            "--agent",
+            "opencode",
+            "--app-id",
+            "cli_demo",
+            "--app-secret",
+            "secret",
+        ])
+        .unwrap();
+        let crate::cli::Commands::Profile(profile_args) = &create_cli.command else {
+            panic!("expected profile command");
+        };
+        crate::commands::profile::execute(&create_cli, profile_args).unwrap();
+
+        let previous = std::env::var_os("OPENCODE_BIN");
+        unsafe {
+            std::env::set_var("OPENCODE_BIN", &script);
+        }
+        let run_cli = Cli::try_parse_from([
+            "larkline",
+            "--home",
+            home.to_str().unwrap(),
+            "run",
+            "--dry-run",
+            "--cwd",
+            work.to_str().unwrap(),
+        ])
+        .unwrap();
+        let crate::cli::Commands::Run(run_args) = &run_cli.command else {
+            panic!("expected run command");
+        };
+        let result = execute(&run_cli, run_args).await;
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("OPENCODE_BIN", value),
+                None => std::env::remove_var("OPENCODE_BIN"),
+            }
+        }
+        result.unwrap();
+        assert!(
+            !marker.exists(),
+            "dry-run must not launch agent probes or ACP services"
+        );
+        let ctx = crate::context::AppContext::load(&run_cli).unwrap();
+        assert!(
+            !ctx.paths.user_registry_file.exists(),
+            "dry-run must not register or connect"
+        );
     }
 }

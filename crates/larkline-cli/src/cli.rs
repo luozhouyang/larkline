@@ -68,6 +68,10 @@ pub struct RunArgs {
     #[arg(long)]
     pub cwd: Option<PathBuf>,
 
+    /// One-shot default agent override (defaults to the profile's configured agent).
+    #[arg(long, value_enum)]
+    pub agent: Option<AgentArg>,
+
     /// Validate and print what would run, without connecting.
     #[arg(long)]
     pub dry_run: bool,
@@ -139,10 +143,11 @@ pub struct CreateArgs {
     pub no_use: bool,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum AgentArg {
     Claude,
     Codex,
+    Opencode,
 }
 
 impl From<AgentArg> for larkline_core::AgentKind {
@@ -150,6 +155,7 @@ impl From<AgentArg> for larkline_core::AgentKind {
         match value {
             AgentArg::Claude => larkline_core::AgentKind::Claude,
             AgentArg::Codex => larkline_core::AgentKind::Codex,
+            AgentArg::Opencode => larkline_core::AgentKind::Opencode,
         }
     }
 }
@@ -200,4 +206,100 @@ pub struct UpgradeArgs {
     /// Pin a specific version instead of the latest release.
     #[arg(long = "target-version")]
     pub target_version: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn agent_arg_maps_all_kinds() {
+        assert_eq!(
+            larkline_core::AgentKind::from(AgentArg::Claude),
+            larkline_core::AgentKind::Claude
+        );
+        assert_eq!(
+            larkline_core::AgentKind::from(AgentArg::Codex),
+            larkline_core::AgentKind::Codex
+        );
+        assert_eq!(
+            larkline_core::AgentKind::from(AgentArg::Opencode),
+            larkline_core::AgentKind::Opencode
+        );
+    }
+
+    #[test]
+    fn run_accepts_opencode_agent_override_and_dry_run() {
+        let cli = Cli::try_parse_from([
+            "larkline",
+            "run",
+            "--dry-run",
+            "--agent",
+            "opencode",
+            "--cwd",
+            "/tmp/work",
+        ])
+        .expect("run args must parse");
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        assert!(args.dry_run);
+        assert_eq!(args.agent, Some(AgentArg::Opencode));
+        assert_eq!(args.cwd.as_deref(), Some(std::path::Path::new("/tmp/work")));
+    }
+
+    #[test]
+    fn run_without_agent_uses_profile_default() {
+        let cli = Cli::try_parse_from(["larkline", "run", "--dry-run"]).unwrap();
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        assert_eq!(args.agent, None);
+    }
+
+    #[test]
+    fn profile_create_accepts_opencode() {
+        let cli = Cli::try_parse_from([
+            "larkline",
+            "profile",
+            "create",
+            "demo",
+            "--agent",
+            "opencode",
+            "--app-id",
+            "cli_demo",
+            "--app-secret",
+            "secret",
+        ])
+        .expect("profile create args must parse");
+        let Commands::Profile(profile_args) = cli.command else {
+            panic!("expected profile command");
+        };
+        let ProfileCommand::Create(args) = profile_args.command else {
+            panic!("expected profile create");
+        };
+        assert_eq!(args.agent, AgentArg::Opencode);
+        assert_eq!(
+            larkline_core::AgentKind::from(args.agent),
+            larkline_core::AgentKind::Opencode
+        );
+    }
+
+    #[test]
+    fn onboard_accepts_opencode() {
+        let cli = Cli::try_parse_from([
+            "larkline", "onboard", "--name", "demo", "--agent", "opencode",
+        ])
+        .expect("onboard args must parse");
+        let Commands::Onboard(args) = cli.command else {
+            panic!("expected onboard command");
+        };
+        assert_eq!(args.agent, AgentArg::Opencode);
+    }
+
+    #[test]
+    fn unknown_agent_is_rejected() {
+        assert!(Cli::try_parse_from(["larkline", "run", "--agent", "unknown"]).is_err());
+    }
 }

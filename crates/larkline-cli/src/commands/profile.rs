@@ -41,8 +41,8 @@ fn list(ctx: &AppContext) -> anyhow::Result<()> {
     }
     let active = ctx.profile_name();
     println!(
-        "{:<3} {:<18} {:<8} {:<10} {}",
-        "", "NAME", "AGENT", "TENANT", "APP ID"
+        "{:<3} {:<18} {:<8} {:<10} {:<24} {:<8} ENABLED",
+        "", "NAME", "AGENT", "TENANT", "APP ID", "DEFAULT"
     );
     for (name, profile) in &ctx.root.profiles {
         let marker = if name == active { "*" } else { " " };
@@ -54,15 +54,44 @@ fn list(ctx: &AppContext) -> anyhow::Result<()> {
                 larkline_core::TenantBrand::Lark => "lark",
             })
             .unwrap_or("-");
+        let enabled = profile
+            .enabled_agents()
+            .iter()
+            .map(|agent| agent.binary_name())
+            .collect::<Vec<_>>()
+            .join(",");
+        let enabled = if enabled.is_empty() {
+            "-"
+        } else {
+            enabled.as_str()
+        };
         println!(
-            "{:<3} {:<18} {:<8} {:<10} {}",
+            "{:<3} {:<18} {:<8} {:<10} {:<24} {:<8} {}",
             marker,
             name,
             profile.agent_kind.binary_name(),
             tenant,
-            app_id
+            app_id,
+            profile.default_agent().binary_name(),
+            enabled
         );
     }
+    Ok(())
+}
+
+/// New profiles keep the legacy `agentKind` field and explicitly enable every
+/// known agent so multi-agent profiles are discoverable in config/show/list.
+pub(crate) fn initialize_new_profile_agents(
+    root: &mut larkline_core::RootConfig,
+    name: &str,
+) -> larkline_core::Result<()> {
+    let profile = root.profiles.get_mut(name).ok_or_else(|| {
+        larkline_core::CoreError::Message(format!("profile {name} missing after creation"))
+    })?;
+    profile.agents = Some(larkline_core::AgentsConfig {
+        enabled: Some(larkline_core::AgentKind::ALL.to_vec()),
+        binaries: None,
+    });
     Ok(())
 }
 
@@ -100,6 +129,7 @@ fn create(ctx: &AppContext, args: &CreateArgs) -> anyhow::Result<()> {
             args.tenant.into(),
             &wrapper,
         )?;
+        initialize_new_profile_agents(root, name)?;
         if !args.no_use {
             set_active_profile(root, name)?;
         }
@@ -107,7 +137,10 @@ fn create(ctx: &AppContext, args: &CreateArgs) -> anyhow::Result<()> {
     })?;
 
     std::fs::create_dir_all(ctx.root_dir.join("profiles").join(name))?;
-    println!("created profile {name} ({:?}, {app_id})", args.agent);
+    println!(
+        "created profile {name} ({}, {app_id})",
+        larkline_core::AgentKind::from(args.agent).binary_name()
+    );
     if args.no_use {
         println!("activate it with `larkline profile use {name}`");
     } else {
@@ -138,11 +171,9 @@ fn remove(ctx: &AppContext, name: &str, yes: bool, purge_secret: bool) -> anyhow
         Ok(())
     })?;
 
-    if purge_secret {
-        if let Some(app) = profile.app() {
-            let keystore = keystore_for(&ctx.root_dir, name)?;
-            keystore.remove(&secret_key_for_app(&app.id))?;
-        }
+    if purge_secret && let Some(app) = profile.app() {
+        let keystore = keystore_for(&ctx.root_dir, name)?;
+        keystore.remove(&secret_key_for_app(&app.id))?;
     }
 
     println!("deleted profile {name}");
@@ -157,4 +188,51 @@ fn show(ctx: &AppContext, name: Option<&str>) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("unknown profile: {name}"))?;
     println!("{}", serde_json::to_string_pretty(profile)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::Commands;
+    use clap::Parser;
+
+    #[test]
+    fn create_opencode_profile_sets_legacy_and_agents_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_str().unwrap();
+        let cli = Cli::try_parse_from([
+            "larkline",
+            "--home",
+            home,
+            "profile",
+            "create",
+            "demo",
+            "--agent",
+            "opencode",
+            "--app-id",
+            "cli_demo",
+            "--app-secret",
+            "secret",
+        ])
+        .unwrap();
+        let Commands::Profile(args) = &cli.command else {
+            panic!("expected profile command");
+        };
+        execute(&cli, args).unwrap();
+
+        let ctx = AppContext::load(&cli).unwrap();
+        let profile = ctx.root.profile("demo").expect("profile saved");
+        assert_eq!(profile.agent_kind, larkline_core::AgentKind::Opencode);
+        assert_eq!(
+            profile.enabled_agents(),
+            larkline_core::AgentKind::ALL.to_vec()
+        );
+        assert_eq!(profile.default_agent(), larkline_core::AgentKind::Opencode);
+        assert_eq!(profile.default_agent().binary_name(), "opencode");
+
+        let shown = serde_json::to_string_pretty(profile).unwrap();
+        assert!(shown.contains("\"agentKind\": \"opencode\""), "{shown}");
+        assert!(shown.contains("\"enabled\""), "{shown}");
+        assert!(shown.contains("\"opencode\""), "{shown}");
+    }
 }

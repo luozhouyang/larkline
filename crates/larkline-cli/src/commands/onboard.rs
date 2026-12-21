@@ -17,6 +17,7 @@ use qrcode::QrCode;
 use qrcode::render::unicode;
 
 use crate::cli::{Cli, OnboardArgs};
+use crate::commands::profile::initialize_new_profile_agents;
 use crate::context::{AppContext, keystore_for};
 
 /// The profile name used when `--name` is omitted, before de-duplication.
@@ -78,6 +79,7 @@ pub async fn execute(cli: &Cli, args: &OnboardArgs) -> anyhow::Result<()> {
             )));
         }
         create_profile(root, &name, args.agent.into(), &app_id, tenant, &wrapper)?;
+        initialize_new_profile_agents(root, &name)?;
         if !args.no_use {
             set_active_profile(root, &name)?;
         }
@@ -86,7 +88,10 @@ pub async fn execute(cli: &Cli, args: &OnboardArgs) -> anyhow::Result<()> {
 
     std::fs::create_dir_all(ctx.root_dir.join("profiles").join(&name))?;
 
-    println!("created profile {name} ({:?}, {app_id})", args.agent);
+    println!(
+        "created profile {name} ({}, {app_id})",
+        larkline_core::AgentKind::from(args.agent).binary_name()
+    );
     if args.no_use {
         println!("activate it with `larkline profile use {name}`");
     } else {
