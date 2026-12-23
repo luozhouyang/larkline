@@ -435,16 +435,27 @@ fn check_runtime_store(ctx: &AppContext) -> Check {
             );
         }
     };
+    let retention = ctx
+        .profile()
+        .map(larkline_core::application::retention::EventRetentionPolicy::from_profile)
+        .unwrap_or_default();
+    let retention_label = if retention.is_enabled() {
+        format!("{}d", retention.days)
+    } else {
+        "disabled".to_string()
+    };
     let detail = format!(
-        "SQLite: {} · schema {}/{} · outbox pending={} retry={} sending={} · interactions pending={} · unknown turns={}",
+        "SQLite: {} · schema {}/{} · outbox pending={} retry={} sending={} dead_letter={} · interactions pending={} · unknown turns={} · event retention={}",
         path.display(),
         diagnostics.schema_version,
         diagnostics.expected_schema_version,
         diagnostics.outbox_pending,
         diagnostics.outbox_retry,
         diagnostics.outbox_sending,
+        diagnostics.outbox_dead_letter,
         diagnostics.interactions_pending,
-        diagnostics.turns_unknown
+        diagnostics.turns_unknown,
+        retention_label
     );
     if diagnostics.schema_version != diagnostics.expected_schema_version {
         return Check::fail("runtime store", detail);

@@ -2,12 +2,13 @@
 
 use anyhow::Context as _;
 
+use larkline_core::ports::durable::OutboxRepository;
 use larkline_persistence::sqlite::{SqliteStore, import_legacy_state};
 
-use crate::cli::{Cli, DbCommand};
+use crate::cli::{Cli, DbCommand, OutboxCommand};
 use crate::context::AppContext;
 
-pub fn execute(cli: &Cli, command: &DbCommand) -> anyhow::Result<()> {
+pub async fn execute(cli: &Cli, command: &DbCommand) -> anyhow::Result<()> {
     match command {
         DbCommand::Import { dry_run } => {
             let ctx = AppContext::load(cli)?;
@@ -42,6 +43,50 @@ pub fn execute(cli: &Cli, command: &DbCommand) -> anyhow::Result<()> {
             }
             if !report.validation.is_ok() {
                 anyhow::bail!("validation failed: {}", report.validation.issues.join("; "));
+            }
+            Ok(())
+        }
+        DbCommand::Outbox { command } => {
+            let ctx = AppContext::load(cli)?;
+            let store = SqliteStore::open(&ctx.paths.runtime_db_file)
+                .with_context(|| format!("open {}", ctx.paths.runtime_db_file.display()))?;
+            match command {
+                OutboxCommand::List { limit } => {
+                    let entries = store
+                        .dead_letters(*limit)
+                        .await
+                        .context("list dead letters")?;
+                    if entries.is_empty() {
+                        println!("outbox dead letters: none");
+                    } else {
+                        for entry in entries {
+                            println!(
+                                "dead-letter id={} destination={} attempts={} error={}",
+                                entry.id,
+                                entry.destination,
+                                entry.attempts,
+                                entry.last_error.as_deref().unwrap_or("-")
+                            );
+                        }
+                    }
+                }
+                OutboxCommand::Retry { id } => {
+                    let requeued = store
+                        .requeue_dead_letter(id, chrono::Utc::now())
+                        .await
+                        .context("requeue dead letter")?;
+                    if !requeued {
+                        anyhow::bail!("no dead-letter outbox entry `{id}`");
+                    }
+                    println!("requeued dead-letter outbox entry `{id}`");
+                }
+                OutboxCommand::Purge { id } => {
+                    let purged = store
+                        .purge_dead_letters(id.as_deref())
+                        .await
+                        .context("purge dead letters")?;
+                    println!("purged {purged} dead-letter outbox entry(ies)");
+                }
             }
             Ok(())
         }

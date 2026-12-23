@@ -32,8 +32,9 @@ use crate::ports::cards::CardRenderer;
 use crate::ports::chat::{ChatInfo, ChatProvisionError, ChatProvisioner};
 use crate::ports::cot::{CotPortError, CotTransportPort};
 use crate::ports::durable::{
-    AgentSessionRepository, EventRepository, InboundMessageRepository, InteractionRepository,
-    OutboxRepository, TurnRepository,
+    AgentSessionRepository, DurableTransactionPort, EventRepository, EventWriteResult,
+    InboundMessageRepository, InteractionRepository, OutboxRepository, TurnRepository,
+    TurnTransition,
 };
 use crate::ports::media::{MediaResolverPort, NormalizedAttachment};
 use crate::ports::owner::{OwnerDirectory, OwnerInfo};
@@ -1765,6 +1766,56 @@ impl OutboxRepository for TestDurableStore {
             .filter(|entry| !matches!(entry.status, OutboxStatus::Sent | OutboxStatus::DeadLetter))
             .count())
     }
+
+    async fn dead_letters(&self, limit: usize) -> Result<Vec<OutboxEntry>, RepositoryError> {
+        Ok(self
+            .lock()
+            .outbox
+            .iter()
+            .filter(|entry| entry.status == OutboxStatus::DeadLetter)
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+
+    async fn dead_letter_count(&self) -> Result<usize, RepositoryError> {
+        Ok(self
+            .lock()
+            .outbox
+            .iter()
+            .filter(|entry| entry.status == OutboxStatus::DeadLetter)
+            .count())
+    }
+
+    async fn requeue_dead_letter(
+        &self,
+        id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, RepositoryError> {
+        let mut data = self.lock();
+        let Some(entry) = data
+            .outbox
+            .iter_mut()
+            .find(|entry| entry.id == id && entry.status == OutboxStatus::DeadLetter)
+        else {
+            return Ok(false);
+        };
+        entry.status = OutboxStatus::Pending;
+        entry.attempts = 0;
+        entry.next_attempt_at = Some(now);
+        entry.last_error = None;
+        entry.sent_at = None;
+        Ok(true)
+    }
+
+    async fn purge_dead_letters(&self, id: Option<&str>) -> Result<usize, RepositoryError> {
+        let mut data = self.lock();
+        let before = data.outbox.len();
+        data.outbox.retain(|entry| {
+            entry.status != OutboxStatus::DeadLetter || id.is_some_and(|target| entry.id != target)
+        });
+        Ok(before - data.outbox.len())
+    }
 }
 
 #[async_trait]
@@ -1809,6 +1860,48 @@ impl AgentSessionRepository for TestDurableStore {
             })
             .max_by_key(|session| session.id.0.clone())
             .cloned())
+    }
+}
+
+#[async_trait]
+impl DurableTransactionPort for TestDurableStore {
+    async fn append_event_with_turn_transition(
+        &self,
+        event: &AgentEventEnvelope,
+        persisted_at: chrono::DateTime<chrono::Utc>,
+        transition: Option<&TurnTransition>,
+    ) -> Result<EventWriteResult, RepositoryError> {
+        let mut data = self.lock();
+        if data.events.iter().any(|stored| {
+            stored.envelope.event_id == event.event_id
+                || (stored.envelope.agent_session_id == event.agent_session_id
+                    && stored.envelope.sequence == event.sequence)
+        }) {
+            return Ok(EventWriteResult::default());
+        }
+        data.events.push(StoredEvent {
+            envelope: event.clone(),
+            persisted_at,
+        });
+        let mut turn_updated = false;
+        if let Some(transition) = transition
+            && transition.expected.can_transition_to(transition.next)
+            && let Some(turn) = data
+                .turns
+                .iter_mut()
+                .find(|turn| turn.id == transition.turn_id && turn.status == transition.expected)
+        {
+            turn.status = transition.next;
+            turn.error = transition.error.clone();
+            if transition.next.is_terminal() {
+                turn.completed_at = Some(chrono::Utc::now());
+            }
+            turn_updated = true;
+        }
+        Ok(EventWriteResult {
+            appended: true,
+            turn_updated,
+        })
     }
 }
 
@@ -1972,7 +2065,8 @@ impl TestBridge {
         let run_limit = Arc::new(RunLimiter::new(profile.max_concurrent_runs()));
         let durable_store = Arc::new(TestDurableStore::default());
         let outbox_transport = Arc::new(TestOutboxTransport::default());
-        let durable = DurableRuntime::new(
+        let durable = DurableRuntime::with_transactions(
+            durable_store.clone(),
             durable_store.clone(),
             durable_store.clone(),
             durable_store.clone(),

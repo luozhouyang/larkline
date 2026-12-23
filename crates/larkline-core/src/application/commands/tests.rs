@@ -322,7 +322,9 @@ async fn doctor_summarizes_in_process_facts() {
         "{reply}"
     );
     assert!(
-        reply.contains("durable: outbox pending=0 · interactions pending=0 · unknown turns=0"),
+        reply.contains(
+            "durable: outbox pending=0 · dead_letter=0 · interactions pending=0 · unknown turns=0"
+        ),
         "{reply}"
     );
     assert!(

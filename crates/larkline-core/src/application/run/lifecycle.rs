@@ -129,6 +129,9 @@ impl CoreRuntime {
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
             scope_stop_hook: StdMutex::new(None),
             connection_control: StdMutex::new(None),
+            retention_status: StdMutex::new(
+                crate::application::retention::RetentionStatus::default(),
+            ),
         }
     }
 
@@ -234,6 +237,42 @@ impl CoreRuntime {
     pub async fn shutdown_agents(&self) {
         let _ = self.permissions.cancel_all("bridge shutdown").await;
         self.agent_registry.close_all().await;
+    }
+
+    pub fn event_retention_policy(&self) -> crate::application::retention::EventRetentionPolicy {
+        crate::application::retention::EventRetentionPolicy::from_profile(&self.live_profile())
+    }
+
+    pub fn retention_status(&self) -> crate::application::retention::RetentionStatus {
+        lock(&self.retention_status).clone()
+    }
+
+    /// Prune non-critical durable events older than the configured window.
+    pub async fn prune_expired_events(
+        &self,
+    ) -> Result<
+        crate::application::retention::RetentionReport,
+        crate::ports::repositories::RepositoryError,
+    > {
+        let policy = self.event_retention_policy();
+        let result = crate::application::retention::prune_expired_events(
+            self.durable.events.as_ref(),
+            policy,
+            chrono::Utc::now(),
+        )
+        .await;
+        let mut status = lock(&self.retention_status);
+        status.last_run_at = Some(chrono::Utc::now());
+        match &result {
+            Ok(report) => {
+                status.last_pruned_events = Some(report.pruned_events);
+                status.last_error = None;
+            }
+            Err(error) => {
+                status.last_error = Some(error.to_string());
+            }
+        }
+        result
     }
 
     /// Durable runtime counters for in-chat `/doctor`.

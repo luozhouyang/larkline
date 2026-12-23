@@ -122,6 +122,33 @@ pub trait OutboxRepository: Send + Sync {
     ) -> Result<(), RepositoryError>;
     async fn mark_dead_letter(&self, id: &str, error: &str) -> Result<(), RepositoryError>;
     async fn pending_count(&self) -> Result<usize, RepositoryError>;
+
+    /// List dead-letter entries, oldest first.
+    async fn dead_letters(&self, limit: usize) -> Result<Vec<OutboxEntry>, RepositoryError> {
+        let _ = limit;
+        Ok(Vec::new())
+    }
+
+    /// Count permanent delivery failures parked outside automatic retry.
+    async fn dead_letter_count(&self) -> Result<usize, RepositoryError> {
+        Ok(self.dead_letters(usize::MAX).await?.len())
+    }
+
+    /// Move one dead-letter entry back to pending with a fresh attempt budget.
+    async fn requeue_dead_letter(
+        &self,
+        id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, RepositoryError> {
+        let _ = (id, now);
+        Ok(false)
+    }
+
+    /// Delete one dead-letter entry (`Some(id)`) or every dead-letter entry.
+    async fn purge_dead_letters(&self, id: Option<&str>) -> Result<usize, RepositoryError> {
+        let _ = id;
+        Ok(0)
+    }
 }
 
 #[async_trait]
@@ -176,4 +203,35 @@ pub trait InboundMessageRepository: Send + Sync {
 /// Extension of the existing pending queue port with retention visibility.
 pub trait RetentionPolicy: Send + Sync {
     fn retention(&self) -> Duration;
+}
+
+/// Atomic turn transition paired with one event append.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnTransition {
+    pub turn_id: TurnId,
+    pub expected: TurnStatus,
+    pub next: TurnStatus,
+    pub error: Option<larkline_kernel::domain::AgentError>,
+}
+
+/// Outcome of an atomic event append + optional turn transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EventWriteResult {
+    pub appended: bool,
+    pub turn_updated: bool,
+}
+
+/// Transactional subset of durable repositories for composite writes.
+///
+/// Implementations must execute both writes in one database transaction. When
+/// a transition is present and the event append succeeds, the turn status
+/// update is committed together with the event.
+#[async_trait]
+pub trait DurableTransactionPort: Send + Sync {
+    async fn append_event_with_turn_transition(
+        &self,
+        event: &larkline_kernel::domain::AgentEventEnvelope,
+        persisted_at: chrono::DateTime<chrono::Utc>,
+        transition: Option<&TurnTransition>,
+    ) -> Result<EventWriteResult, RepositoryError>;
 }

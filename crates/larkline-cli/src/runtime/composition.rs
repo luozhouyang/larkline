@@ -62,6 +62,7 @@ pub struct Runtime {
     /// Runtime process/session manager shared by new driver integrations.
     pub runtime_manager: AgentRuntimeManager,
     outbox_handle: StdMutex<Option<tokio::task::AbortHandle>>,
+    maintenance_handle: StdMutex<Option<tokio::task::AbortHandle>>,
     meeting_handle: StdMutex<Option<MeetingHandle>>,
 }
 
@@ -166,6 +167,62 @@ impl Runtime {
         }
     }
 
+    /// Prune durable events outside the configured retention window.
+    pub async fn prune_expired_events(
+        &self,
+    ) -> Result<
+        larkline_core::application::retention::RetentionReport,
+        larkline_core::ports::repositories::RepositoryError,
+    > {
+        self.core.prune_expired_events().await
+    }
+
+    /// Start the periodic event-retention maintenance loop (idempotent).
+    pub fn start_maintenance(&self) -> bool {
+        let mut slot = self
+            .maintenance_handle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if slot.is_some() {
+            return true;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            return false;
+        }
+        let core = Arc::clone(&self.core);
+        let interval = larkline_core::application::retention::DEFAULT_PRUNE_INTERVAL;
+        let handle = tokio::spawn(async move {
+            let mut ticker =
+                tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                match core.prune_expired_events().await {
+                    Ok(report) if report.pruned_events > 0 => tracing::info!(
+                        pruned_events = report.pruned_events,
+                        retention_days = report.retention_days,
+                        "pruned expired durable events"
+                    ),
+                    Ok(_) => {}
+                    Err(error) => tracing::warn!(%error, "durable event retention failed"),
+                }
+            }
+        });
+        *slot = Some(handle.abort_handle());
+        true
+    }
+
+    pub fn stop_maintenance_handle(&self) {
+        if let Some(handle) = self
+            .maintenance_handle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+    }
+
     /// Run startup recovery over the durable store when SQLite is available.
     /// Unknown turns are never replayed; pending interactions are closed.
     pub async fn recover_durable(&self) -> Option<larkline_core::domain::RecoveryReport> {
@@ -210,6 +267,7 @@ impl Runtime {
 
     pub async fn shutdown(&self) {
         self.stop_outbox_dispatcher();
+        self.stop_maintenance_handle();
         self.stop_meeting_handle();
         self.meeting.interrupt_all();
         if tokio::time::timeout(std::time::Duration::from_secs(5), self.meeting.leave_all())
@@ -523,14 +581,15 @@ pub fn build_runtime(
         let interactions: Arc<dyn InteractionRepository> = store.clone();
         let outbox: Arc<dyn OutboxRepository> = store.clone();
         let agent_sessions: Arc<dyn AgentSessionRepository> = store.clone();
-        let inbound: Arc<dyn InboundMessageRepository> = store;
-        larkline_core::application::durable_runtime::DurableRuntime::new(
+        let inbound: Arc<dyn InboundMessageRepository> = store.clone();
+        larkline_core::application::durable_runtime::DurableRuntime::with_transactions(
             turns,
             events,
             interactions,
             outbox,
             agent_sessions,
             inbound,
+            store.clone(),
         )
     };
 
@@ -604,6 +663,7 @@ pub fn build_runtime(
         drivers,
         runtime_manager,
         outbox_handle: StdMutex::new(None),
+        maintenance_handle: StdMutex::new(None),
         meeting_handle: StdMutex::new(None),
     })
 }

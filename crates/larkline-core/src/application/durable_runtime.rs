@@ -26,8 +26,8 @@ use crate::application::events::{
 use crate::domain::durable::OutboxEntry;
 use crate::domain::view_model::ConversationView;
 use crate::ports::durable::{
-    AgentSessionRepository, EventRepository, InboundMessageRepository, InteractionRepository,
-    OutboxRepository, TurnRepository,
+    AgentSessionRepository, DurableTransactionPort, EventRepository, InboundMessageRepository,
+    InteractionRepository, OutboxRepository, TurnRepository, TurnTransition,
 };
 use crate::ports::repositories::RepositoryError;
 
@@ -67,6 +67,7 @@ pub enum BeginRun {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DurableDiagnostics {
     pub outbox_pending: usize,
+    pub outbox_dead_letters: usize,
     pub interactions_pending: usize,
     pub turns_unknown: usize,
 }
@@ -80,8 +81,53 @@ impl DurableRuntime {
         agent_sessions: Arc<dyn AgentSessionRepository>,
         inbound: Arc<dyn InboundMessageRepository>,
     ) -> Self {
+        Self::build(
+            turns,
+            events,
+            interactions,
+            outbox,
+            agent_sessions,
+            inbound,
+            None,
+        )
+    }
+
+    /// Build a durable runtime whose event ingestion can atomically pair
+    /// terminal event appends with turn status transitions.
+    pub fn with_transactions(
+        turns: Arc<dyn TurnRepository>,
+        events: Arc<dyn EventRepository>,
+        interactions: Arc<dyn InteractionRepository>,
+        outbox: Arc<dyn OutboxRepository>,
+        agent_sessions: Arc<dyn AgentSessionRepository>,
+        inbound: Arc<dyn InboundMessageRepository>,
+        transactions: Arc<dyn DurableTransactionPort>,
+    ) -> Self {
+        Self::build(
+            turns,
+            events,
+            interactions,
+            outbox,
+            agent_sessions,
+            inbound,
+            Some(transactions),
+        )
+    }
+
+    fn build(
+        turns: Arc<dyn TurnRepository>,
+        events: Arc<dyn EventRepository>,
+        interactions: Arc<dyn InteractionRepository>,
+        outbox: Arc<dyn OutboxRepository>,
+        agent_sessions: Arc<dyn AgentSessionRepository>,
+        inbound: Arc<dyn InboundMessageRepository>,
+        transactions: Option<Arc<dyn DurableTransactionPort>>,
+    ) -> Self {
         let ownership = EventOwnership::new();
-        let ingestor = Arc::new(EventIngestor::new(Arc::clone(&events), ownership.clone()));
+        let mut ingestor = EventIngestor::new(Arc::clone(&events), ownership.clone());
+        if let Some(transactions) = transactions.as_ref() {
+            ingestor = ingestor.with_transactions(Arc::clone(transactions));
+        }
         Self {
             turns,
             events,
@@ -90,7 +136,7 @@ impl DurableRuntime {
             agent_sessions,
             inbound,
             ownership,
-            ingestor,
+            ingestor: Arc::new(ingestor),
             dispatcher: Arc::new(EventDispatcher::new()),
         }
     }
@@ -102,10 +148,12 @@ impl DurableRuntime {
     /// Aggregate pending outbox/interactions and unknown turns for diagnostics.
     pub async fn diagnostics(&self) -> Result<DurableDiagnostics, RepositoryError> {
         let outbox_pending = self.outbox.pending_count().await?;
+        let outbox_dead_letters = self.outbox.dead_letter_count().await?;
         let interactions_pending = self.interactions.list_pending().await?.len();
         let turns_unknown = self.turns.count_unknown().await?;
         Ok(DurableDiagnostics {
             outbox_pending,
+            outbox_dead_letters,
             interactions_pending,
             turns_unknown,
         })
@@ -260,8 +308,6 @@ impl DurableRun {
         &mut self,
         mut envelope: AgentEventEnvelope,
     ) -> Result<(), EventPipelineError> {
-        let outcome = self.runtime.ingestor.ingest(envelope.clone()).await?;
-        envelope.sequence = outcome.sequence();
         let terminal = match &envelope.event {
             AgentEvent::TurnCompleted => Some((TurnStatus::Completed, None)),
             AgentEvent::TurnFailed { error } => {
@@ -270,12 +316,28 @@ impl DurableRun {
             AgentEvent::TurnCancelled => Some((TurnStatus::Cancelled, None)),
             _ => None,
         };
+        let transition = terminal.as_ref().map(|(next, error)| TurnTransition {
+            turn_id: self.turn_id.clone(),
+            expected: self.status,
+            next: *next,
+            error: error.clone(),
+        });
+        let (outcome, turn_updated) = self
+            .runtime
+            .ingestor
+            .ingest_with_turn_transition(envelope.clone(), transition)
+            .await?;
+        envelope.sequence = outcome.sequence();
         // Read back assigned sequence is done by ingestor; dispatch the same
         // envelope so the folded view sees the event under the per-session
         // lock held by ingestion ordering.
         let _ = self.runtime.dispatcher.dispatch(&envelope).await;
         if let Some((next, error)) = terminal {
-            self.transition_turn(next, error.as_ref()).await;
+            if turn_updated {
+                self.status = next;
+            } else {
+                self.transition_turn(next, error.as_ref()).await;
+            }
         }
         Ok(())
     }
@@ -431,6 +493,29 @@ mod diagnostics_tests {
         )
         .await
         .unwrap();
+        OutboxRepository::enqueue(
+            store.as_ref(),
+            &OutboxEntry {
+                id: "outbox-dead".into(),
+                profile_id: ProfileId::new("p"),
+                conversation_id: None,
+                aggregate_id: "turn:1".into(),
+                aggregate_version: 2,
+                destination: "chat:oc".into(),
+                payload: json!({"text": "x"}),
+                status: OutboxStatus::Pending,
+                attempts: 3,
+                next_attempt_at: None,
+                last_error: None,
+                created_at: now,
+                sent_at: None,
+            },
+        )
+        .await
+        .unwrap();
+        OutboxRepository::mark_dead_letter(store.as_ref(), "outbox-dead", "gave up")
+            .await
+            .unwrap();
         TurnRepository::insert(
             store.as_ref(),
             &Turn {
@@ -485,6 +570,7 @@ mod diagnostics_tests {
             diagnostics,
             DurableDiagnostics {
                 outbox_pending: 1,
+                outbox_dead_letters: 1,
                 interactions_pending: 1,
                 turns_unknown: 1,
             }

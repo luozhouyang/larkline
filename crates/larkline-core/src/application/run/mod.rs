@@ -309,6 +309,8 @@ pub struct CoreRuntime {
     pub(crate) scope_stop_hook: StdMutex<Option<Arc<dyn ScopeStopHook>>>,
     /// Optional long-connection control injected by the CLI host.
     pub(crate) connection_control: StdMutex<Option<Arc<dyn ConnectionControl>>>,
+    /// Last event-retention pruning outcome for `/doctor`.
+    pub(crate) retention_status: StdMutex<crate::application::retention::RetentionStatus>,
 }
 
 /// One live agent run, keyed by its run scope.

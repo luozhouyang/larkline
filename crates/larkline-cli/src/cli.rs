@@ -101,6 +101,24 @@ pub enum DbCommand {
     },
     /// Remove the SQLite database and fall back to untouched legacy files.
     Rollback,
+    /// Inspect or repair dead-letter outbox entries.
+    Outbox {
+        #[command(subcommand)]
+        command: OutboxCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OutboxCommand {
+    /// List dead-letter outbox entries (oldest first).
+    List {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Requeue one dead-letter entry for retry.
+    Retry { id: String },
+    /// Delete one dead-letter entry, or all when no id is supplied.
+    Purge { id: Option<String> },
 }
 
 #[derive(Debug, Args)]

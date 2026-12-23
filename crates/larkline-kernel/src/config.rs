@@ -260,6 +260,10 @@ pub struct Preferences {
     pub agent_stop_grace_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_idle_timeout_minutes: Option<u64>,
+    /// Number of days non-critical durable events are retained. `0` disables
+    /// pruning; unset uses the runtime default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_retention_days: Option<u64>,
     /// Legacy per-profile default model, superseded by `defaults.model`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -279,6 +283,7 @@ impl Default for Preferences {
             require_mention_in_group: None,
             agent_stop_grace_ms: None,
             run_idle_timeout_minutes: None,
+            event_retention_days: None,
             model: None,
             extra: Map::new(),
         }

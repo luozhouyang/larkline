@@ -89,10 +89,34 @@ pub(super) async fn handle_doctor(
     );
     let durable_line = match bridge.durable_diagnostics().await {
         Ok(diagnostics) => format!(
-            "durable: outbox pending={} · interactions pending={} · unknown turns={}",
-            diagnostics.outbox_pending, diagnostics.interactions_pending, diagnostics.turns_unknown
+            "durable: outbox pending={} · dead_letter={} · interactions pending={} · unknown turns={}",
+            diagnostics.outbox_pending,
+            diagnostics.outbox_dead_letters,
+            diagnostics.interactions_pending,
+            diagnostics.turns_unknown
         ),
         Err(error) => format!("durable: diagnostics unavailable ({error})"),
+    };
+
+    let retention_policy = bridge.event_retention_policy();
+    let retention_status = bridge.retention_status();
+    let retention_line = if !retention_policy.is_enabled() {
+        "retention: disabled".to_string()
+    } else if let Some(error) = retention_status.last_error.as_deref() {
+        format!(
+            "retention: {} day(s) · last prune failed ({})",
+            retention_policy.days, error
+        )
+    } else if let Some(pruned) = retention_status.last_pruned_events {
+        format!(
+            "retention: {} day(s) · last pruned={}",
+            retention_policy.days, pruned
+        )
+    } else {
+        format!(
+            "retention: {} day(s) · last run: not yet",
+            retention_policy.days
+        )
     };
 
     let echo_requested = args.split_whitespace().any(|arg| arg == "echo");
@@ -231,6 +255,7 @@ pub(super) async fn handle_doctor(
             format!("run slots: {}/{} active", limiter.active(), limiter.cap()),
             runtime_health_line,
             durable_line,
+            retention_line,
             bridge.metrics.format_line(),
             match bridge.connection_status() {
                 Some(status) => format!(

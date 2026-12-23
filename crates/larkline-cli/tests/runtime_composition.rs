@@ -128,6 +128,14 @@ async fn cli_migration_binds_legacy_sessions_to_the_persisted_default_agent() {
     assert!(infos[0].alive);
     assert_eq!(runtime.runtime_health().len(), 1);
 
+    let retention = runtime.prune_expired_events().await.unwrap();
+    assert_eq!(retention.retention_days, 30);
+    assert_eq!(retention.pruned_events, 0);
+    assert!(runtime.start_maintenance(), "maintenance loop starts");
+    assert!(
+        runtime.start_maintenance(),
+        "starting maintenance twice is idempotent"
+    );
     runtime.shutdown().await;
     assert!(
         runtime

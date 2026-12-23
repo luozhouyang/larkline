@@ -17,8 +17,9 @@ use larkline_core::domain::durable::{
     OUTBOX_SENDING_TIMEOUT_SECS, OutboxEntry, RecoverableTurn, StoredEvent,
 };
 use larkline_core::ports::durable::{
-    AgentSessionRepository, ConversationRepository, EventRepository, InteractionRepository,
-    OutboxRepository, TurnRepository, WorkspaceRecordRepository,
+    AgentSessionRepository, ConversationRepository, DurableTransactionPort, EventRepository,
+    EventWriteResult, InteractionRepository, OutboxRepository, TurnRepository, TurnTransition,
+    WorkspaceRecordRepository,
 };
 use larkline_core::ports::repositories::RepositoryError;
 
@@ -64,6 +65,7 @@ pub struct StoreDiagnostics {
     pub outbox_pending: usize,
     pub outbox_retry: usize,
     pub outbox_sending: usize,
+    pub outbox_dead_letter: usize,
     pub interactions_pending: usize,
     pub turns_unknown: usize,
 }
@@ -84,6 +86,7 @@ pub(crate) fn store_diagnostics(conn: &Connection) -> Result<StoreDiagnostics, R
     let mut outbox_pending = 0usize;
     let mut outbox_retry = 0usize;
     let mut outbox_sending = 0usize;
+    let mut outbox_dead_letter = 0usize;
     {
         let mut stmt = conn
             .prepare("SELECT status, COUNT(*) FROM outbox GROUP BY status")
@@ -100,6 +103,7 @@ pub(crate) fn store_diagnostics(conn: &Connection) -> Result<StoreDiagnostics, R
                 "pending" => outbox_pending = count,
                 "retry" => outbox_retry = count,
                 "sending" => outbox_sending = count,
+                "dead_letter" => outbox_dead_letter = count,
                 _ => {}
             }
         }
@@ -129,6 +133,7 @@ pub(crate) fn store_diagnostics(conn: &Connection) -> Result<StoreDiagnostics, R
         outbox_pending,
         outbox_retry,
         outbox_sending,
+        outbox_dead_letter,
         interactions_pending: interactions_pending.max(0) as usize,
         turns_unknown: turns_unknown.max(0) as usize,
     })
@@ -1198,6 +1203,69 @@ pub(crate) fn outbox_pending_count(conn: &Connection) -> Result<usize, Repositor
     Ok(count.max(0) as usize)
 }
 
+pub(crate) fn dead_letter_outbox(
+    conn: &Connection,
+    limit: usize,
+) -> Result<Vec<OutboxEntry>, RepositoryError> {
+    let limit = limit.min(i64::MAX as usize) as i64;
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {OUTBOX_COLUMNS} FROM outbox WHERE status = 'dead_letter' \
+             ORDER BY created_at ASC, id ASC LIMIT ?1"
+        ))
+        .map_err(repo_err)?;
+    let rows = stmt
+        .query_map(params![limit], outbox_row_from_query)
+        .map_err(repo_err)?
+        .collect::<Result<Vec<OutboxRow>, _>>()
+        .map_err(repo_err)?;
+    rows.into_iter().map(parse_outbox).collect()
+}
+
+pub(crate) fn outbox_dead_letter_count(conn: &Connection) -> Result<usize, RepositoryError> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM outbox WHERE status = 'dead_letter'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(repo_err)?;
+    Ok(count.max(0) as usize)
+}
+
+pub(crate) fn requeue_dead_letter_outbox(
+    conn: &Connection,
+    id: &str,
+    now: DateTime<Utc>,
+) -> Result<bool, RepositoryError> {
+    let changed = conn
+        .execute(
+            "UPDATE outbox SET status = 'pending', attempts = 0, next_attempt_at = ?1, \
+             last_error = NULL, sent_at = NULL WHERE id = ?2 AND status = 'dead_letter'",
+            params![codec::fmt_ts(now), id],
+        )
+        .map_err(repo_err)?;
+    Ok(changed == 1)
+}
+
+pub(crate) fn purge_dead_letters_outbox(
+    conn: &Connection,
+    id: Option<&str>,
+) -> Result<usize, RepositoryError> {
+    let changed = match id {
+        Some(id) => conn
+            .execute(
+                "DELETE FROM outbox WHERE id = ?1 AND status = 'dead_letter'",
+                params![id],
+            )
+            .map_err(repo_err)?,
+        None => conn
+            .execute("DELETE FROM outbox WHERE status = 'dead_letter'", [])
+            .map_err(repo_err)?,
+    };
+    Ok(changed)
+}
+
 // ---------------------------------------------------------------------------
 // Conversations / workspaces / agent sessions / profiles / sessions
 // ---------------------------------------------------------------------------
@@ -1921,6 +1989,59 @@ impl OutboxRepository for SqliteStore {
     async fn pending_count(&self) -> Result<usize, RepositoryError> {
         let conn = self.lock_conn();
         outbox_pending_count(&conn)
+    }
+
+    async fn dead_letters(&self, limit: usize) -> Result<Vec<OutboxEntry>, RepositoryError> {
+        let conn = self.lock_conn();
+        dead_letter_outbox(&conn, limit)
+    }
+
+    async fn dead_letter_count(&self) -> Result<usize, RepositoryError> {
+        let conn = self.lock_conn();
+        outbox_dead_letter_count(&conn)
+    }
+
+    async fn requeue_dead_letter(
+        &self,
+        id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, RepositoryError> {
+        let conn = self.lock_conn();
+        requeue_dead_letter_outbox(&conn, id, now)
+    }
+
+    async fn purge_dead_letters(&self, id: Option<&str>) -> Result<usize, RepositoryError> {
+        let conn = self.lock_conn();
+        purge_dead_letters_outbox(&conn, id)
+    }
+}
+
+#[async_trait]
+impl DurableTransactionPort for SqliteStore {
+    async fn append_event_with_turn_transition(
+        &self,
+        event: &AgentEventEnvelope,
+        persisted_at: DateTime<Utc>,
+        transition: Option<&TurnTransition>,
+    ) -> Result<EventWriteResult, RepositoryError> {
+        let conn = self.lock_conn();
+        let tx = conn.unchecked_transaction().map_err(repo_err)?;
+        let appended = append_event(&tx, event, persisted_at)?;
+        let mut turn_updated = false;
+        if appended && let Some(transition) = transition {
+            turn_updated = update_turn_status(
+                &tx,
+                &transition.turn_id,
+                transition.expected,
+                transition.next,
+                transition.error.as_ref(),
+            )?;
+        }
+        tx.commit().map_err(repo_err)?;
+        Ok(EventWriteResult {
+            appended,
+            turn_updated,
+        })
     }
 }
 

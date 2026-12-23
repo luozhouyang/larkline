@@ -312,3 +312,66 @@ fn task_command_reports_provider_failure_with_nonzero_exit() {
         "stderr:\n{stderr}"
     );
 }
+
+#[tokio::test]
+async fn db_outbox_commands_list_retry_and_purge_dead_letters() {
+    use chrono::Utc;
+    use larkline_core::domain::durable::{OutboxEntry, OutboxStatus};
+    use larkline_core::ports::durable::OutboxRepository;
+    use larkline_persistence::AppPaths;
+    use larkline_persistence::sqlite::SqliteStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let binary = write_fake_claude(dir.path(), "unused");
+    write_home(&home, &binary);
+    let paths = AppPaths::resolve(&home, "test").expect("app paths");
+    let store = SqliteStore::open(&paths.runtime_db_file).expect("open runtime db");
+    let dead = OutboxEntry {
+        id: "outbox-dead-1".into(),
+        profile_id: "test".into(),
+        conversation_id: None,
+        aggregate_id: "turn-dead".into(),
+        aggregate_version: 1,
+        destination: "feishu:chat".into(),
+        payload: serde_json::json!({"kind":"text","text":"x"}),
+        status: OutboxStatus::DeadLetter,
+        attempts: 3,
+        next_attempt_at: None,
+        last_error: Some("permanent payload failure".into()),
+        created_at: Utc::now(),
+        sent_at: None,
+    };
+    OutboxRepository::enqueue(&store, &dead).await.unwrap();
+
+    let list = run_cli(&home, &["db", "outbox", "list"]);
+    let stdout = String::from_utf8_lossy(&list.stdout);
+    assert!(list.status.success(), "stdout:\n{stdout}");
+    assert!(stdout.contains("outbox-dead-1"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("permanent payload failure"),
+        "stdout:\n{stdout}"
+    );
+
+    let retry = run_cli(&home, &["db", "outbox", "retry", "outbox-dead-1"]);
+    let stdout = String::from_utf8_lossy(&retry.stdout);
+    assert!(retry.status.success(), "stdout:\n{stdout}");
+    assert!(stdout.contains("requeued"), "stdout:\n{stdout}");
+    let listed_after = OutboxRepository::dead_letters(&store, 10).await.unwrap();
+    assert!(listed_after.is_empty());
+
+    let another = OutboxEntry {
+        id: "outbox-dead-2".into(),
+        aggregate_id: "turn-dead-2".into(),
+        ..dead
+    };
+    OutboxRepository::enqueue(&store, &another).await.unwrap();
+    let purge = run_cli(&home, &["db", "outbox", "purge", "outbox-dead-2"]);
+    let stdout = String::from_utf8_lossy(&purge.stdout);
+    assert!(purge.status.success(), "stdout:\n{stdout}");
+    assert!(stdout.contains("purged 1"), "stdout:\n{stdout}");
+    assert_eq!(
+        OutboxRepository::dead_letter_count(&store).await.unwrap(),
+        0
+    );
+}

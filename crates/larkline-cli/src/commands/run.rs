@@ -124,6 +124,15 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
             report.due_outbox
         );
     }
+    match runtime.prune_expired_events().await {
+        Ok(report) if report.pruned_events > 0 => println!(
+            "retention: pruned {} event(s) older than {} day(s)",
+            report.pruned_events, report.retention_days
+        ),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "startup event retention failed"),
+    }
+    runtime.start_maintenance();
     runtime.start_outbox_dispatcher();
     let restored = runtime.core.restored_pending_count();
     if restored > 0 {

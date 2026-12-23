@@ -22,7 +22,7 @@ use larkline_kernel::domain::error::AgentError;
 use larkline_kernel::domain::ids::{AgentSessionRecordId, EventId};
 
 use crate::ports::agent_driver::AgentEventSink;
-use crate::ports::durable::EventRepository;
+use crate::ports::durable::{DurableTransactionPort, EventRepository, TurnTransition};
 
 use super::ownership::{EventOwnership, OwnershipViolation};
 
@@ -144,6 +144,7 @@ pub struct EventIngestor {
     dispatch: Option<mpsc::Sender<AgentEventEnvelope>>,
     capacity: usize,
     metrics: Arc<BackpressureMetrics>,
+    transactions: Option<Arc<dyn DurableTransactionPort>>,
 }
 
 impl EventIngestor {
@@ -157,6 +158,7 @@ impl EventIngestor {
             dispatch: None,
             capacity: 0,
             metrics: Arc::new(BackpressureMetrics::default()),
+            transactions: None,
         }
     }
 
@@ -180,9 +182,16 @@ impl EventIngestor {
                 dispatch: Some(tx),
                 capacity,
                 metrics: Arc::new(BackpressureMetrics::default()),
+                transactions: None,
             },
             rx,
         )
+    }
+
+    /// Attach a transactional port used for atomic event+turn writes.
+    pub fn with_transactions(mut self, transactions: Arc<dyn DurableTransactionPort>) -> Self {
+        self.transactions = Some(transactions);
+        self
     }
 
     /// Current queue/backpressure snapshot.
@@ -208,8 +217,20 @@ impl EventIngestor {
     /// Validates, sequences and durably appends one event.
     pub async fn ingest(
         &self,
-        mut envelope: AgentEventEnvelope,
+        envelope: AgentEventEnvelope,
     ) -> Result<IngestOutcome, EventPipelineError> {
+        self.ingest_with_turn_transition(envelope, None)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Validate, sequence, append and optionally update turn status in one
+    /// transaction. Returns `(outcome, turn_transition_persisted)`.
+    pub async fn ingest_with_turn_transition(
+        &self,
+        mut envelope: AgentEventEnvelope,
+        transition: Option<TurnTransition>,
+    ) -> Result<(IngestOutcome, bool), EventPipelineError> {
         if let Err(violation) = self.ownership.validate(&envelope) {
             BackpressureMetrics::inc(&self.metrics.ownership_rejections);
             return Err(EventPipelineError::Ownership(violation));
@@ -226,10 +247,13 @@ impl EventIngestor {
         };
         if let Some(existing) = existing {
             BackpressureMetrics::inc(&self.metrics.duplicates);
-            return Ok(IngestOutcome::Duplicate {
-                sequence: existing.envelope.sequence,
-                critical,
-            });
+            return Ok((
+                IngestOutcome::Duplicate {
+                    sequence: existing.envelope.sequence,
+                    critical,
+                },
+                false,
+            ));
         }
 
         if cursor.next.is_none() {
@@ -246,19 +270,34 @@ impl EventIngestor {
 
         let sequence = cursor.next.unwrap_or(1);
         envelope.sequence = sequence;
-        match self.repository.append(&envelope, Utc::now()).await {
-            Ok(true) => {
-                cursor.next = Some(sequence.saturating_add(1));
-                BackpressureMetrics::inc(&self.metrics.persisted);
+        let mut turn_updated = false;
+        let appended = if let (Some(transactions), Some(transition)) =
+            (&self.transactions, transition.as_ref())
+        {
+            match transactions
+                .append_event_with_turn_transition(&envelope, Utc::now(), Some(transition))
+                .await
+            {
+                Ok(result) => {
+                    turn_updated = result.turn_updated;
+                    result.appended
+                }
+                Err(error) => return Err(self.persistence_error(&event_id, critical, error)),
             }
-            Ok(false) => {
-                // The exact event already existed (idempotent append).
-                cursor.next = Some(sequence.saturating_add(1));
-                BackpressureMetrics::inc(&self.metrics.duplicates);
-                return Ok(IngestOutcome::Duplicate { sequence, critical });
+        } else {
+            match self.repository.append(&envelope, Utc::now()).await {
+                Ok(appended) => appended,
+                Err(error) => return Err(self.persistence_error(&event_id, critical, error)),
             }
-            Err(error) => return Err(self.persistence_error(&event_id, critical, error)),
+        };
+        if !appended {
+            // The exact event already existed (idempotent append).
+            cursor.next = Some(sequence.saturating_add(1));
+            BackpressureMetrics::inc(&self.metrics.duplicates);
+            return Ok((IngestOutcome::Duplicate { sequence, critical }, false));
         }
+        cursor.next = Some(sequence.saturating_add(1));
+        BackpressureMetrics::inc(&self.metrics.persisted);
 
         // Keep the per-session cursor lock across dispatch so subscribers see
         // strictly increasing sequence order even under backpressure.
@@ -276,7 +315,10 @@ impl EventIngestor {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(_)) => {
                         BackpressureMetrics::inc(&self.metrics.dropped_non_critical);
-                        return Ok(IngestOutcome::DroppedUnderBackpressure { sequence });
+                        return Ok((
+                            IngestOutcome::DroppedUnderBackpressure { sequence },
+                            turn_updated,
+                        ));
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {
                         BackpressureMetrics::inc(&self.metrics.channel_closed);
@@ -286,7 +328,10 @@ impl EventIngestor {
             }
         }
 
-        Ok(IngestOutcome::Persisted { sequence, critical })
+        Ok((
+            IngestOutcome::Persisted { sequence, critical },
+            turn_updated,
+        ))
     }
 
     async fn cursor_for(

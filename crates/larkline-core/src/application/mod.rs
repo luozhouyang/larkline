@@ -15,6 +15,7 @@ pub mod policy;
 pub mod presentation;
 pub mod recovery;
 pub mod reply;
+pub mod retention;
 pub mod run;
 pub mod settings;
 pub mod task;
