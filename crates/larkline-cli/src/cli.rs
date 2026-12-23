@@ -56,10 +56,30 @@ pub enum Commands {
     Status,
     /// Remove the OS service registration.
     Unregister,
+    /// Maintain the durable SQLite runtime database.
+    Db(DbArgs),
     /// List running bridge processes on this machine.
     Ps,
     /// Kill a running bridge process by short id or list index.
     Kill { target: String },
+}
+
+#[derive(Debug, Args)]
+pub struct DbArgs {
+    #[command(subcommand)]
+    pub command: DbCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DbCommand {
+    /// Import legacy file-backed profile/workspace/session state into SQLite.
+    Import {
+        /// Validate and print the plan without writing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove the SQLite database and fall back to untouched legacy files.
+    Rollback,
 }
 
 #[derive(Debug, Args)]
@@ -308,6 +328,21 @@ mod tests {
             panic!("expected onboard command");
         };
         assert_eq!(args.agent, AgentArg::Opencode);
+    }
+
+    #[test]
+    fn db_import_dry_run_and_rollback_parse() {
+        let cli = Cli::try_parse_from(["larkline", "db", "import", "--dry-run"]).unwrap();
+        let Commands::Db(args) = cli.command else {
+            panic!("expected db command");
+        };
+        assert!(matches!(args.command, DbCommand::Import { dry_run: true }));
+
+        let cli = Cli::try_parse_from(["larkline", "db", "rollback"]).unwrap();
+        let Commands::Db(args) = cli.command else {
+            panic!("expected db command");
+        };
+        assert!(matches!(args.command, DbCommand::Rollback));
     }
 
     #[test]

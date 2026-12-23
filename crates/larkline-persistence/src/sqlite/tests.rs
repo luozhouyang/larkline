@@ -162,12 +162,15 @@ fn schema_migration_creates_tables_and_is_idempotent() {
     );
     let validation = store.validate_schema().unwrap();
     assert!(validation.is_ok(), "validation: {validation:?}");
-    assert_eq!(validation.version, 1);
+    assert_eq!(validation.version, SqliteStore::current_schema_version());
     assert!(validation.missing_tables.is_empty());
 
     // Running migrations again is a no-op.
     store.migrate().unwrap();
-    assert_eq!(store.schema_version().unwrap(), 1);
+    assert_eq!(
+        store.schema_version().unwrap(),
+        SqliteStore::current_schema_version()
+    );
     store.require_valid_schema().unwrap();
 }
 
@@ -245,7 +248,10 @@ async fn reopen_persists_all_record_types() {
     }
 
     let reopened = SqliteStore::open(&db_path).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 1);
+    assert_eq!(
+        reopened.schema_version().unwrap(),
+        SqliteStore::current_schema_version()
+    );
     assert_eq!(
         reopened.get_profile_config("bot").unwrap().unwrap().name,
         "bot"
@@ -1430,6 +1436,143 @@ fn profile_config_scrub_redacts_extended_denylist_and_trims_secret_refs() {
     assert!(serialized.contains("alice"), "{serialized}");
 }
 
+#[tokio::test]
+async fn durable_runtime_bridge_writes_live_turn_events_and_interaction() {
+    use larkline_core::application::durable_runtime::DurableRuntime;
+    use larkline_core::domain::event::{AgentEvent as LegacyEvent, TerminationReason};
+    use larkline_core::ports::durable::{
+        AgentSessionRepository, EventRepository, InboundMessageRepository, InteractionRepository,
+        OutboxRepository, TurnRepository,
+    };
+    use larkline_kernel::config::AgentKind;
+    use larkline_kernel::domain::interaction::{InteractionStatus, PermissionDecision};
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    let turns: Arc<dyn TurnRepository> = Arc::new(store.clone());
+    let events: Arc<dyn EventRepository> = Arc::new(store.clone());
+    let interactions: Arc<dyn InteractionRepository> = Arc::new(store.clone());
+    let outbox: Arc<dyn OutboxRepository> = Arc::new(store.clone());
+    let agent_sessions: Arc<dyn AgentSessionRepository> = Arc::new(store.clone());
+    let inbound: Arc<dyn InboundMessageRepository> = Arc::new(store.clone());
+    let durable = DurableRuntime::new(turns, events, interactions, outbox, agent_sessions, inbound);
+    let mut run = durable
+        .start_run(
+            "oc_live",
+            AgentKind::Claude,
+            std::path::PathBuf::from("/workspace"),
+            "message:om_live",
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    run.start().await.unwrap();
+    run.record_legacy(&[
+        LegacyEvent::Text {
+            delta: "hello".into(),
+        },
+        LegacyEvent::PermissionRequest {
+            request_id: "req-1".into(),
+            tool_name: "Bash".into(),
+            display_name: None,
+            input: serde_json::json!({"command": "pwd"}),
+            description: Some("run command".into()),
+            suggestions: Vec::new(),
+            tool_use_id: None,
+        },
+    ])
+    .await
+    .unwrap();
+
+    let session_id = run.session_id().clone();
+    let turn_id = run.turn_id().clone();
+    assert_eq!(
+        TurnRepository::get(&store, &turn_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Running
+    );
+    let stored_events = EventRepository::list_by_turn(&store, &turn_id)
+        .await
+        .unwrap();
+    assert!(stored_events.iter().any(|event| matches!(
+        event.envelope.event,
+        larkline_kernel::domain::agent_event::AgentEvent::TextDelta { .. }
+    )));
+    let interaction = InteractionRepository::get(&store, &InteractionId::new("req-1"))
+        .await
+        .unwrap()
+        .expect("permission interaction persisted");
+    assert_eq!(interaction.status, InteractionStatus::Pending);
+    assert_eq!(
+        AgentSessionRepository::get(&store, run.agent_session_id())
+            .await
+            .unwrap()
+            .unwrap()
+            .provider_id
+            .as_str(),
+        "claude"
+    );
+
+    run.resolve_permission("req-1", PermissionDecision::DenyOnce, Some("ou_user"))
+        .await
+        .unwrap();
+    assert_eq!(
+        InteractionRepository::get(&store, &InteractionId::new("req-1"))
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        InteractionStatus::Responded
+    );
+    run.record_legacy(&[LegacyEvent::Done {
+        session_id: None,
+        thread_id: None,
+        termination_reason: TerminationReason::Normal,
+    }])
+    .await
+    .unwrap();
+    run.finish(TurnStatus::Completed, None).await;
+    assert_eq!(
+        TurnRepository::get(&store, &turn_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Completed
+    );
+
+    // Duplicate idempotency key must return the existing turn instead of
+    // creating a second turn.
+    assert!(
+        TurnRepository::find_by_idempotency_key(&store, "message:om_live")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        TurnRepository::list_by_session(&store, &session_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn inbound_message_mark_seen_is_idempotent() {
+    use chrono::Utc;
+    use larkline_core::ports::durable::InboundMessageRepository;
+    let store = SqliteStore::open_in_memory().unwrap();
+    assert!(store.mark_seen("om_1", "oc_1", Utc::now()).await.unwrap());
+    assert!(
+        !store.mark_seen("om_1", "oc_1", Utc::now()).await.unwrap(),
+        "redelivered inbound message id must be rejected"
+    );
+    assert!(store.mark_seen("om_2", "oc_1", Utc::now()).await.unwrap());
+}
+
 #[test]
 fn diagnostics_reports_schema_counts_without_async() {
     use larkline_core::ports::durable::{InteractionRepository, OutboxRepository, TurnRepository};
@@ -1495,9 +1638,18 @@ fn diagnostics_reports_schema_counts_without_async() {
     });
 
     let diagnostics = store.diagnostics().unwrap();
-    assert_eq!(diagnostics.schema_version, 1);
-    assert_eq!(diagnostics.expected_schema_version, 1);
-    assert_eq!(diagnostics.last_migration_version, Some(1));
+    assert_eq!(
+        diagnostics.schema_version,
+        SqliteStore::current_schema_version()
+    );
+    assert_eq!(
+        diagnostics.expected_schema_version,
+        SqliteStore::current_schema_version()
+    );
+    assert_eq!(
+        diagnostics.last_migration_version,
+        Some(SqliteStore::current_schema_version())
+    );
     assert!(
         diagnostics
             .last_migration_description

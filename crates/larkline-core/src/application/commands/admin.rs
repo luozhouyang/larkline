@@ -234,6 +234,7 @@ pub(super) fn handle_ps(bridge: &Arc<CoreRuntime>) -> CommandOutcome {
         format!("🧭 Bridge 运行状态（profile: {profile}）"),
         String::new(),
         format!("运行槽：{}/{} active", limiter.active(), limiter.cap()),
+        bridge.metrics.format_line(),
     ];
 
     if active.is_empty() && queued.is_empty() {

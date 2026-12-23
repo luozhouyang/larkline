@@ -2758,6 +2758,13 @@ impl larkline_core::ports::cards::CardRenderer for LarkCardRenderer {
     ) -> larkline_kernel::domain::card::RenderedCard {
         rendered(render_card(view, options))
     }
+    fn render_conversation_card(
+        &self,
+        view: &larkline_core::domain::view_model::ConversationView,
+    ) -> larkline_kernel::domain::card::RenderedCard {
+        crate::view_model::render_conversation_card(view)
+    }
+
     fn acp_permission_card(
         &self,
         input: &AcpPermissionCardInput<'_>,

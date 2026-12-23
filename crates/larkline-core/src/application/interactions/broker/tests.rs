@@ -215,6 +215,13 @@ impl CardRenderer for FakeCards {
         empty_card()
     }
 
+    fn render_conversation_card(
+        &self,
+        _view: &crate::domain::view_model::ConversationView,
+    ) -> RenderedCard {
+        empty_card()
+    }
+
     fn acp_permission_card(&self, input: &AcpPermissionCardInput<'_>) -> RenderedCard {
         let title = mask_emails(input.tool_title.trim());
         let mut elements = vec![json!({

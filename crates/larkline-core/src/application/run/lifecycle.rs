@@ -26,6 +26,10 @@ pub struct CoreRuntimeDeps {
     pub media: Arc<dyn MediaResolverPort>,
     pub pending_store: Arc<dyn PendingRepository<InboundMessage>>,
     pub acp_interaction_timeout: Option<Duration>,
+    /// Optional SQLite-backed durable runtime pipeline. When present, live
+    /// turns/events/pending interactions are persisted alongside the legacy
+    /// file-backed session/pending stores.
+    pub durable: Option<crate::application::durable_runtime::DurableRuntime>,
 }
 
 impl CoreRuntime {
@@ -116,6 +120,9 @@ impl CoreRuntime {
             idle_timeout_unit: Duration::from_secs(60),
             card_safe_age: CARD_SAFE_AGE,
             pending_store: deps.pending_store,
+            durable: deps.durable,
+            metrics: Arc::new(crate::application::metrics::RuntimeMetrics::default()),
+            workspace_leases: crate::domain::workspace_policy::WorkspaceLeaseManager::default(),
             restored_pending: AtomicUsize::new(restored_pending),
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
             scope_stop_hook: StdMutex::new(None),
@@ -452,6 +459,26 @@ impl CoreRuntime {
         // Resolve once for command side effects; `scope_key` is pure, so the
         // command handlers can resolve the same scope from the same message.
         let scope = scope_key(&message);
+        if let Some(durable) = self.durable.as_ref() {
+            match durable
+                .mark_inbound_seen(&message.message_id.0, &scope)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.metrics.duplicate_inbound();
+                    tracing::info!(
+                        message_id = %message.message_id.0,
+                        scope = %scope,
+                        "duplicate inbound message event ignored"
+                    );
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "cannot record inbound message idempotency key");
+                }
+            }
+        }
 
         if let Some(reply) = self.handle_command(&message, &text).await {
             // Boundary/location commands bypass the debounce queue and drop

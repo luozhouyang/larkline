@@ -1,6 +1,7 @@
 //! Semantic card renderer port implemented by the lark adapter.
 
 use crate::domain::presentation::RunView;
+use crate::domain::view_model::ConversationView;
 use larkline_kernel::domain::card::RenderedCard;
 
 use crate::application::presentation::cards::{
@@ -12,6 +13,9 @@ use crate::application::presentation::cards::{
 /// Renders application card models into adapter-owned CardKit payloads.
 pub trait CardRenderer: Send + Sync {
     fn render_run_card(&self, view: &RunView, options: &CardRenderOptions) -> RenderedCard;
+    /// Render the platform-neutral unified conversation view. New event
+    /// pipeline paths use this method instead of the legacy RunView shape.
+    fn render_conversation_card(&self, view: &ConversationView) -> RenderedCard;
     fn acp_permission_card(&self, input: &AcpPermissionCardInput<'_>) -> RenderedCard;
     fn acp_permission_decided_card(&self, tool_title: &str, status: &str) -> RenderedCard;
     fn acp_elicitation_card(&self, input: &AcpElicitationCardInput<'_>) -> RenderedCard;

@@ -925,6 +925,40 @@ impl CoreRuntime {
         // override first). Resolved once at run start, like TS.
         let idle_minutes = self.run_idle_timeout_minutes(&scope).await;
 
+        let durable_key = format!("message:{last_message_id}");
+        let mut durable_run: Option<Box<DurableRun>> = match self
+            .durable_begin_run(&scope, agent, cwd.clone(), &durable_key)
+            .await
+        {
+            DurableStart::Disabled => None,
+            DurableStart::Duplicate(turn) => {
+                tracing::info!(
+                    scope = %scope,
+                    turn = %turn.id,
+                    message_id = %last_message_id,
+                    "duplicate inbound message; skipping duplicate turn"
+                );
+                return Ok(());
+            }
+            DurableStart::Active(run) => Some(run),
+        };
+        // Durable production runs enforce the workspace concurrency policy:
+        // one writer per canonical workspace unless the policy explicitly
+        // allows parallel access. Legacy file-only runs keep parallel default
+        // behavior for backward compatibility.
+        let _workspace_lease = if self.durable.is_some() {
+            Some(
+                self.workspace_leases
+                    .acquire(
+                        &cwd,
+                        crate::domain::workspace_policy::WorkspaceAccess::Write,
+                    )
+                    .await,
+            )
+        } else {
+            None
+        };
+
         // COT process message (TS `cotEnabled || reasoningBubble`). When one is
         // live it *replaces* the progress card: the bubble already streams the
         // same text/tool events, so keeping both would duplicate the whole run
@@ -1080,6 +1114,18 @@ impl CoreRuntime {
                     message: message.clone(),
                     termination_reason: TerminationReason::Failed,
                 });
+                let start_error = AgentEvent::Error {
+                    message: message.clone(),
+                    termination_reason: TerminationReason::Failed,
+                };
+                self.durable_record_events(&mut durable_run, std::slice::from_ref(&start_error))
+                    .await;
+                self.durable_finish_run(
+                    &mut durable_run,
+                    TurnStatus::Failed,
+                    Some(&AgentError::new(message.clone())),
+                )
+                .await;
                 if let Some(run) = cot.take() {
                     let _ = run.finish(TerminationReason::Failed, Some(&message)).await;
                 }
@@ -1096,6 +1142,7 @@ impl CoreRuntime {
                     started,
                     false,
                     agent,
+                    None,
                 )
                 .await;
                 acp_guard.disarm();
@@ -1162,6 +1209,8 @@ impl CoreRuntime {
                         message: "运行超时（30 分钟），已终止。".to_string(),
                         termination_reason: TerminationReason::Timeout,
                     };
+                    self.durable_record_events(&mut durable_run, std::slice::from_ref(&event))
+                        .await;
                     view.apply(&event);
                     if let Some(tail) = tail.as_mut() {
                         tail.apply(&event);
@@ -1221,7 +1270,10 @@ impl CoreRuntime {
                 }
                 LoopTick::Eof => {
                     drop(pending);
-                    for event in process.finish().await {
+                    let tail_events = process.finish().await;
+                    self.durable_record_events(&mut durable_run, &tail_events)
+                        .await;
+                    for event in tail_events {
                         view.apply(&event);
                         if let Some(tail) = tail.as_mut() {
                             tail.apply(&event);
@@ -1236,6 +1288,7 @@ impl CoreRuntime {
                 }
                 LoopTick::Events(events) => {
                     drop(pending);
+                    self.durable_record_events(&mut durable_run, &events).await;
                     for event in &events {
                         // Track tool flight and re-arm the watchdog before
                         // folding the event (the TS `armOrPauseIdle` order).
@@ -1375,6 +1428,13 @@ impl CoreRuntime {
                             {
                                 tracing::warn!(error = %err, "cannot deliver the fallback denial");
                             }
+                            self.durable_resolve_permission(
+                                durable_run.as_deref(),
+                                &request.request_id,
+                                PermissionDecision::DenyOnce,
+                                None,
+                            )
+                            .await;
                             view.pending_approval = None;
                             if let Some(tail) = tail.as_mut() {
                                 tail.pending_approval = None;
@@ -1402,6 +1462,32 @@ impl CoreRuntime {
                             ApprovalWait::TimedOut => ("⌛ 超时自动拒绝", "", None),
                             ApprovalWait::Interrupted => ("⏹ 已停止", "", None),
                         };
+                        match &outcome {
+                            ApprovalWait::Answered { choice, by } => {
+                                let decision = match choice {
+                                    PermissionChoice::Allow => PermissionDecision::AllowOnce,
+                                    PermissionChoice::AllowSession => {
+                                        PermissionDecision::AllowAlways
+                                    }
+                                    PermissionChoice::Deny => PermissionDecision::DenyOnce,
+                                };
+                                self.durable_resolve_permission(
+                                    durable_run.as_deref(),
+                                    &request.request_id,
+                                    decision,
+                                    Some(by),
+                                )
+                                .await;
+                            }
+                            ApprovalWait::TimedOut => {
+                                self.durable_expire_interaction(
+                                    durable_run.as_deref(),
+                                    &request.request_id,
+                                )
+                                .await;
+                            }
+                            ApprovalWait::Interrupted => {}
+                        }
                         tracing::info!(
                             scope,
                             request_id = %request.request_id,
@@ -1481,7 +1567,22 @@ impl CoreRuntime {
                             )
                             .await;
                         match outcome {
-                            QuestionOutcome::Answered | QuestionOutcome::TimedOut => {}
+                            QuestionOutcome::Answered => {
+                                self.durable_resolve_question(
+                                    durable_run.as_deref(),
+                                    &question.request_id,
+                                    Self::question_answer_pairs(&question),
+                                    (!operator.is_empty()).then_some(operator.as_str()),
+                                )
+                                .await;
+                            }
+                            QuestionOutcome::TimedOut => {
+                                self.durable_expire_interaction(
+                                    durable_run.as_deref(),
+                                    &question.request_id,
+                                )
+                                .await;
+                            }
                             QuestionOutcome::Interrupted => {
                                 process.kill().await;
                                 view.mark_interrupted();
@@ -1544,6 +1645,43 @@ impl CoreRuntime {
             });
         }
 
+        let terminal_reason = view.termination.unwrap_or(TerminationReason::Normal);
+        let terminal_event = if let Some(message) = view.error.clone() {
+            AgentEvent::Error {
+                message,
+                termination_reason: terminal_reason,
+            }
+        } else {
+            AgentEvent::Done {
+                session_id: view.session_id.clone(),
+                thread_id: view.thread_id.clone(),
+                termination_reason: terminal_reason,
+            }
+        };
+        self.durable_record_events(&mut durable_run, std::slice::from_ref(&terminal_event))
+            .await;
+        let (turn_status, turn_error) = match terminal_reason {
+            TerminationReason::Normal => (TurnStatus::Completed, None),
+            TerminationReason::Failed => (
+                TurnStatus::Failed,
+                Some(AgentError::new(
+                    view.error
+                        .clone()
+                        .unwrap_or_else(|| "agent run failed".to_string()),
+                )),
+            ),
+            TerminationReason::Interrupted => (TurnStatus::Cancelled, None),
+            TerminationReason::Timeout => (
+                TurnStatus::Interrupted,
+                Some(AgentError::with_kind(
+                    larkline_kernel::domain::AgentErrorKind::Timeout,
+                    "agent run timed out",
+                )),
+            ),
+        };
+        self.durable_finish_run(&mut durable_run, turn_status, turn_error.as_ref())
+            .await;
+
         if let Some(key) = view.session_key().map(str::to_string) {
             // Saves from runs that started before a `/clear` (or another
             // context reset) are dropped, so a slow finish cannot resurrect the
@@ -1583,6 +1721,7 @@ impl CoreRuntime {
         // tool panel.
         let answer_only = (cot_path || tail.is_some()).then(|| final_answer_only_view(&view));
         let final_view = answer_only.as_ref().unwrap_or(&view);
+        let conversation_view = durable_run.as_ref().and_then(|run| run.conversation_view());
 
         self.finalize(
             &scope,
@@ -1595,6 +1734,7 @@ impl CoreRuntime {
             started,
             paused,
             agent,
+            conversation_view.as_deref(),
         )
         .await;
         Ok(())

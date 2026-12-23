@@ -1107,6 +1107,13 @@ impl CardRenderer for TestCards {
         empty_card()
     }
 
+    fn render_conversation_card(
+        &self,
+        _view: &crate::domain::view_model::ConversationView,
+    ) -> CoreRenderedCard {
+        empty_card()
+    }
+
     fn acp_permission_card(&self, _input: &AcpPermissionCardInput<'_>) -> CoreRenderedCard {
         empty_card()
     }
@@ -1218,6 +1225,13 @@ impl CardRenderer for RecordingCards {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push((view.clone(), options.clone()));
+        empty_card()
+    }
+
+    fn render_conversation_card(
+        &self,
+        _view: &crate::domain::view_model::ConversationView,
+    ) -> CoreRenderedCard {
         empty_card()
     }
 
@@ -1631,6 +1645,7 @@ impl TestBridge {
             media,
             pending_store: Arc::new(TestPendingStore::new(paths.pending_file.clone())),
             acp_interaction_timeout: None,
+            durable: None,
         }));
         Arc::new(Self {
             core,

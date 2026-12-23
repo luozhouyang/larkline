@@ -155,6 +155,19 @@ pub trait WorkspaceRecordRepository: Send + Sync {
     ) -> Result<Vec<Workspace>, RepositoryError>;
 }
 
+/// Durable inbound-event deduplication keyed by Feishu message id.
+#[async_trait]
+pub trait InboundMessageRepository: Send + Sync {
+    /// Atomically record a message id. Returns `true` for the first delivery
+    /// and `false` when the exact inbound event was already accepted.
+    async fn mark_seen(
+        &self,
+        message_id: &str,
+        scope: &str,
+        received_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, RepositoryError>;
+}
+
 /// Extension of the existing pending queue port with retention visibility.
 pub trait RetentionPolicy: Send + Sync {
     fn retention(&self) -> Duration;

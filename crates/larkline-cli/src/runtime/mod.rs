@@ -2,6 +2,7 @@
 
 pub mod channel;
 pub mod composition;
+pub mod outbox;
 pub mod router;
 
 pub use composition::{Runtime, build_runtime};

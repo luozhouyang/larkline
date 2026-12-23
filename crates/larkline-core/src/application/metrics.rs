@@ -1,0 +1,129 @@
+//! Structured in-process runtime metrics for diagnostics and `/ps`.
+//!
+//! Counters are lock-free and cheap enough to update on the event hot path.
+//! They complement durable SQLite diagnostics (which describe stored state)
+//! with liveness and throughput of this process.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Default)]
+pub struct RuntimeMetrics {
+    runs_started: AtomicU64,
+    runs_completed: AtomicU64,
+    runs_failed: AtomicU64,
+    runs_cancelled: AtomicU64,
+    duplicate_inbound: AtomicU64,
+    durable_event_failures: AtomicU64,
+    interactions_resolved: AtomicU64,
+    outbox_enqueued: AtomicU64,
+    outbox_dispatch_failures: AtomicU64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeMetricsSnapshot {
+    pub runs_started: u64,
+    pub runs_completed: u64,
+    pub runs_failed: u64,
+    pub runs_cancelled: u64,
+    pub duplicate_inbound: u64,
+    pub durable_event_failures: u64,
+    pub interactions_resolved: u64,
+    pub outbox_enqueued: u64,
+    pub outbox_dispatch_failures: u64,
+}
+
+impl RuntimeMetrics {
+    fn add(counter: &AtomicU64, value: u64) {
+        counter.fetch_add(value, Ordering::Relaxed);
+    }
+
+    pub fn run_started(&self) {
+        Self::add(&self.runs_started, 1);
+    }
+
+    pub fn run_finished(&self, status: larkline_kernel::domain::TurnStatus) {
+        use larkline_kernel::domain::TurnStatus;
+        match status {
+            TurnStatus::Completed => Self::add(&self.runs_completed, 1),
+            TurnStatus::Failed | TurnStatus::Unknown => Self::add(&self.runs_failed, 1),
+            TurnStatus::Cancelled | TurnStatus::Interrupted => Self::add(&self.runs_cancelled, 1),
+            _ => {}
+        }
+    }
+
+    pub fn duplicate_inbound(&self) {
+        Self::add(&self.duplicate_inbound, 1);
+    }
+
+    pub fn durable_event_failure(&self) {
+        Self::add(&self.durable_event_failures, 1);
+    }
+
+    pub fn interaction_resolved(&self) {
+        Self::add(&self.interactions_resolved, 1);
+    }
+
+    pub fn outbox_enqueued(&self) {
+        Self::add(&self.outbox_enqueued, 1);
+    }
+
+    pub fn outbox_dispatch_failure(&self) {
+        Self::add(&self.outbox_dispatch_failures, 1);
+    }
+
+    pub fn snapshot(&self) -> RuntimeMetricsSnapshot {
+        RuntimeMetricsSnapshot {
+            runs_started: self.runs_started.load(Ordering::Relaxed),
+            runs_completed: self.runs_completed.load(Ordering::Relaxed),
+            runs_failed: self.runs_failed.load(Ordering::Relaxed),
+            runs_cancelled: self.runs_cancelled.load(Ordering::Relaxed),
+            duplicate_inbound: self.duplicate_inbound.load(Ordering::Relaxed),
+            durable_event_failures: self.durable_event_failures.load(Ordering::Relaxed),
+            interactions_resolved: self.interactions_resolved.load(Ordering::Relaxed),
+            outbox_enqueued: self.outbox_enqueued.load(Ordering::Relaxed),
+            outbox_dispatch_failures: self.outbox_dispatch_failures.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn format_line(&self) -> String {
+        let snapshot = self.snapshot();
+        format!(
+            "metrics: runs={} (ok={} failed={} cancelled={}) duplicate_inbound={} durable_errors={} interactions_resolved={} outbox={} (dispatch_errors={})",
+            snapshot.runs_started,
+            snapshot.runs_completed,
+            snapshot.runs_failed,
+            snapshot.runs_cancelled,
+            snapshot.duplicate_inbound,
+            snapshot.durable_event_failures,
+            snapshot.interactions_resolved,
+            snapshot.outbox_enqueued,
+            snapshot.outbox_dispatch_failures,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counters_are_recorded_and_formatted() {
+        let metrics = RuntimeMetrics::default();
+        metrics.run_started();
+        metrics.run_finished(larkline_kernel::domain::TurnStatus::Completed);
+        metrics.run_finished(larkline_kernel::domain::TurnStatus::Failed);
+        metrics.duplicate_inbound();
+        metrics.interaction_resolved();
+        metrics.outbox_enqueued();
+        metrics.outbox_dispatch_failure();
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.runs_started, 1);
+        assert_eq!(snapshot.runs_completed, 1);
+        assert_eq!(snapshot.runs_failed, 1);
+        assert_eq!(snapshot.duplicate_inbound, 1);
+        assert_eq!(snapshot.interactions_resolved, 1);
+        assert!(metrics.format_line().contains("runs=1"));
+    }
+}

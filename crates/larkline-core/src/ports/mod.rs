@@ -12,6 +12,8 @@ pub mod media;
 pub mod owner;
 pub mod platform;
 pub mod repositories;
+pub mod task;
+pub mod workspace;
 
 pub use agent::{
     AgentConfigOptionView, AgentError, AgentRun, AgentRunCommand, AgentRuntime,
@@ -44,3 +46,7 @@ pub use repositories::{
     KeystoreStatus, PendingRepository, ProfileRepository, ProjectRepository, RepositoryError,
     ScopeSettingsRepository, SessionRepository, WorkspaceRepository,
 };
+pub use task::{
+    AgentTaskError, AgentTaskRunner, AgentTaskSpec, AgentTaskState, AgentTaskStatus, TaskId,
+};
+pub use workspace::{WorktreeError, WorktreeManager};

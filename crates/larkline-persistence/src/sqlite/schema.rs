@@ -11,9 +11,9 @@ use rusqlite::{Connection, params};
 
 use super::codec::fmt_ts;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
 
-pub const REQUIRED_TABLES: [&str; 11] = [
+pub const REQUIRED_TABLES: [&str; 12] = [
     "schema_migrations",
     "profiles",
     "conversations",
@@ -25,6 +25,7 @@ pub const REQUIRED_TABLES: [&str; 11] = [
     "events",
     "pending_interactions",
     "outbox",
+    "inbound_messages",
 ];
 
 struct Migration {
@@ -33,11 +34,28 @@ struct Migration {
     sql: &'static str,
 }
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    description: "initial durable runtime schema",
-    sql: V1_SCHEMA,
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        description: "initial durable runtime schema",
+        sql: V1_SCHEMA,
+    },
+    Migration {
+        version: 2,
+        description: "inbound message idempotency table",
+        sql: V2_INBOUND_MESSAGES,
+    },
+];
+
+const V2_INBOUND_MESSAGES: &str = r#"
+CREATE TABLE IF NOT EXISTS inbound_messages (
+    message_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    received_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_inbound_messages_received
+ON inbound_messages(received_at);
+"#;
 
 const V1_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS profiles (

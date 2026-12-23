@@ -16,9 +16,53 @@ impl CoreRuntime {
         started: Instant,
         paused: bool,
         agent: AgentKind,
+        conversation: Option<&crate::domain::view_model::ConversationView>,
     ) {
         let mut profile = self.live_profile();
         profile.agent_kind = agent;
+        // With durable persistence enabled, the final answer is persisted as a
+        // platform effect before any network call. The outbox dispatcher then
+        // delivers with retries while the agent process is already done.
+        if self.durable.is_some() {
+            let destination = chat_id;
+            let payload = match reply_mode {
+                MessageReplyMode::Text => serde_json::json!({
+                    "kind": "text",
+                    "scope": scope,
+                    "chat_id": chat_id,
+                    "source_message_id": source_message_id,
+                    "text": text_final_body(&profile, view),
+                }),
+                MessageReplyMode::Markdown => serde_json::json!({
+                    "kind": if !paused && message_id.is_some() { "card_update" } else { "markdown" },
+                    "scope": scope,
+                    "chat_id": chat_id,
+                    "source_message_id": source_message_id,
+                    "message_id": message_id,
+                    "card": (!paused && message_id.is_some()).then(|| build_markdown_card(&profile, view, true).into_value()),
+                    "markdown": markdown_final_body(&profile, view),
+                }),
+                MessageReplyMode::Card => {
+                    let card = conversation
+                        .map(|conversation| self.cards.render_conversation_card(conversation))
+                        .unwrap_or_else(|| self.final_card(view, started, agent));
+                    serde_json::json!({
+                        "kind": if !paused && message_id.is_some() { "card_update" } else { "card" },
+                        "scope": scope,
+                        "chat_id": chat_id,
+                        "source_message_id": source_message_id,
+                        "message_id": message_id,
+                        "card": card,
+                    })
+                }
+            };
+            if self
+                .durable_enqueue_platform_effect(destination, payload)
+                .await
+            {
+                return;
+            }
+        }
         // Text mode has no progress message at all: post the full rendered
         // answer (including terminal notices such as "⏹ 已被中断").
         if reply_mode == MessageReplyMode::Text {

@@ -2,9 +2,11 @@
 
 pub mod commands;
 pub mod cot;
+pub mod durable_runtime;
 pub mod events;
 pub mod interactions;
 pub mod keepalive;
+pub mod metrics;
 pub mod new_session;
 pub mod outbox;
 pub mod owner;

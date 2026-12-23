@@ -24,6 +24,7 @@ pub mod settings;
 pub mod text;
 pub mod view_model;
 pub mod workspace_alias;
+pub mod workspace_policy;
 
 pub use action::{CallbackError, CardActionEvent, PlatformRawEvent};
 pub use chat::CreatedChat;
@@ -63,4 +64,8 @@ pub use settings::{
 pub use text::{
     DEFAULT_REASONING_MAX_CHARS, DEFAULT_TEXT_MAX_CHARS, TextFormat, TextRenderOptions,
     mask_emails, render_text,
+};
+pub use workspace_policy::{
+    WorkspaceAccess, WorkspaceConcurrencyPolicy, WorkspaceLease, WorkspaceLeaseManager,
+    WorktreeInfo, WorktreeSpec,
 };

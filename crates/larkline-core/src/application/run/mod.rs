@@ -95,6 +95,7 @@ use tokio::sync::Notify;
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::application::cot::{COT_DEGRADED_NOTICE, CotPlan, CotRun, CotRunParams};
+use crate::application::durable_runtime::{DurableRun, DurableStart};
 use crate::application::interactions::{
     ACP_INTERACTION_TIMEOUT, AcpAdminChecker, AcpInteractionHandler, AcpInteractions,
     AcpRunContext, AcpRunInteraction, is_acp_elicitation_action, is_acp_permission_action,
@@ -135,6 +136,7 @@ use larkline_kernel::config::{
     AgentKind, MessageReplyMode, Preferences, ProfileConfig, ProfileMode, ReasoningDisplay,
     TenantBrand,
 };
+use larkline_kernel::domain::{AgentError, PermissionDecision, TurnStatus};
 
 pub(crate) const CARD_SAFE_AGE: Duration = Duration::from_secs(8 * 60 + 30);
 pub(crate) const STREAMING_ELEMENT_ID: &str = "stream_md";
@@ -302,6 +304,12 @@ pub struct CoreRuntime {
     pub(crate) idle_timeout_unit: Duration,
     /// How long one progress card stays updatable before rollover.
     pub(crate) card_safe_age: Duration,
+    /// Optional SQLite-backed durable event/turn/interaction pipeline.
+    pub(crate) durable: Option<crate::application::durable_runtime::DurableRuntime>,
+    /// Structured in-process runtime counters for diagnostics.
+    pub(crate) metrics: Arc<crate::application::metrics::RuntimeMetrics>,
+    /// Per-workspace concurrency policy applied to durable runtime runs.
+    pub(crate) workspace_leases: crate::domain::workspace_policy::WorkspaceLeaseManager,
     /// Durable copy of the pending queue.
     pub(crate) pending_store:
         Arc<dyn crate::ports::repositories::PendingRepository<InboundMessage>>,

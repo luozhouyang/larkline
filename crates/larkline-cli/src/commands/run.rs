@@ -119,6 +119,7 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
             report.due_outbox
         );
     }
+    runtime.start_outbox_dispatcher();
     let restored = runtime.core.restored_pending_count();
     if restored > 0 {
         println!("pending: {restored} restored message(s)");

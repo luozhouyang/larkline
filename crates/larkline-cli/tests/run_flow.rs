@@ -702,6 +702,7 @@ fn build_test_bridge(
         media,
         pending_store: Arc::new(FilePendingRepository::new(paths.pending_file.clone())),
         acp_interaction_timeout: None,
+        durable: None,
     });
     if let Some(unit) = idle_unit {
         core = core.with_idle_timeout_unit(unit);

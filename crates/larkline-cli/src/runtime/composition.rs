@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use larkline_agent::{AgentRegistry, AgentRuntimeManager, DriverRegistry, default_driver_registry};
 use larkline_comments::CommentService;
 use larkline_comments::ports::{CommentGateway, CommentHost};
+use larkline_core::application::outbox::{OutboxDispatcher, OutboxDispatcherConfig};
 use larkline_core::application::owner::OwnerGate;
 use larkline_core::application::run::{CoreRuntime, CoreRuntimeDeps, RunLimiter, ScopeStopHook};
 use larkline_core::domain::message::InboundMessage;
@@ -20,6 +21,7 @@ use larkline_core::ports::callback::{CallbackAuthPort, CallbackTokenPort};
 use larkline_core::ports::cards::CardRenderer;
 use larkline_core::ports::chat::ChatProvisioner;
 use larkline_core::ports::cot::CotTransportPort;
+use larkline_core::ports::durable::OutboxRepository;
 use larkline_core::ports::media::MediaResolverPort;
 use larkline_core::ports::owner::OwnerDirectory;
 use larkline_core::ports::platform::{PlatformPort, ReactionPort};
@@ -61,6 +63,9 @@ pub struct Runtime {
     pub drivers: Arc<DriverRegistry>,
     /// Runtime process/session manager shared by new driver integrations.
     pub runtime_manager: AgentRuntimeManager,
+    /// Durable outbox dispatcher when SQLite is available.
+    outbox_dispatcher: Option<Arc<OutboxDispatcher>>,
+    outbox_handle: StdMutex<Option<tokio::task::AbortHandle>>,
     meeting_handle: StdMutex<Option<MeetingHandle>>,
 }
 
@@ -112,6 +117,59 @@ impl Runtime {
         }
     }
 
+    /// Start the durable outbox drain loop (idempotent). Due entries are
+    /// delivered with exponential backoff even when Feishu was temporarily
+    /// unavailable during the agent run.
+    pub fn start_outbox_dispatcher(&self) -> bool {
+        let Some(dispatcher) = self.outbox_dispatcher.clone() else {
+            return false;
+        };
+        let mut slot = self
+            .outbox_handle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if slot.is_some() {
+            return true;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            return false;
+        }
+        let handle = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                match dispatcher.dispatch_due().await {
+                    Ok(report) if report.due > 0 => {
+                        tracing::info!(
+                            due = report.due,
+                            sent = report.sent,
+                            retried = report.retried,
+                            dead_lettered = report.dead_lettered,
+                            skipped = report.skipped,
+                            "durable outbox dispatch pass"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(error) => tracing::warn!(%error, "durable outbox dispatch failed"),
+                }
+            }
+        });
+        *slot = Some(handle.abort_handle());
+        true
+    }
+
+    pub fn stop_outbox_dispatcher(&self) {
+        if let Some(handle) = self
+            .outbox_handle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+    }
+
     /// Run startup recovery over the durable store when SQLite is available.
     /// Unknown turns are never replayed; pending interactions are closed.
     pub async fn recover_durable(&self) -> Option<larkline_core::domain::RecoveryReport> {
@@ -155,6 +213,7 @@ impl Runtime {
     }
 
     pub async fn shutdown(&self) {
+        self.stop_outbox_dispatcher();
         self.stop_meeting_handle();
         self.meeting.interrupt_all();
         if tokio::time::timeout(std::time::Duration::from_secs(5), self.meeting.leave_all())
@@ -454,6 +513,18 @@ pub fn build_runtime(
     }
     let agent_registry: Arc<dyn AgentRuntime> = Arc::new(registry);
 
+    let outbox_dispatcher = durable.as_ref().map(|store| {
+        let repository: Arc<dyn OutboxRepository> = store.clone();
+        let transport = Arc::new(crate::runtime::outbox::PlatformOutboxTransport::new(
+            Arc::clone(&transport),
+        ));
+        Arc::new(OutboxDispatcher::with_system_clock(
+            repository,
+            transport,
+            OutboxDispatcherConfig::default(),
+        ))
+    });
+
     let run_limit = Arc::new(RunLimiter::new(profile.max_concurrent_runs()));
     tracing::info!(cap = run_limit.cap(), "global agent run concurrency cap");
 
@@ -482,6 +553,27 @@ pub fn build_runtime(
         media,
         pending_store,
         acp_interaction_timeout: None,
+        durable: durable.as_ref().map(|store| {
+            use larkline_core::ports::durable::{
+                AgentSessionRepository, EventRepository, InboundMessageRepository,
+                InteractionRepository, OutboxRepository, TurnRepository,
+            };
+            let store = store.clone();
+            let turns: Arc<dyn TurnRepository> = store.clone();
+            let events: Arc<dyn EventRepository> = store.clone();
+            let interactions: Arc<dyn InteractionRepository> = store.clone();
+            let outbox: Arc<dyn OutboxRepository> = store.clone();
+            let agent_sessions: Arc<dyn AgentSessionRepository> = store.clone();
+            let inbound: Arc<dyn InboundMessageRepository> = store;
+            larkline_core::application::durable_runtime::DurableRuntime::new(
+                turns,
+                events,
+                interactions,
+                outbox,
+                agent_sessions,
+                inbound,
+            )
+        }),
     }));
 
     let comment_host: Arc<dyn CommentHost> = Arc::new(CoreCommentHost {
@@ -522,6 +614,8 @@ pub fn build_runtime(
         durable,
         drivers,
         runtime_manager,
+        outbox_dispatcher,
+        outbox_handle: StdMutex::new(None),
         meeting_handle: StdMutex::new(None),
     })
 }

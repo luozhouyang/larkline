@@ -1967,6 +1967,26 @@ impl AgentSessionRepository for SqliteStore {
 }
 
 #[async_trait]
+impl larkline_core::ports::durable::InboundMessageRepository for SqliteStore {
+    async fn mark_seen(
+        &self,
+        message_id: &str,
+        scope: &str,
+        received_at: DateTime<Utc>,
+    ) -> Result<bool, RepositoryError> {
+        let conn = self.lock_conn();
+        let inserted = conn
+            .execute(
+                "INSERT OR IGNORE INTO inbound_messages(message_id, scope, received_at) \
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![message_id, scope, codec::fmt_ts(received_at)],
+            )
+            .map_err(|error| RepositoryError::new(error.to_string()))?;
+        Ok(inserted > 0)
+    }
+}
+
+#[async_trait]
 impl WorkspaceRecordRepository for SqliteStore {
     async fn upsert(&self, workspace: &Workspace) -> Result<(), RepositoryError> {
         let conn = self.lock_conn();

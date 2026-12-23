@@ -1,3 +1,4 @@
+pub mod db;
 pub mod doctor;
 pub mod onboard;
 pub mod profile;
