@@ -71,6 +71,28 @@ pub(super) async fn handle_doctor(
             stored_session_id.as_deref(),
         )
         .await;
+    let runtime_health = bridge.agent_registry().runtime_health();
+    let active_runtimes = runtime_health
+        .iter()
+        .filter(|health| health.process_alive)
+        .count();
+    let active_sessions: usize = runtime_health
+        .iter()
+        .map(|health| health.active_sessions)
+        .sum();
+    let runtime_health_line = format!(
+        "runtimes: {} active, {} inactive · sessions={}",
+        active_runtimes,
+        runtime_health.len().saturating_sub(active_runtimes),
+        active_sessions
+    );
+    let durable_line = match bridge.durable_diagnostics().await {
+        Ok(diagnostics) => format!(
+            "durable: outbox pending={} · interactions pending={} · unknown turns={}",
+            diagnostics.outbox_pending, diagnostics.interactions_pending, diagnostics.turns_unknown
+        ),
+        Err(error) => format!("durable: diagnostics unavailable ({error})"),
+    };
 
     let workspace = format!(
         "workspace: {} ({})",
@@ -175,6 +197,8 @@ pub(super) async fn handle_doctor(
                 }
             ),
             format!("run slots: {}/{} active", limiter.active(), limiter.cap()),
+            runtime_health_line,
+            durable_line,
             match bridge.connection_status() {
                 Some(status) => format!(
                     "connection: {} (reconnect attempts: {})",

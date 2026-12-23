@@ -29,6 +29,11 @@ pub trait TurnRepository: Send + Sync {
     async fn list_by_session(&self, session_id: &SessionId) -> Result<Vec<Turn>, RepositoryError>;
     async fn next_sequence(&self, session_id: &SessionId) -> Result<u64, RepositoryError>;
     async fn list_recoverable(&self) -> Result<Vec<RecoverableTurn>, RepositoryError>;
+
+    /// Count turns explicitly parked in `Unknown` for diagnostics.
+    async fn count_unknown(&self) -> Result<usize, RepositoryError> {
+        Ok(0)
+    }
 }
 
 #[async_trait]

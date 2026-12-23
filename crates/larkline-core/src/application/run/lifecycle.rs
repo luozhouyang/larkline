@@ -236,6 +236,16 @@ impl CoreRuntime {
         self.agent_registry.close_all().await;
     }
 
+    /// Durable runtime counters for in-chat `/doctor`.
+    pub async fn durable_diagnostics(
+        &self,
+    ) -> Result<
+        crate::application::durable_runtime::DurableDiagnostics,
+        crate::ports::repositories::RepositoryError,
+    > {
+        self.durable.diagnostics().await
+    }
+
     /// Scopes with a live run, sorted. Used by `/ps` and `/status`.
     pub(crate) fn active_scope_list(&self) -> Vec<String> {
         let mut scopes: Vec<String> = lock(&self.active)

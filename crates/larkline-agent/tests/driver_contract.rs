@@ -751,6 +751,9 @@ async fn process_exit_notification_marks_runtime_dead_and_rebuilds_next_driver()
     );
     assert!(runtime.runtime_manager().is_unknown_turn(&turn.turn_id));
     assert!(!runtime.runtime_manager().is_runtime_alive(&first_runtime));
+    let health = runtime.runtime_health();
+    assert_eq!(health.len(), 1);
+    assert!(!health[0].process_alive);
 
     let replacement = runtime
         .driver(AgentKind::Claude, Some(temp.path()))
@@ -764,5 +767,8 @@ async fn process_exit_notification_marks_runtime_dead_and_rebuilds_next_driver()
         .find(|runtime_id| runtime_id != &first_runtime)
         .expect("replacement runtime");
     assert!(runtime.runtime_manager().is_runtime_alive(&second_runtime));
+    let health = runtime.runtime_health();
+    assert_eq!(health.len(), 2);
+    assert_eq!(health.iter().filter(|entry| entry.process_alive).count(), 1);
     runtime.close_all().await;
 }

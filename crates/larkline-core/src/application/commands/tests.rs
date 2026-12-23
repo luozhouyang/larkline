@@ -318,6 +318,14 @@ async fn doctor_summarizes_in_process_facts() {
     );
     assert!(reply.contains("run slots: 0/10 active"), "{reply}");
     assert!(
+        reply.contains("runtimes: 0 active, 0 inactive · sessions=0"),
+        "{reply}"
+    );
+    assert!(
+        reply.contains("durable: outbox pending=0 · interactions pending=0 · unknown turns=0"),
+        "{reply}"
+    );
+    assert!(
         reply.contains("connection: unknown (host did not report a status)"),
         "{reply}"
     );

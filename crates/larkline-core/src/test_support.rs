@@ -1477,6 +1477,14 @@ impl TurnRepository for TestDurableStore {
             })
             .collect())
     }
+    async fn count_unknown(&self) -> Result<usize, RepositoryError> {
+        Ok(self
+            .lock()
+            .turns
+            .iter()
+            .filter(|turn| turn.status == TurnStatus::Unknown)
+            .count())
+    }
 }
 
 #[async_trait]
@@ -1913,6 +1921,24 @@ impl TestBridge {
             agent_binary,
             Arc::new(tokens),
             None,
+            Arc::new(TestMedia),
+            Arc::new(TestPlatform::new()),
+        )
+    }
+
+    pub fn with_owner_and_callback_auth(
+        root: &Path,
+        profile: ProfileConfig,
+        owner_source: Arc<dyn OwnerDirectory>,
+        callback_auth: Arc<dyn CallbackAuthPort>,
+    ) -> Arc<Self> {
+        Self::build(
+            root,
+            profile,
+            owner_source,
+            root.join("nonexistent-agent"),
+            Arc::new(TestTokens),
+            Some(callback_auth),
             Arc::new(TestMedia),
             Arc::new(TestPlatform::new()),
         )

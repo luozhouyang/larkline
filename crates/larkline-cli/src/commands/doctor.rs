@@ -130,6 +130,7 @@ pub fn execute(ctx: &AppContext) -> anyhow::Result<()> {
         )),
     }
     checks.push(check_runtime_store(ctx));
+    checks.push(check_process_registry(ctx));
 
     let failures = checks.iter().filter(|c| c.status == Status::Fail).count();
     let warnings = checks.iter().filter(|c| c.status == Status::Warn).count();
@@ -451,6 +452,23 @@ fn check_runtime_store(ctx: &AppContext) -> Check {
     Check::ok("runtime store", detail)
 }
 
+/// Registered bridge processes for this home root. Stale entries are left by
+/// crashed or SIGKILLed runs and are worth surfacing as a warning.
+fn check_process_registry(ctx: &AppContext) -> Check {
+    let records = crate::ps::list_from(&ctx.paths.user_registry_file);
+    let running = records.iter().filter(|record| record.alive).count();
+    let stale = records.len().saturating_sub(running);
+    let detail = format!(
+        "{} bridge process(es) running, {} stale registry entry(ies)",
+        running, stale
+    );
+    if stale > 0 {
+        Check::warn("processes", detail)
+    } else {
+        Check::ok("processes", detail)
+    }
+}
+
 fn check_home(root: &Path) -> Check {
     let result = std::fs::create_dir_all(root)
         .and_then(|_| std::fs::metadata(root))
@@ -764,5 +782,58 @@ exit 2
             "{}",
             checks[0].detail
         );
+    }
+    #[test]
+    fn doctor_reports_live_and_stale_process_registry_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = larkline_persistence::AppPaths::resolve(dir.path(), "test").unwrap();
+        std::fs::create_dir_all(paths.user_registry_file.parent().unwrap()).unwrap();
+        let dead_pid = {
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", "exit 0"])
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let _ = child.wait();
+            pid
+        };
+        let entry = |id: &str, pid: u32| {
+            serde_json::json!({
+                "id": id,
+                "pid": pid,
+                "appId": "cli_doctor",
+                "tenant": "feishu",
+                "profileName": "test",
+                "agentKind": "claude",
+                "configPath": "/tmp/config.json",
+                "startedAt": "2026-01-01T00:00:00Z",
+                "version": "0.1.0",
+            })
+        };
+        std::fs::write(
+            &paths.user_registry_file,
+            serde_json::to_vec(&serde_json::json!({
+                "entries": [
+                    entry("live", std::process::id()),
+                    entry("stale", dead_pid),
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let ctx = AppContext {
+            root_dir: dir.path().to_path_buf(),
+            config_file: paths.config_file.clone(),
+            paths,
+            root: larkline_core::RootConfig::default(),
+        };
+        let check = check_process_registry(&ctx);
+        assert_eq!(check.status, Status::Warn);
+        assert!(
+            check.detail.contains("1 bridge process(es) running"),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("1 stale"), "{}", check.detail);
     }
 }

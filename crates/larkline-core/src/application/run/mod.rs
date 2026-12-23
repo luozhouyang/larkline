@@ -948,19 +948,25 @@ fn reply_mode_label(mode: MessageReplyMode) -> &'static str {
 /// Mirrors the TypeScript dispatcher's `canUseDm`/`canUseGroup` union: the card
 /// action event carries no chat mode, so the operator may pass through either
 /// the DM allowlist (`allowedUsers`) or the group allowlist (`allowedChats`).
-/// Team mode opens usage to everyone. Empty lists fail closed. The runtime app
-/// owner is not wired into card-click checks yet ([`crate::application::owner`] currently
-/// gates admin commands only), so this stays a static-list check.
-fn card_click_allowed(profile: &ProfileConfig, chat_id: &str, operator: &str) -> bool {
+/// Team mode opens usage to everyone. Empty lists fail closed for non-owners.
+/// The runtime app owner is allowed through the same policy as admin commands.
+fn card_click_allowed(
+    profile: &ProfileConfig,
+    owner_id: Option<&str>,
+    chat_id: &str,
+    operator: &str,
+) -> bool {
     if profile.mode == ProfileMode::Team {
         return true;
     }
-    let Some(access) = profile.access.as_ref() else {
-        return false;
-    };
-    access.admins.iter().any(|id| id == operator)
-        || access.allowed_users.iter().any(|id| id == operator)
-        || access.allowed_chats.iter().any(|id| id == chat_id)
+    if profile.access.as_ref().is_some_and(|access| {
+        access.admins.iter().any(|id| id == operator)
+            || access.allowed_users.iter().any(|id| id == operator)
+            || access.allowed_chats.iter().any(|id| id == chat_id)
+    }) {
+        return true;
+    }
+    crate::application::owner::is_runtime_owner(owner_id, operator)
 }
 
 /// Remove the bridge markers from a signed agent callback and merge CardKit

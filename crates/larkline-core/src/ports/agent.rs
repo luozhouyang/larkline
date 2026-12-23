@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use larkline_kernel::config::AgentKind;
 use larkline_kernel::domain::{
     AgentAvailability, AgentCapabilities, AgentTransport, ConfigOption, ProfileId, RunPermissions,
-    UsageInfo,
+    RuntimeHealth, UsageInfo,
 };
 
 use crate::ports::agent_driver::AgentDriver;
@@ -58,6 +58,11 @@ pub struct HeadlessAgentOutcome {
 #[async_trait]
 pub trait AgentRuntime: Send + Sync {
     fn is_enabled(&self, kind: AgentKind) -> bool;
+
+    /// Snapshot of managed provider runtimes for diagnostics.
+    fn runtime_health(&self) -> Vec<RuntimeHealth> {
+        Vec::new()
+    }
 
     async fn availability(&self, kind: AgentKind) -> AgentAvailability;
 

@@ -52,6 +52,14 @@ pub enum BeginRun {
     Duplicate(Turn),
 }
 
+/// Read-only durable counts surfaced by in-chat `/doctor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DurableDiagnostics {
+    pub outbox_pending: usize,
+    pub interactions_pending: usize,
+    pub turns_unknown: usize,
+}
+
 impl DurableRuntime {
     pub fn new(
         turns: Arc<dyn TurnRepository>,
@@ -78,6 +86,18 @@ impl DurableRuntime {
 
     pub fn backpressure_status(&self) -> BackpressureStatus {
         self.ingestor.backpressure_status()
+    }
+
+    /// Aggregate pending outbox/interactions and unknown turns for diagnostics.
+    pub async fn diagnostics(&self) -> Result<DurableDiagnostics, RepositoryError> {
+        let outbox_pending = self.outbox.pending_count().await?;
+        let interactions_pending = self.interactions.list_pending().await?.len();
+        let turns_unknown = self.turns.count_unknown().await?;
+        Ok(DurableDiagnostics {
+            outbox_pending,
+            interactions_pending,
+            turns_unknown,
+        })
     }
 
     pub async fn mark_inbound_seen(
@@ -353,4 +373,108 @@ pub enum EventPipelineError {
     Repository(#[from] RepositoryError),
     #[error(transparent)]
     Ingest(#[from] crate::application::events::ingestor::EventPipelineError),
+}
+
+#[cfg(test)]
+mod diagnostics_tests {
+    use super::*;
+    use crate::domain::durable::{OutboxEntry, OutboxStatus};
+    use crate::ports::durable::{InteractionRepository, OutboxRepository, TurnRepository};
+    use crate::test_support::TestDurableStore;
+    use larkline_kernel::domain::interaction::{
+        InteractionPayload, PermissionKind, PermissionRequest,
+    };
+    use larkline_kernel::domain::{InteractionId, InteractionStatus, PendingInteraction};
+
+    #[tokio::test]
+    async fn durable_diagnostics_counts_outbox_interactions_and_unknown_turns() {
+        let store = Arc::new(TestDurableStore::default());
+        let durable = DurableRuntime::new(
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            store.clone(),
+        );
+        let now = Utc::now();
+        OutboxRepository::enqueue(
+            store.as_ref(),
+            &OutboxEntry {
+                id: "outbox-diag".into(),
+                profile_id: ProfileId::new("p"),
+                conversation_id: None,
+                aggregate_id: "turn:1".into(),
+                aggregate_version: 1,
+                destination: "chat:oc".into(),
+                payload: json!({"text": "x"}),
+                status: OutboxStatus::Pending,
+                attempts: 0,
+                next_attempt_at: None,
+                last_error: None,
+                created_at: now,
+                sent_at: None,
+            },
+        )
+        .await
+        .unwrap();
+        TurnRepository::insert(
+            store.as_ref(),
+            &Turn {
+                id: TurnId::new("turn-unknown"),
+                session_id: SessionId::new("session-1"),
+                agent_session_id: AgentSessionRecordId::new("agent-1"),
+                sequence: 1,
+                status: TurnStatus::Unknown,
+                idempotency_key: "key-1".into(),
+                started_at: Some(now),
+                completed_at: Some(now),
+                error: None,
+            },
+        )
+        .await
+        .unwrap();
+        InteractionRepository::insert(
+            store.as_ref(),
+            &PendingInteraction {
+                id: InteractionId::new("interaction-1"),
+                session_id: SessionId::new("session-1"),
+                agent_session_id: AgentSessionRecordId::new("agent-1"),
+                turn_id: TurnId::new("turn-unknown"),
+                provider_id: ProviderId::new(ProviderId::CLAUDE),
+                payload: InteractionPayload::Permission(PermissionRequest {
+                    id: InteractionId::new("interaction-1"),
+                    session_id: SessionId::new("session-1"),
+                    agent_session_id: AgentSessionRecordId::new("agent-1"),
+                    turn_id: TurnId::new("turn-unknown"),
+                    provider_id: ProviderId::new(ProviderId::CLAUDE),
+                    kind: PermissionKind::Tool,
+                    title: "Run tool".into(),
+                    description: None,
+                    resource: None,
+                    command: None,
+                    options: Vec::new(),
+                    expires_at: None,
+                }),
+                status: InteractionStatus::Pending,
+                requested_at: now,
+                expires_at: None,
+                responded_at: None,
+                responder_user_id: None,
+                response: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let diagnostics = durable.diagnostics().await.unwrap();
+        assert_eq!(
+            diagnostics,
+            DurableDiagnostics {
+                outbox_pending: 1,
+                interactions_pending: 1,
+                turns_unknown: 1,
+            }
+        );
+    }
 }

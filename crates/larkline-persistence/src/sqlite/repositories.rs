@@ -1754,6 +1754,18 @@ impl TurnRepository for SqliteStore {
         let conn = self.lock_conn();
         list_recoverable_turns(&conn)
     }
+
+    async fn count_unknown(&self) -> Result<usize, RepositoryError> {
+        let conn = self.lock_conn();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM turns WHERE status = 'unknown'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(repo_err)?;
+        Ok(count.max(0) as usize)
+    }
 }
 
 #[async_trait]

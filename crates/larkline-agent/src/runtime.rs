@@ -513,6 +513,10 @@ impl AgentRuntime for DriverAgentRuntime {
         self.profile.enabled_agents().contains(&kind)
     }
 
+    fn runtime_health(&self) -> Vec<larkline_kernel::domain::RuntimeHealth> {
+        self.manager.health_snapshots()
+    }
+
     async fn availability(&self, kind: AgentKind) -> AgentAvailability {
         if !self.is_enabled(kind) {
             return AgentAvailability::unavailable(format!(

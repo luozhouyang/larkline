@@ -585,7 +585,13 @@ impl CoreRuntime {
             }
         }
 
-        if !card_click_allowed(&self.live_profile(), chat_id, operator) {
+        let profile = self.live_profile();
+        let mut allowed = card_click_allowed(&profile, None, chat_id, operator);
+        if !allowed && profile.mode != crate::config::ProfileMode::Team {
+            let owner_id = self.runtime_owner_id(&profile).await;
+            allowed = card_click_allowed(&profile, owner_id.as_deref(), chat_id, operator);
+        }
+        if !allowed {
             tracing::info!(
                 scope = chat_id,
                 operator,
