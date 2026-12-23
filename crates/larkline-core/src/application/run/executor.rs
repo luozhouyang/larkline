@@ -22,8 +22,13 @@ impl CoreRuntime {
         profile.agent_kind = agent;
         // With durable persistence enabled, the final answer is persisted as a
         // platform effect before any network call. The outbox dispatcher then
-        // delivers with retries while the agent process is already done.
+        // delivers with retries while the agent process is already done. Close
+        // any live CardKit streaming entity first (empty finish writes nothing)
+        // so a later retried card update is not competing with streaming mode.
         if self.durable.is_some() {
+            if let Some(handle) = streaming.as_mut() {
+                let _ = handle.finish("").await;
+            }
             let destination = chat_id;
             let payload = match reply_mode {
                 MessageReplyMode::Text => serde_json::json!({

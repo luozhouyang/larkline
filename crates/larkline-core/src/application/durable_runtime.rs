@@ -285,8 +285,27 @@ impl DurableRun {
     }
 
     async fn transition_turn(&mut self, next: TurnStatus, error: Option<&AgentError>) {
-        if self.status.is_terminal() || !self.status.can_transition_to(next) {
+        if self.status.is_terminal() {
             return;
+        }
+        if !self.status.can_transition_to(next) {
+            // Cancellation is a two-step state-machine edge from an active
+            // turn: Running/Waiting* -> Cancelling -> Cancelled.
+            if next == TurnStatus::Cancelled
+                && self.status.can_transition_to(TurnStatus::Cancelling)
+            {
+                if self
+                    .runtime
+                    .turns
+                    .update_status(&self.turn_id, self.status, TurnStatus::Cancelling, None)
+                    .await
+                    .unwrap_or(false)
+                {
+                    self.status = TurnStatus::Cancelling;
+                }
+            } else {
+                return;
+            }
         }
         if self
             .runtime
@@ -296,7 +315,9 @@ impl DurableRun {
             .unwrap_or(false)
         {
             self.status = next;
-            self.runtime.ownership.remove_turn(&self.turn_id);
+            if next.is_terminal() {
+                self.runtime.ownership.remove_turn(&self.turn_id);
+            }
         }
     }
 
@@ -443,16 +464,7 @@ impl DurableRun {
         } else {
             TurnStatus::Cancelled
         };
-        if self
-            .runtime
-            .turns
-            .update_status(&self.turn_id, self.status, next, error)
-            .await
-            .unwrap_or(false)
-        {
-            self.status = next;
-            self.runtime.ownership.remove_turn(&self.turn_id);
-        }
+        self.transition_turn(next, error).await;
     }
 
     pub fn idempotency_key(&self) -> &str {
