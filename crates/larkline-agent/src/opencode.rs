@@ -46,7 +46,8 @@ use crate::acp_interaction::{
 use crate::acp_interaction::{ElicitationRequest, PermissionRequest};
 use crate::agent_registry::{
     AgentAdapter, AgentAvailability, AgentCapabilities, AgentConfigOptionView, AgentOption,
-    AgentRunRequest, AgentRuntimeSnapshot, AgentSessionSummary, BinaryOverrides, resolve_binary,
+    AgentRunRequest, AgentRuntimeSnapshot, AgentSessionSummary, BinaryOverrides, ProviderConfigs,
+    resolve_binary,
 };
 use crate::agent_runner::AgentProcess;
 use crate::agent_settings::default_option;
@@ -97,6 +98,7 @@ struct SessionCache {
 
 struct AdapterInner {
     overrides: BinaryOverrides,
+    provider_configs: ProviderConfigs,
     factory: Arc<dyn OpenCodeRuntimeFactory>,
     cancel_grace: Duration,
     runtime: AsyncMutex<Option<RuntimeSlot>>,
@@ -360,7 +362,28 @@ impl AdapterInner {
             self.cancel_interactions_for_runtime(dead.id).await;
         }
 
-        let options = AcpSpawnOptions::new(binary.clone()).cwd(cwd.to_path_buf());
+        let config = self
+            .provider_configs
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&AgentKind::Opencode)
+            .cloned();
+        if let Some(config) = config.as_ref()
+            && let Some(raw) = config.transport.as_deref()
+        {
+            let transport = larkline_core::domain::runtime::AgentTransport::parse(raw)
+                .ok_or_else(|| anyhow!("invalid OpenCode transport `{raw}`"))?;
+            if transport != larkline_core::domain::runtime::AgentTransport::AcpStdio {
+                bail!(
+                    "OpenCode transport `{}` is not supported by the legacy ACP adapter",
+                    transport.as_str()
+                );
+            }
+        }
+        let mut options = AcpSpawnOptions::new(binary.clone()).cwd(cwd.to_path_buf());
+        if let Some(args) = config.as_ref().and_then(|config| config.args.clone()) {
+            options = options.args(args);
+        }
         // The shared runtime uses one router handler; each active session
         // resolves its own per-run interaction handler/context (or headless
         // policy decision) at request time.
@@ -458,21 +481,45 @@ impl OpenCodeAdapter {
 
     /// Create an adapter sharing the registry's binary override table.
     pub(crate) fn with_overrides(overrides: BinaryOverrides) -> Self {
-        Self::with_parts(
+        Self::with_overrides_and_config(overrides, Arc::new(RwLock::new(BTreeMap::new())))
+    }
+
+    pub(crate) fn with_overrides_and_config(
+        overrides: BinaryOverrides,
+        provider_configs: ProviderConfigs,
+    ) -> Self {
+        Self::with_parts_and_config(
             overrides,
+            provider_configs,
             Arc::new(SpawnRuntimeFactory),
             DEFAULT_CANCEL_GRACE,
         )
     }
 
+    #[cfg(test)]
     fn with_parts(
         overrides: BinaryOverrides,
+        factory: Arc<dyn OpenCodeRuntimeFactory>,
+        cancel_grace: Duration,
+    ) -> Self {
+        Self::with_parts_and_config(
+            overrides,
+            Arc::new(RwLock::new(BTreeMap::new())),
+            factory,
+            cancel_grace,
+        )
+    }
+
+    fn with_parts_and_config(
+        overrides: BinaryOverrides,
+        provider_configs: ProviderConfigs,
         factory: Arc<dyn OpenCodeRuntimeFactory>,
         cancel_grace: Duration,
     ) -> Self {
         Self {
             inner: Arc::new(AdapterInner {
                 overrides,
+                provider_configs,
                 factory,
                 cancel_grace,
                 runtime: AsyncMutex::new(None),
@@ -1658,15 +1705,18 @@ fn prompt_error_events(translator: &mut AcpTranslator, err: &AcpError) -> Vec<Ag
             message,
             data,
         } => {
-            let value = json!({ "code": code, "message": message, "data": data });
+            let value = crate::process::redact_json_value(
+                &json!({ "code": code, "message": message, "data": data }),
+            );
             translator.fail_with_error(&value)
         }
         AcpError::ProcessExited(info) => {
             translator.fail(&format!("OpenCode ACP 进程已退出：{info}。请稍后重试。"))
         }
-        AcpError::Closed(message) => {
-            translator.fail(&format!("OpenCode ACP 连接已关闭：{message}。请稍后重试。"))
-        }
+        AcpError::Closed(message) => translator.fail(&format!(
+            "OpenCode ACP 连接已关闭：{}。请稍后重试。",
+            crate::process::redact_for_log(message, 1024)
+        )),
         other => translator.fail(&format!("OpenCode 请求失败：{}", acp_error_message(other))),
     }
 }
@@ -1680,7 +1730,7 @@ fn interrupted_done(session_id: &str) -> Vec<AgentEvent> {
 }
 
 fn acp_error_message(err: &AcpError) -> String {
-    match err {
+    let message = match err {
         AcpError::Spawn(message) => format!("进程启动失败：{message}"),
         AcpError::Initialize(message) => format!("ACP 初始化失败（需要协议 v1）：{message}"),
         AcpError::Protocol(message) => format!("ACP 协议错误：{message}"),
@@ -1693,12 +1743,13 @@ fn acp_error_message(err: &AcpError) -> String {
             code,
             message,
             data,
-        } => format_acp_error(&json!({
+        } => format_acp_error(&crate::process::redact_json_value(&json!({
             "code": code,
             "message": message,
             "data": data,
-        })),
-    }
+        }))),
+    };
+    crate::process::redact_for_log(&message, 1024)
 }
 
 fn startup_error(binary: &Path, err: AcpError) -> anyhow::Error {
@@ -2012,23 +2063,27 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn probe_command(binary: &Path, args: &[&str]) -> Command {
+fn probe_command(binary: &Path, args: &[&str]) -> Result<Command, String> {
     #[cfg(windows)]
     {
         if crate::detect::needs_cmd_shim(binary) {
-            let mut command = Command::new("cmd");
-            command.arg("/d").arg("/s").arg("/c").arg(binary);
-            command.args(args);
-            return command;
+            let owned: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let mut command = crate::process::cmd_shim_tokio_command(binary, &owned, &cwd)?;
+            crate::process::apply_agent_env(&mut command, &std::collections::BTreeMap::new());
+            crate::process::configure_process_group(&mut command);
+            return Ok(command);
         }
     }
     let mut command = Command::new(binary);
     command.args(args);
-    command
+    crate::process::apply_agent_env(&mut command, &std::collections::BTreeMap::new());
+    crate::process::configure_process_group(&mut command);
+    Ok(command)
 }
 
 async fn run_probe(binary: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let mut command = probe_command(binary, args);
+    let mut command = probe_command(binary, args)?;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2047,10 +2102,21 @@ async fn run_probe(binary: &Path, args: &[&str], timeout: Duration) -> Result<St
             Err(err) => return Err(format!("cannot spawn: {err}")),
         }
     };
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .map_err(|_| format!("timed out after {}ms", timeout.as_millis()))?
-        .map_err(|err| format!("failed waiting for process: {err}"))?;
+    let pid = child.id().unwrap_or(0);
+    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(result) => {
+            if pid != 0 {
+                crate::process::cleanup_process_group(pid).await;
+            }
+            result.map_err(|err| format!("failed waiting for process: {err}"))?
+        }
+        Err(_) => {
+            if pid != 0 {
+                crate::process::kill_process_tree(pid, true).await;
+            }
+            return Err(format!("timed out after {}ms", timeout.as_millis()));
+        }
+    };
     let combined = combined_output(&output.stdout, &output.stderr);
     if output.status.success() {
         Ok(combined)
@@ -2064,12 +2130,13 @@ async fn run_probe(binary: &Path, args: &[&str], timeout: Duration) -> Result<St
 fn combined_output(stdout: &[u8], stderr: &[u8]) -> String {
     let out = String::from_utf8_lossy(stdout).trim().to_string();
     let err = String::from_utf8_lossy(stderr).trim().to_string();
-    match (out.is_empty(), err.is_empty()) {
+    let combined = match (out.is_empty(), err.is_empty()) {
         (true, true) => String::new(),
         (false, true) => out,
         (true, false) => err,
         (false, false) => format!("{out} {err}"),
-    }
+    };
+    crate::process::redact_for_log(&combined, 2048)
 }
 
 #[cfg(test)]
@@ -5210,6 +5277,19 @@ mod tests {
         assert!(requests[0].get("cursor").is_none_or(Value::is_null));
         assert_eq!(requests[1]["cursor"], "cursor-2");
         adapter.close().await.expect("close");
+    }
+
+    #[test]
+    fn combined_probe_output_is_redacted_and_bounded() {
+        let long = format!(
+            "api_key=sk-live-123 Authorization: Bearer tok.secret {}",
+            "x".repeat(4096)
+        );
+        let output = combined_output(long.as_bytes(), b"password=hunter2");
+        assert!(!output.contains("sk-live-123"));
+        assert!(!output.contains("tok.secret"));
+        assert!(!output.contains("hunter2"));
+        assert!(output.chars().count() <= 2049, "{}", output.chars().count());
     }
 
     #[cfg(unix)]

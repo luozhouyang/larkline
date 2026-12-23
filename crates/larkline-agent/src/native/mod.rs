@@ -712,7 +712,7 @@ impl<P: NativeProvider> AgentDriver for NativeLineDriver<P> {
         &self,
         request: StartSessionRequest,
     ) -> Result<AgentSessionHandle, AgentError> {
-        let agent_session_id = AgentSessionRecordId::new(format!("as_{}", uuid::Uuid::new_v4()));
+        let agent_session_id = request.agent_session_id.clone();
         let transport = self.provider.session_transport(&request.permissions);
         let handle = AgentSessionHandle {
             session_id: request.context.session_id.clone(),
@@ -739,11 +739,27 @@ impl<P: NativeProvider> AgentDriver for NativeLineDriver<P> {
             sequence: 0,
             active: HashMap::new(),
         };
-        self.state
-            .lock()
-            .await
+        let mut guard = self.state.lock().await;
+        if guard.sessions.contains_key(&handle.session_id) {
+            return Err(AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                format!(
+                    "session {} is already registered with this driver",
+                    handle.session_id
+                ),
+            ));
+        }
+        if guard
             .sessions
-            .insert(handle.session_id.clone(), state);
+            .values()
+            .any(|session| session.handle.agent_session_id == agent_session_id)
+        {
+            return Err(AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                format!("agent session {agent_session_id} is already registered"),
+            ));
+        }
+        guard.sessions.insert(handle.session_id.clone(), state);
         Ok(handle)
     }
 
@@ -779,11 +795,27 @@ impl<P: NativeProvider> AgentDriver for NativeLineDriver<P> {
             sequence: 0,
             active: HashMap::new(),
         };
-        self.state
-            .lock()
-            .await
+        let mut guard = self.state.lock().await;
+        if guard.sessions.contains_key(&handle.session_id) {
+            return Err(AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                format!(
+                    "session {} is already registered with this driver",
+                    handle.session_id
+                ),
+            ));
+        }
+        if guard
             .sessions
-            .insert(handle.session_id.clone(), state);
+            .values()
+            .any(|session| session.handle.agent_session_id == agent_session_id)
+        {
+            return Err(AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                format!("agent session {agent_session_id} is already registered"),
+            ));
+        }
+        guard.sessions.insert(handle.session_id.clone(), state);
         Ok(handle)
     }
 

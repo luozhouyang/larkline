@@ -15,6 +15,10 @@
 //!   aggregate_version)`. Transports should use that key to suppress duplicate
 //!   side effects. The outbox table's unique constraint on the same triple
 //!   prevents duplicate enqueue.
+//! * **Crash recovery**: a row left in `sending` by a crash between claim and
+//!   `mark_sent`/`mark_retry` is treated as due again after
+//!   [`OUTBOX_SENDING_TIMEOUT_SECS`](crate::domain::durable::OUTBOX_SENDING_TIMEOUT_SECS)
+//!   and atomically reclaimed by exactly one dispatcher.
 //! * **Retry/backoff**: retryable failures schedule the next attempt with
 //!   exponential backoff capped by the config. Permanent failures and entries
 //!   that exhaust `max_attempts` move to `dead_letter`.
@@ -278,7 +282,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicI64, Ordering};
 
-    use crate::domain::durable::OutboxStatus;
+    use crate::domain::durable::{OUTBOX_SENDING_TIMEOUT_SECS, OutboxStatus};
 
     use chrono::TimeZone;
     use larkline_kernel::domain::{ConversationScopeId, ProfileId};
@@ -388,6 +392,8 @@ mod tests {
                 return Ok(None);
             }
             entry.status = OutboxStatus::Sending;
+            // Claim time drives stale-sending crash recovery.
+            entry.next_attempt_at = Some(now);
             Ok(Some(entry.clone()))
         }
 
@@ -637,6 +643,76 @@ mod tests {
         let stored = repo.snapshot("outbox-1");
         assert_eq!(stored.status, OutboxStatus::DeadLetter);
         assert_eq!(stored.last_error.as_deref(), Some("bad destination"));
+    }
+
+    #[tokio::test]
+    async fn crash_between_claim_and_mark_recovers_with_same_idempotency_key() {
+        let clock = Arc::new(FakeClock::new(1_000_000));
+        let repo = Arc::new(MemoryOutbox::default());
+        let item = entry("outbox-crash", clock.now());
+        repo.enqueue(&item).await.unwrap();
+
+        // Simulate a process crash after claim and before mark_sent/mark_retry.
+        let claimed = repo.claim("outbox-crash", clock.now()).await.unwrap();
+        assert_eq!(claimed.expect("claimed").status, OutboxStatus::Sending);
+        assert!(repo.due(clock.now(), 10).await.unwrap().is_empty());
+
+        // Still in flight before the stale timeout.
+        clock.advance_ms((OUTBOX_SENDING_TIMEOUT_SECS - 1) * 1_000);
+        assert!(repo.due(clock.now(), 10).await.unwrap().is_empty());
+
+        // After the timeout the row is due again and redelivered.
+        clock.advance_ms(1_000);
+        let transport = Arc::new(FakeTransport::new(vec![Ok(())]));
+        let dispatcher = OutboxDispatcher::new(
+            repo.clone(),
+            transport.clone(),
+            clock.clone(),
+            OutboxDispatcherConfig::default(),
+        );
+        let report = dispatcher.dispatch_due().await.unwrap();
+        assert_eq!(
+            report,
+            DispatchReport {
+                due: 1,
+                sent: 1,
+                retried: 0,
+                dead_lettered: 0,
+                skipped: 0,
+            }
+        );
+        let stored = repo.snapshot("outbox-crash");
+        assert_eq!(stored.status, OutboxStatus::Sent);
+        assert_eq!(stored.sent_at, Some(clock.now()));
+        let calls = transport.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, outbox_idempotency_key(&item));
+    }
+
+    #[tokio::test]
+    async fn concurrent_claim_has_a_single_winner_including_stale_sending() {
+        let clock = Arc::new(FakeClock::new(1_000_000));
+        let repo = Arc::new(MemoryOutbox::default());
+        repo.enqueue(&entry("outbox-1", clock.now())).await.unwrap();
+
+        let now = clock.now();
+        let (left, right) = tokio::join!(repo.claim("outbox-1", now), repo.claim("outbox-1", now),);
+        let winners = usize::from(left.unwrap().is_some()) + usize::from(right.unwrap().is_some());
+        assert_eq!(winners, 1, "only one concurrent claim may win");
+
+        // Reclaim the stale row after the timeout; a concurrent second claim
+        // at the same instant must still lose because claim time advances.
+        clock.advance_ms(OUTBOX_SENDING_TIMEOUT_SECS * 1_000);
+        let stale_now = clock.now();
+        let (left, right) = tokio::join!(
+            repo.claim("outbox-1", stale_now),
+            repo.claim("outbox-1", stale_now),
+        );
+        let winners = usize::from(left.unwrap().is_some()) + usize::from(right.unwrap().is_some());
+        assert_eq!(winners, 1, "only one stale reclaim may win");
+        let stored = repo.snapshot("outbox-1");
+        assert_eq!(stored.status, OutboxStatus::Sending);
+        assert_eq!(stored.next_attempt_at, Some(stale_now));
     }
 
     #[tokio::test]

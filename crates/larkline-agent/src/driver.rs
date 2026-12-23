@@ -819,6 +819,7 @@ mod tests {
         let _ = driver
             .start_session(StartSessionRequest {
                 context: context.clone(),
+                agent_session_id: AgentSessionRecordId::new("agent-a"),
                 cwd: context.cwd.clone(),
                 model: None,
                 effort: None,

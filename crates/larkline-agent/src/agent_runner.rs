@@ -21,8 +21,11 @@ use crate::{
 };
 use anyhow::{Context as _, anyhow};
 use larkline_core::AgentKind;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+/// Maximum accepted protocol line on an agent's stdout.
+const AGENT_PROTOCOL_MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 use crate::driver_run::DriverRun;
 use crate::opencode::AcpRun;
@@ -54,6 +57,11 @@ pub struct AgentSpec {
     pub images: Vec<String>,
     pub bot_open_id: Option<String>,
     pub bot_name: Option<String>,
+    /// Extra CLI arguments from `agents.providers.<id>.args`.
+    pub extra_args: Vec<String>,
+    /// Explicit Codex native mode from `agents.providers.codex.mode` or the
+    /// configured transport. `None` keeps the legacy approval/sandbox choice.
+    pub codex_mode: Option<crate::native::codex::CodexNativeMode>,
 }
 
 enum Translator {
@@ -64,7 +72,8 @@ enum Translator {
 impl Translator {
     fn translate(&mut self, line: &str) -> Vec<AgentEvent> {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            tracing::debug!(line = %line, "non-json agent output");
+            let preview = crate::process::redact_for_log(line, 512);
+            tracing::debug!(line = %preview, "non-json agent output");
             return Vec::new();
         };
         match self {
@@ -95,7 +104,8 @@ enum Backend {
     /// control-protocol stdin for Claude approvals.
     Line {
         child: Child,
-        stdout: BufReader<ChildStdout>,
+        pid: u32,
+        stdout: crate::process::ProtocolLineReader<ChildStdout>,
         translator: Translator,
         stdin: Option<ChildStdin>,
         /// Removed on drop: the agent has already read it by then.
@@ -105,6 +115,7 @@ enum Backend {
     /// requests.
     CodexAppServer {
         child: Child,
+        pid: u32,
         server: Box<CodexAppServer>,
         /// Removed on drop: the agent has already read it by then.
         _system_prompt: Option<TempFile>,
@@ -113,6 +124,30 @@ enum Backend {
     Acp(AcpRun),
     /// A run owned by a unified `AgentDriver` (Pi/OMP and future providers).
     Driver(DriverRun),
+}
+
+/// Kills a spawned child's process tree if setup fails before the handle is
+/// constructed. Disarm once ownership is handed to [`AgentProcess`].
+struct SpawnGuard {
+    pid: u32,
+}
+
+impl SpawnGuard {
+    fn new(pid: u32) -> Self {
+        Self { pid }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = 0;
+    }
+}
+
+impl Drop for SpawnGuard {
+    fn drop(&mut self) {
+        if self.pid != 0 {
+            crate::process::kill_process_tree_sync(self.pid, true);
+        }
+    }
 }
 
 struct CodexServerRequest {
@@ -125,7 +160,7 @@ struct CodexAppServer {
     /// `None` after the run closes stdin (dropping the handle is what lets the
     /// child see EOF; `shutdown` alone does not close a process pipe).
     stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    stdout: crate::process::ProtocolLineReader<ChildStdout>,
     translator: CodexAppServerTranslator,
     /// Server requests waiting for a card decision, keyed by the request id as
     /// rendered into the card payload.
@@ -139,7 +174,7 @@ struct CodexAppServer {
 }
 
 impl CodexAppServer {
-    fn new(stdin: ChildStdin, stdout: BufReader<ChildStdout>) -> Self {
+    fn new(stdin: ChildStdin, stdout: crate::process::ProtocolLineReader<ChildStdout>) -> Self {
         Self {
             stdin: Some(stdin),
             stdout,
@@ -173,17 +208,22 @@ impl CodexAppServer {
     }
 
     async fn read_value(&mut self) -> anyhow::Result<serde_json::Value> {
-        let mut line = String::new();
-        let read = self
-            .stdout
-            .read_line(&mut line)
-            .await
-            .context("failed to read codex app-server stdout")?;
-        if read == 0 {
-            anyhow::bail!("codex app-server closed stdout");
-        }
-        serde_json::from_str(line.trim())
-            .with_context(|| format!("invalid codex app-server JSON: {}", line.trim()))
+        let line = match self.stdout.next_line().await {
+            Ok(Some(line)) => line,
+            Ok(None) => anyhow::bail!("codex app-server closed stdout"),
+            Err(err) => {
+                anyhow::bail!(
+                    "failed to read codex app-server stdout: {}",
+                    crate::process::redact_for_log(&err.message, 512)
+                )
+            }
+        };
+        serde_json::from_str(line.trim()).with_context(|| {
+            format!(
+                "invalid codex app-server JSON: {}",
+                crate::process::redact_for_log(line.trim(), 512)
+            )
+        })
     }
 
     /// Send one request and wait for its response, buffering notifications and
@@ -202,7 +242,10 @@ impl CodexAppServer {
                 .context("timed out waiting for a codex app-server response")??;
             if value.get("method").is_none() && value.get("id") == Some(&id) {
                 if let Some(error) = value.get("error") {
-                    anyhow::bail!("codex app-server error: {error}");
+                    anyhow::bail!(
+                        "codex app-server error: {}",
+                        crate::process::redact_json_for_log(error, 512)
+                    );
                 }
                 return Ok(value);
             }
@@ -293,7 +336,8 @@ impl CodexAppServer {
             };
             let Some(method) = value.get("method").and_then(serde_json::Value::as_str) else {
                 // A response to a client request that setup did not consume.
-                tracing::debug!(?value, "unexpected codex app-server response");
+                let preview = crate::process::redact_json_for_log(&value, 512);
+                tracing::debug!(response = %preview, "unexpected codex app-server response");
                 continue;
             };
             let params = value
@@ -353,16 +397,18 @@ fn build_agent_args(
         }
         AgentKind::Claude => {
             let approvals = spec.approvals && spec.permissions.claude_approvals_enabled();
+            let mut args = build_claude_args(&ClaudeArgsInput {
+                permission_mode: Some(spec.permissions.claude_permission_mode().as_str()),
+                system_prompt_file: Some(system_prompt_file),
+                session_id: spec.session_id.as_deref(),
+                model: spec.model.as_deref(),
+                effort: spec.effort.as_deref(),
+                stream_json_input: approvals,
+                permission_prompt_tool: approvals,
+            });
+            args.extend(spec.extra_args.iter().cloned());
             Ok((
-                build_claude_args(&ClaudeArgsInput {
-                    permission_mode: Some(spec.permissions.claude_permission_mode().as_str()),
-                    system_prompt_file: Some(system_prompt_file),
-                    session_id: spec.session_id.as_deref(),
-                    model: spec.model.as_deref(),
-                    effort: spec.effort.as_deref(),
-                    stream_json_input: approvals,
-                    permission_prompt_tool: approvals,
-                }),
+                args,
                 if approvals {
                     user_message_json(&spec.prompt)
                 } else {
@@ -385,6 +431,8 @@ fn build_agent_args(
                 effort: spec.effort.clone(),
             })
             .map_err(|e| anyhow!("invalid codex arguments: {e}"))?;
+            let mut args = args;
+            args.extend(spec.extra_args.iter().cloned());
             // Codex has no `--append-system-prompt-file`; the system prompt is
             // prepended to the stdin prompt instead.
             Ok((
@@ -430,10 +478,16 @@ impl AgentProcess {
         }));
 
         let system_prompt_file = TempFile::new(&system_prompt)?;
-        if spec.approvals
-            && spec.kind == AgentKind::Codex
-            && spec.permissions.codex_approvals_enabled()
-        {
+        let use_codex_app_server = if spec.kind == AgentKind::Codex {
+            match spec.codex_mode {
+                Some(crate::native::codex::CodexNativeMode::AppServer) => true,
+                Some(crate::native::codex::CodexNativeMode::ExecJson) => false,
+                None => spec.approvals && spec.permissions.codex_approvals_enabled(),
+            }
+        } else {
+            false
+        };
+        if use_codex_app_server {
             return Self::spawn_codex_app_server(spec, system_prompt, system_prompt_file).await;
         }
         let (args, stdin_prompt) = build_agent_args(&spec, &system_prompt_file.path)?;
@@ -448,7 +502,7 @@ impl AgentProcess {
             "spawning agent"
         );
 
-        let mut command = command_for(&spec.binary, &args, &spec.cwd);
+        let mut command = command_for(&spec.binary, &args, &spec.cwd)?;
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -470,19 +524,19 @@ impl AgentProcess {
             }
         };
 
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow!("agent stdout was not captured"))?;
-        if let Some(stderr) = child.stderr.take() {
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if !line.trim().is_empty() {
-                        tracing::warn!(target: "agent", line = %line, "agent stderr");
-                    }
+        let pid = child.id().unwrap_or(0);
+        let mut spawn_guard = SpawnGuard::new(pid);
+        let stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => {
+                if pid != 0 {
+                    crate::process::kill_process_tree(pid, true).await;
                 }
-            });
+                return Err(anyhow!("agent stdout was not captured"));
+            }
+        };
+        if let Some(stderr) = child.stderr.take() {
+            crate::process::spawn_stderr_log_drain(stderr, "agent stderr");
         }
         // Claude approval runs keep stdin open: the control protocol writes
         // `control_response` frames there while the agent is blocked on a
@@ -522,10 +576,15 @@ impl AgentProcess {
             }
         };
 
+        spawn_guard.disarm();
         Ok(Self {
             backend: Backend::Line {
                 child,
-                stdout: BufReader::new(stdout),
+                pid,
+                stdout: crate::process::ProtocolLineReader::new(
+                    stdout,
+                    AGENT_PROTOCOL_MAX_LINE_BYTES,
+                ),
                 translator,
                 stdin,
                 _system_prompt: Some(system_prompt_file),
@@ -550,7 +609,7 @@ impl AgentProcess {
             "spawning codex app-server"
         );
         let args = vec!["app-server".to_string()];
-        let mut command = command_for(&spec.binary, &args, &spec.cwd);
+        let mut command = command_for(&spec.binary, &args, &spec.cwd)?;
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -571,25 +630,33 @@ impl AgentProcess {
                 }
             }
         };
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow!("codex app-server stdout was not captured"))?;
-        if let Some(stderr) = child.stderr.take() {
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if !line.trim().is_empty() {
-                        tracing::warn!(target: "agent", line = %line, "codex app-server stderr");
-                    }
+        let pid = child.id().unwrap_or(0);
+        let mut spawn_guard = SpawnGuard::new(pid);
+        let stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => {
+                if pid != 0 {
+                    crate::process::kill_process_tree(pid, true).await;
                 }
-            });
+                return Err(anyhow!("codex app-server stdout was not captured"));
+            }
+        };
+        if let Some(stderr) = child.stderr.take() {
+            crate::process::spawn_stderr_log_drain(stderr, "codex app-server stderr");
         }
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| anyhow!("codex app-server stdin was not captured"))?;
-        let mut server = CodexAppServer::new(stdin, BufReader::new(stdout));
+        let stdin = match child.stdin.take() {
+            Some(stdin) => stdin,
+            None => {
+                if pid != 0 {
+                    crate::process::kill_process_tree(pid, true).await;
+                }
+                return Err(anyhow!("codex app-server stdin was not captured"));
+            }
+        };
+        let mut server = CodexAppServer::new(
+            stdin,
+            crate::process::ProtocolLineReader::new(stdout, AGENT_PROTOCOL_MAX_LINE_BYTES),
+        );
 
         const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
         server
@@ -618,11 +685,11 @@ impl AgentProcess {
                     Ok(response) => response_thread_id(&response)
                         .ok_or_else(|| anyhow!("codex app-server resume returned no thread id"))?,
                     Err(err) => {
+                        let reason = crate::process::redact_for_log(&err.to_string(), 300);
                         tracing::warn!(
-                            error = %err,
+                            error = %reason,
                             "cannot resume the codex thread; starting a new one"
                         );
-                        let reason: String = err.to_string().chars().take(300).collect();
                         resume_notice = Some(format!(
                             "上次 Codex 会话无法恢复，已开启新会话。原因：{reason}"
                         ));
@@ -669,9 +736,11 @@ impl AgentProcess {
                 .push_back(AgentEvent::Notice { message });
         }
 
+        spawn_guard.disarm();
         Ok(Self {
             backend: Backend::CodexAppServer {
                 child,
+                pid,
                 server: Box::new(server),
                 _system_prompt: Some(system_prompt_file),
             },
@@ -683,17 +752,17 @@ impl AgentProcess {
         match &mut self.backend {
             Backend::Line {
                 stdout, translator, ..
-            } => {
-                let mut line = String::new();
-                match stdout.read_line(&mut line).await {
-                    Ok(0) => None,
-                    Ok(_) => Some(translator.translate(line.trim_end())),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "agent stdout read failed");
-                        None
-                    }
+            } => match stdout.next_line().await {
+                Ok(Some(line)) => Some(translator.translate(line.trim_end())),
+                Ok(None) => None,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %crate::process::redact_for_log(&err.message, 512),
+                        "agent stdout read failed"
+                    );
+                    None
                 }
-            }
+            },
             Backend::CodexAppServer { server, .. } => server.next_events().await,
             Backend::Acp(run) => run.next_events().await,
             Backend::Driver(run) => run.next_events().await,
@@ -851,20 +920,33 @@ impl AgentProcess {
             Backend::Acp(run) => return run.finish().await,
             Backend::Driver(run) => return run.finish().await,
             Backend::Line {
-                translator, child, ..
+                translator,
+                child,
+                pid,
+                ..
             } => {
                 let events = translator.finish();
                 match child.wait().await {
                     Ok(status) => tracing::info!(%status, "agent exited"),
                     Err(err) => tracing::warn!(error = %err, "agent wait failed"),
                 }
+                if *pid != 0 {
+                    crate::process::cleanup_process_group(*pid).await;
+                    *pid = 0;
+                }
                 events
             }
-            Backend::CodexAppServer { server, child, .. } => {
+            Backend::CodexAppServer {
+                server, child, pid, ..
+            } => {
                 let events = server.translator.finish();
                 match child.wait().await {
                     Ok(status) => tracing::info!(%status, "agent exited"),
                     Err(err) => tracing::warn!(error = %err, "agent wait failed"),
+                }
+                if *pid != 0 {
+                    crate::process::cleanup_process_group(*pid).await;
+                    *pid = 0;
                 }
                 events
             }
@@ -875,37 +957,51 @@ impl AgentProcess {
         match &mut self.backend {
             Backend::Acp(run) => run.kill().await,
             Backend::Driver(run) => run.kill().await,
-            Backend::Line { child, .. } | Backend::CodexAppServer { child, .. } => {
-                let _ = child.kill().await;
+            Backend::Line { child, pid, .. } | Backend::CodexAppServer { child, pid, .. } => {
+                if *pid != 0 {
+                    crate::process::kill_process_tree(*pid, true).await;
+                    let _ = child.kill().await;
+                    *pid = 0;
+                } else {
+                    let _ = child.kill().await;
+                }
             }
         }
     }
 }
 
-fn command_for(binary: &Path, args: &[String], cwd: &Path) -> Command {
+impl Drop for AgentProcess {
+    fn drop(&mut self) {
+        match &mut self.backend {
+            Backend::Line { pid, .. } | Backend::CodexAppServer { pid, .. } => {
+                if *pid != 0 {
+                    crate::process::kill_process_tree_sync(*pid, true);
+                    *pid = 0;
+                }
+            }
+            Backend::Acp(_) | Backend::Driver(_) => {}
+        }
+    }
+}
+
+fn command_for(binary: &Path, args: &[String], cwd: &Path) -> anyhow::Result<Command> {
     #[cfg(windows)]
     {
         if crate::detect::needs_cmd_shim(binary) {
-            // `.cmd` shims cannot be executed directly by CreateProcess, and
-            // cmd.exe would reinterpret shell metacharacters in the prompt.
-            // The prompt travels on stdin, so quoting argv only is safe.
-            let mut command = Command::new("cmd.exe");
-            command.arg("/d").arg("/s").arg("/c");
-            let mut line = format!("\"{}\"", binary.display());
-            for arg in args {
-                line.push(' ');
-                line.push('"');
-                line.push_str(&arg.replace('"', "\"\""));
-                line.push('"');
-            }
-            command.arg(line);
-            command.current_dir(cwd);
-            return command;
+            // `.cmd` shims cannot be executed directly by CreateProcess;
+            // route through cmd.exe with BatBadBut-safe escaping.
+            let mut command = crate::process::cmd_shim_tokio_command(binary, args, cwd)
+                .map_err(anyhow::Error::msg)?;
+            crate::process::apply_agent_env(&mut command, &std::collections::BTreeMap::new());
+            crate::process::configure_process_group(&mut command);
+            return Ok(command);
         }
     }
     let mut command = Command::new(binary);
     command.args(args).current_dir(cwd);
-    command
+    crate::process::apply_agent_env(&mut command, &std::collections::BTreeMap::new());
+    crate::process::configure_process_group(&mut command);
+    Ok(command)
 }
 
 struct TempFile {
@@ -963,6 +1059,8 @@ mod tests {
             images: Vec::new(),
             bot_open_id: None,
             bot_name: None,
+            extra_args: Vec::new(),
+            codex_mode: None,
         }
     }
 
@@ -972,6 +1070,23 @@ mod tests {
             max_access,
             claude_permission_mode: None,
         }
+    }
+
+    #[test]
+    fn extra_provider_args_are_appended_to_claude_and_codex_argv() {
+        let claude = AgentSpec {
+            extra_args: vec!["--configured-flag".into()],
+            ..spec(AgentKind::Claude, RunPermissions::default())
+        };
+        let (args, _) = build_agent_args(&claude, Path::new("/tmp/system.md")).unwrap();
+        assert_eq!(args.last().map(String::as_str), Some("--configured-flag"));
+
+        let codex = AgentSpec {
+            extra_args: vec!["--configured-flag".into()],
+            ..spec(AgentKind::Codex, RunPermissions::default())
+        };
+        let (args, _) = build_agent_args(&codex, Path::new("/tmp/system.md")).unwrap();
+        assert_eq!(args.last().map(String::as_str), Some("--configured-flag"));
     }
 
     fn arg_after<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -1148,6 +1263,113 @@ mod tests {
             args.windows(2)
                 .any(|w| w == ["-c", "model_reasoning_effort=\"medium\""])
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_pid_running(pid: u32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some(end) = stat.rfind(')') else {
+            return false;
+        };
+        let state = stat[end + 1..].trim_start().chars().next();
+        !matches!(state, Some('Z' | 'X' | 'x'))
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn wait_for_grandchild_pid(dir: &Path) -> u32 {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name.to_string_lossy().starts_with("grandchild-")
+                        && let Ok(text) = std::fs::read_to_string(entry.path())
+                        && let Ok(pid) = text.trim().parse::<u32>()
+                    {
+                        return pid;
+                    }
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "grandchild pid file was not written"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn wait_until_dead(pid: u32) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while linux_pid_running(pid) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "descendant {pid} was not terminated with the agent process tree"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn killing_and_dropping_agent_process_terminates_descendants() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("fake-claude");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nd=\"$(dirname \"$0\")\"\nsleep 30 &\necho $! > \"$d/grandchild-$$.pid\"\nwait\n",
+        )
+        .expect("write script");
+        let mut file_perms = std::fs::metadata(&script).unwrap().permissions();
+        file_perms.set_mode(0o755);
+        std::fs::set_permissions(&script, file_perms).unwrap();
+
+        let make_spec = || {
+            let mut spec = spec(
+                AgentKind::Claude,
+                permissions(AccessMode::Workspace, AccessMode::Workspace),
+            );
+            spec.binary = script.clone();
+            spec.cwd = dir.path().to_path_buf();
+            spec.approvals = false;
+            spec
+        };
+
+        let mut process = AgentProcess::spawn(make_spec())
+            .await
+            .expect("spawn fake claude");
+        let grandchild = wait_for_grandchild_pid(dir.path()).await;
+        assert!(
+            linux_pid_running(grandchild),
+            "grandchild {grandchild} should run"
+        );
+        process.kill().await;
+        wait_until_dead(grandchild).await;
+
+        for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("grandchild-")
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+
+        let process = AgentProcess::spawn(make_spec())
+            .await
+            .expect("spawn fake claude for drop");
+        let grandchild = wait_for_grandchild_pid(dir.path()).await;
+        assert!(
+            linux_pid_running(grandchild),
+            "grandchild {grandchild} should run"
+        );
+        drop(process);
+        wait_until_dead(grandchild).await;
     }
 
     #[test]

@@ -16,7 +16,7 @@
 //! without touching the database.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -125,7 +125,12 @@ pub fn plan_legacy_import(root_dir: impl AsRef<Path>, profile: &str) -> Result<L
 
     let workspaces = WorkspaceStore::load(paths.workspaces_file.clone())?;
     for (name, path) in workspaces.list_named() {
-        let canonical = canonical_or_raw(&path);
+        let Some(canonical) = canonical_workspace_path(Path::new(&path)) else {
+            plan.warnings.push(format!(
+                "named workspace `{name}` skipped: path `{path}` is not an existing canonical directory"
+            ));
+            continue;
+        };
         let workspace = Workspace {
             id: WorkspaceId::new(format!("workspace:{profile}:named:{name}")),
             profile_id: profile_id.clone(),
@@ -143,19 +148,26 @@ pub fn plan_legacy_import(root_dir: impl AsRef<Path>, profile: &str) -> Result<L
     if let Some(config) = &profile_config
         && let Some(default_dir) = profile_default_workspace(config)
     {
-        let canonical = canonical_or_raw(&default_dir);
-        let key = canonical.to_string_lossy().to_string();
-        if let std::collections::hash_map::Entry::Vacant(e) = path_to_workspace.entry(key) {
-            let workspace = Workspace {
-                id: WorkspaceId::new(format!("workspace:{profile}:default")),
-                profile_id: profile_id.clone(),
-                name: unique_name(&mut used_names, "default"),
-                canonical_path: canonical,
-                created_at: now,
-                updated_at: now,
-            };
-            e.insert(workspace.id.clone());
-            plan.workspaces.push(workspace);
+        match canonical_workspace_path(&default_dir) {
+            Some(canonical) => {
+                let key = canonical.to_string_lossy().to_string();
+                if let std::collections::hash_map::Entry::Vacant(e) = path_to_workspace.entry(key) {
+                    let workspace = Workspace {
+                        id: WorkspaceId::new(format!("workspace:{profile}:default")),
+                        profile_id: profile_id.clone(),
+                        name: unique_name(&mut used_names, "default"),
+                        canonical_path: canonical,
+                        created_at: now,
+                        updated_at: now,
+                    };
+                    e.insert(workspace.id.clone());
+                    plan.workspaces.push(workspace);
+                }
+            }
+            None => plan.warnings.push(format!(
+                "default workspace `{}` skipped: path is not an existing canonical directory",
+                default_dir.display()
+            )),
         }
     }
 
@@ -178,12 +190,18 @@ pub fn plan_legacy_import(root_dir: impl AsRef<Path>, profile: &str) -> Result<L
             continue;
         };
 
-        let canonical = canonical_or_raw(cwd.as_path());
+        let Some(canonical) = canonical_workspace_path(&cwd) else {
+            plan.warnings.push(format!(
+                "scope `{scope}` skipped: cwd `{}` is not an existing canonical directory",
+                cwd.display()
+            ));
+            continue;
+        };
         let path_key = canonical.to_string_lossy().to_string();
         let workspace_id = if let Some(id) = path_to_workspace.get(&path_key) {
             id.clone()
         } else {
-            let raw = cwd.to_string_lossy().to_string();
+            let raw = canonical.to_string_lossy().to_string();
             let workspace = Workspace {
                 id: WorkspaceId::new(format!("workspace:{profile}:cwd:{raw}")),
                 profile_id: profile_id.clone(),
@@ -274,6 +292,13 @@ pub fn validate_legacy_import(plan: &LegacyImportPlan) -> LegacyImportValidation
         }
         if workspace.name.trim().is_empty() {
             issues.push(format!("workspace `{}` has empty name", workspace.id));
+        }
+        if !is_canonical_workspace_path(&workspace.canonical_path) {
+            issues.push(format!(
+                "workspace `{}` has non-canonical or unresolved path `{}`",
+                workspace.id,
+                workspace.canonical_path.display()
+            ));
         }
         if !workspace_ids.insert(workspace.id.clone()) {
             issues.push(format!("duplicate workspace id `{}`", workspace.id));
@@ -400,9 +425,33 @@ fn import_err(error: larkline_core::ports::repositories::RepositoryError) -> Cor
     CoreError::Message(format!("sqlite legacy import: {error}"))
 }
 
-fn canonical_or_raw(raw: impl AsRef<Path>) -> PathBuf {
-    let raw = raw.as_ref();
-    std::fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf())
+/// Resolve a legacy workspace/cwd path to an existing canonical directory.
+/// Unresolvable paths, non-directories and symlink paths are never persisted
+/// raw: callers skip them with a warning instead.
+fn canonical_workspace_path(raw: &Path) -> Option<PathBuf> {
+    if raw.as_os_str().is_empty() {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(raw).ok()?;
+    if canonical.is_absolute() && canonical.is_dir() {
+        Some(canonical)
+    } else {
+        None
+    }
+}
+
+fn is_canonical_workspace_path(path: &Path) -> bool {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+    {
+        return false;
+    }
+    match std::fs::canonicalize(path) {
+        Ok(resolved) => resolved == path && resolved.is_dir(),
+        Err(_) => false,
+    }
 }
 
 fn split_scope(scope: &str) -> (String, Option<String>) {
@@ -435,26 +484,20 @@ fn unique_name(used: &mut HashSet<String>, base: &str) -> String {
 
 fn contains_secret_field(value: &Value) -> bool {
     match value {
-        Value::Object(map) => {
-            if map.contains_key("secrets") {
+        Value::Object(map) => map.iter().any(|(key, entry)| {
+            if key.eq_ignore_ascii_case("secrets") {
                 return true;
             }
-            for (key, entry) in map {
-                if key == "secret" {
-                    let is_reference = entry
-                        .as_object()
-                        .is_some_and(|object| object.contains_key("source"));
-                    if !is_reference {
-                        return true;
-                    }
-                }
-                if contains_secret_field(entry) {
-                    return true;
-                }
+            if codec::is_sensitive_key(key) {
+                return match codec::sanitize_secret_ref(entry) {
+                    Some(reference) => reference != *entry,
+                    None => true,
+                };
             }
-            false
-        }
+            contains_secret_field(entry)
+        }),
         Value::Array(items) => items.iter().any(contains_secret_field),
+        Value::String(text) => codec::redact_sensitive_text(text) != *text,
         _ => false,
     }
 }

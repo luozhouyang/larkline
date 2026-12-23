@@ -123,11 +123,11 @@ async fn handle_agent_show(bridge: &Arc<CoreRuntime>, scope: &str) -> CommandOut
         .await
         .ok()
         .flatten()
-        .filter(|entry| {
-            entry.agent_id == Some(effective.agent)
-                && entry.cwd.as_deref() == Some(cwd_text.as_str())
-        })
-        .and_then(|entry| entry.session_id);
+        .and_then(|entry| {
+            entry
+                .resume_for_agent(effective.agent, &cwd_text)
+                .map(str::to_string)
+        });
     let enabled = profile
         .enabled_agents()
         .iter()
@@ -311,11 +311,7 @@ async fn handle_agent_use(bridge: &Arc<CoreRuntime>, scope: &str, raw: &str) -> 
         .await
         .ok()
         .flatten()
-        .filter(|entry| {
-            entry.agent_id == Some(kind)
-                && entry.cwd.as_deref() == Some(cwd_text.as_str())
-                && entry.session_id.is_some()
-        })
+        .and_then(|entry| entry.resume_for_agent(kind, &cwd_text).map(str::to_string))
         .is_some();
     let transport = agent_transport(&profile, kind);
     let mut reply = format!(

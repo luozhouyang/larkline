@@ -237,15 +237,34 @@ impl AcpLaunchSpec {
     }
 
     /// Resolve the allowlist from the current process and layer explicit
-    /// environment overrides on top.
+    /// environment overrides on top. Bridge-required context variables are
+    /// preserved and forbidden callback/agent-internal variables are never
+    /// included.
     pub fn resolved_env(&self) -> Vec<(String, String)> {
         let mut resolved = BTreeMap::new();
+        for name in [
+            "LARKLINE",
+            "LARKLINE_HOME",
+            "LARKLINE_PROFILE",
+            "LARKLINE_CONFIG",
+            "LARKSUITE_CLI_CONFIG_DIR",
+        ] {
+            if let Ok(value) = std::env::var(name) {
+                resolved.insert(name.to_string(), value);
+            }
+        }
         for name in &self.env_allowlist {
+            if crate::process::is_forbidden_agent_env(name) {
+                continue;
+            }
             if let Ok(value) = std::env::var(name) {
                 resolved.insert(name.clone(), value);
             }
         }
         for (key, value) in &self.env {
+            if crate::process::is_forbidden_agent_env(key) {
+                continue;
+            }
             resolved.insert(key.clone(), value.clone());
         }
         resolved.into_iter().collect()
@@ -512,27 +531,24 @@ impl AcpRuntimeConnector for StdioAcpConnector {
 /// Convert transport errors into the unified provider-neutral error model.
 pub fn acp_error_to_agent_error(error: AcpError) -> AgentError {
     use larkline_kernel::domain::AgentErrorKind;
+    let message = crate::process::redact_for_log(&error.to_string(), 1024);
     match &error {
-        AcpError::Spawn(_) => AgentError::spawn_failed(error.to_string()),
+        AcpError::Spawn(_) => AgentError::spawn_failed(message),
         AcpError::Initialize(_)
         | AcpError::Timeout {
             operation: "initialize",
             ..
-        } => AgentError::with_kind(AgentErrorKind::InitializeTimeout, error.to_string()),
-        AcpError::Timeout { .. } => {
-            AgentError::with_kind(AgentErrorKind::RequestTimeout, error.to_string())
-        }
-        AcpError::Unsupported(_) => AgentError::unsupported(error.to_string()),
-        AcpError::ProcessExited(_) => {
-            AgentError::with_kind(AgentErrorKind::ProcessExited, error.to_string())
-        }
+        } => AgentError::with_kind(AgentErrorKind::InitializeTimeout, message),
+        AcpError::Timeout { .. } => AgentError::with_kind(AgentErrorKind::RequestTimeout, message),
+        AcpError::Unsupported(_) => AgentError::unsupported(message),
+        AcpError::ProcessExited(_) => AgentError::with_kind(AgentErrorKind::ProcessExited, message),
         AcpError::Closed(_) | AcpError::Transport(_) => {
-            AgentError::with_kind(AgentErrorKind::ProviderUnavailable, error.to_string())
+            AgentError::with_kind(AgentErrorKind::ProviderUnavailable, message)
         }
-        AcpError::Protocol(_) => AgentError::protocol(error.to_string()),
+        AcpError::Protocol(_) => AgentError::protocol(message),
         AcpError::Remote { code, .. } => {
             let _ = code;
-            AgentError::with_kind(AgentErrorKind::Protocol, error.to_string())
+            AgentError::with_kind(AgentErrorKind::Protocol, message)
         }
     }
 }
@@ -662,5 +678,31 @@ mod tests {
                 .any(|(key, value)| key == "PI_MODE" && value == "acp")
         );
         assert_eq!(spec.provider_id.as_str(), "pi");
+    }
+
+    #[test]
+    fn launch_spec_env_never_passes_callback_secret_but_keeps_bridge_context() {
+        let spec = AcpLaunchSpec::new("pi", "/opt/pi/bin/pi")
+            .env_allowlist(["PATH", "LARKLINE_CALLBACK_SECRET"])
+            .env("LARKLINE_CALLBACK_SECRET", "super-secret")
+            .env("LARKLINE_HOME", "/tmp/larkline-home");
+        let env = spec.resolved_env();
+        assert!(!env.iter().any(|(key, _)| key == "LARKLINE_CALLBACK_SECRET"));
+        assert!(
+            env.iter()
+                .any(|(key, value)| key == "LARKLINE_HOME" && value == "/tmp/larkline-home")
+        );
+    }
+
+    #[test]
+    fn acp_error_conversion_redacts_sensitive_values() {
+        let error = AcpError::Remote {
+            code: -32000,
+            message: "api_key=sk-secret Authorization: Bearer tok-secret".into(),
+            data: None,
+        };
+        let converted = acp_error_to_agent_error(error);
+        assert!(!converted.message.contains("sk-secret"));
+        assert!(!converted.message.contains("tok-secret"));
     }
 }

@@ -255,7 +255,9 @@ impl AgentRuntimeManager {
     }
 
     /// Register a runtime for `key`, reusing the existing runtime id when the
-    /// key is already registered.
+    /// current runtime for that key is still alive. A crashed or shut-down
+    /// runtime is replaced by a fresh id; the old entry is retained so its
+    /// unknown-turn replay guards and crash diagnostics remain inspectable.
     pub fn register_runtime_with_limits(
         &self,
         key: RuntimeKey,
@@ -266,8 +268,13 @@ impl AgentRuntimeManager {
         if state.shutting_down {
             return Err(runtime_error("runtime manager is shutting down"));
         }
-        if let Some(existing) = state.by_key.get(&key) {
-            return Ok(existing.clone());
+        if let Some(existing) = state.by_key.get(&key).cloned()
+            && state
+                .runtimes
+                .get(&existing)
+                .is_some_and(|entry| entry.alive && !entry.shutting_down)
+        {
+            return Ok(existing);
         }
         let runtime_id = RuntimeId::new(format!("runtime-{}", uuid::Uuid::new_v4()));
         state.runtimes.insert(
@@ -1047,6 +1054,30 @@ mod tests {
         assert_eq!(manager.runtime_ids().len(), 2);
         assert_eq!(manager.runtime_key(&id_a), Some(key_a));
         assert!(manager.health(&id_a).unwrap().process_alive);
+    }
+
+    #[test]
+    fn crashed_runtime_is_replaced_for_same_key_without_forgetting_unknown_turns() {
+        let manager = AgentRuntimeManager::new();
+        let key = key("p", "claude", "w1", "fp");
+        let first = manager
+            .register_runtime(key.clone(), fake_driver())
+            .unwrap();
+        let session = SessionId::from("s1");
+        manager.acquire_session(&first, &session).unwrap();
+        let turn = TurnId::from("t1");
+        manager.register_turn(&first, &session, &turn).unwrap();
+        manager.notify_process_exit(&first, None).unwrap();
+        assert!(!manager.is_runtime_alive(&first));
+
+        let replacement = manager
+            .register_runtime(key.clone(), fake_driver())
+            .unwrap();
+        assert_ne!(replacement, first, "dead runtime must not be reused");
+        assert_eq!(manager.runtime_id_for_key(&key), Some(replacement.clone()));
+        assert!(manager.is_runtime_alive(&replacement));
+        assert!(manager.is_unknown_turn(&turn));
+        assert!(!manager.can_replay_turn(&turn));
     }
 
     #[test]

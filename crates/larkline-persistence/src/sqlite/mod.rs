@@ -46,7 +46,7 @@ pub use legacy::{
     LegacyImportPlan, LegacyImportReport, LegacyImportValidation, import_legacy_state,
     plan_legacy_import, validate_legacy_import,
 };
-pub use repositories::ProfileRecord;
+pub use repositories::{ProfileRecord, StoreDiagnostics};
 pub use schema::{
     CURRENT_SCHEMA_VERSION, REQUIRED_TABLES, SchemaValidation, validate as validate_connection,
 };
@@ -127,6 +127,14 @@ impl SqliteStore {
             "sqlite schema validation failed: version {}/{}, missing tables: {:?}",
             validation.version, validation.expected_version, validation.missing_tables
         )))
+    }
+
+    /// Read-only synchronous diagnostics for `larkline doctor`: schema
+    /// version/last migration plus pending/retry/sending outbox counts,
+    /// non-terminal interactions and unknown turns.
+    pub fn diagnostics(&self) -> Result<StoreDiagnostics> {
+        let conn = self.lock_conn();
+        repositories::store_diagnostics(&conn).map_err(sqlite_core_err)
     }
 
     pub(crate) fn lock_conn(&self) -> MutexGuard<'_, Connection> {

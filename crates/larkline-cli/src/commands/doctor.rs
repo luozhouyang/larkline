@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use larkline_core::{AgentKind, AgentTransport, ProfileConfig};
+use larkline_persistence::sqlite::SqliteStore;
 
 use crate::context::{AgentPreflight, AppContext, PreflightError};
 
@@ -398,29 +399,56 @@ fn probe_acp(binary: &Path, timeout: Duration) -> Result<(), String> {
     }
 }
 
-/// Optional durable-runtime diagnostics. SQLite/outbox runtime wiring is not
-/// required for the CLI to run yet, so a missing database only warns.
+/// Durable-runtime diagnostics for the profile's actual SQLite database.
+/// A missing database is only a warning because file-backed state remains
+/// supported until the first `larkline run`.
 fn check_runtime_store(ctx: &AppContext) -> Check {
-    let candidates = [
-        ctx.root_dir.join("state.db"),
-        ctx.root_dir.join("larkline.db"),
-        ctx.paths.profile_dir.join("state.db"),
-        ctx.paths.profile_dir.join("larkline.db"),
-    ];
-    let found = candidates.iter().find(|path| path.exists());
-    match found {
-        Some(path) => Check::ok(
+    let path = &ctx.paths.runtime_db_file;
+    if !path.exists() {
+        return Check::warn(
             "runtime store",
             format!(
-                "SQLite: {} (outbox/runtime diagnostics available)",
+                "{} not created yet; using file-backed state",
                 path.display()
             ),
-        ),
-        None => Check::warn(
-            "runtime store",
-            "SQLite/outbox runtime not configured; using file-backed state",
-        ),
+        );
     }
+    let store = match SqliteStore::open(path) {
+        Ok(store) => store,
+        Err(error) => {
+            return Check::fail(
+                "runtime store",
+                format!("{}: cannot open SQLite: {error}", path.display()),
+            );
+        }
+    };
+    let diagnostics = match store.diagnostics() {
+        Ok(diagnostics) => diagnostics,
+        Err(error) => {
+            return Check::fail(
+                "runtime store",
+                format!(
+                    "{}: cannot read SQLite diagnostics: {error}",
+                    path.display()
+                ),
+            );
+        }
+    };
+    let detail = format!(
+        "SQLite: {} · schema {}/{} · outbox pending={} retry={} sending={} · interactions pending={} · unknown turns={}",
+        path.display(),
+        diagnostics.schema_version,
+        diagnostics.expected_schema_version,
+        diagnostics.outbox_pending,
+        diagnostics.outbox_retry,
+        diagnostics.outbox_sending,
+        diagnostics.interactions_pending,
+        diagnostics.turns_unknown
+    );
+    if diagnostics.schema_version != diagnostics.expected_schema_version {
+        return Check::fail("runtime store", detail);
+    }
+    Check::ok("runtime store", detail)
 }
 
 fn check_home(root: &Path) -> Check {

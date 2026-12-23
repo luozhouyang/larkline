@@ -1,7 +1,7 @@
 //! Durable runtime records shared by persistence adapters and application
 //! services.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -48,10 +48,29 @@ pub struct OutboxEntry {
     pub sent_at: Option<DateTime<Utc>>,
 }
 
+/// How long a row may remain in `sending` before another dispatcher may
+/// reclaim it. A process crash between claim and mark_sent/mark_retry leaves
+/// rows in `sending`; reclaiming after this timeout preserves at-least-once
+/// delivery without letting rows stay stuck forever.
+pub const OUTBOX_SENDING_TIMEOUT_SECS: i64 = 60;
+
 impl OutboxEntry {
     pub fn is_due(&self, now: DateTime<Utc>) -> bool {
-        matches!(self.status, OutboxStatus::Pending | OutboxStatus::Retry)
-            && self.next_attempt_at.is_none_or(|due| due <= now)
+        match self.status {
+            OutboxStatus::Pending | OutboxStatus::Retry => {
+                self.next_attempt_at.is_none_or(|due| due <= now)
+            }
+            OutboxStatus::Sending => {
+                // `next_attempt_at` records the claim time for sending rows.
+                // Legacy rows without a claim timestamp are reclaimable
+                // immediately so they can never remain stuck forever.
+                self.next_attempt_at.is_none_or(|claimed_at| {
+                    now.signed_duration_since(claimed_at)
+                        >= Duration::seconds(OUTBOX_SENDING_TIMEOUT_SECS)
+                })
+            }
+            OutboxStatus::Sent | OutboxStatus::DeadLetter => false,
+        }
     }
 }
 

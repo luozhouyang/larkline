@@ -149,6 +149,40 @@ pub fn redact_sensitive(input: &str) -> String {
     Redactor::default().redact(input)
 }
 
+/// Redact then truncate a diagnostic line to `max_chars` characters.
+pub fn redact_for_log(input: &str, max_chars: usize) -> String {
+    let redacted = redact_sensitive(input);
+    truncate_stderr_line(&redacted, max_chars).0
+}
+
+/// Recursively redact sensitive fields and embedded secrets in a JSON value
+/// before it is surfaced in errors or logs.
+pub fn redact_json_value(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (key, item) in map {
+                if is_sensitive_key(key) {
+                    out.insert(key.clone(), Value::String("***".to_string()));
+                } else {
+                    out.insert(key.clone(), redact_json_value(item));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(redact_json_value).collect()),
+        Value::String(text) => Value::String(redact_sensitive(text)),
+        other => other.clone(),
+    }
+}
+
+/// Serialize a redacted JSON value into a bounded log snippet.
+pub fn redact_json_for_log(value: &serde_json::Value, max_chars: usize) -> String {
+    let redacted = redact_json_value(value);
+    redact_for_log(&redacted.to_string(), max_chars)
+}
+
 /// Whether a key/attribute name looks like it carries a credential.
 pub fn is_sensitive_key(key: &str) -> bool {
     let normalized = key
@@ -340,13 +374,27 @@ where
     })
 }
 
-/// Drain `reader` until EOF, splitting lines and pushing them to `buffer`.
-///
-/// The drain never propagates read errors; it records a sanitized diagnostic
-/// line in the buffer and exits so the child can be reaped without panic.
-pub async fn drain_stderr<R>(mut reader: R, buffer: SharedStderrBuffer)
+/// Spawn a background task that drains stderr into bounded, redacted warning
+/// lines instead of buffering an unbounded line.
+pub fn spawn_stderr_log_drain<R>(reader: R, message: &'static str) -> JoinHandle<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        drain_stderr_lines(reader, |line| {
+            let safe = redact_for_log(line, 512);
+            if !safe.trim().is_empty() {
+                tracing::warn!(target: "agent", line = %safe, "{}", message);
+            }
+        })
+        .await;
+    })
+}
+
+async fn drain_stderr_lines<R, F>(mut reader: R, mut on_line: F)
 where
     R: AsyncRead + Unpin,
+    F: FnMut(&str),
 {
     const CHUNK: usize = 4096;
     // A single line without newline is capped to avoid unbounded memory if a
@@ -360,7 +408,7 @@ where
             Ok(0) => {
                 if !pending.is_empty() {
                     let line = String::from_utf8_lossy(&pending).into_owned();
-                    lock_buffer(&buffer).push_line(&line);
+                    on_line(&line);
                 }
                 break;
             }
@@ -375,20 +423,31 @@ where
                         line.pop();
                     }
                     let text = String::from_utf8_lossy(&line).into_owned();
-                    lock_buffer(&buffer).push_line(&text);
+                    on_line(&text);
                 }
                 if pending.len() > MAX_PENDING_BYTES {
                     let text = String::from_utf8_lossy(&pending).into_owned();
-                    lock_buffer(&buffer).push_line(&text);
+                    on_line(&text);
                     pending.clear();
                 }
             }
             Err(error) => {
-                lock_buffer(&buffer).push_line(&format!("[stderr read error: {error}]"));
+                on_line(&format!("[stderr read error: {error}]"));
                 break;
             }
         }
     }
+}
+
+/// Drain `reader` until EOF, splitting lines and pushing them to `buffer`.
+///
+/// The drain never propagates read errors; it records a sanitized diagnostic
+/// line in the buffer and exits so the child can be reaped without panic.
+pub async fn drain_stderr<R>(reader: R, buffer: SharedStderrBuffer)
+where
+    R: AsyncRead + Unpin,
+{
+    drain_stderr_lines(reader, |line| lock_buffer(&buffer).push_line(line)).await;
 }
 
 /// Bounded line reader for a protocol stdout stream.
@@ -586,6 +645,7 @@ fn redact_key_values(input: &str, placeholder: &str) -> String {
         let mut value_span: Option<(usize, usize)> = None;
 
         if cursor < len && matches!(bytes[cursor], b'=' | b':') {
+            let colon_separator = bytes[cursor] == b':';
             let mut value_cursor = cursor + 1;
             while value_cursor < len && bytes[value_cursor].is_ascii_whitespace() {
                 value_cursor += 1;
@@ -608,8 +668,10 @@ fn redact_key_values(input: &str, placeholder: &str) -> String {
                 let start = value_cursor;
                 let mut end = start;
                 while end < len
-                    && !bytes[end].is_ascii_whitespace()
-                    && !matches!(bytes[end], b',' | b';' | b'}' | b']')
+                    && (colon_separator
+                        || (!bytes[end].is_ascii_whitespace()
+                            && !matches!(bytes[end], b',' | b';' | b'}' | b']')))
+                    && !matches!(bytes[end], b'\r' | b'\n' | b',' | b';' | b'}' | b']')
                 {
                     end += 1;
                 }
@@ -680,6 +742,7 @@ mod tests {
                 "{\"access_token\":\"***\",\"ok\":true}",
             ),
             ("Authorization: Bearer abc.def.ghi", "Authorization: ***"),
+            ("Authorization: Basic dXNlcjpwYXNz", "Authorization: ***"),
             ("password: hunter2", "password: ***"),
             ("client_secret='shh'", "client_secret='***'"),
             (
@@ -728,6 +791,37 @@ mod tests {
     }
 
     #[test]
+    fn redact_for_log_caps_and_removes_secrets() {
+        let line = format!(
+            "Authorization: Bearer abc.def api_key=sk-live-123 {}",
+            "x".repeat(200)
+        );
+        let redacted = redact_for_log(&line, 64);
+        assert!(!redacted.contains("abc.def"));
+        assert!(!redacted.contains("sk-live-123"));
+        assert!(redacted.chars().count() <= 65);
+    }
+
+    #[test]
+    fn redact_json_recursively_hides_sensitive_fields() {
+        let value = serde_json::json!({
+            "token": "tok-secret",
+            "nested": { "api_key": "sk-secret", "ok": "Bearer xyz" },
+            "list": ["password=hunter2", "safe"]
+        });
+        let redacted = redact_json_value(&value);
+        assert_eq!(redacted["token"], "***");
+        assert_eq!(redacted["nested"]["api_key"], "***");
+        assert_eq!(redacted["nested"]["ok"], "***");
+        assert_eq!(redacted["list"][0], "password=***");
+        assert_eq!(redacted["list"][1], "safe");
+        let snippet = redact_json_for_log(&value, 32);
+        assert!(!snippet.contains("tok-secret"));
+        assert!(!snippet.contains("hunter2"));
+        assert!(snippet.chars().count() <= 33);
+    }
+
+    #[test]
     fn stderr_buffer_redacts_before_storing() {
         let mut buffer = StderrBuffer::new(StderrConfig::default());
         buffer.push_line("API_KEY=supersecret other=value");
@@ -763,6 +857,16 @@ mod tests {
         let error = reader.next_line().await.unwrap_err();
         assert_eq!(error.kind, Some(AgentErrorKind::Protocol));
         assert!(!error.message.contains("xxxx"));
+    }
+
+    #[tokio::test]
+    async fn stderr_log_drain_caps_huge_lines() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let huge = format!("api_key=sk-secret {}\n", "x".repeat(100_000));
+        let task = spawn_stderr_log_drain(reader, "agent stderr");
+        writer.write_all(huge.as_bytes()).await.unwrap();
+        drop(writer);
+        task.await.unwrap();
     }
 
     #[tokio::test]

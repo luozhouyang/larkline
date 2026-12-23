@@ -474,6 +474,8 @@ impl AgentAdapter for RecordingAdapter {
             images: request.images,
             bot_open_id: request.bot_open_id,
             bot_name: request.bot_name,
+            extra_args: Vec::new(),
+            codex_mode: None,
         };
         AgentProcess::spawn(spec).await
     }

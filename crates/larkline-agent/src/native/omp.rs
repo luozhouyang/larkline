@@ -138,8 +138,10 @@ pub fn omp_capabilities() -> AgentCapabilities {
     caps.image_input = false;
     caps.file_attachments = false;
     caps.session_resume = true;
-    caps.model_selection = true;
-    caps.effort_selection = true;
+    // OMP does not publish a model/effort catalog; only advertise selection
+    // when real non-default options exist.
+    caps.model_selection = caps.models.iter().any(|option| option.id.is_some());
+    caps.effort_selection = caps.efforts.iter().any(|option| option.id.is_some());
     caps.mode_selection = false;
     caps.plan_updates = false;
     caps.diff_updates = false;
@@ -953,6 +955,51 @@ fn tool_output_content(payload: &Value, outer: &Value) -> Vec<ContentBlock> {
     }
 }
 
+fn classify_permission_option(
+    id: &str,
+    kind_hint: Option<&str>,
+    label: &str,
+) -> PermissionOptionKind {
+    let combined = format!(
+        "{} {} {}",
+        id.to_ascii_lowercase(),
+        kind_hint.unwrap_or_default().to_ascii_lowercase(),
+        label.to_ascii_lowercase()
+    );
+    let denies = combined.contains("deny")
+        || combined.contains("reject")
+        || combined.contains("disallow")
+        || combined.contains("拒绝")
+        || combined == "no"
+        || combined.starts_with("no_")
+        || combined.ends_with("_no")
+        || combined.contains(" no ");
+    let for_session_or_always =
+        combined.contains("always") || combined.contains("session") || combined.contains("始终");
+    let allows = combined.contains("allow")
+        || combined.contains("approve")
+        || combined.contains("accept")
+        || combined.contains("grant")
+        || combined.contains("允许")
+        || combined == "yes"
+        || combined.starts_with("yes_");
+    // Deny/reject checks MUST precede always/session checks: `reject_always`
+    // and `deny_session` are rejections, never AllowAlways.
+    if denies {
+        if for_session_or_always {
+            PermissionOptionKind::RejectAlways
+        } else {
+            PermissionOptionKind::RejectOnce
+        }
+    } else if for_session_or_always {
+        PermissionOptionKind::AllowAlways
+    } else if allows {
+        PermissionOptionKind::AllowOnce
+    } else {
+        PermissionOptionKind::Other
+    }
+}
+
 fn parse_permission_options(payload: &Value, outer: &Value) -> Vec<PermissionOption> {
     let options = payload
         .get("options")
@@ -966,8 +1013,8 @@ fn parse_permission_options(payload: &Value, outer: &Value) -> Vec<PermissionOpt
             .iter()
             .enumerate()
             .filter_map(|(index, option)| {
-                let (id, label, description) = match option {
-                    Value::String(text) => (text.clone(), text.clone(), None),
+                let (id, label, description, hint) = match option {
+                    Value::String(text) => (text.clone(), text.clone(), None, None),
                     Value::Object(object) => {
                         let id = object
                             .get("id")
@@ -984,20 +1031,16 @@ fn parse_permission_options(payload: &Value, outer: &Value) -> Vec<PermissionOpt
                             .get("description")
                             .and_then(Value::as_str)
                             .map(str::to_string);
-                        (id, label, description)
+                        let hint = object
+                            .get("kind")
+                            .or_else(|| object.get("option_kind"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        (id, label, description, hint)
                     }
                     _ => return None,
                 };
-                let lower = id.to_ascii_lowercase();
-                let kind = if lower.contains("always") || lower.contains("session") {
-                    PermissionOptionKind::AllowAlways
-                } else if lower.contains("deny") || lower.contains("reject") || lower == "no" {
-                    PermissionOptionKind::RejectOnce
-                } else if lower.contains("allow") || lower.contains("approve") || lower == "yes" {
-                    PermissionOptionKind::AllowOnce
-                } else {
-                    PermissionOptionKind::Other
-                };
+                let kind = classify_permission_option(&id, hint.as_deref(), &label);
                 Some(PermissionOption {
                     id: id.clone(),
                     label,
@@ -1074,9 +1117,23 @@ enum OmpTurnCommand {
         response: QuestionResponse,
         reply: oneshot::Sender<Result<(), AgentError>>,
     },
+    DeclineInteraction {
+        request_id: String,
+        reply: oneshot::Sender<Result<(), AgentError>>,
+    },
     Cancel {
         turn_id: TurnId,
         reply: oneshot::Sender<Result<(), AgentError>>,
+    },
+}
+
+enum PendingOmpServerRequest {
+    Permission {
+        raw_id: Value,
+        options: Vec<PermissionOption>,
+    },
+    Question {
+        raw_id: Value,
     },
 }
 
@@ -1118,7 +1175,7 @@ impl AgentDriver for OmpNativeDriver {
         &self,
         request: StartSessionRequest,
     ) -> Result<AgentSessionHandle, AgentError> {
-        let agent_session_id = AgentSessionRecordId::new(format!("omp_{}", uuid::Uuid::new_v4()));
+        let agent_session_id = request.agent_session_id.clone();
         let handle = AgentSessionHandle {
             session_id: request.context.session_id.clone(),
             agent_session_id: agent_session_id.clone(),
@@ -1145,11 +1202,27 @@ impl AgentDriver for OmpNativeDriver {
             session_started_emitted: false,
             active: HashMap::new(),
         };
-        self.state
-            .lock()
-            .await
+        let mut guard = self.state.lock().await;
+        if guard.sessions.contains_key(&handle.session_id) {
+            return Err(AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                format!(
+                    "session {} is already registered with this driver",
+                    handle.session_id
+                ),
+            ));
+        }
+        if guard
             .sessions
-            .insert(handle.session_id.clone(), state);
+            .values()
+            .any(|session| session.handle.agent_session_id == agent_session_id)
+        {
+            return Err(AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                format!("agent session {agent_session_id} is already registered"),
+            ));
+        }
+        guard.sessions.insert(handle.session_id.clone(), state);
         Ok(handle)
     }
 
@@ -1185,11 +1258,27 @@ impl AgentDriver for OmpNativeDriver {
             session_started_emitted: false,
             active: HashMap::new(),
         };
-        self.state
-            .lock()
-            .await
+        let mut guard = self.state.lock().await;
+        if guard.sessions.contains_key(&handle.session_id) {
+            return Err(AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                format!(
+                    "session {} is already registered with this driver",
+                    handle.session_id
+                ),
+            ));
+        }
+        if guard
             .sessions
-            .insert(handle.session_id.clone(), state);
+            .values()
+            .any(|session| session.handle.agent_session_id == agent_session_id)
+        {
+            return Err(AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                format!("agent session {agent_session_id} is already registered"),
+            ));
+        }
+        guard.sessions.insert(handle.session_id.clone(), state);
         Ok(handle)
     }
 
@@ -1368,6 +1457,27 @@ impl AgentDriver for OmpNativeDriver {
         })?
     }
 
+    async fn decline_interaction(
+        &self,
+        session: &AgentSessionHandle,
+        request_id: &str,
+    ) -> Result<(), AgentError> {
+        let commands = self.active_commands(session).await?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        commands
+            .send(OmpTurnCommand::DeclineInteraction {
+                request_id: request_id.to_string(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| {
+                AgentError::with_kind(AgentErrorKind::InvalidState, "omp turn task is not running")
+            })?;
+        reply_rx.await.map_err(|_| {
+            AgentError::with_kind(AgentErrorKind::InvalidState, "omp turn task ended early")
+        })?
+    }
+
     async fn set_config(
         &self,
         session: &AgentSessionHandle,
@@ -1494,7 +1604,7 @@ async fn run_omp_turn(
     );
     let mut parser = OmpEventParser::new();
     let mut correlator = OmpRequestCorrelator::new();
-    let mut pending_server_ids: HashMap<String, Value> = HashMap::new();
+    let mut pending_requests: HashMap<String, PendingOmpServerRequest> = HashMap::new();
     let mut native_session_id = snapshot.native_session_id.clone();
     let mut terminal = false;
     let mut cancelled = false;
@@ -1548,35 +1658,43 @@ async fn run_omp_turn(
             command = commands.recv() => {
                 match command {
                     Some(OmpTurnCommand::RespondPermission { request_id, decision, provider_option_id, reply }) => {
-                        let Some(raw_id) = pending_server_ids.remove(&request_id) else {
+                        let Some(pending) = pending_requests.remove(&request_id) else {
                             let _ = reply.send(Err(AgentError::with_kind(
                                 AgentErrorKind::InvalidState,
                                 format!("no pending omp permission request {request_id}"),
                             )));
                             continue;
                         };
-                        let option_id = match &decision {
-                            PermissionDecision::ProviderOption { option_id } => Some(option_id.clone()),
-                            _ => provider_option_id,
+                        let PendingOmpServerRequest::Permission { raw_id, options } = pending else {
+                            let _ = reply.send(Err(AgentError::with_kind(
+                                AgentErrorKind::InvalidState,
+                                format!("pending omp request {request_id} is not a permission request"),
+                            )));
+                            continue;
                         };
-                        let allows = decision.allows();
-                        let response = json!({
-                            "id": raw_id,
-                            "result": {
-                                "allow": allows,
-                                "decision": if allows { "allow" } else { "deny" },
-                                "option_id": option_id,
-                            }
-                        });
+                        let (allows, option_id) = resolve_omp_permission_response(
+                            &decision,
+                            provider_option_id.as_deref(),
+                            &options,
+                        );
+                        let response =
+                            omp_permission_response_frame(&raw_id, allows, option_id.as_deref());
                         let result = process.send_value(&response);
                         let _ = reply.send(result);
                     }
                     Some(OmpTurnCommand::RespondQuestion { response, reply }) => {
                         let request_id = response.id.as_str().to_string();
-                        let Some(raw_id) = pending_server_ids.remove(&request_id) else {
+                        let Some(pending) = pending_requests.remove(&request_id) else {
                             let _ = reply.send(Err(AgentError::with_kind(
                                 AgentErrorKind::InvalidState,
                                 format!("no pending omp question request {request_id}"),
+                            )));
+                            continue;
+                        };
+                        let PendingOmpServerRequest::Question { raw_id } = pending else {
+                            let _ = reply.send(Err(AgentError::with_kind(
+                                AgentErrorKind::InvalidState,
+                                format!("pending omp request {request_id} is not a question request"),
                             )));
                             continue;
                         };
@@ -1595,6 +1713,35 @@ async fn run_omp_turn(
                             "result": { "answers": Value::Object(answers) }
                         });
                         let result = process.send_value(&response);
+                        let _ = reply.send(result);
+                    }
+                    Some(OmpTurnCommand::DeclineInteraction { request_id, reply }) => {
+                        let Some(pending) = pending_requests.remove(&request_id) else {
+                            let _ = reply.send(Err(AgentError::with_kind(
+                                AgentErrorKind::InvalidState,
+                                format!("no pending omp interaction {request_id}"),
+                            )));
+                            continue;
+                        };
+                        let result = match pending {
+                            PendingOmpServerRequest::Permission { raw_id, options } => {
+                                let (allows, option_id) = resolve_omp_permission_response(
+                                    &PermissionDecision::DenyOnce,
+                                    None,
+                                    &options,
+                                );
+                                let response = omp_permission_response_frame(
+                                    &raw_id,
+                                    allows,
+                                    option_id.as_deref(),
+                                );
+                                process.send_value(&response)
+                            }
+                            PendingOmpServerRequest::Question { raw_id } => {
+                                let response = omp_question_decline_frame(&raw_id);
+                                process.send_value(&response)
+                            }
+                        };
                         let _ = reply.send(result);
                     }
                     Some(OmpTurnCommand::Cancel { turn_id: requested_turn, reply }) => {
@@ -1693,7 +1840,20 @@ async fn run_omp_turn(
                                         && let Some(metadata) = extract_metadata(result, result)
                                         && let Some(session) = metadata.session_id
                                     {
-                                        native_session_id = Some(session);
+                                        native_session_id = Some(session.clone());
+                                        let envelope = emitter.emit(
+                                            Some(turn_id.clone()),
+                                            UnifiedEvent::Native,
+                                            Some(NativeEventPayload {
+                                                protocol: "omp".into(),
+                                                event_type: "session_metadata".into(),
+                                                payload: json!({
+                                                    "session_id": session,
+                                                    "result": result,
+                                                }),
+                                            }),
+                                        );
+                                        let _ = snapshot.event_sink.publish(envelope).await;
                                     }
                                     let envelope = emitter.emit(
                                         Some(turn_id.clone()),
@@ -1723,9 +1883,20 @@ async fn run_omp_turn(
                                     let parsed = parser.parse_value(&synthetic, &context);
                                     for mapped in parsed.events {
                                         if let UnifiedEvent::PermissionRequested { request } = &mapped.event {
-                                            pending_server_ids.insert(request.id.as_str().to_string(), id.clone());
+                                            pending_requests.insert(
+                                                request.id.as_str().to_string(),
+                                                PendingOmpServerRequest::Permission {
+                                                    raw_id: id.clone(),
+                                                    options: request.options.clone(),
+                                                },
+                                            );
                                         } else if let UnifiedEvent::QuestionRequested { request } = &mapped.event {
-                                            pending_server_ids.insert(request.id.as_str().to_string(), id.clone());
+                                            pending_requests.insert(
+                                                request.id.as_str().to_string(),
+                                                PendingOmpServerRequest::Question {
+                                                    raw_id: id.clone(),
+                                                },
+                                            );
                                         }
                                         let envelope = emitter.emit(
                                             Some(turn_id.clone()),
@@ -1793,6 +1964,79 @@ async fn run_omp_turn(
     }
 }
 
+fn resolve_omp_permission_response(
+    decision: &PermissionDecision,
+    provider_option_id: Option<&str>,
+    options: &[PermissionOption],
+) -> (bool, Option<String>) {
+    let option_id = match decision {
+        PermissionDecision::ProviderOption { option_id } => Some(option_id.clone()),
+        _ => provider_option_id
+            .map(str::to_string)
+            .or_else(|| decision.default_option_id(options))
+            .or_else(|| match decision {
+                // A safe deny may select any offered rejection when no
+                // canonical reject_once id exists.
+                PermissionDecision::DenyOnce => options
+                    .iter()
+                    .find(|option| {
+                        matches!(
+                            option.kind,
+                            PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways
+                        )
+                    })
+                    .map(|option| {
+                        option
+                            .provider_option_id
+                            .clone()
+                            .unwrap_or_else(|| option.id.clone())
+                    }),
+                _ => None,
+            }),
+    };
+    let option_allows = option_id.as_deref().and_then(|id| {
+        options
+            .iter()
+            .find(|option| option.id == id || option.provider_option_id.as_deref() == Some(id))
+            .and_then(|option| match option.kind {
+                PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways => Some(true),
+                PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways => {
+                    Some(false)
+                }
+                _ => None,
+            })
+    });
+    let allows = option_allows.unwrap_or_else(|| match decision {
+        PermissionDecision::AllowOnce | PermissionDecision::AllowAlways => true,
+        PermissionDecision::DenyOnce | PermissionDecision::DenyAlways => false,
+        PermissionDecision::ProviderOption { option_id } => matches!(
+            classify_permission_option(option_id, None, ""),
+            PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways
+        ),
+    });
+    (allows, option_id)
+}
+
+fn omp_permission_response_frame(raw_id: &Value, allows: bool, option_id: Option<&str>) -> Value {
+    json!({
+        "id": raw_id,
+        "result": {
+            "allow": allows,
+            "decision": if allows { "allow" } else { "deny" },
+            "option_id": option_id,
+        }
+    })
+}
+
+fn omp_question_decline_frame(raw_id: &Value) -> Value {
+    // Empty answers is the protocol's valid "no answer" result; the server
+    // can finish the turn instead of waiting forever on a headless run.
+    json!({
+        "id": raw_id,
+        "result": { "answers": {} }
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -1842,6 +2086,9 @@ mod tests {
         assert!(!caps.permission_requests);
         assert!(!caps.user_questions);
         assert!(!caps.image_input);
+        assert!(caps.session_resume);
+        assert!(!caps.model_selection);
+        assert!(!caps.effort_selection);
         assert!(caps.native_extensions.contains(&"omp.experimental".into()));
         assert!(
             caps.native_extensions
@@ -2072,6 +2319,124 @@ mod tests {
             .parse_line(r#"{"type":"done"}"#, &context)
             .expect("done");
         assert!(parsed.terminal);
+    }
+
+    #[test]
+    fn omp_permission_option_classification_prioritizes_deny_and_session_semantics() {
+        let parsed = parse_permission_options(
+            &json!({
+                "options": [
+                    {"id": "allow_once", "label": "Allow"},
+                    {"id": "allow_always", "label": "Always"},
+                    {"id": "allow_session", "label": "Session"},
+                    {"id": "deny_once", "label": "Deny"},
+                    {"id": "reject_once", "label": "Reject"},
+                    {"id": "deny_always", "label": "Deny always"},
+                    {"id": "reject_always", "label": "Reject always"},
+                    {"id": "deny_session", "label": "Deny session"},
+                    {"id": "custom", "label": "Custom", "kind": "reject_always"},
+                    {"id": "custom-allow", "label": "Custom", "kind": "allow_session"}
+                ]
+            }),
+            &json!({}),
+        );
+        let kinds: Vec<PermissionOptionKind> = parsed.iter().map(|option| option.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                PermissionOptionKind::AllowOnce,
+                PermissionOptionKind::AllowAlways,
+                PermissionOptionKind::AllowAlways,
+                PermissionOptionKind::RejectOnce,
+                PermissionOptionKind::RejectOnce,
+                PermissionOptionKind::RejectAlways,
+                PermissionOptionKind::RejectAlways,
+                PermissionOptionKind::RejectAlways,
+                PermissionOptionKind::RejectAlways,
+                PermissionOptionKind::AllowAlways,
+            ]
+        );
+    }
+
+    #[test]
+    fn omp_provider_option_responses_preserve_allow_and_deny_semantics() {
+        let options = vec![
+            PermissionOption {
+                id: "allow_once".into(),
+                label: "Allow".into(),
+                kind: PermissionOptionKind::AllowOnce,
+                provider_option_id: Some("allow_once".into()),
+                description: None,
+            },
+            PermissionOption {
+                id: "allow_always".into(),
+                label: "Always".into(),
+                kind: PermissionOptionKind::AllowAlways,
+                provider_option_id: Some("allow_always".into()),
+                description: None,
+            },
+            PermissionOption {
+                id: "deny_once".into(),
+                label: "Deny".into(),
+                kind: PermissionOptionKind::RejectOnce,
+                provider_option_id: Some("deny_once".into()),
+                description: None,
+            },
+            PermissionOption {
+                id: "reject_always".into(),
+                label: "Never".into(),
+                kind: PermissionOptionKind::RejectAlways,
+                provider_option_id: Some("reject_always".into()),
+                description: None,
+            },
+        ];
+
+        let (allows, option_id) = resolve_omp_permission_response(
+            &PermissionDecision::ProviderOption {
+                option_id: "allow_always".into(),
+            },
+            None,
+            &options,
+        );
+        assert!(allows);
+        assert_eq!(option_id.as_deref(), Some("allow_always"));
+
+        let (allows, option_id) = resolve_omp_permission_response(
+            &PermissionDecision::ProviderOption {
+                option_id: "reject_always".into(),
+            },
+            None,
+            &options,
+        );
+        assert!(!allows);
+        assert_eq!(option_id.as_deref(), Some("reject_always"));
+
+        let (allows, option_id) = resolve_omp_permission_response(
+            &PermissionDecision::ProviderOption {
+                option_id: "deny_session".into(),
+            },
+            None,
+            &options,
+        );
+        assert!(!allows);
+        assert_eq!(option_id.as_deref(), Some("deny_session"));
+
+        let (allows, option_id) =
+            resolve_omp_permission_response(&PermissionDecision::DenyOnce, None, &options);
+        assert!(!allows);
+        assert_eq!(option_id.as_deref(), Some("deny_once"));
+
+        let (allows, option_id) =
+            resolve_omp_permission_response(&PermissionDecision::AllowOnce, None, &options);
+        assert!(allows);
+        assert_eq!(option_id.as_deref(), Some("allow_once"));
+
+        let frame = omp_permission_response_frame(&json!(7), false, Some("reject_always"));
+        assert_eq!(frame["result"]["allow"], json!(false));
+        assert_eq!(frame["result"]["decision"], json!("deny"));
+        assert_eq!(frame["result"]["option_id"], json!("reject_always"));
+        let decline = omp_question_decline_frame(&json!(9));
+        assert_eq!(decline["result"]["answers"], json!({}));
     }
 
     #[test]

@@ -37,6 +37,10 @@ pub struct DriverContext {
 #[derive(Clone)]
 pub struct StartSessionRequest {
     pub context: DriverContext,
+    /// Agent-session record the caller has reserved (or will register in its
+    /// ownership map before consuming events). Drivers must use this exact id
+    /// and must never overwrite another registered session record.
+    pub agent_session_id: AgentSessionRecordId,
     pub cwd: PathBuf,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -48,6 +52,7 @@ impl std::fmt::Debug for StartSessionRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StartSessionRequest")
             .field("context", &self.context)
+            .field("agent_session_id", &self.agent_session_id)
             .field("cwd", &self.cwd)
             .field("model", &self.model)
             .field("effort", &self.effort)
@@ -174,6 +179,25 @@ pub trait AgentDriver: Send + Sync {
         Err(AgentError::unsupported(
             "driver does not support user question responses",
         ))
+    }
+
+    /// Decline or cancel a pending permission/question interaction without a
+    /// user answer. Drivers with a protocol-native decline should override;
+    /// the default sends an empty question response so headless callers do not
+    /// hang waiting for an answer that will never arrive.
+    async fn decline_interaction(
+        &self,
+        session: &AgentSessionHandle,
+        request_id: &str,
+    ) -> Result<(), AgentError> {
+        self.respond_question(
+            session,
+            QuestionResponse {
+                id: larkline_kernel::domain::InteractionId::new(request_id),
+                answers: Vec::new(),
+            },
+        )
+        .await
     }
 
     async fn respond_permission_request(

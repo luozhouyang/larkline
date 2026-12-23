@@ -79,6 +79,17 @@ impl AcpEventMapper {
         self.context.turn_id = turn_id;
     }
 
+    /// Bind this mapper to its provider-native ACP session id. Notifications
+    /// for any other non-child session are rejected before translation or
+    /// sequence allocation.
+    pub fn bind_native_session_id(&mut self, session_id: impl Into<String>) {
+        self.translator.set_session_id(session_id);
+    }
+
+    fn active_turn_id(&self) -> Option<TurnId> {
+        (!self.context.turn_id.as_str().is_empty()).then(|| self.context.turn_id.clone())
+    }
+
     pub fn translator(&self) -> &AcpTranslator {
         &self.translator
     }
@@ -106,11 +117,17 @@ impl AcpEventMapper {
         native: Option<NativeEventPayload>,
     ) -> AgentEventEnvelope {
         self.sequence += 1;
+        let turn_id = match event {
+            AgentEvent::SessionStarted | AgentEvent::SessionResumed | AgentEvent::SessionEnded => {
+                None
+            }
+            _ => self.active_turn_id(),
+        };
         AgentEventEnvelope {
             event_id: EventId::new(uuid::Uuid::new_v4().to_string()),
             session_id: self.context.session_id.clone(),
             agent_session_id: self.context.agent_session_id.clone(),
-            turn_id: Some(self.context.turn_id.clone()),
+            turn_id,
             provider_id: self.context.provider_id.clone(),
             sequence: self.sequence,
             occurred_at: Utc::now(),
@@ -123,7 +140,14 @@ impl AcpEventMapper {
     /// envelope, `params` object, or bare update) into unified envelopes.
     pub fn translate_notification(&mut self, raw: &Value) -> Vec<AgentEventEnvelope> {
         let native = native_payload_for_update(raw);
+        let ignored_before = self.translator.ignored_other_sessions();
         let legacy_events = self.translator.translate(raw);
+        if self.translator.ignored_other_sessions() != ignored_before {
+            // The runtime broadcasts updates from every session sharing the
+            // ACP process. Never translate, allocate sequence, or emit a
+            // fallback Native/ConfigOptions event for a foreign session.
+            return Vec::new();
+        }
         if legacy_events.is_empty() {
             // Translator emitted no legacy events: config updates and other
             // informational/unknown updates are still surfaced as unified
@@ -449,7 +473,7 @@ impl AcpEventMapper {
                     })
                 });
                 let mut envelope = self.emit(event, native);
-                envelope.turn_id = Some(self.context.turn_id.clone());
+                envelope.turn_id = self.active_turn_id();
                 return vec![envelope];
             }
             LegacyEvent::Error {
@@ -475,7 +499,7 @@ impl AcpEventMapper {
                     })
                 });
                 let mut envelope = self.emit(event, native);
-                envelope.turn_id = Some(self.context.turn_id.clone());
+                envelope.turn_id = self.active_turn_id();
                 return vec![envelope];
             }
         };

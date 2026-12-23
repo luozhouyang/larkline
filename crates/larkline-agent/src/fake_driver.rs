@@ -1483,12 +1483,34 @@ impl AgentDriver for FakeAgentDriver {
         let handle = {
             let mut state = self.lock();
             self.ensure_usable(&state)?;
+            if state.sessions.contains_key(&request.context.session_id) {
+                return Err(AgentError::with_kind(
+                    AgentErrorKind::InvalidState,
+                    format!(
+                        "session `{}` is already registered with the fake driver",
+                        request.context.session_id
+                    ),
+                ));
+            }
+            if state
+                .sessions
+                .values()
+                .any(|session| session.handle.agent_session_id == request.agent_session_id)
+            {
+                return Err(AgentError::with_kind(
+                    AgentErrorKind::InvalidState,
+                    format!(
+                        "agent session `{}` is already registered with the fake driver",
+                        request.agent_session_id
+                    ),
+                ));
+            }
             let index = state.next_session;
             state.next_session += 1;
             let native_session_id = format!("fake-native-session-{index}");
             let handle = AgentSessionHandle {
                 session_id: request.context.session_id.clone(),
-                agent_session_id: AgentSessionRecordId::new(format!("fake-agent-session-{index}")),
+                agent_session_id: request.agent_session_id.clone(),
                 provider_id: self.config.provider_id.clone(),
                 transport: self.config.transport,
                 native_session_id: Some(native_session_id.clone()),
@@ -1533,11 +1555,31 @@ impl AgentDriver for FakeAgentDriver {
         let handle = {
             let mut state = self.lock();
             self.ensure_usable(&state)?;
-            let index = state.next_session;
-            state.next_session += 1;
+            if state.sessions.contains_key(&request.context.session_id) {
+                return Err(AgentError::with_kind(
+                    AgentErrorKind::InvalidState,
+                    format!(
+                        "session `{}` is already registered with the fake driver",
+                        request.context.session_id
+                    ),
+                ));
+            }
+            if state
+                .sessions
+                .values()
+                .any(|session| session.handle.agent_session_id == request.agent_session_id)
+            {
+                return Err(AgentError::with_kind(
+                    AgentErrorKind::InvalidState,
+                    format!(
+                        "agent session `{}` is already registered with the fake driver",
+                        request.agent_session_id
+                    ),
+                ));
+            }
             let handle = AgentSessionHandle {
                 session_id: request.context.session_id.clone(),
-                agent_session_id: AgentSessionRecordId::new(format!("fake-agent-session-{index}")),
+                agent_session_id: request.agent_session_id.clone(),
                 provider_id: self.config.provider_id.clone(),
                 transport: self.config.transport,
                 native_session_id: Some(request.native_session_id.clone()),
@@ -2033,8 +2075,10 @@ mod tests {
 
     fn start_request(ctx: DriverContext, sink: Arc<dyn AgentEventSink>) -> StartSessionRequest {
         let cwd = ctx.cwd.clone();
+        let agent_session_id = AgentSessionRecordId::new(format!("agent-{}", ctx.session_id));
         StartSessionRequest {
             context: ctx,
+            agent_session_id,
             cwd,
             model: None,
             effort: None,
@@ -2133,6 +2177,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(handle.session_id, SessionId::from("session-1"));
+        assert_eq!(
+            handle.agent_session_id,
+            AgentSessionRecordId::from("agent-session-1")
+        );
         assert_eq!(handle.provider_id, ProviderId::from("fake"));
         assert!(driver.has_session(&handle.session_id));
         assert!(handle.native_session_id.is_some());
@@ -2153,6 +2201,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resumed.native_session_id.as_deref(), Some("native-xyz"));
+        assert_eq!(
+            resumed.agent_session_id,
+            AgentSessionRecordId::from("old-agent-session")
+        );
         assert_eq!(event_kinds(&resume_sink.events()), vec!["session_resumed"]);
         assert_eq!(driver.session_count(), 2);
 

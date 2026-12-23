@@ -729,8 +729,16 @@ impl CoreRuntime {
     /// Ensure a resolved run cwd exists, falling back to the workspace default
     /// when it cannot be created (deleted, permissions, replaced by a file).
     pub(super) async fn ensure_run_cwd(&self, cwd: PathBuf) -> PathBuf {
-        match fs::create_dir_all(&cwd) {
-            Ok(()) => cwd,
+        match fs::create_dir_all(&cwd).and_then(|_| {
+            let canonical = fs::canonicalize(&cwd)?;
+            let metadata = fs::metadata(&canonical)?;
+            if metadata.is_dir() {
+                Ok(canonical)
+            } else {
+                Err(std::io::Error::other("workspace path is not a directory"))
+            }
+        }) {
+            Ok(canonical) => canonical,
             Err(err) => {
                 tracing::warn!(
                     cwd = %cwd.display(),

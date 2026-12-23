@@ -14,7 +14,7 @@ use serde_json::json;
 use larkline_core::application::recovery::{
     ProviderTurnInspector, ProviderTurnState, RecoveryManager,
 };
-use larkline_core::domain::durable::{OutboxEntry, OutboxStatus};
+use larkline_core::domain::durable::{OUTBOX_SENDING_TIMEOUT_SECS, OutboxEntry, OutboxStatus};
 use larkline_kernel::domain::agent_event::{AgentEvent, AgentEventEnvelope};
 use larkline_kernel::domain::ids::{
     AgentSessionRecordId, ConversationScopeId, EventId, InteractionId, ProfileId, ProviderId,
@@ -977,15 +977,17 @@ async fn recovery_manager_on_sqlite_never_replays_prompts() {
         TurnStatus::Completed
     );
 
-    // Interactions: expired keeps Expired; pending closed as Cancelled.
-    assert_eq!(
-        InteractionRepository::get(db, &InteractionId::new("i-expired"))
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        InteractionStatus::Expired
-    );
+    // Interactions: expired keeps Expired with a default cancel payload;
+    // pending is closed as Cancelled.
+    let expired = InteractionRepository::get(db, &InteractionId::new("i-expired"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(expired.status, InteractionStatus::Expired);
+    assert!(matches!(
+        expired.response,
+        Some(InteractionResponse::Cancelled { .. })
+    ));
     let live = InteractionRepository::get(db, &InteractionId::new("i-live"))
         .await
         .unwrap()
@@ -1034,6 +1036,14 @@ async fn legacy_import_dry_run_validates_then_imports_without_touching_files() {
     let root = dir.path();
     let profile_dir = root.join("profiles").join("bot");
     fs::create_dir_all(&profile_dir).unwrap();
+    let work_dir = root.join("work");
+    let project_dir = root.join("project");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::create_dir_all(&project_dir).unwrap();
+    let work_dir = fs::canonicalize(&work_dir).unwrap();
+    let project_dir = fs::canonicalize(&project_dir).unwrap();
+    let work_path = work_dir.to_string_lossy().to_string();
+    let project_path = project_dir.to_string_lossy().to_string();
 
     let config_json = json!({
         "schemaVersion": 2,
@@ -1048,7 +1058,7 @@ async fn legacy_import_dry_run_validates_then_imports_without_touching_files() {
                     }
                 },
                 "workspaces": {
-                    "default": "/tmp/larkline-legacy-work"
+                    "default": work_path
                 }
             }
         }
@@ -1056,14 +1066,14 @@ async fn legacy_import_dry_run_validates_then_imports_without_touching_files() {
     let sessions_json = json!({
         "oc_chat": {
             "sessionId": "native-123",
-            "cwd": "/tmp/larkline-legacy-work",
+            "cwd": work_path,
             "agentId": "codex",
             "updatedAt": 1_700_000_000_000u64
         }
     });
     let workspaces_json = json!({
-        "chats": { "oc_chat": { "cwd": "/tmp/larkline-legacy-work" } },
-        "named": { "proj": "/tmp/larkline-legacy-project" }
+        "chats": { "oc_chat": { "cwd": work_path } },
+        "named": { "proj": project_path }
     });
 
     let config_path = root.join("config.json");
@@ -1194,4 +1204,437 @@ fn legacy_import_validation_rejects_secret_fields() {
         "accounts": { "app": { "secret": { "source": "exec", "provider": "bridge", "id": "app-secret" } } }
     }));
     assert!(validate_legacy_import(&plan).is_ok());
+
+    // Extended denylist: api_key/password/cookie etc. and SecretRef extra
+    // fields are rejected.
+    for config in [
+        json!({"accounts": { "app": { "api_key": "literal" } }}),
+        json!({"password": "literal"}),
+        json!({"headers": {"Cookie": "session=abc"}}),
+        json!({"app": "Authorization: Bearer leaked-token"}),
+        json!({"accounts": { "app": { "secret": {
+            "source": "exec", "provider": "bridge", "id": "s", "leak": "x"
+        } } }}),
+    ] {
+        plan.profile_config = Some(config);
+        assert!(!validate_legacy_import(&plan).is_ok());
+    }
+}
+
+#[tokio::test]
+async fn outbox_stale_sending_is_reclaimed_and_concurrent_claim_single_winner() {
+    use larkline_core::ports::durable::OutboxRepository;
+    let store = SqliteStore::open_in_memory().unwrap();
+    let entry = outbox_entry(
+        "outbox-stale",
+        "feishu:card",
+        "turn-1",
+        1,
+        OutboxStatus::Pending,
+        None,
+    );
+    store.enqueue(&entry).await.unwrap();
+    let claimed = store.claim("outbox-stale", ts(0)).await.unwrap().unwrap();
+    assert_eq!(claimed.status, OutboxStatus::Sending);
+    assert_eq!(claimed.next_attempt_at, Some(ts(0)));
+    // Second immediate claim loses while sending and not yet stale.
+    assert!(store.claim("outbox-stale", ts(0)).await.unwrap().is_none());
+
+    // Crash between claim and mark_sent/mark_retry: not due before timeout,
+    // then reclaimable exactly at the timeout boundary.
+    assert!(
+        store
+            .due(ts(OUTBOX_SENDING_TIMEOUT_SECS - 1), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let due = store
+        .due(ts(OUTBOX_SENDING_TIMEOUT_SECS), 10)
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].id, "outbox-stale");
+    let reclaimed = store
+        .claim("outbox-stale", ts(OUTBOX_SENDING_TIMEOUT_SECS))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reclaimed.status, OutboxStatus::Sending);
+    assert_eq!(
+        reclaimed.next_attempt_at,
+        Some(ts(OUTBOX_SENDING_TIMEOUT_SECS))
+    );
+    assert!(
+        store
+            .claim("outbox-stale", ts(OUTBOX_SENDING_TIMEOUT_SECS))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    store
+        .mark_sent("outbox-stale", ts(OUTBOX_SENDING_TIMEOUT_SECS + 1))
+        .await
+        .unwrap();
+    let sent = store.get("outbox-stale").await.unwrap().unwrap();
+    assert_eq!(sent.status, OutboxStatus::Sent);
+
+    // Concurrent claims have exactly one winner.
+    let entry = outbox_entry(
+        "outbox-concurrent",
+        "feishu:card",
+        "turn-2",
+        1,
+        OutboxStatus::Pending,
+        None,
+    );
+    store.enqueue(&entry).await.unwrap();
+    let now = ts(0);
+    let (left, right) = tokio::join!(
+        store.claim("outbox-concurrent", now),
+        store.claim("outbox-concurrent", now),
+    );
+    let winners = usize::from(left.unwrap().is_some()) + usize::from(right.unwrap().is_some());
+    assert_eq!(winners, 1);
+}
+
+#[tokio::test]
+async fn event_and_outbox_payloads_scrub_secrets_before_sqlite() {
+    use larkline_core::ports::durable::{EventRepository, OutboxRepository};
+    let store = SqliteStore::open_in_memory().unwrap();
+
+    let event = event_envelope(
+        "event-secret",
+        1,
+        "hello alice Authorization: Bearer super-secret-token password=hunter2",
+    );
+    assert!(store.append(&event, ts(10)).await.unwrap());
+    let stored = EventRepository::get(&store, &EventId::new("event-secret"))
+        .await
+        .unwrap()
+        .unwrap();
+    let AgentEvent::TextDelta { text, .. } = &stored.envelope.event else {
+        panic!("expected text delta");
+    };
+    assert!(!text.contains("super-secret-token"), "{text}");
+    assert!(!text.contains("hunter2"), "{text}");
+    assert!(text.contains("alice"), "{text}");
+    assert!(text.contains("[REDACTED]"), "{text}");
+
+    let raw_payload: String = store
+        .lock_conn()
+        .query_row(
+            "SELECT payload_json FROM events WHERE event_id = ?1",
+            ["event-secret"],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!raw_payload.contains("super-secret-token"), "{raw_payload}");
+    assert!(!raw_payload.contains("hunter2"), "{raw_payload}");
+    assert!(raw_payload.contains("alice"), "{raw_payload}");
+
+    let mut entry = outbox_entry(
+        "outbox-secret",
+        "feishu:card",
+        "turn-secret",
+        1,
+        OutboxStatus::Pending,
+        None,
+    );
+    entry.payload = json!({
+        "authorization": "Bearer outbox-secret-token",
+        "api_key": "sk-outbox-key",
+        "user": "alice",
+        "nested": { "password": "nested-password", "id": "keep-id" },
+        "secret": { "source": "exec", "provider": "bridge", "id": "secret-ref", "leak": "x" }
+    });
+    store.enqueue(&entry).await.unwrap();
+    let raw_payload: String = store
+        .lock_conn()
+        .query_row(
+            "SELECT payload_json FROM outbox WHERE id = ?1",
+            ["outbox-secret"],
+            |row| row.get(0),
+        )
+        .unwrap();
+    for secret in ["outbox-secret-token", "sk-outbox-key", "nested-password"] {
+        assert!(!raw_payload.contains(secret), "{raw_payload}");
+    }
+    assert!(raw_payload.contains("keep-id"), "{raw_payload}");
+    assert!(raw_payload.contains("\"user\":\"alice\""), "{raw_payload}");
+    assert!(raw_payload.contains("secret-ref"), "{raw_payload}");
+    assert!(!raw_payload.contains("\"leak\""), "{raw_payload}");
+    assert!(raw_payload.contains("[REDACTED]"), "{raw_payload}");
+    let stored = OutboxRepository::get(&store, "outbox-secret")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.payload["user"], json!("alice"));
+    assert_eq!(stored.payload["nested"]["id"], json!("keep-id"));
+    assert_eq!(
+        stored.payload["secret"],
+        json!({"source": "exec", "provider": "bridge", "id": "secret-ref"})
+    );
+    assert_eq!(stored.payload["authorization"], json!("[REDACTED]"));
+}
+
+#[test]
+fn profile_config_scrub_redacts_extended_denylist_and_trims_secret_refs() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    store
+        .upsert_profile_config(
+            "bot",
+            "bot",
+            &json!({
+                "agentKind": "claude",
+                "accounts": {
+                    "app": {
+                        "id": "cli_test",
+                        "secret": {
+                            "source": "exec",
+                            "provider": "bridge",
+                            "id": "app-secret",
+                            "extra": "leak-field",
+                            "value": "literal-value"
+                        }
+                    }
+                },
+                "headers": {
+                    "Authorization": "Bearer header-secret",
+                    "X-Api-Key": "header-key",
+                    "Cookie": "session=cookie-secret"
+                },
+                "password": "profile-password",
+                "note": "api_key=inline-secret user=alice"
+            }),
+        )
+        .unwrap();
+    let stored = store.get_profile_config("bot").unwrap().unwrap();
+    let serialized = serde_json::to_string(&stored.config).unwrap();
+    for secret in [
+        "header-secret",
+        "header-key",
+        "cookie-secret",
+        "profile-password",
+        "inline-secret",
+        "leak-field",
+        "literal-value",
+    ] {
+        assert!(!serialized.contains(secret), "{serialized}");
+    }
+    assert_eq!(stored.config["agentKind"], json!("claude"));
+    assert_eq!(
+        stored.config["accounts"]["app"]["secret"],
+        json!({"source": "exec", "provider": "bridge", "id": "app-secret"})
+    );
+    assert!(serialized.contains("alice"), "{serialized}");
+}
+
+#[test]
+fn diagnostics_reports_schema_counts_without_async() {
+    use larkline_core::ports::durable::{InteractionRepository, OutboxRepository, TurnRepository};
+    let store = SqliteStore::open_in_memory().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        OutboxRepository::enqueue(
+            &store,
+            &outbox_entry(
+                "o-pending",
+                "feishu:card",
+                "t-1",
+                1,
+                OutboxStatus::Pending,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        OutboxRepository::enqueue(
+            &store,
+            &outbox_entry(
+                "o-retry",
+                "feishu:card",
+                "t-2",
+                1,
+                OutboxStatus::Retry,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        OutboxRepository::enqueue(
+            &store,
+            &outbox_entry(
+                "o-sending",
+                "feishu:card",
+                "t-3",
+                1,
+                OutboxStatus::Sending,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        InteractionRepository::insert(
+            &store,
+            &interaction("diag-interaction", "turn-diag", Some(ts(600))),
+        )
+        .await
+        .unwrap();
+        TurnRepository::insert(
+            &store,
+            &turn(
+                "turn-unknown-diag",
+                "key-unknown-diag",
+                1,
+                TurnStatus::Unknown,
+            ),
+        )
+        .await
+        .unwrap();
+    });
+
+    let diagnostics = store.diagnostics().unwrap();
+    assert_eq!(diagnostics.schema_version, 1);
+    assert_eq!(diagnostics.expected_schema_version, 1);
+    assert_eq!(diagnostics.last_migration_version, Some(1));
+    assert!(
+        diagnostics
+            .last_migration_description
+            .as_deref()
+            .is_some_and(|description| !description.is_empty())
+    );
+    assert_eq!(diagnostics.outbox_pending, 1);
+    assert_eq!(diagnostics.outbox_retry, 1);
+    assert_eq!(diagnostics.outbox_sending, 1);
+    assert_eq!(diagnostics.interactions_pending, 1);
+    assert_eq!(diagnostics.turns_unknown, 1);
+}
+
+#[tokio::test]
+async fn events_list_by_session_orders_by_occurred_at_across_agent_sessions() {
+    use larkline_core::ports::durable::EventRepository;
+    let store = SqliteStore::open_in_memory().unwrap();
+    let base = AgentEventEnvelope {
+        event_id: EventId::new("evt-agent1-seq1"),
+        session_id: SessionId::new("session-order"),
+        agent_session_id: AgentSessionRecordId::new("agent-1"),
+        turn_id: Some(TurnId::new("turn-1")),
+        provider_id: ProviderId::new("claude"),
+        sequence: 1,
+        occurred_at: ts(10),
+        event: AgentEvent::TextDelta {
+            message_id: None,
+            text: "agent1-first".to_string(),
+        },
+        native: None,
+    };
+    let mut agent2 = base.clone();
+    agent2.event_id = EventId::new("evt-agent2-seq1");
+    agent2.agent_session_id = AgentSessionRecordId::new("agent-2");
+    agent2.sequence = 1;
+    agent2.occurred_at = ts(1);
+    let mut agent1_second = base.clone();
+    agent1_second.event_id = EventId::new("evt-agent1-seq2");
+    agent1_second.sequence = 2;
+    agent1_second.occurred_at = ts(20);
+    for event in [&base, &agent2, &agent1_second] {
+        assert!(store.append(event, ts(30)).await.unwrap());
+    }
+    let events = store
+        .list_by_session(&SessionId::new("session-order"))
+        .await
+        .unwrap();
+    let ids: Vec<String> = events
+        .iter()
+        .map(|event| event.envelope.event_id.to_string())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "evt-agent2-seq1".to_string(),
+            "evt-agent1-seq1".to_string(),
+            "evt-agent1-seq2".to_string()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn legacy_import_skips_unresolved_paths_and_resolves_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let profile_dir = root.join("profiles").join("bot");
+    fs::create_dir_all(&profile_dir).unwrap();
+    let real_dir = root.join("real");
+    fs::create_dir_all(&real_dir).unwrap();
+    let real_dir = fs::canonicalize(&real_dir).unwrap();
+    let link_dir = root.join("link");
+    std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+    let unresolved = root.join("does-not-exist");
+
+    let config_json = json!({
+        "schemaVersion": 2,
+        "activeProfile": "bot",
+        "profiles": {
+            "bot": {
+                "agentKind": "claude",
+                "workspaces": { "default": real_dir.to_string_lossy() }
+            }
+        }
+    });
+    let workspaces_json = json!({
+        "named": {
+            "linked": link_dir.to_string_lossy(),
+            "missing": unresolved.to_string_lossy()
+        }
+    });
+    fs::write(
+        root.join("config.json"),
+        serde_json::to_vec_pretty(&config_json).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        profile_dir.join("workspaces.json"),
+        serde_json::to_vec_pretty(&workspaces_json).unwrap(),
+    )
+    .unwrap();
+    // Empty sessions file is valid legacy state.
+    fs::write(profile_dir.join("sessions.json"), "{}").unwrap();
+
+    let plan = plan_legacy_import(root, "bot").unwrap();
+    assert!(
+        plan.warnings
+            .iter()
+            .any(|warning| warning.contains("missing") && warning.contains("skipped")),
+        "warnings: {:?}",
+        plan.warnings
+    );
+    let validation = validate_legacy_import(&plan);
+    assert!(validation.is_ok(), "issues: {:?}", validation.issues);
+    assert!(
+        plan.workspaces
+            .iter()
+            .all(|workspace| workspace.canonical_path == real_dir
+                && workspace.canonical_path.is_dir()
+                && workspace.canonical_path != link_dir)
+    );
+    assert_eq!(plan.workspaces.len(), 1);
+
+    // Raw/relative/non-canonical paths in a plan are rejected by validation.
+    let mut bad = super::legacy::LegacyImportPlan {
+        profile_id: "bot".to_string(),
+        profile_name: "bot".to_string(),
+        workspaces: vec![Workspace {
+            id: WorkspaceId::new("workspace:bad"),
+            profile_id: ProfileId::new("bot"),
+            name: "bad".to_string(),
+            canonical_path: root.join("real").join("..").join("real"),
+            created_at: ts(0),
+            updated_at: ts(0),
+        }],
+        ..Default::default()
+    };
+    assert!(!validate_legacy_import(&bad).is_ok());
+    bad.workspaces[0].canonical_path = Path::new("relative/path").to_path_buf();
+    assert!(!validate_legacy_import(&bad).is_ok());
 }

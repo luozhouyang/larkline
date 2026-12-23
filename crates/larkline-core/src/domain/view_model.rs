@@ -682,11 +682,13 @@ impl ConversationView {
     }
 
     fn record_permission(&mut self, request: &PermissionRequest, now: DateTime<Utc>) {
-        if !self
+        let inserted = if self
             .interactions
             .iter()
             .any(|interaction| interaction.id == request.id)
         {
+            false
+        } else {
             self.interactions.push(InteractionView {
                 id: request.id.clone(),
                 provider_id: request.provider_id.clone(),
@@ -696,18 +698,24 @@ impl ConversationView {
                 requested_at: now,
                 resolved_at: None,
             });
-        }
-        if !self.status.is_terminal() {
+            true
+        };
+        // Only a newly inserted pending interaction blocks the turn; a
+        // duplicate or already-resolved request must not leave the view
+        // stuck in WaitingForInteraction.
+        if inserted && !self.status.is_terminal() {
             self.status = ConversationStatus::WaitingForInteraction;
         }
     }
 
     fn record_question(&mut self, request: &QuestionRequest, now: DateTime<Utc>) {
-        if !self
+        let inserted = if self
             .interactions
             .iter()
             .any(|interaction| interaction.id == request.id)
         {
+            false
+        } else {
             self.interactions.push(InteractionView {
                 id: request.id.clone(),
                 provider_id: request.provider_id.clone(),
@@ -717,8 +725,9 @@ impl ConversationView {
                 requested_at: now,
                 resolved_at: None,
             });
-        }
-        if !self.status.is_terminal() {
+            true
+        };
+        if inserted && !self.status.is_terminal() {
             self.status = ConversationStatus::WaitingForInteraction;
         }
     }
@@ -1066,6 +1075,94 @@ mod tests {
                 .iter()
                 .all(|interaction| interaction.status.is_terminal())
         );
+    }
+
+    #[test]
+    fn duplicate_resolved_interactions_do_not_reenter_waiting() {
+        let now = now();
+        let turn = TurnId::new("turn-1");
+        let mut view = view();
+        view.apply(&envelope(
+            1,
+            AgentEvent::TurnStarted,
+            Some(turn.clone()),
+            now,
+        ))
+        .unwrap();
+
+        let permission = PermissionRequest {
+            id: InteractionId::new("perm-dup"),
+            session_id: SessionId::new("sess-1"),
+            agent_session_id: AgentSessionRecordId::new("agent-sess-1"),
+            turn_id: turn.clone(),
+            provider_id: ProviderId::new("pi"),
+            kind: PermissionKind::Tool,
+            title: "Run".into(),
+            description: None,
+            resource: None,
+            command: None,
+            options: vec![],
+            expires_at: None,
+        };
+        view.apply(&envelope(
+            2,
+            AgentEvent::PermissionRequested {
+                request: permission.clone(),
+            },
+            Some(turn.clone()),
+            now,
+        ))
+        .unwrap();
+        assert_eq!(view.status, ConversationStatus::WaitingForInteraction);
+        assert!(view.resolve_interaction(&permission.id, InteractionStatus::Responded, now));
+        assert_eq!(view.status, ConversationStatus::Running);
+
+        // A duplicate event for the already-resolved interaction must not
+        // leave the view stuck waiting again.
+        view.apply(&envelope(
+            3,
+            AgentEvent::PermissionRequested {
+                request: permission,
+            },
+            Some(turn.clone()),
+            now,
+        ))
+        .unwrap();
+        assert_eq!(view.status, ConversationStatus::Running);
+        assert!(!view.has_pending_interactions());
+        assert_eq!(view.interactions.len(), 1);
+
+        let question = QuestionRequest {
+            id: InteractionId::new("q-dup"),
+            session_id: SessionId::new("sess-1"),
+            agent_session_id: AgentSessionRecordId::new("agent-sess-1"),
+            turn_id: turn.clone(),
+            provider_id: ProviderId::new("pi"),
+            title: "Pick".into(),
+            questions: vec![],
+            expires_at: None,
+        };
+        view.apply(&envelope(
+            4,
+            AgentEvent::QuestionRequested {
+                request: question.clone(),
+            },
+            Some(turn.clone()),
+            now,
+        ))
+        .unwrap();
+        assert_eq!(view.status, ConversationStatus::WaitingForInteraction);
+        assert!(view.resolve_interaction(&question.id, InteractionStatus::Cancelled, now));
+        assert_eq!(view.status, ConversationStatus::Running);
+        view.apply(&envelope(
+            5,
+            AgentEvent::QuestionRequested { request: question },
+            Some(turn),
+            now,
+        ))
+        .unwrap();
+        assert_eq!(view.status, ConversationStatus::Running);
+        assert!(!view.has_pending_interactions());
     }
 
     #[test]

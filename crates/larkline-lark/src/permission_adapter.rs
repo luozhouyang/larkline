@@ -19,6 +19,7 @@ use std::fmt;
 
 use serde_json::{Map, Value, json};
 
+use larkline_core::application::interactions::policy::redact_sensitive_text;
 use larkline_core::application::permissions::{
     DEFAULT_INTERACTION_TIMEOUT_SECS, decision_for_option, provider_option_id_for,
 };
@@ -35,8 +36,8 @@ use larkline_kernel::domain::event::{
 };
 use larkline_kernel::domain::ids::InteractionId;
 use larkline_kernel::domain::interaction::{
-    InteractionPayload, PendingInteraction, PermissionDecision, PermissionOption,
-    PermissionRequest, QuestionAnswer, QuestionRequest, QuestionResponse,
+    InteractionPayload, InteractionStatus, PendingInteraction, PermissionDecision,
+    PermissionOption, PermissionRequest, QuestionAnswer, QuestionRequest, QuestionResponse,
 };
 use larkline_kernel::domain::permission::PermissionOptionKind;
 
@@ -396,7 +397,7 @@ fn permission_preview(request: &PermissionRequest) -> String {
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        parts.push(format!("$ {command}"));
+        parts.push(format!("$ {}", redact_sensitive_text(command)));
     }
     if let Some(resource) = request
         .resource
@@ -404,7 +405,7 @@ fn permission_preview(request: &PermissionRequest) -> String {
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        parts.push(format!("资源：{resource}"));
+        parts.push(format!("资源：{}", redact_sensitive_text(resource)));
     }
     if let Some(description) = request
         .description
@@ -412,12 +413,12 @@ fn permission_preview(request: &PermissionRequest) -> String {
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        parts.push(description.to_string());
+        parts.push(redact_sensitive_text(description));
     }
     if parts.is_empty() {
-        request.title.clone()
+        redact_sensitive_text(&request.title)
     } else {
-        parts.join("\n")
+        redact_sensitive_text(&parts.join("\n"))
     }
 }
 
@@ -454,8 +455,8 @@ pub fn build_permission_card(
     PermissionCardModel {
         interaction_id: request.id.clone(),
         provider_id: request.provider_id.to_string(),
-        title: request.title.clone(),
-        description: request.description.clone(),
+        title: redact_sensitive_text(&request.title),
+        description: request.description.as_deref().map(redact_sensitive_text),
         preview: permission_preview(request),
         kind_label: permission_kind_label(&request.kind),
         scope: binding.scope.to_string(),
@@ -578,6 +579,10 @@ pub enum CallbackValidationError {
     ScopeMismatch,
     #[error("interaction has expired")]
     Expired,
+    #[error("interaction has no local deadline")]
+    MissingDeadline,
+    #[error("interaction has already been resolved")]
+    AlreadyResolved,
     #[error("only the initiating operator can respond")]
     UnauthorizedOperator,
     #[error("callback token was rejected")]
@@ -599,6 +604,8 @@ impl CallbackValidationError {
             Self::ProfileMismatch => "profile_mismatch",
             Self::ScopeMismatch => "scope_mismatch",
             Self::Expired => "expired",
+            Self::MissingDeadline => "missing_deadline",
+            Self::AlreadyResolved => "already_resolved",
             Self::UnauthorizedOperator => "unauthorized_operator",
             Self::TokenRejected => "token_rejected",
             Self::InvalidAction => "invalid_action",
@@ -794,13 +801,19 @@ fn validate_common(
         if !matches_kind {
             return Err(CallbackValidationError::WrongInteractionKind);
         }
+        // A callback may only resolve a still-pending row. Resolving means a
+        // decision is already in flight; terminal states must never re-enter.
+        if pending.status != InteractionStatus::Pending {
+            return Err(CallbackValidationError::AlreadyResolved);
+        }
     }
     if payload.action.is_empty() {
         return Err(CallbackValidationError::Malformed(
             "missing callback action".into(),
         ));
     }
-    if payload.scope.is_empty() || (!context.scope.is_empty() && payload.scope != context.scope) {
+    if context.scope.trim().is_empty() || payload.scope.is_empty() || payload.scope != context.scope
+    {
         return Err(CallbackValidationError::ScopeMismatch);
     }
     if payload.operator.is_empty() || context.clicker_open_id.trim().is_empty() {
@@ -809,38 +822,55 @@ fn validate_common(
     if payload.operator != context.clicker_open_id {
         return Err(CallbackValidationError::UnauthorizedOperator);
     }
-    if let Some(expected) = context.expected_initiator
-        && payload.operator != expected
-    {
+    let expected_initiator = context
+        .expected_initiator
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or(CallbackValidationError::UnauthorizedOperator)?;
+    if payload.operator != expected_initiator {
         return Err(CallbackValidationError::UnauthorizedOperator);
     }
-    if let Some(expected) = context.expected_profile_id {
-        if payload.profile_id.as_deref() != Some(expected) {
-            return Err(CallbackValidationError::ProfileMismatch);
+    let expected_profile = context
+        .expected_profile_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or(CallbackValidationError::ProfileMismatch)?;
+    if payload.profile_id.as_deref() != Some(expected_profile) {
+        return Err(CallbackValidationError::ProfileMismatch);
+    }
+    if let Some(actual) = context.profile_id
+        && actual != expected_profile
+    {
+        return Err(CallbackValidationError::ProfileMismatch);
+    }
+
+    let pending_expiry_ms = pending.and_then(|pending| {
+        let payload_expiry = match &pending.payload {
+            InteractionPayload::Permission(request) => request.expires_at,
+            InteractionPayload::Question(request) => request.expires_at,
+        };
+        match (pending.expires_at, payload_expiry) {
+            (Some(stored), Some(payload)) => Some(stored.min(payload)),
+            (Some(stored), None) => Some(stored),
+            (None, Some(payload)) => Some(payload),
+            (None, None) => None,
         }
-    } else if let (Some(claimed), Some(actual)) =
-        (payload.profile_id.as_deref(), context.profile_id)
-        && claimed != actual
-    {
-        return Err(CallbackValidationError::ProfileMismatch);
-    }
-    if let (Some(claimed), Some(actual)) = (payload.profile_id.as_deref(), context.profile_id)
-        && claimed != actual
-    {
-        return Err(CallbackValidationError::ProfileMismatch);
-    }
-    let effective_expiry = pending
-        .and_then(|pending| pending.expires_at)
         .map(|expires_at| expires_at.timestamp_millis())
-        .or(expires_at_ms)
-        .or(context.expires_at_ms);
-    if effective_expiry.is_some_and(|expires_at| context.now_ms >= expires_at) {
+    });
+    // Fail closed on the earliest known deadline: no deadline is not allowed.
+    let effective_expiry = [pending_expiry_ms, expires_at_ms, context.expires_at_ms]
+        .into_iter()
+        .flatten()
+        .min()
+        .ok_or(CallbackValidationError::MissingDeadline)?;
+    if context.now_ms >= effective_expiry {
         return Err(CallbackValidationError::Expired);
     }
-    if let Some(tokens) = tokens
-        && (payload.token.is_empty()
-            || !tokens.verify(context.scope, &payload.action, &payload.token))
-    {
+
+    let Some(tokens) = tokens else {
+        return Err(CallbackValidationError::TokenRejected);
+    };
+    if payload.token.is_empty() || !tokens.verify(context.scope, &payload.action, &payload.token) {
         return Err(CallbackValidationError::TokenRejected);
     }
     Ok(())
@@ -964,8 +994,13 @@ fn decision_matches_option(decision: &PermissionDecision, option: &PermissionOpt
 
 /// Validate a Feishu permission card callback against the unified request.
 ///
-/// Pure: no network or clock access; `context.now_ms` and optional `tokens`
-/// supply the required security inputs.
+/// Pure: no network or clock access; `context.now_ms`, token verification and
+/// the expected profile/initiator/scope are required and fail closed.
+///
+/// When `pending` is supplied it must be `Pending` (terminal/resolving rows
+/// are rejected). The stateless fallback (`pending = None`) cannot check
+/// single-use itself: callers MUST pass the result to an atomic repository
+/// `InteractionRepository::resolve` and treat a `false` return as a duplicate.
 pub fn validate_permission_callback(
     request: &PermissionRequest,
     pending: Option<&PendingInteraction>,
@@ -1068,13 +1103,7 @@ pub fn validate_permission_callback(
             PermissionDecision::AllowOnce => request
                 .options
                 .iter()
-                .find(|option| option.kind == PermissionOptionKind::AllowOnce)
-                .or_else(|| {
-                    request
-                        .options
-                        .iter()
-                        .find(|option| option.kind == PermissionOptionKind::AllowAlways)
-                }),
+                .find(|option| option.kind == PermissionOptionKind::AllowOnce),
             PermissionDecision::AllowAlways => request
                 .options
                 .iter()
@@ -1225,6 +1254,10 @@ fn value_to_answers(value: &Value) -> Vec<String> {
 }
 
 /// Validate a Feishu question card callback against the unified request.
+///
+/// Like [`validate_permission_callback`], token, profile, initiator and scope
+/// are required; a supplied `pending` row must still be `Pending`, and
+/// stateless callers must enforce single-use through the repository result.
 pub fn validate_question_callback(
     request: &QuestionRequest,
     pending: Option<&PendingInteraction>,
@@ -1528,6 +1561,7 @@ mod tests {
         CallbackValidationContext::new("ou_initiator", "oc_chat", BASE_MS)
             .with_expected_profile("profile-1")
             .with_expected_initiator("ou_initiator")
+            .with_expires_at_ms(BASE_MS + 60_000)
     }
 
     #[test]
@@ -1700,7 +1734,9 @@ mod tests {
             CallbackValidationError::UnauthorizedOperator
         );
         let wrong_expected = CallbackValidationContext::new("ou_other", "oc_chat", BASE_MS)
-            .with_expected_initiator("ou_other");
+            .with_expected_profile("profile-1")
+            .with_expected_initiator("ou_other")
+            .with_expires_at_ms(BASE_MS + 60_000);
         let mut tampered_operator = payload.clone();
         tampered_operator.operator = "ou_other".into();
         assert_eq!(
@@ -1733,7 +1769,8 @@ mod tests {
         // Profile mismatch.
         let wrong_profile = CallbackValidationContext::new("ou_initiator", "oc_chat", BASE_MS)
             .with_expected_profile("profile-2")
-            .with_expected_initiator("ou_initiator");
+            .with_expected_initiator("ou_initiator")
+            .with_expires_at_ms(BASE_MS + 60_000);
         assert_eq!(
             validate_permission_callback(&request, None, &payload, &wrong_profile, Some(&tokens))
                 .unwrap_err(),
@@ -1743,6 +1780,7 @@ mod tests {
         // Expired.
         let expired = CallbackValidationContext::new("ou_initiator", "oc_chat", BASE_MS)
             .with_expected_profile("profile-1")
+            .with_expected_initiator("ou_initiator")
             .with_expires_at_ms(BASE_MS - 1);
         assert_eq!(
             validate_permission_callback(&request, None, &payload, &expired, Some(&tokens))
@@ -1916,5 +1954,186 @@ mod tests {
                 .unwrap_err(),
             CallbackValidationError::Expired
         );
+    }
+
+    fn dated_context(now_ms: i64, expires_at_ms: i64) -> CallbackValidationContext<'static> {
+        CallbackValidationContext::new("ou_initiator", "oc_chat", now_ms)
+            .with_expected_profile("profile-1")
+            .with_expected_initiator("ou_initiator")
+            .with_expires_at_ms(expires_at_ms)
+    }
+
+    /// Build a request with a concrete RFC3339 deadline through serde so the
+    /// test does not need a direct chrono dependency.
+    fn request_with_expires_at(rfc3339: &str) -> PermissionRequest {
+        let mut value = serde_json::to_value(permission_request()).unwrap();
+        value["expires_at"] = json!(rfc3339);
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn callback_validation_fails_closed_without_token_context_or_deadline() {
+        let request = permission_request();
+        let tokens = TestTokens;
+        let model = build_permission_card(&request, &binding(), &tokens);
+        let payload = CallbackPayload::from_value(&callback_values(&model.to_card())[0]).unwrap();
+
+        // Missing token port is never treated as "skip verification".
+        assert_eq!(
+            validate_permission_callback(&request, None, &payload, &context(), None).unwrap_err(),
+            CallbackValidationError::TokenRejected
+        );
+
+        // Missing expected profile / initiator are rejected.
+        let no_initiator = CallbackValidationContext::new("ou_initiator", "oc_chat", BASE_MS)
+            .with_expected_profile("profile-1")
+            .with_expires_at_ms(BASE_MS + 60_000);
+        assert_eq!(
+            validate_permission_callback(&request, None, &payload, &no_initiator, Some(&tokens))
+                .unwrap_err(),
+            CallbackValidationError::UnauthorizedOperator
+        );
+        let no_profile = CallbackValidationContext::new("ou_initiator", "oc_chat", BASE_MS)
+            .with_expected_initiator("ou_initiator")
+            .with_expires_at_ms(BASE_MS + 60_000);
+        assert_eq!(
+            validate_permission_callback(&request, None, &payload, &no_profile, Some(&tokens))
+                .unwrap_err(),
+            CallbackValidationError::ProfileMismatch
+        );
+        let empty_scope = CallbackValidationContext::new("ou_initiator", "", BASE_MS)
+            .with_expected_profile("profile-1")
+            .with_expected_initiator("ou_initiator")
+            .with_expires_at_ms(BASE_MS + 60_000);
+        assert_eq!(
+            validate_permission_callback(&request, None, &payload, &empty_scope, Some(&tokens))
+                .unwrap_err(),
+            CallbackValidationError::ScopeMismatch
+        );
+
+        // No local deadline at all is rejected.
+        let no_deadline = CallbackValidationContext::new("ou_initiator", "oc_chat", BASE_MS)
+            .with_expected_profile("profile-1")
+            .with_expected_initiator("ou_initiator");
+        assert_eq!(
+            validate_permission_callback(&request, None, &payload, &no_deadline, Some(&tokens))
+                .unwrap_err(),
+            CallbackValidationError::MissingDeadline
+        );
+
+        // Earliest deadline wins: request deadline precedes context deadline.
+        let short_request = request_with_expires_at("2023-11-14T22:13:21Z");
+        assert_eq!(
+            validate_permission_callback(
+                &short_request,
+                None,
+                &payload,
+                &dated_context(BASE_MS + 2_000, BASE_MS + 60_000),
+                Some(&tokens)
+            )
+            .unwrap_err(),
+            CallbackValidationError::Expired
+        );
+    }
+
+    #[test]
+    fn callbacks_require_pending_row_and_reject_allow_once_allow_always_pairing() {
+        let request = permission_request();
+        let tokens = TestTokens;
+        let model = build_permission_card(&request, &binding(), &tokens);
+        let payload = CallbackPayload::from_value(&callback_values(&model.to_card())[0]).unwrap();
+
+        let pending_request = request_with_expires_at("2023-11-14T22:14:20Z");
+        let deadline = pending_request.expires_at;
+        let pending = |status| PendingInteraction {
+            id: pending_request.id.clone(),
+            session_id: pending_request.session_id.clone(),
+            agent_session_id: pending_request.agent_session_id.clone(),
+            turn_id: pending_request.turn_id.clone(),
+            provider_id: pending_request.provider_id.clone(),
+            payload: InteractionPayload::Permission(pending_request.clone()),
+            status,
+            requested_at: deadline.expect("deadline present"),
+            expires_at: deadline,
+            responded_at: None,
+            responder_user_id: None,
+            response: None,
+        };
+        assert!(
+            validate_permission_callback(
+                &request,
+                Some(&pending(InteractionStatus::Pending)),
+                &payload,
+                &context(),
+                Some(&tokens)
+            )
+            .is_ok()
+        );
+        for status in [
+            InteractionStatus::Responded,
+            InteractionStatus::Expired,
+            InteractionStatus::Cancelled,
+            InteractionStatus::Resolving,
+        ] {
+            assert_eq!(
+                validate_permission_callback(
+                    &request,
+                    Some(&pending(status)),
+                    &payload,
+                    &context(),
+                    Some(&tokens)
+                )
+                .unwrap_err(),
+                CallbackValidationError::AlreadyResolved,
+                "status {status:?} must not resolve"
+            );
+        }
+
+        // Explicit allow_once paired with the provider's allow_always id must
+        // be rejected rather than silently escalating the permanent grant.
+        let legacy_action = approval_action("allow", "p-1", "ou_initiator", 42);
+        let mixed = CallbackPayload {
+            action: legacy_action.clone(),
+            token: tokens.sign("oc_chat", &legacy_action),
+            scope: "oc_chat".into(),
+            operator: "ou_initiator".into(),
+            request_id: "p-1".into(),
+            run_id: Some(42),
+            decision: Some("allow".into()),
+            provider_option_id: Some("prov-always".into()),
+            profile_id: Some("profile-1".into()),
+            ..CallbackPayload::default()
+        };
+        assert!(matches!(
+            validate_permission_callback(&request, None, &mixed, &context(), Some(&tokens))
+                .unwrap_err(),
+            CallbackValidationError::IllegalOption(_)
+        ));
+    }
+
+    #[test]
+    fn permission_card_previews_and_descriptions_redact_secrets() {
+        let mut request = permission_request();
+        request.command = Some(
+            "curl -H 'Authorization: Bearer super-secret-token' https://example.com".to_string(),
+        );
+        request.description = Some("password=hunter2 user=alice".to_string());
+        let tokens = TestTokens;
+        let model = build_permission_card(&request, &binding(), &tokens);
+        assert!(
+            !model.preview.contains("super-secret-token"),
+            "{}",
+            model.preview
+        );
+        assert!(!model.preview.contains("hunter2"), "{}", model.preview);
+        assert!(model.preview.contains("[REDACTED]"), "{}", model.preview);
+        assert!(model.preview.contains("alice"), "{}", model.preview);
+        assert_eq!(
+            model.description.as_deref(),
+            Some("password=[REDACTED] user=alice")
+        );
+        let card = model.to_card().to_string();
+        assert!(!card.contains("super-secret-token"), "{card}");
+        assert!(!card.contains("hunter2"), "{card}");
     }
 }

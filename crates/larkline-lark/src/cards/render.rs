@@ -49,6 +49,7 @@
 
 use serde_json::{Value, json};
 
+use larkline_core::application::interactions::policy::redact_sensitive_text;
 #[cfg(test)]
 use larkline_core::application::presentation::card_status;
 use larkline_core::application::presentation::cards::*;
@@ -57,7 +58,6 @@ use larkline_core::application::presentation::{
     footer_status_text,
 };
 use larkline_core::domain::presentation::*;
-use larkline_core::domain::text::mask_emails;
 #[cfg(test)]
 use larkline_kernel::domain::elicitation::ElicitationForm;
 use larkline_kernel::domain::elicitation::{FormField, FormFieldKind};
@@ -583,7 +583,13 @@ fn tool_input_md(tool: &ToolCall) -> String {
     }
 }
 
-/// Mask raw emails across every string in the card (TS `deepMaskEmails`).
+/// Mask emails and conservatively redact embedded secrets before rendering.
+fn mask_emails(text: &str) -> String {
+    larkline_core::domain::text::mask_emails(&redact_sensitive_text(text))
+}
+
+/// Mask raw emails and embedded secrets across every string in the card
+/// (TS `deepMaskEmails` plus secret redaction).
 fn mask_card_emails(value: &mut Value) {
     match value {
         Value::String(text) => {
@@ -1640,6 +1646,67 @@ pub fn approval_decided_card(tool_name: &str, status: &str) -> Value {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+    use larkline_kernel::domain::permission::PermissionOptionKind;
+
+    #[test]
+    fn permission_and_approval_cards_redact_secrets_in_previews() {
+        let options = vec![AcpPermissionCardOption {
+            option_index: 0,
+            name: "Allow once".into(),
+            kind: PermissionOptionKind::AllowOnce,
+            action: "acp_permission:0:7:req-1:ou_1".into(),
+            token: "tok-0".into(),
+        }];
+        let card = acp_permission_card(&AcpPermissionCardInput {
+            scope: "oc_chat",
+            operator: "ou_1",
+            run_id: 7,
+            request_id: "req-1",
+            tool_title: "curl with Authorization: Bearer secret-title-token",
+            tool_kind: Some("execute"),
+            preview: "curl -H 'Authorization: Bearer super-secret-token' https://example.com\npassword=hunter2 user@example.com",
+            context: Some("OpenCode · /work/repo"),
+            options: &options,
+            timeout_minutes: 5,
+        });
+        let text = serde_json::to_string(&card).unwrap();
+        assert!(!text.contains("secret-title-token"), "{text}");
+        assert!(!text.contains("super-secret-token"), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(!text.contains("user@example.com"), "{text}");
+        assert!(text.contains("[REDACTED]"), "{text}");
+
+        let approval = approval_card(&ApprovalCardInput {
+            scope: "oc_chat",
+            operator: "ou_1",
+            run_id: 7,
+            request_id: "req-1",
+            tool_name: "Bash",
+            context: Some("OpenCode · /work/repo"),
+            description: Some("password=hunter2 for alice"),
+            input_preview: "$ curl -H 'X-Api-Key: sk-live-secret'",
+            input_json: "{\"api_key\":\"sk-json-secret\",\"user\":\"alice\"}",
+            input_truncated: false,
+            allow_action: "approval:allow:req-1:ou_1:7",
+            allow_token: "tok-allow",
+            session_action: None,
+            session_token: None,
+            deny_action: "approval:deny:req-1:ou_1:7",
+            deny_token: "tok-deny",
+            timeout_minutes: 5,
+        });
+        let text = serde_json::to_string(&approval).unwrap();
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(!text.contains("sk-live-secret"), "{text}");
+        assert!(!text.contains("sk-json-secret"), "{text}");
+        assert!(text.contains("alice"), "{text}");
+        assert!(text.contains("[REDACTED]"), "{text}");
+    }
+}
 
 // ---------------------------------------------------------------------------
 // /new session creation wizard cards

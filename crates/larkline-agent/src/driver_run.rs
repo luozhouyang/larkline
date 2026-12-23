@@ -16,12 +16,12 @@ use larkline_core::ports::agent_driver::{
 };
 use larkline_kernel::config::AgentKind;
 use larkline_kernel::domain::agent_event::{
-    AgentEvent as UnifiedEvent, AgentEventEnvelope, ContentBlock, ImageSource,
+    AgentEvent as UnifiedEvent, AgentEventEnvelope, ContentBlock, ImageSource, NativeEventPayload,
 };
 use larkline_kernel::domain::{
-    AgentError, AgentSessionRecordId, ConversationScopeId as ScopeId, InteractionId,
-    PermissionDecision, ProfileId, QuestionResponse, RunPermissions, SessionId, TurnId,
-    WorkspaceId,
+    AgentError, AgentErrorKind, AgentSessionRecordId, ConversationScopeId as ScopeId,
+    InteractionId, PermissionDecision, ProfileId, QuestionResponse, RunPermissions, SessionId,
+    TurnId, WorkspaceId,
 };
 use tokio::sync::mpsc;
 
@@ -30,7 +30,11 @@ use crate::types::{
     UserQuestionOption,
 };
 
-/// Event sink that forwards unified events into a bounded channel.
+/// Event sink that forwards unified events into an intentionally unbounded
+/// channel. `DriverRun::start` publishes session lifecycle events before the
+/// legacy caller can poll `next_events`, and drivers themselves govern
+/// provider-side backpressure; bounding this migration seam would deadlock
+/// start-up or drop lifecycle events.
 pub(crate) struct ChannelEventSink {
     tx: mpsc::UnboundedSender<AgentEventEnvelope>,
 }
@@ -57,6 +61,7 @@ pub struct DriverRun {
     cwd: PathBuf,
     model: Option<String>,
     session_id: Option<String>,
+    interactive: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -77,6 +82,8 @@ impl DriverRun {
         model: Option<String>,
         effort: Option<String>,
         permissions: RunPermissions,
+        approvals: bool,
+        has_acp_interaction: bool,
         images: Vec<String>,
     ) -> Result<Self, AgentError> {
         let (tx, rx) = mpsc::unbounded_channel();
@@ -90,32 +97,74 @@ impl DriverRun {
             workspace_id,
             cwd: cwd.clone(),
         };
+        let mut resume_notice = None;
         let session = if let Some(native_session_id) =
             native_session_id.filter(|id| !id.trim().is_empty())
         {
-            driver
+            let resumed = driver
                 .resume_session(larkline_core::ports::agent_driver::ResumeSessionRequest {
                     context: context.clone(),
                     agent_session_id: AgentSessionRecordId::new(uuid::Uuid::new_v4().to_string()),
-                    native_session_id,
+                    native_session_id: native_session_id.clone(),
                     cwd: cwd.clone(),
                     model: model.clone(),
                     effort: effort.clone(),
                     permissions,
                     event_sink: Arc::clone(&sink),
                 })
-                .await?
+                .await;
+            match resumed {
+                Ok(session) => session,
+                Err(error) if error.kind == Some(AgentErrorKind::Unsupported) => {
+                    resume_notice = Some(format!(
+                        "{} does not support session resume (`{native_session_id}`); started a new session",
+                        kind.display_name()
+                    ));
+                    match driver
+                        .start_session(StartSessionRequest {
+                            context,
+                            agent_session_id: AgentSessionRecordId::new(
+                                uuid::Uuid::new_v4().to_string(),
+                            ),
+                            cwd: cwd.clone(),
+                            model: model.clone(),
+                            effort: effort.clone(),
+                            permissions,
+                            event_sink: sink,
+                        })
+                        .await
+                    {
+                        Ok(session) => session,
+                        Err(start_error) => {
+                            let _ = driver.shutdown().await;
+                            return Err(start_error);
+                        }
+                    }
+                }
+                Err(error) => {
+                    let _ = driver.shutdown().await;
+                    return Err(error);
+                }
+            }
         } else {
-            driver
+            match driver
                 .start_session(StartSessionRequest {
                     context,
+                    agent_session_id: AgentSessionRecordId::new(uuid::Uuid::new_v4().to_string()),
                     cwd: cwd.clone(),
                     model: model.clone(),
                     effort: effort.clone(),
                     permissions,
                     event_sink: sink,
                 })
-                .await?
+                .await
+            {
+                Ok(session) => session,
+                Err(error) => {
+                    let _ = driver.shutdown().await;
+                    return Err(error);
+                }
+            }
         };
 
         let mut content = Vec::new();
@@ -138,26 +187,37 @@ impl DriverRun {
             idempotency_key: uuid::Uuid::new_v4().to_string(),
             content,
         };
-        let turn = driver.send_message(&session, send).await?;
+        let turn = match driver.send_message(&session, send).await {
+            Ok(turn) => turn,
+            Err(error) => {
+                let _ = driver.shutdown().await;
+                return Err(error);
+            }
+        };
         let session_native = session.native_session_id.clone();
+        let pending_legacy = resume_notice
+            .map(|message| VecDeque::from([LegacyEvent::Notice { message }]))
+            .unwrap_or_default();
         Ok(Self {
             driver,
             session,
             turn,
             rx,
-            pending_legacy: VecDeque::new(),
+            pending_legacy,
             terminal: false,
             pending_interactions: std::collections::HashMap::new(),
             kind,
             cwd,
             model,
             session_id: session_native,
+            interactive: approvals && has_acp_interaction,
         })
     }
 
     fn map_envelope(&mut self, envelope: AgentEventEnvelope) -> Vec<LegacyEvent> {
+        let AgentEventEnvelope { event, native, .. } = envelope;
         let mut out = Vec::new();
-        match envelope.event {
+        match event {
             UnifiedEvent::SessionStarted | UnifiedEvent::SessionResumed => {
                 out.push(LegacyEvent::System {
                     session_id: self.session_id.clone(),
@@ -278,7 +338,7 @@ impl DriverRun {
             UnifiedEvent::TurnCompleted => {
                 self.terminal = true;
                 out.push(LegacyEvent::Done {
-                    session_id: self.session.native_session_id.clone(),
+                    session_id: self.session_id.clone(),
                     thread_id: None,
                     termination_reason: TerminationReason::Normal,
                 });
@@ -293,7 +353,7 @@ impl DriverRun {
             UnifiedEvent::TurnCancelled => {
                 self.terminal = true;
                 out.push(LegacyEvent::Done {
-                    session_id: self.session.native_session_id.clone(),
+                    session_id: self.session_id.clone(),
                     thread_id: None,
                     termination_reason: TerminationReason::Interrupted,
                 });
@@ -304,11 +364,100 @@ impl DriverRun {
             UnifiedEvent::PlanUpdated { .. }
             | UnifiedEvent::DiffUpdated { .. }
             | UnifiedEvent::ConfigOptionsUpdated { .. }
-            | UnifiedEvent::SubagentUpdated { .. }
-            | UnifiedEvent::Native => {}
+            | UnifiedEvent::SubagentUpdated { .. } => {}
+            UnifiedEvent::Native => {
+                if let Some(native) = native {
+                    self.observe_native_event(native, &mut out);
+                }
+            }
         }
         out
     }
+
+    fn observe_native_event(&mut self, native: NativeEventPayload, out: &mut Vec<LegacyEvent>) {
+        if let Some(session_id) = omp_session_id_from_native(&native) {
+            let changed = self.session_id.as_deref() != Some(session_id.as_str());
+            self.session_id = Some(session_id.clone());
+            self.session.native_session_id = Some(session_id.clone());
+            if changed {
+                out.push(LegacyEvent::System {
+                    session_id: Some(session_id),
+                    thread_id: None,
+                    cwd: Some(self.cwd.to_string_lossy().to_string()),
+                    model: self.model.clone(),
+                });
+            }
+        }
+    }
+
+    async fn consume_envelope(&mut self, envelope: AgentEventEnvelope) -> Vec<LegacyEvent> {
+        if !self.interactive {
+            match &envelope.event {
+                UnifiedEvent::PermissionRequested { request } => {
+                    if let Err(error) = self
+                        .driver
+                        .respond_permission(
+                            &self.session,
+                            request.id.as_str(),
+                            PermissionDecision::DenyOnce,
+                            None,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            error = %error,
+                            request_id = %request.id,
+                            "failed to auto-deny headless permission request"
+                        );
+                    }
+                    return Vec::new();
+                }
+                UnifiedEvent::QuestionRequested { request } => {
+                    if let Err(error) = self
+                        .driver
+                        .decline_interaction(&self.session, request.id.as_str())
+                        .await
+                    {
+                        tracing::warn!(
+                            error = %error,
+                            request_id = %request.id,
+                            "failed to auto-decline headless question request"
+                        );
+                    }
+                    return Vec::new();
+                }
+                _ => {}
+            }
+        }
+        self.map_envelope(envelope)
+    }
+}
+
+fn omp_session_id_from_native(native: &NativeEventPayload) -> Option<String> {
+    if native.protocol != "omp" {
+        return None;
+    }
+    fn from_object(object: Option<&serde_json::Map<String, serde_json::Value>>) -> Option<String> {
+        let object = object?;
+        ["session_id", "sessionId", "session"]
+            .iter()
+            .find_map(|key| object.get(*key).and_then(serde_json::Value::as_str))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    }
+    let payload = &native.payload;
+    from_object(payload.as_object())
+        .or_else(|| from_object(payload.get("data").and_then(serde_json::Value::as_object)))
+        .or_else(|| {
+            from_object(
+                payload
+                    .get("payload")
+                    .and_then(serde_json::Value::as_object),
+            )
+        })
+        .or_else(|| from_object(payload.get("params").and_then(serde_json::Value::as_object)))
+        .or_else(|| from_object(payload.get("result").and_then(serde_json::Value::as_object)))
 }
 
 fn stable_path_key(path: &std::path::Path) -> String {
@@ -338,7 +487,7 @@ impl DriverRun {
             }
             match self.rx.recv().await {
                 Some(envelope) => {
-                    let mapped = self.map_envelope(envelope);
+                    let mapped = self.consume_envelope(envelope).await;
                     self.pending_legacy.extend(mapped);
                 }
                 None => {
@@ -403,7 +552,7 @@ impl DriverRun {
     pub async fn finish(&mut self) -> Vec<LegacyEvent> {
         let mut out = Vec::new();
         while let Ok(envelope) = self.rx.try_recv() {
-            out.extend(self.map_envelope(envelope));
+            out.extend(self.consume_envelope(envelope).await);
         }
         if !self.terminal {
             self.terminal = true;
@@ -427,12 +576,16 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use larkline_kernel::domain::interaction::{
         PermissionKind, PermissionOption, PermissionRequest,
     };
     use larkline_kernel::domain::{PermissionOptionKind, ProviderId};
 
-    use crate::fake_driver::{FakeAgentDriver, FakeTurnScript};
+    use crate::fake_driver::{
+        FakeAgentDriver, FakeTurnScript, fake_question_request, fake_user_question,
+    };
 
     async fn collect_until_done(run: &mut DriverRun, timeout: Duration) -> Vec<LegacyEvent> {
         let deadline = tokio::time::Instant::now() + timeout;
@@ -472,6 +625,8 @@ mod tests {
             None,
             None,
             RunPermissions::default(),
+            false,
+            false,
             Vec::new(),
         )
         .await
@@ -529,6 +684,8 @@ mod tests {
             None,
             None,
             RunPermissions::default(),
+            true,
+            true,
             Vec::new(),
         )
         .await
@@ -565,6 +722,367 @@ mod tests {
             events
                 .iter()
                 .any(|event| matches!(event, LegacyEvent::Done { .. }))
+        );
+    }
+
+    fn headless_permission_request() -> PermissionRequest {
+        PermissionRequest {
+            id: InteractionId::new("perm-headless"),
+            session_id: SessionId::new("ignored"),
+            agent_session_id: AgentSessionRecordId::new("ignored"),
+            turn_id: TurnId::new("ignored"),
+            provider_id: ProviderId::from_agent_kind(AgentKind::Pi),
+            kind: PermissionKind::Tool,
+            title: "Run tool".into(),
+            description: None,
+            resource: None,
+            command: None,
+            options: vec![PermissionOption {
+                id: "allow_once".into(),
+                label: "Allow".into(),
+                kind: PermissionOptionKind::AllowOnce,
+                provider_option_id: Some("allow_once".into()),
+                description: None,
+            }],
+            expires_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn headless_permission_requests_are_auto_denied_without_emitting_cards() {
+        let driver = Arc::new(FakeAgentDriver::new());
+        driver.push_script(
+            FakeTurnScript::new()
+                .permission(headless_permission_request(), true)
+                .text("after auto deny"),
+        );
+        let mut run = DriverRun::start(
+            Arc::clone(&driver) as Arc<dyn AgentDriver>,
+            AgentKind::Pi,
+            PathBuf::from("/tmp/workspace"),
+            "needs permission".into(),
+            None,
+            None,
+            None,
+            RunPermissions::default(),
+            false,
+            true,
+            Vec::new(),
+        )
+        .await
+        .expect("fake run starts");
+        let events = collect_until_done(&mut run, Duration::from_secs(2)).await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, LegacyEvent::PermissionRequest { .. })),
+            "headless run must not emit unanswered permission requests: {events:?}"
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            LegacyEvent::Text { delta } if delta == "after auto deny"
+        )));
+        let responses = driver.permission_responses();
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].decision, PermissionDecision::DenyOnce);
+    }
+
+    #[tokio::test]
+    async fn headless_question_requests_are_declined_without_emitting_cards() {
+        let driver = Arc::new(FakeAgentDriver::new());
+        let request = fake_question_request(
+            SessionId::new("ignored"),
+            AgentSessionRecordId::new("ignored"),
+            TurnId::new("ignored"),
+            ProviderId::from_agent_kind(AgentKind::Pi),
+            "question-headless",
+            "Pick one",
+            vec![fake_user_question("q1", "Which?", &["A", "B"])],
+        );
+        driver.push_script(
+            FakeTurnScript::new()
+                .question(request, true)
+                .text("after auto decline"),
+        );
+        let mut run = DriverRun::start(
+            Arc::clone(&driver) as Arc<dyn AgentDriver>,
+            AgentKind::Pi,
+            PathBuf::from("/tmp/workspace"),
+            "ask".into(),
+            None,
+            None,
+            None,
+            RunPermissions::default(),
+            true,
+            false,
+            Vec::new(),
+        )
+        .await
+        .expect("fake run starts");
+        let events = collect_until_done(&mut run, Duration::from_secs(2)).await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, LegacyEvent::QuestionRequest { .. })),
+            "headless run must not emit unanswered questions: {events:?}"
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            LegacyEvent::Text { delta } if delta == "after auto decline"
+        )));
+        let responses = driver.question_responses();
+        assert_eq!(responses.len(), 1);
+        assert!(responses[0].response.answers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unsupported_resume_falls_back_to_a_new_session_with_a_notice() {
+        let driver = Arc::new(FakeAgentDriver::new().with_allow_resume(false));
+        driver.push_script(FakeTurnScript::new().text("fresh session"));
+        let mut run = DriverRun::start(
+            Arc::clone(&driver) as Arc<dyn AgentDriver>,
+            AgentKind::Pi,
+            PathBuf::from("/tmp/workspace"),
+            "continue".into(),
+            Some("native-old".into()),
+            None,
+            None,
+            RunPermissions::default(),
+            false,
+            false,
+            Vec::new(),
+        )
+        .await
+        .expect("fallback start succeeds");
+        let events = collect_until_done(&mut run, Duration::from_secs(2)).await;
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                LegacyEvent::Notice { message }
+                    if message.contains("does not support session resume")
+            )),
+            "fallback notice missing: {events:?}"
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            LegacyEvent::Text { delta } if delta == "fresh session"
+        )));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, LegacyEvent::Done { .. }))
+        );
+    }
+
+    struct SendFailDriver {
+        inner: FakeAgentDriver,
+        shutdown_called: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl AgentDriver for SendFailDriver {
+        async fn describe(
+            &self,
+        ) -> Result<larkline_kernel::domain::ProviderDescriptor, AgentError> {
+            self.inner.describe().await
+        }
+
+        async fn capabilities(
+            &self,
+            context: &DriverContext,
+        ) -> Result<larkline_kernel::domain::AgentCapabilities, AgentError> {
+            self.inner.capabilities(context).await
+        }
+
+        async fn start_session(
+            &self,
+            request: StartSessionRequest,
+        ) -> Result<AgentSessionHandle, AgentError> {
+            self.inner.start_session(request).await
+        }
+
+        async fn resume_session(
+            &self,
+            request: larkline_core::ports::agent_driver::ResumeSessionRequest,
+        ) -> Result<AgentSessionHandle, AgentError> {
+            self.inner.resume_session(request).await
+        }
+
+        async fn send_message(
+            &self,
+            _session: &AgentSessionHandle,
+            _request: SendMessageRequest,
+        ) -> Result<TurnHandle, AgentError> {
+            Err(AgentError::new("synthetic send failure"))
+        }
+
+        async fn cancel_turn(
+            &self,
+            session: &AgentSessionHandle,
+            turn: &TurnHandle,
+        ) -> Result<(), AgentError> {
+            self.inner.cancel_turn(session, turn).await
+        }
+
+        async fn respond_permission(
+            &self,
+            session: &AgentSessionHandle,
+            request_id: &str,
+            decision: PermissionDecision,
+            provider_option_id: Option<String>,
+        ) -> Result<(), AgentError> {
+            self.inner
+                .respond_permission(session, request_id, decision, provider_option_id)
+                .await
+        }
+
+        async fn respond_question(
+            &self,
+            session: &AgentSessionHandle,
+            response: QuestionResponse,
+        ) -> Result<(), AgentError> {
+            self.inner.respond_question(session, response).await
+        }
+
+        async fn set_config(
+            &self,
+            session: &AgentSessionHandle,
+            request: larkline_core::ports::agent_driver::SetConfigRequest,
+        ) -> Result<larkline_core::ports::agent_driver::ConfigSnapshot, AgentError> {
+            self.inner.set_config(session, request).await
+        }
+
+        async fn shutdown(&self) -> Result<(), AgentError> {
+            self.shutdown_called.store(true, Ordering::SeqCst);
+            self.inner.shutdown().await
+        }
+    }
+
+    #[tokio::test]
+    async fn send_message_error_shuts_down_the_driver() {
+        let shutdown_called = Arc::new(AtomicBool::new(false));
+        let driver: Arc<dyn AgentDriver> = Arc::new(SendFailDriver {
+            inner: FakeAgentDriver::new(),
+            shutdown_called: shutdown_called.clone(),
+        });
+        let error = match DriverRun::start(
+            driver,
+            AgentKind::Pi,
+            PathBuf::from("/tmp/workspace"),
+            "hi".into(),
+            None,
+            None,
+            None,
+            RunPermissions::default(),
+            false,
+            false,
+            Vec::new(),
+        )
+        .await
+        {
+            Ok(_) => panic!("send failure should fail start"),
+            Err(error) => error,
+        };
+        assert!(error.message.contains("synthetic send failure"));
+        assert!(shutdown_called.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn finish_and_kill_shut_down_the_driver() {
+        let driver = Arc::new(FakeAgentDriver::new());
+        driver.push_script(FakeTurnScript::new().text("done"));
+        let mut run = DriverRun::start(
+            Arc::clone(&driver) as Arc<dyn AgentDriver>,
+            AgentKind::Pi,
+            PathBuf::from("/tmp/workspace"),
+            "hi".into(),
+            None,
+            None,
+            None,
+            RunPermissions::default(),
+            false,
+            false,
+            Vec::new(),
+        )
+        .await
+        .expect("run starts");
+        let _ = collect_until_done(&mut run, Duration::from_secs(2)).await;
+        let _ = run.finish().await;
+        assert!(driver.is_shutdown());
+
+        let kill_driver = Arc::new(FakeAgentDriver::new());
+        kill_driver.push_script(FakeTurnScript::new().delay(Duration::from_secs(5)));
+        let mut kill_run = DriverRun::start(
+            Arc::clone(&kill_driver) as Arc<dyn AgentDriver>,
+            AgentKind::Pi,
+            PathBuf::from("/tmp/workspace"),
+            "wait".into(),
+            None,
+            None,
+            None,
+            RunPermissions::default(),
+            false,
+            false,
+            Vec::new(),
+        )
+        .await
+        .expect("killable run starts");
+        kill_run.kill().await;
+        assert!(kill_driver.is_shutdown());
+    }
+
+    #[tokio::test]
+    async fn omp_metadata_session_id_updates_cached_id_and_terminal_events() {
+        let driver = Arc::new(FakeAgentDriver::new());
+        driver.push_script(
+            FakeTurnScript::new()
+                .unknown(
+                    "omp",
+                    "session_started",
+                    serde_json::json!({
+                        "type": "session_started",
+                        "session_id": "omp_sess_9",
+                        "model": "omp-model"
+                    }),
+                )
+                .text("metadata body"),
+        );
+        let mut run = DriverRun::start(
+            Arc::clone(&driver) as Arc<dyn AgentDriver>,
+            AgentKind::Omp,
+            PathBuf::from("/tmp/workspace"),
+            "hello".into(),
+            None,
+            None,
+            None,
+            RunPermissions::default(),
+            false,
+            false,
+            Vec::new(),
+        )
+        .await
+        .expect("omp bridge starts");
+        let events = collect_until_done(&mut run, Duration::from_secs(2)).await;
+        assert_eq!(run.session_id.as_deref(), Some("omp_sess_9"));
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                LegacyEvent::System {
+                    session_id: Some(id),
+                    ..
+                } if id == "omp_sess_9"
+            )),
+            "learned native session id should surface as System: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                LegacyEvent::Done {
+                    session_id: Some(id),
+                    ..
+                } if id == "omp_sess_9"
+            )),
+            "done event should carry the learned native session id: {events:?}"
         );
     }
 }

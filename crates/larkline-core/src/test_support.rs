@@ -94,8 +94,7 @@ impl TestSessionStore {
     pub fn resume_for_agent(&self, chat_id: &str, agent: AgentKind, cwd: &str) -> Option<&str> {
         self.data
             .get(chat_id)
-            .filter(|entry| entry.agent_id == Some(agent) && entry.cwd.as_deref() == Some(cwd))
-            .and_then(|entry| entry.session_id.as_deref())
+            .and_then(|entry| entry.resume_for_agent(agent, cwd))
     }
 
     pub fn raw(&self, chat_id: &str) -> Option<&SessionEntry> {
@@ -108,10 +107,11 @@ impl TestSessionStore {
         session_id: &str,
         cwd: &str,
     ) -> Result<(), RepositoryError> {
-        let idle = self
-            .data
-            .get(chat_id)
-            .and_then(|entry| entry.idle_timeout_minutes);
+        let existing = self.data.get(chat_id);
+        let idle = existing.and_then(|entry| entry.idle_timeout_minutes);
+        let agent_sessions = existing
+            .map(|entry| entry.agent_sessions.clone())
+            .unwrap_or_default();
         self.data.insert(
             chat_id.to_string(),
             SessionEntry {
@@ -120,6 +120,7 @@ impl TestSessionStore {
                 agent_id: None,
                 updated_at: now_ms(),
                 idle_timeout_minutes: idle,
+                agent_sessions,
             },
         );
         self.save()
@@ -132,18 +133,29 @@ impl TestSessionStore {
         session_id: &str,
         cwd: &str,
     ) -> Result<(), RepositoryError> {
-        let idle = self
-            .data
-            .get(chat_id)
-            .and_then(|entry| entry.idle_timeout_minutes);
+        let existing = self.data.get(chat_id);
+        let idle = existing.and_then(|entry| entry.idle_timeout_minutes);
+        let mut agent_sessions = existing
+            .map(|entry| entry.agent_sessions.clone())
+            .unwrap_or_default();
+        let now = now_ms();
+        agent_sessions.insert(
+            agent,
+            crate::domain::scope_session::AgentSessionSlot {
+                session_id: session_id.to_string(),
+                cwd: cwd.to_string(),
+                updated_at: now,
+            },
+        );
         self.data.insert(
             chat_id.to_string(),
             SessionEntry {
                 session_id: Some(session_id.to_string()),
                 cwd: Some(cwd.to_string()),
                 agent_id: Some(agent),
-                updated_at: now_ms(),
+                updated_at: now,
                 idle_timeout_minutes: idle,
+                agent_sessions,
             },
         );
         self.save()
@@ -192,6 +204,7 @@ impl TestSessionStore {
                 agent_id: None,
                 updated_at: now_ms(),
                 idle_timeout_minutes: None,
+                ..Default::default()
             });
         entry.idle_timeout_minutes = Some(minutes);
         entry.updated_at = now_ms();
@@ -217,6 +230,10 @@ impl TestSessionStore {
         match self.data.get(chat_id).cloned() {
             None => Ok(()),
             Some(entry) if entry.idle_timeout_minutes.is_some() || entry.agent_id.is_some() => {
+                let mut agent_sessions = entry.agent_sessions.clone();
+                if let Some(agent) = entry.agent_id {
+                    agent_sessions.remove(&agent);
+                }
                 self.data.insert(
                     chat_id.to_string(),
                     SessionEntry {
@@ -225,6 +242,7 @@ impl TestSessionStore {
                         agent_id: entry.agent_id,
                         updated_at: now_ms(),
                         idle_timeout_minutes: entry.idle_timeout_minutes,
+                        agent_sessions,
                     },
                 );
                 self.save()

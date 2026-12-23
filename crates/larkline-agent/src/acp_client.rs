@@ -24,9 +24,9 @@
 //! runtime can be re-created by callers after termination; a terminated
 //! connection is never reused.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -109,19 +109,16 @@ impl AcpExitInfo {
 impl fmt::Display for AcpExitInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let description = if self.description.is_empty() {
-            "ACP connection closed"
+            "ACP connection closed".to_string()
         } else {
-            self.description.as_str()
+            crate::process::redact_for_log(&self.description, ERROR_MESSAGE_MAX_CHARS)
         };
         let stderr = self.stderr_summary.trim();
         if stderr.is_empty() {
             write!(f, "{description}")
         } else {
-            write!(
-                f,
-                "{description}; stderr: {}",
-                truncate_chars(stderr, STDERR_LINE_MAX_CHARS)
-            )
+            let stderr = crate::process::redact_for_log(stderr, STDERR_LINE_MAX_CHARS);
+            write!(f, "{description}; stderr: {stderr}")
         }
     }
 }
@@ -330,16 +327,26 @@ impl AcpServerRequestHandler for CancelAllRequests {}
 struct StderrTail {
     lines: VecDeque<String>,
     total_chars: usize,
+    redactor: crate::process::Redactor,
 }
 
 impl StderrTail {
-    fn push_line(&mut self, line: &str) {
-        let clipped = truncate_chars(line.trim_end(), STDERR_LINE_MAX_CHARS);
+    fn with_secrets(secrets: Vec<String>) -> Self {
+        Self {
+            lines: VecDeque::new(),
+            total_chars: 0,
+            redactor: crate::process::Redactor::new(secrets),
+        }
+    }
+
+    fn push_line(&mut self, line: &str) -> String {
+        let redacted = self.redactor.redact(line.trim_end());
+        let clipped = truncate_chars(&redacted, STDERR_LINE_MAX_CHARS);
         if clipped.is_empty() {
-            return;
+            return clipped;
         }
         self.total_chars = self.total_chars.saturating_add(clipped.len());
-        self.lines.push_back(clipped);
+        self.lines.push_back(clipped.clone());
         while self.lines.len() > STDERR_TAIL_MAX_LINES || self.total_chars > STDERR_TAIL_MAX_CHARS {
             if let Some(front) = self.lines.pop_front() {
                 self.total_chars = self.total_chars.saturating_sub(front.len());
@@ -347,6 +354,7 @@ impl StderrTail {
                 break;
             }
         }
+        clipped
     }
 
     fn summary(&self) -> String {
@@ -421,7 +429,10 @@ impl RuntimeShared {
         } else {
             match result {
                 Ok(()) => "ACP connection closed (EOF)".to_string(),
-                Err(error) => truncate_chars(&format_sdk_error(&error), ERROR_MESSAGE_MAX_CHARS),
+                Err(error) => crate::process::redact_for_log(
+                    &format_sdk_error(&error),
+                    ERROR_MESSAGE_MAX_CHARS,
+                ),
             }
         };
         let info = AcpExitInfo {
@@ -539,7 +550,10 @@ fn error_from_exit_info(info: AcpExitInfo) -> AcpError {
     if info.graceful {
         AcpError::Closed("ACP connection closed".to_string())
     } else if looks_like_spawn_error(&info.description) {
-        AcpError::Spawn(truncate_chars(&info.description, ERROR_MESSAGE_MAX_CHARS))
+        AcpError::Spawn(crate::process::redact_for_log(
+            &info.description,
+            ERROR_MESSAGE_MAX_CHARS,
+        ))
     } else {
         AcpError::ProcessExited(info)
     }
@@ -549,36 +563,88 @@ fn build_agent_config(options: &AcpSpawnOptions) -> Result<AcpAgentConfig, AcpEr
     build_agent_config_with_cwd_support(options, cfg!(unix))
 }
 
+fn agent_env_map(options: &AcpSpawnOptions) -> BTreeMap<String, String> {
+    crate::process::agent_env_vars_from_pairs(&options.env)
+        .into_iter()
+        .collect()
+}
+
+fn env_secret_values(env: &BTreeMap<String, String>) -> Vec<String> {
+    env.iter()
+        .filter(|(key, _)| crate::process::is_sensitive_key(key))
+        .map(|(_, value)| value.clone())
+        .filter(|value| value.len() >= 4)
+        .collect()
+}
+
+fn env_program() -> PathBuf {
+    for candidate in ["/usr/bin/env", "/bin/env"] {
+        if Path::new(candidate).is_file() {
+            return PathBuf::from(candidate);
+        }
+    }
+    PathBuf::from("env")
+}
+
 fn build_agent_config_with_cwd_support(
     options: &AcpSpawnOptions,
     use_posix_shell: bool,
 ) -> Result<AcpAgentConfig, AcpError> {
-    if let Some(cwd) = &options.cwd {
-        if !use_posix_shell {
-            return Err(AcpError::Unsupported(format!(
-                "cwd {} is not supported on this platform for ACP agent {}: SDK AcpAgentConfig has no cwd field",
-                cwd.display(),
-                options.binary.display()
-            )));
+    let env = agent_env_map(options);
+    if let Some(cwd) = &options.cwd
+        && !use_posix_shell
+    {
+        return Err(AcpError::Unsupported(format!(
+            "cwd {} is not supported on this platform for ACP agent {}: SDK AcpAgentConfig has no cwd field",
+            cwd.display(),
+            options.binary.display()
+        )));
+    }
+    if use_posix_shell {
+        // The SDK always inherits the parent environment unless the spawned
+        // command clears it itself. Route through the standard `env -i`
+        // utility so the agent (and the cwd helper shell) starts with exactly
+        // the allowlisted environment plus explicit overrides.
+        let mut env_args = Vec::with_capacity(env.len() + options.args.len() + 8);
+        env_args.push("-i".to_string());
+        for (key, value) in &env {
+            env_args.push(format!("{key}={value}"));
         }
-        // AcpAgentConfig in SDK 5.9.0 has no cwd field. Use a POSIX shell
-        // wrapper that chdirs and then execs the real binary so the PID and
-        // process group remain the agent process (AcpAgent kills the group).
-        let mut args = vec![
-            "-c".to_string(),
-            "cd \"$1\" && shift && exec \"$@\"".to_string(),
-            "larkline-acp".to_string(),
-            cwd.to_string_lossy().into_owned(),
-            options.binary.to_string_lossy().into_owned(),
-        ];
-        args.extend(options.args.iter().cloned());
-        Ok(AcpAgentConfig::new("/bin/sh")
-            .args(args)
-            .envs(options.env.iter().cloned()))
+        let env_program = env_program();
+        if let Some(cwd) = &options.cwd {
+            env_args.push("/bin/sh".to_string());
+            env_args.push("-c".to_string());
+            env_args.push("cd \"$1\" && shift && exec \"$@\"".to_string());
+            env_args.push("larkline-acp".to_string());
+            env_args.push(cwd.to_string_lossy().into_owned());
+        }
+        env_args.push(options.binary.to_string_lossy().into_owned());
+        env_args.extend(options.args.iter().cloned());
+        Ok(AcpAgentConfig::new(env_program).args(env_args).envs(env))
     } else {
+        let mut env = env;
+        if cfg!(windows) {
+            // SDK 5.9.0 has no env_clear hook for spawned ACP agents and
+            // Windows has no standard `env -i` equivalent. Zero every
+            // inherited variable that is not part of the explicit
+            // allowlist so no secret value reaches the child even though
+            // the variable name remains present as an empty string.
+            for (key, _) in std::env::vars_os() {
+                let key = key.to_string_lossy();
+                if key.is_empty() || key.contains(['=', '\0']) {
+                    continue;
+                }
+                if !env
+                    .keys()
+                    .any(|existing| existing.eq_ignore_ascii_case(&key))
+                {
+                    env.insert(key.into_owned(), String::new());
+                }
+            }
+        }
         Ok(AcpAgentConfig::new(&options.binary)
             .args(options.args.clone())
-            .envs(options.env.iter().cloned()))
+            .envs(env))
     }
 }
 
@@ -591,12 +657,14 @@ fn build_acp_agent(
         if direction != LineDirection::Stderr {
             return;
         }
-        let clipped = truncate_chars(line.trim_end(), STDERR_LINE_MAX_CHARS);
+        let clipped = {
+            let mut tail = stderr
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            tail.push_line(line)
+        };
         if clipped.is_empty() {
             return;
-        }
-        if let Ok(mut tail) = stderr.lock() {
-            tail.push_line(&clipped);
         }
         tracing::warn!(target: "acp", line = %clipped, "ACP stderr");
     }))
@@ -610,7 +678,10 @@ impl AcpRuntime {
         options: AcpSpawnOptions,
         handler: Arc<dyn AcpServerRequestHandler>,
     ) -> Result<Self, AcpError> {
-        let stderr = Arc::new(Mutex::new(StderrTail::default()));
+        let env = agent_env_map(&options);
+        let stderr = Arc::new(Mutex::new(StderrTail::with_secrets(env_secret_values(
+            &env,
+        ))));
         let transport = build_acp_agent(&options, stderr.clone())?;
         let timeouts = options.timeouts;
         Self::connect_transport_inner(transport, handler, stderr, timeouts).await
@@ -726,8 +797,12 @@ impl AcpRuntime {
                                         // request shape; cancel cleanly so the
                                         // agent gets a protocol-level answer
                                         // instead of a dispatcher failure.
+                                        let error = crate::process::redact_for_log(
+                                            &err.to_string(),
+                                            256,
+                                        );
                                         tracing::warn!(
-                                            error = %err,
+                                            error = %error,
                                             "ACP elicitation/create request could not be decoded; cancelling"
                                         );
                                         ElicitationAction::Cancel
@@ -1216,15 +1291,18 @@ impl AcpRuntime {
                 return error_from_exit_info(info);
             }
             return AcpError::ProcessExited(AcpExitInfo {
-                description: truncate_chars(&format_sdk_error(&error), ERROR_MESSAGE_MAX_CHARS),
+                description: crate::process::redact_for_log(
+                    &format_sdk_error(&error),
+                    ERROR_MESSAGE_MAX_CHARS,
+                ),
                 stderr_summary: self.stderr_summary(),
                 graceful: false,
             });
         }
         AcpError::Remote {
             code: i32::from(error.code),
-            message: truncate_chars(&error.message, ERROR_MESSAGE_MAX_CHARS),
-            data: error.data.clone(),
+            message: crate::process::redact_for_log(&error.message, ERROR_MESSAGE_MAX_CHARS),
+            data: error.data.as_ref().map(crate::process::redact_json_value),
         }
     }
 
@@ -2126,6 +2204,63 @@ mod tests {
     }
 
     #[test]
+    fn acp_spawn_config_clears_env_and_filters_secrets() {
+        let options = AcpSpawnOptions::new("opencode")
+            .args(["acp"])
+            .env("LARK_TEST_ENV", "value")
+            .env("LARKLINE_CALLBACK_SECRET", "top-secret");
+        let config = build_agent_config_with_cwd_support(&options, true).expect("posix config");
+        assert!(config.command().ends_with("env"), "{:?}", config.command());
+        let args = config.arguments();
+        assert_eq!(args.first().map(String::as_str), Some("-i"));
+        assert!(args.iter().any(|arg| arg == "LARK_TEST_ENV=value"));
+        assert!(!args.iter().any(|arg| arg.contains("top-secret")));
+        assert!(
+            !config
+                .environment()
+                .contains_key("LARKLINE_CALLBACK_SECRET")
+        );
+
+        let with_cwd = AcpSpawnOptions::new("opencode")
+            .cwd("/tmp/workspace")
+            .env("LARK_TEST_ENV", "value");
+        let config =
+            build_agent_config_with_cwd_support(&with_cwd, true).expect("posix cwd config");
+        assert!(config.command().ends_with("env"), "{:?}", config.command());
+        assert!(
+            config.arguments().iter().any(|arg| arg == "/bin/sh"),
+            "{:?}",
+            config.arguments()
+        );
+        assert!(config.arguments().iter().any(|arg| arg == "-i"));
+        assert!(
+            config
+                .arguments()
+                .iter()
+                .any(|arg| arg == "LARK_TEST_ENV=value")
+        );
+        assert!(config.arguments().iter().any(|arg| arg == "/tmp/workspace"));
+    }
+
+    #[test]
+    fn stderr_tail_and_exit_display_redact_secrets() {
+        let mut tail = StderrTail::with_secrets(vec!["literal-secret".into()]);
+        let line =
+            tail.push_line("Authorization: Bearer tok.secret api_key=sk-live-123 literal-secret");
+        assert!(!line.contains("tok.secret"));
+        assert!(!line.contains("sk-live-123"));
+        assert!(!line.contains("literal-secret"));
+        let info = AcpExitInfo::new(
+            "Authorization: Bearer exit-secret",
+            "api_key=exit-api\npassword=hunter2",
+        );
+        let rendered = info.to_string();
+        assert!(!rendered.contains("exit-secret"), "{rendered}");
+        assert!(!rendered.contains("exit-api"), "{rendered}");
+        assert!(!rendered.contains("hunter2"), "{rendered}");
+    }
+
+    #[test]
     fn non_unix_cwd_fails_explicitly_instead_of_using_wrong_directory() {
         let options = AcpSpawnOptions::new("opencode").cwd("/tmp/workspace");
         let err = build_agent_config_with_cwd_support(&options, false)
@@ -2142,9 +2277,19 @@ mod tests {
         let config = build_agent_config_with_cwd_support(&plain, false).expect("no-cwd config");
         assert_eq!(config.command(), Path::new("opencode"));
         assert_eq!(config.arguments(), &["acp".to_string()]);
-        // The POSIX wrapper (used on Unix) chdirs then execs the binary.
+        // The POSIX wrapper (used on Unix) clears env, chdirs via sh, then
+        // execs the binary.
         let wrapped = build_agent_config_with_cwd_support(&options, true).expect("posix wrapper");
-        assert_eq!(wrapped.command(), Path::new("/bin/sh"));
+        assert!(
+            wrapped.command().ends_with("env"),
+            "{:?}",
+            wrapped.command()
+        );
+        assert!(
+            wrapped.arguments().iter().any(|arg| arg == "/bin/sh"),
+            "{:?}",
+            wrapped.arguments()
+        );
     }
 
     #[cfg(unix)]
@@ -2186,20 +2331,28 @@ mod tests {
     async fn forced_close_after_grace_is_not_graceful_and_kills_child_process() {
         let dir = tempfile::tempdir().expect("tempdir");
         let pid_file = dir.path().join("child.pid");
+        let grandchild_pid_file = dir.path().join("grandchild.pid");
         let script = write_fake_script(
             dir.path(),
-            "#!/bin/sh\necho $$ > \"$PID_FILE\"\ntrap '' TERM\nwhile :; do sleep 1; done\n",
+            "#!/bin/sh\necho $$ > \"$PID_FILE\"\ntrap '' TERM\nsleep 30 &\necho $! > \"$GRANDCHILD_PID_FILE\"\nwhile :; do sleep 1; done\n",
         );
         let _guard = crate::TEST_FAKE_AGENT_LOCK.lock().await;
         let runtime = AcpRuntime::connect(
-            AcpSpawnOptions::new(&script).env("PID_FILE", pid_file.to_string_lossy()),
+            AcpSpawnOptions::new(&script)
+                .env("PID_FILE", pid_file.to_string_lossy())
+                .env("GRANDCHILD_PID_FILE", grandchild_pid_file.to_string_lossy()),
             Arc::new(CancelAllRequests),
         )
         .await
         .expect("connect long-running script");
         drop(_guard);
         let pid = wait_for_pid_file(&pid_file).await;
+        let grandchild_pid = wait_for_pid_file(&grandchild_pid_file).await;
         assert!(unix_pid_is_running(pid), "child {pid} should be running");
+        assert!(
+            unix_pid_is_running(grandchild_pid),
+            "grandchild {grandchild_pid} should be running"
+        );
         let info = runtime.close_with_grace(Duration::from_millis(80)).await;
         assert!(
             !info.graceful,
@@ -2215,14 +2368,14 @@ mod tests {
         await_with_timeout(
             async {
                 loop {
-                    if !unix_pid_is_running(pid) {
+                    if !unix_pid_is_running(pid) && !unix_pid_is_running(grandchild_pid) {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             },
             2000,
-            "forced close to kill child process",
+            "forced close to kill child process tree",
         )
         .await;
     }
@@ -2269,6 +2422,46 @@ mod tests {
             "crash diagnostics missing: {diagnostics}"
         );
         drop(_guard);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn spawned_acp_child_clears_inherited_environment_and_redacts_stderr() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = write_fake_script(
+            dir.path(),
+            "#!/bin/sh\n\
+             if [ -n \"$LARKLINE_CALLBACK_SECRET\" ]; then\n\
+               echo \"leaked=$LARKLINE_CALLBACK_SECRET\" >&2\n\
+               exit 9\n\
+             fi\n\
+             echo 'Authorization: Bearer top-secret-token' >&2\n\
+             echo 'api_key=sk-live-secret' >&2\n\
+             exit 7\n",
+        );
+        let _guard = crate::TEST_FAKE_AGENT_LOCK.lock().await;
+        let previous = std::env::var_os("LARKLINE_CALLBACK_SECRET");
+        // SAFETY: serialized with other fake-agent tests via TEST_FAKE_AGENT_LOCK.
+        unsafe {
+            std::env::set_var("LARKLINE_CALLBACK_SECRET", "leaked-secret");
+        }
+        let options = AcpSpawnOptions::new(&script).initialize_timeout(Duration::from_secs(10));
+        let err = AcpRuntime::start(options, Arc::new(CancelAllRequests)).await;
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("LARKLINE_CALLBACK_SECRET", value),
+                None => std::env::remove_var("LARKLINE_CALLBACK_SECRET"),
+            }
+        }
+        drop(_guard);
+        let err = err.expect_err("dying script must fail");
+        let diagnostics = match &err {
+            AcpError::ProcessExited(info) => format!("{info} {info:?}"),
+            other => format!("{other} {other:?}"),
+        };
+        assert!(!diagnostics.contains("leaked-secret"), "{diagnostics}");
+        assert!(!diagnostics.contains("top-secret-token"), "{diagnostics}");
+        assert!(!diagnostics.contains("sk-live-secret"), "{diagnostics}");
     }
 
     #[tokio::test(flavor = "current_thread")]

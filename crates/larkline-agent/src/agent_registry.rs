@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use larkline_core::{AgentKind, ProviderConfig};
 
 use crate::agent_runner::{AgentProcess, AgentSpec};
+use crate::native::codex::CodexNativeMode;
 use crate::opencode::OpenCodeAdapter;
 #[cfg(test)]
 use larkline_core::domain::permission::RunPermissions;
@@ -129,15 +130,28 @@ pub(crate) fn resolve_binary(
 struct BuiltinAdapter {
     kind: AgentKind,
     overrides: BinaryOverrides,
+    provider_configs: ProviderConfigs,
 }
 
 impl BuiltinAdapter {
-    fn new(kind: AgentKind, overrides: BinaryOverrides) -> Self {
-        Self { kind, overrides }
+    fn new(kind: AgentKind, overrides: BinaryOverrides, provider_configs: ProviderConfigs) -> Self {
+        Self {
+            kind,
+            overrides,
+            provider_configs,
+        }
     }
 
     fn resolve_binary(&self, request_binary: Option<&Path>) -> anyhow::Result<PathBuf> {
         resolve_binary(self.kind, request_binary, &self.overrides)
+    }
+
+    fn provider_config(&self) -> Option<ProviderConfig> {
+        self.provider_configs
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&self.kind)
+            .cloned()
     }
 }
 
@@ -168,6 +182,54 @@ impl AgentAdapter for BuiltinAdapter {
             );
         }
         let binary = self.resolve_binary(request.binary.as_deref())?;
+        let config = self.provider_config();
+        let transport = config
+            .as_ref()
+            .and_then(|config| config.transport.as_deref())
+            .map(|raw| {
+                larkline_kernel::domain::runtime::AgentTransport::parse(raw).ok_or_else(|| {
+                    anyhow!("invalid transport `{raw}` for {}", self.kind.display_name())
+                })
+            })
+            .transpose()?;
+        let mut codex_mode: Option<CodexNativeMode> = config
+            .as_ref()
+            .and_then(|config| config.mode.as_deref())
+            .and_then(CodexNativeMode::parse);
+        match (self.kind, transport) {
+            (
+                AgentKind::Claude,
+                Some(larkline_kernel::domain::runtime::AgentTransport::NativeStdio),
+            )
+            | (AgentKind::Claude, None) => {}
+            (AgentKind::Claude, Some(other)) => {
+                bail!(
+                    "Claude Code transport `{}` is not implemented in the native path; use native or configure a supported provider",
+                    other.as_str()
+                )
+            }
+            (
+                AgentKind::Codex,
+                Some(larkline_kernel::domain::runtime::AgentTransport::NativeJsonRpc),
+            ) => {
+                codex_mode = Some(CodexNativeMode::AppServer);
+            }
+            (
+                AgentKind::Codex,
+                Some(larkline_kernel::domain::runtime::AgentTransport::NativeStdio),
+            ) => {
+                codex_mode.get_or_insert(CodexNativeMode::ExecJson);
+            }
+            (AgentKind::Codex, Some(other)) => {
+                bail!(
+                    "Codex transport `{}` is not implemented in the native path",
+                    other.as_str()
+                )
+            }
+            (AgentKind::Codex, None) => {}
+            _ => {}
+        }
+        let extra_args = config.and_then(|config| config.args).unwrap_or_default();
         let spec = AgentSpec {
             kind: self.kind,
             approvals: request.approvals,
@@ -181,6 +243,8 @@ impl AgentAdapter for BuiltinAdapter {
             images: request.images,
             bot_open_id: request.bot_open_id,
             bot_name: request.bot_name,
+            extra_args,
+            codex_mode,
         };
         AgentProcess::spawn(spec).await
     }
@@ -348,12 +412,15 @@ impl AgentRegistry {
         }
 
         let adapter: Arc<dyn AgentAdapter> = match kind {
-            AgentKind::Claude | AgentKind::Codex => {
-                Arc::new(BuiltinAdapter::new(kind, Arc::clone(&self.overrides)))
-            }
-            AgentKind::Opencode => {
-                Arc::new(OpenCodeAdapter::with_overrides(Arc::clone(&self.overrides)))
-            }
+            AgentKind::Claude | AgentKind::Codex => Arc::new(BuiltinAdapter::new(
+                kind,
+                Arc::clone(&self.overrides),
+                Arc::clone(&self.provider_configs),
+            )),
+            AgentKind::Opencode => Arc::new(OpenCodeAdapter::with_overrides_and_config(
+                Arc::clone(&self.overrides),
+                Arc::clone(&self.provider_configs),
+            )),
             AgentKind::Pi | AgentKind::Omp => {
                 Arc::new(crate::provider_adapter::UnifiedProviderAdapter::new(
                     kind,
@@ -672,6 +739,32 @@ mod tests {
         let codex = registry.get(AgentKind::Codex).expect("codex adapter");
         assert_eq!(codex.kind(), AgentKind::Codex);
         assert!(!Arc::ptr_eq(&first, &codex));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn explicit_unsupported_transport_is_rejected_instead_of_ignored() {
+        let registry = AgentRegistry::new();
+        registry.set_provider_configs([(
+            AgentKind::Claude,
+            larkline_core::ProviderConfig {
+                transport: Some("acp".into()),
+                ..Default::default()
+            },
+        )]);
+        let mut request = request(AgentKind::Claude);
+        request.binary = Some(PathBuf::from("/bin/true"));
+        let error = registry
+            .start_run(request)
+            .await
+            .err()
+            .expect("unsupported Claude ACP transport must fail explicitly");
+        assert!(
+            error
+                .to_string()
+                .contains("transport `acp_stdio` is not implemented"),
+            "{error}"
+        );
     }
 
     #[cfg(unix)]

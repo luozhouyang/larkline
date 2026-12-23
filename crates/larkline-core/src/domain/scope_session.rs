@@ -1,9 +1,21 @@
 //! Scope session domain model.
 
+use std::collections::BTreeMap;
+
 use larkline_kernel::config::AgentKind;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Stored native session binding for one provider, independent from the
+/// currently active provider's primary fields above.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSessionSlot {
+    pub session_id: String,
+    pub cwd: String,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -15,6 +27,10 @@ pub struct SessionEntry {
     pub updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_minutes: Option<u64>,
+    /// Per-provider native session bindings. Provider switching must not
+    /// overwrite another provider's native session id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_sessions: BTreeMap<AgentKind, AgentSessionSlot>,
 }
 
 impl SessionEntry {
@@ -23,7 +39,38 @@ impl SessionEntry {
     }
 
     pub fn has_state(&self) -> bool {
-        self.is_resumable() || self.idle_timeout_minutes.is_some() || self.agent_id.is_some()
+        self.is_resumable()
+            || self.idle_timeout_minutes.is_some()
+            || self.agent_id.is_some()
+            || !self.agent_sessions.is_empty()
+    }
+
+    pub fn record_agent_session(
+        &mut self,
+        agent: AgentKind,
+        session_id: impl Into<String>,
+        cwd: impl Into<String>,
+        updated_at: u64,
+    ) {
+        self.agent_sessions.insert(
+            agent,
+            AgentSessionSlot {
+                session_id: session_id.into(),
+                cwd: cwd.into(),
+                updated_at,
+            },
+        );
+    }
+
+    pub fn resume_for_agent(&self, agent: AgentKind, cwd: &str) -> Option<&str> {
+        if let Some(slot) = self.agent_sessions.get(&agent)
+            && slot.cwd == cwd
+        {
+            return Some(slot.session_id.as_str());
+        }
+        (self.agent_id == Some(agent) && self.cwd.as_deref() == Some(cwd))
+            .then_some(self.session_id.as_deref())
+            .flatten()
     }
 }
 

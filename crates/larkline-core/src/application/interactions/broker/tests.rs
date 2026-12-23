@@ -632,15 +632,15 @@ fn policy_matrix_full_read_only_workspace_headless() {
             }
         ));
     }
+    // Without an allow-once option, an always option is never auto-selected:
+    // it requires explicit approval instead of silently granting a session grant.
     let always_only = options(&[("id_always", "Allow always", "allow_always")]);
-    assert!(matches!(
+    assert_eq!(
         select_permission_decision(AccessMode::Full, cwd, &execute, &always_only, false),
-        PermissionPolicyDecision::Selected {
-            option_index: 0,
-            kind: PermissionOptionKind::AllowAlways,
-            ..
+        PermissionPolicyDecision::RequiresApproval {
+            reason: "allow-always requires explicit approval when allow-once is unavailable",
         }
-    ));
+    );
     assert!(matches!(
         select_permission_decision(AccessMode::Full, cwd, &execute, &opts_reject, false),
         PermissionPolicyDecision::Cancelled { .. }

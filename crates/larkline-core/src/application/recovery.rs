@@ -35,6 +35,7 @@ use larkline_kernel::domain::{
 };
 use larkline_kernel::ports::Clock;
 
+use crate::application::permissions::{expiry_response_for, interaction_deadline};
 use crate::domain::durable::{RecoverableTurn, RecoveryReport};
 use crate::ports::durable::{
     AgentSessionRepository, InteractionRepository, OutboxRepository, TurnRepository,
@@ -154,15 +155,41 @@ impl RecoveryManager {
                 .await?;
         }
 
-        // Expire due interactions first so they keep their Expired status,
-        // then close everything still pending as Cancelled. Both transitions
-        // count toward `closed_interactions`.
-        let mut closed_interactions = self.interactions.expire_due(now).await?;
-        let pending = self.interactions.list_pending().await?;
+        // Expire due interactions with the same default-deny/cancel payloads
+        // PermissionManager persists (never status-only), then close
+        // everything still non-terminal as Cancelled. Both transitions count
+        // toward `closed_interactions`.
+        let mut closed_interactions = 0usize;
+        for interaction in self.interactions.list_pending().await? {
+            if interaction.status.is_terminal() {
+                continue;
+            }
+            let due = interaction_deadline(&interaction).is_none_or(|deadline| now >= deadline);
+            if !due {
+                continue;
+            }
+            let response = expiry_response_for(&interaction);
+            let changed = self
+                .interactions
+                .resolve(
+                    &interaction.id,
+                    InteractionStatus::Expired,
+                    None,
+                    Some(&response),
+                    now,
+                )
+                .await?;
+            if changed {
+                closed_interactions += 1;
+            }
+        }
         let cancel_response = InteractionResponse::Cancelled {
             reason: "larkline restarted before the interaction was answered".to_string(),
         };
-        for interaction in pending {
+        for interaction in self.interactions.list_pending().await? {
+            if interaction.status.is_terminal() {
+                continue;
+            }
             let changed = self
                 .interactions
                 .resolve(
@@ -243,6 +270,10 @@ mod tests {
     use larkline_kernel::domain::ids::{
         AgentSessionRecordId, InteractionId, ProfileId, ProviderId, TurnId,
     };
+    use larkline_kernel::domain::interaction::{
+        PermissionKind, PermissionOption, PermissionRequest,
+    };
+    use larkline_kernel::domain::permission::PermissionOptionKind;
     use larkline_kernel::domain::{
         AgentSessionRecordId as AgentSessionId, AgentTransport, InteractionPayload,
         PendingInteraction, QuestionRequest, Resumability, Turn,
@@ -886,6 +917,13 @@ mod tests {
         ));
         let expired = state.interaction(&InteractionId::new("interaction-expired"));
         assert_eq!(expired.status, InteractionStatus::Expired);
+        assert!(
+            matches!(
+                expired.response,
+                Some(InteractionResponse::Cancelled { .. })
+            ),
+            "expired question must persist a cancelled response payload"
+        );
         assert_eq!(
             state
                 .interaction(&InteractionId::new("interaction-responded"))
@@ -918,6 +956,123 @@ mod tests {
         assert_eq!(*state.enqueued_outbox.lock().unwrap(), 0);
         assert_eq!(state.turns.lock().unwrap().len(), 4);
         assert_eq!(state.outbox.lock().unwrap().len(), 3);
+    }
+
+    fn permission_interaction(
+        id: &str,
+        turn_id: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> PendingInteraction {
+        PendingInteraction {
+            id: InteractionId::new(id),
+            session_id: SessionId::new("session-1"),
+            agent_session_id: AgentSessionId::new(format!("agent-{turn_id}")),
+            turn_id: TurnId::new(turn_id),
+            provider_id: ProviderId::new("claude"),
+            payload: InteractionPayload::Permission(PermissionRequest {
+                id: InteractionId::new(id),
+                session_id: SessionId::new("session-1"),
+                agent_session_id: AgentSessionId::new(format!("agent-{turn_id}")),
+                turn_id: TurnId::new(turn_id),
+                provider_id: ProviderId::new("claude"),
+                kind: PermissionKind::Command,
+                title: "Run".to_string(),
+                description: None,
+                resource: None,
+                command: None,
+                options: vec![
+                    PermissionOption {
+                        id: "allow".into(),
+                        label: "Allow".into(),
+                        kind: PermissionOptionKind::AllowOnce,
+                        provider_option_id: Some("prov-allow".into()),
+                        description: None,
+                    },
+                    PermissionOption {
+                        id: "reject".into(),
+                        label: "Reject".into(),
+                        kind: PermissionOptionKind::RejectOnce,
+                        provider_option_id: Some("prov-reject".into()),
+                        description: None,
+                    },
+                ],
+                expires_at,
+            }),
+            status: InteractionStatus::Pending,
+            requested_at: Utc.timestamp_millis_opt(1_000_000).unwrap(),
+            expires_at,
+            responded_at: None,
+            responder_user_id: None,
+            response: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_persists_default_deny_payload_for_expired_permission() {
+        let clock = Arc::new(FakeClock::new(2_000_000));
+        let now = clock.now();
+        let state = Arc::new(FakeState::default());
+        state
+            .interactions
+            .lock()
+            .unwrap()
+            .push(permission_interaction(
+                "perm-expired",
+                "turn-expired",
+                Some(now - ChronoDuration::seconds(1)),
+            ));
+        let manager = RecoveryManager::new(
+            state.clone(),
+            state.clone(),
+            state.clone(),
+            state.clone(),
+            Arc::new(UnknownProviderInspector),
+            clock,
+        );
+        let report = manager.recover().await.unwrap();
+        assert_eq!(report.closed_interactions, 1);
+        let stored = state.interaction(&InteractionId::new("perm-expired"));
+        assert_eq!(stored.status, InteractionStatus::Expired);
+        assert_eq!(
+            stored.response,
+            Some(InteractionResponse::Permission {
+                decision: larkline_kernel::domain::interaction::PermissionDecision::DenyOnce,
+                provider_option_id: Some("prov-reject".to_string()),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_counts_stale_sending_outbox_but_not_inflight() {
+        let clock = Arc::new(FakeClock::new(2_000_000));
+        let now = clock.now();
+        let state = Arc::new(FakeState::default());
+        state.outbox.lock().unwrap().extend([
+            outbox_entry(
+                "outbox-stale-sending",
+                crate::domain::durable::OutboxStatus::Sending,
+                Some(
+                    now - ChronoDuration::seconds(
+                        crate::domain::durable::OUTBOX_SENDING_TIMEOUT_SECS + 1,
+                    ),
+                ),
+            ),
+            outbox_entry(
+                "outbox-fresh-sending",
+                crate::domain::durable::OutboxStatus::Sending,
+                Some(now),
+            ),
+        ]);
+        let manager = RecoveryManager::new(
+            state.clone(),
+            state.clone(),
+            state.clone(),
+            state.clone(),
+            Arc::new(UnknownProviderInspector),
+            clock,
+        );
+        let report = manager.recover().await.unwrap();
+        assert_eq!(report.due_outbox, 1);
     }
 
     #[tokio::test]

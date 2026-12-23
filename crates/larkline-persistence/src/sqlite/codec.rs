@@ -1,7 +1,7 @@
 //! Codecs mapping domain enums/timestamps to SQLite TEXT columns.
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use larkline_kernel::domain::agent_event::AgentEvent;
 use larkline_kernel::domain::{
@@ -10,6 +10,13 @@ use larkline_kernel::domain::{
 
 use larkline_core::domain::durable::OutboxStatus;
 use larkline_core::ports::repositories::RepositoryError;
+
+pub use larkline_core::application::interactions::policy::{
+    is_sensitive_key, redact_sensitive_text,
+};
+
+/// Placeholder written in place of redacted secret values.
+pub const REDACTED: &str = "[REDACTED]";
 
 pub fn fmt_ts(value: DateTime<Utc>) -> String {
     value.to_rfc3339_opts(SecondsFormat::Nanos, true)
@@ -224,41 +231,106 @@ pub fn event_type(event: &AgentEvent) -> &'static str {
     }
 }
 
+/// Return a sanitized `SecretRef` (`source`/`provider`/`id` only) when `value`
+/// is a valid reference object pointing at the encrypted keystore.
+pub fn sanitize_secret_ref(value: &Value) -> Option<Value> {
+    let object = value.as_object()?;
+    let source = object.get("source")?.as_str()?.trim();
+    if source.is_empty() {
+        return None;
+    }
+    let mut sanitized = Map::new();
+    sanitized.insert("source".to_string(), Value::String(source.to_string()));
+    for key in ["provider", "id"] {
+        if let Some(entry) = object.get(key) {
+            let text = entry.as_str()?;
+            sanitized.insert(key.to_string(), Value::String(text.to_string()));
+        }
+    }
+    Some(Value::Object(sanitized))
+}
+
 /// Remove secret material from profile config before persisting `config_json`.
 ///
-/// * Top-level/any `secrets` object is removed.
-/// * A `secret` value is removed when it is a literal string (or any value that
-///   is not a `SecretRef`-shaped object carrying a `source`). Reference objects
-///   (`{ source, provider, id }`) are kept because they point at the encrypted
-///   keystore rather than containing the secret itself.
+/// * Any sensitive key (see [`is_sensitive_key`]), including the `secrets`
+///   container, is removed unless it holds a valid `SecretRef` object.
+/// * Reference objects are reduced to `source`/`provider`/`id` so extra
+///   literal fields can never ride along into SQLite.
+/// * Nested strings pass through the conservative free-text redactor.
 ///
 /// The encrypted keystore remains the only place that stores actual secrets.
 pub fn scrub_secrets(value: &mut Value) {
     match value {
         Value::Object(map) => {
-            map.remove("secrets");
-            map.remove("appSecret");
-            map.remove("app_secret");
-            let mut drop_keys = Vec::new();
-            for (key, entry) in map.iter_mut() {
-                if key == "secret" {
-                    let is_reference = entry
-                        .as_object()
-                        .is_some_and(|object| object.contains_key("source"));
-                    if !is_reference {
-                        drop_keys.push(key.clone());
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for key in keys {
+                let normalized_container = key.eq_ignore_ascii_case("secrets");
+                let sensitive = normalized_container || is_sensitive_key(&key);
+                if sensitive {
+                    if !normalized_container
+                        && let Some(entry) = map.get(&key)
+                        && let Some(reference) = sanitize_secret_ref(entry)
+                    {
+                        map.insert(key, reference);
                         continue;
                     }
+                    map.remove(&key);
+                    continue;
                 }
-                scrub_secrets(entry);
-            }
-            for key in drop_keys {
-                map.remove(&key);
+                if let Some(entry) = map.get_mut(&key) {
+                    scrub_secrets(entry);
+                }
             }
         }
         Value::Array(items) => {
             for item in items {
                 scrub_secrets(item);
+            }
+        }
+        Value::String(text) => {
+            let redacted = redact_sensitive_text(text);
+            if redacted != *text {
+                *text = redacted;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Recursively redact sensitive keys/values before persisting event or outbox
+/// payload JSON. Non-sensitive fields and identifiers are preserved.
+pub fn scrub_payload(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for key in keys {
+                let container = key.eq_ignore_ascii_case("secrets");
+                let sensitive = container || is_sensitive_key(&key);
+                if sensitive {
+                    if !container
+                        && let Some(entry) = map.get(&key)
+                        && let Some(reference) = sanitize_secret_ref(entry)
+                    {
+                        map.insert(key, reference);
+                        continue;
+                    }
+                    map.insert(key, Value::String(REDACTED.to_string()));
+                    continue;
+                }
+                if let Some(entry) = map.get_mut(&key) {
+                    scrub_payload(entry);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                scrub_payload(item);
+            }
+        }
+        Value::String(text) => {
+            let redacted = redact_sensitive_text(text);
+            if redacted != *text {
+                *text = redacted;
             }
         }
         _ => {}

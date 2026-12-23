@@ -9,11 +9,13 @@
 use std::path::PathBuf;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
-use larkline_core::domain::durable::{OutboxEntry, RecoverableTurn, StoredEvent};
+use larkline_core::domain::durable::{
+    OUTBOX_SENDING_TIMEOUT_SECS, OutboxEntry, RecoverableTurn, StoredEvent,
+};
 use larkline_core::ports::durable::{
     AgentSessionRepository, ConversationRepository, EventRepository, InteractionRepository,
     OutboxRepository, TurnRepository, WorkspaceRecordRepository,
@@ -50,6 +52,86 @@ pub struct ProfileRecord {
     pub config: Value,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Read-only snapshot of durable runtime state for `larkline doctor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreDiagnostics {
+    pub schema_version: i64,
+    pub expected_schema_version: i64,
+    pub last_migration_version: Option<i64>,
+    pub last_migration_description: Option<String>,
+    pub outbox_pending: usize,
+    pub outbox_retry: usize,
+    pub outbox_sending: usize,
+    pub interactions_pending: usize,
+    pub turns_unknown: usize,
+}
+
+/// Collect synchronous diagnostics without taking async repository locks.
+pub(crate) fn store_diagnostics(conn: &Connection) -> Result<StoreDiagnostics, RepositoryError> {
+    let schema_version = super::schema::version(conn).map_err(RepositoryError::new)?;
+    let last_migration: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT version, description FROM schema_migrations \
+             ORDER BY version DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(repo_err)?;
+
+    let mut outbox_pending = 0usize;
+    let mut outbox_retry = 0usize;
+    let mut outbox_sending = 0usize;
+    {
+        let mut stmt = conn
+            .prepare("SELECT status, COUNT(*) FROM outbox GROUP BY status")
+            .map_err(repo_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(repo_err)?;
+        for row in rows {
+            let (status, count) = row.map_err(repo_err)?;
+            let count = count.max(0) as usize;
+            match status.as_str() {
+                "pending" => outbox_pending = count,
+                "retry" => outbox_retry = count,
+                "sending" => outbox_sending = count,
+                _ => {}
+            }
+        }
+    }
+
+    let interactions_pending: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pending_interactions \
+             WHERE status IN ('pending','resolving')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(repo_err)?;
+    let turns_unknown: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM turns WHERE status = 'unknown'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(repo_err)?;
+
+    Ok(StoreDiagnostics {
+        schema_version,
+        expected_schema_version: super::schema::CURRENT_SCHEMA_VERSION,
+        last_migration_version: last_migration.as_ref().map(|(version, _)| *version),
+        last_migration_description: last_migration.map(|(_, description)| description),
+        outbox_pending,
+        outbox_retry,
+        outbox_sending,
+        interactions_pending: interactions_pending.max(0) as usize,
+        turns_unknown: turns_unknown.max(0) as usize,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -466,13 +548,37 @@ pub(crate) fn get_event(
     row.map(parse_event).transpose()
 }
 
+fn sanitize_event(event: &AgentEventEnvelope) -> Result<AgentEventEnvelope, RepositoryError> {
+    let mut event_value = serde_json::to_value(&event.event)
+        .map_err(|err| RepositoryError::new(format!("encode agent event: {err}")))?;
+    codec::scrub_payload(&mut event_value);
+    let sanitized_event: AgentEvent = serde_json::from_value(event_value)
+        .map_err(|err| RepositoryError::new(format!("decode scrubbed agent event: {err}")))?;
+    let sanitized_native = event
+        .native
+        .as_ref()
+        .map(|native| {
+            let mut value = serde_json::to_value(native)
+                .map_err(|err| RepositoryError::new(format!("encode native event: {err}")))?;
+            codec::scrub_payload(&mut value);
+            serde_json::from_value::<NativeEventPayload>(value)
+                .map_err(|err| RepositoryError::new(format!("decode scrubbed native event: {err}")))
+        })
+        .transpose()?;
+    let mut sanitized = event.clone();
+    sanitized.event = sanitized_event;
+    sanitized.native = sanitized_native;
+    Ok(sanitized)
+}
+
 pub(crate) fn append_event(
     conn: &Connection,
     event: &AgentEventEnvelope,
     persisted_at: DateTime<Utc>,
 ) -> Result<bool, RepositoryError> {
+    let sanitized = sanitize_event(event)?;
     if let Some(existing) = find_event_by_sequence(conn, &event.agent_session_id, event.sequence)? {
-        if existing.envelope == *event {
+        if existing.envelope == sanitized {
             return Ok(false);
         }
         return Err(RepositoryError::new(format!(
@@ -481,9 +587,9 @@ pub(crate) fn append_event(
         )));
     }
 
-    let payload_json = serde_json::to_string(&event.event)
+    let payload_json = serde_json::to_string(&sanitized.event)
         .map_err(|err| RepositoryError::new(format!("encode agent event: {err}")))?;
-    let native_json = event
+    let native_json = sanitized
         .native
         .as_ref()
         .map(serde_json::to_string)
@@ -515,7 +621,7 @@ pub(crate) fn append_event(
             if let Some(existing) =
                 find_event_by_sequence(conn, &event.agent_session_id, event.sequence)?
             {
-                if existing.envelope == *event {
+                if existing.envelope == sanitized {
                     Ok(false)
                 } else {
                     Err(RepositoryError::new(format!(
@@ -537,7 +643,8 @@ pub(crate) fn list_events_by_session(
 ) -> Result<Vec<StoredEvent>, RepositoryError> {
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT {EVENT_COLUMNS} FROM events WHERE session_id = ?1 ORDER BY sequence ASC, occurred_at ASC, event_id ASC"
+            "SELECT {EVENT_COLUMNS} FROM events WHERE session_id = ?1 \
+             ORDER BY occurred_at ASC, persisted_at ASC, agent_session_id ASC, sequence ASC, event_id ASC"
         ))
         .map_err(repo_err)?;
     let rows = stmt
@@ -917,7 +1024,9 @@ pub(crate) fn enqueue_outbox(
     conn: &Connection,
     entry: &OutboxEntry,
 ) -> Result<bool, RepositoryError> {
-    let payload_json = serde_json::to_string(&entry.payload)
+    let mut payload = entry.payload.clone();
+    codec::scrub_payload(&mut payload);
+    let payload_json = serde_json::to_string(&payload)
         .map_err(|err| RepositoryError::new(format!("encode outbox payload: {err}")))?;
     let changed = conn
         .execute(
@@ -967,17 +1076,23 @@ pub(crate) fn due_outbox(
     limit: usize,
 ) -> Result<Vec<OutboxEntry>, RepositoryError> {
     let limit = limit.min(i64::MAX as usize) as i64;
+    let stale_cutoff = now - Duration::seconds(OUTBOX_SENDING_TIMEOUT_SECS);
     let mut stmt = conn
         .prepare(&format!(
             "SELECT {OUTBOX_COLUMNS} FROM outbox \
-             WHERE status IN ('pending','retry') \
-               AND (next_attempt_at IS NULL OR next_attempt_at <= ?1) \
+             WHERE (status IN ('pending','retry') \
+                    AND (next_attempt_at IS NULL OR next_attempt_at <= ?1)) \
+                OR (status = 'sending' \
+                    AND (next_attempt_at IS NULL OR next_attempt_at <= ?2)) \
              ORDER BY COALESCE(next_attempt_at, created_at) ASC, created_at ASC, id ASC \
-             LIMIT ?2"
+             LIMIT ?3"
         ))
         .map_err(repo_err)?;
     let rows = stmt
-        .query_map(params![codec::fmt_ts(now), limit], outbox_row_from_query)
+        .query_map(
+            params![codec::fmt_ts(now), codec::fmt_ts(stale_cutoff), limit],
+            outbox_row_from_query,
+        )
         .map_err(repo_err)?
         .collect::<Result<Vec<OutboxRow>, _>>()
         .map_err(repo_err)?;
@@ -989,12 +1104,20 @@ pub(crate) fn claim_outbox(
     id: &str,
     now: DateTime<Utc>,
 ) -> Result<Option<OutboxEntry>, RepositoryError> {
+    let stale_cutoff = now - Duration::seconds(OUTBOX_SENDING_TIMEOUT_SECS);
+    // Atomically claim a due pending/retry row or reclaim a stale sending row
+    // left behind by a crashed worker. Setting `next_attempt_at = now` records
+    // the claim time so a concurrent claim cannot win the same row.
     let changed = conn
         .execute(
-            "UPDATE outbox SET status = 'sending' \
-             WHERE id = ?1 AND status IN ('pending','retry') \
-               AND (next_attempt_at IS NULL OR next_attempt_at <= ?2)",
-            params![id, codec::fmt_ts(now)],
+            "UPDATE outbox SET status = 'sending', next_attempt_at = ?1 \
+             WHERE id = ?2 AND ( \
+                (status IN ('pending','retry') \
+                 AND (next_attempt_at IS NULL OR next_attempt_at <= ?1)) \
+                OR (status = 'sending' \
+                 AND (next_attempt_at IS NULL OR next_attempt_at <= ?3)) \
+             )",
+            params![codec::fmt_ts(now), id, codec::fmt_ts(stale_cutoff)],
         )
         .map_err(repo_err)?;
     if changed == 0 {

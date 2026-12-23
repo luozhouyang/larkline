@@ -555,10 +555,14 @@ impl PermissionManager {
             ));
         }
         let now = self.now();
+        // Provider-supplied deadlines are advisory: clamp them to the
+        // configured local timeout so a far-future/missing deadline cannot
+        // make a pending permission linger indefinitely.
+        let local_deadline = now + self.default_timeout;
         let expires_at = Some(
             request
                 .expires_at
-                .unwrap_or_else(|| now + self.default_timeout),
+                .map_or(local_deadline, |provider| provider.min(local_deadline)),
         );
         request.expires_at = expires_at;
         let requires_dm = self
@@ -628,10 +632,11 @@ impl PermissionManager {
             ));
         }
         let now = self.now();
+        let local_deadline = now + self.default_timeout;
         let expires_at = Some(
             request
                 .expires_at
-                .unwrap_or_else(|| now + self.default_timeout),
+                .map_or(local_deadline, |provider| provider.min(local_deadline)),
         );
         request.expires_at = expires_at;
         let pending = PendingInteraction {
@@ -831,11 +836,8 @@ impl PermissionManager {
             ));
         }
 
-        if interaction.is_expired(now)
-            || request
-                .expires_at
-                .is_some_and(|expires_at| now >= expires_at)
-        {
+        let deadline = interaction_deadline(&interaction);
+        if deadline.is_none_or(|deadline| now >= deadline) {
             let (deny_decision, deny_option, unified) = deny_fallback(&request);
             let response = InteractionResponse::Permission {
                 decision: deny_decision.clone(),
@@ -845,13 +847,9 @@ impl PermissionManager {
                 .repository
                 .resolve(id, InteractionStatus::Expired, None, Some(&response), now)
                 .await?;
-            self.contexts
-                .lock()
-                .map(|mut contexts| contexts.remove(id))
-                .ok();
-            self.audit_from_interaction(
+            self.audit_from_interaction_with_context(
                 &interaction,
-                "permission",
+                &stored,
                 "expired",
                 None,
                 now,
@@ -863,6 +861,10 @@ impl PermissionManager {
                 InteractionSource::Timeout,
                 None,
             );
+            self.contexts
+                .lock()
+                .map(|mut contexts| contexts.remove(id))
+                .ok();
             return Ok(PermissionResolution {
                 interaction_id: id.clone(),
                 applied,
@@ -884,10 +886,10 @@ impl PermissionManager {
             });
         }
 
-        let Some(stored) = stored else {
-            self.audit_from_interaction(
+        let Some(stored_ref) = stored.as_ref() else {
+            self.audit_from_interaction_with_context(
                 &interaction,
-                "permission",
+                &stored,
                 "rejected",
                 Some(responder_user_id.to_string()),
                 now,
@@ -906,7 +908,7 @@ impl PermissionManager {
             ));
         };
 
-        if !self.is_authorized(&stored.context, responder_user_id) {
+        if !self.is_authorized(&stored_ref.context, responder_user_id) {
             self.audit_from_interaction(
                 &interaction,
                 "permission",
@@ -974,9 +976,9 @@ impl PermissionManager {
                 .await?
                 .map(|interaction| interaction.status)
                 .unwrap_or(interaction.status);
-            self.audit_from_interaction(
+            self.audit_from_interaction_with_context(
                 &interaction,
-                "permission",
+                &stored,
                 "rejected",
                 Some(responder_user_id.to_string()),
                 now,
@@ -994,10 +996,6 @@ impl PermissionManager {
                 ResolutionDenialReason::AlreadyResolved,
             ));
         }
-        self.contexts
-            .lock()
-            .map(|mut contexts| contexts.remove(id))
-            .ok();
 
         let result = match &choice.decision {
             PermissionDecision::AllowOnce => "allowed",
@@ -1007,9 +1005,10 @@ impl PermissionManager {
             PermissionDecision::ProviderOption { .. } => "provider_option",
         }
         .to_string();
-        self.audit_from_interaction(
+        // Build the audit record before removing the stored initiator context.
+        self.audit_from_interaction_with_context(
             &interaction,
-            "permission",
+            &stored,
             "resolved",
             Some(responder_user_id.to_string()),
             now,
@@ -1021,6 +1020,10 @@ impl PermissionManager {
             source,
             choice.allow_always_scope.clone(),
         );
+        self.contexts
+            .lock()
+            .map(|mut contexts| contexts.remove(id))
+            .ok();
         Ok(PermissionResolution {
             interaction_id: id.clone(),
             applied: true,
@@ -1126,11 +1129,8 @@ impl PermissionManager {
             ));
         }
 
-        if interaction.is_expired(now)
-            || request
-                .expires_at
-                .is_some_and(|expires_at| now >= expires_at)
-        {
+        let deadline = interaction_deadline(&interaction);
+        if deadline.is_none_or(|deadline| now >= deadline) {
             let expired = InteractionResponse::Cancelled {
                 reason: "expired".to_string(),
             };
@@ -1138,13 +1138,9 @@ impl PermissionManager {
                 .repository
                 .resolve(id, InteractionStatus::Expired, None, Some(&expired), now)
                 .await?;
-            self.contexts
-                .lock()
-                .map(|mut contexts| contexts.remove(id))
-                .ok();
-            self.audit_from_interaction(
+            self.audit_from_interaction_with_context(
                 &interaction,
-                "question",
+                &stored,
                 "expired",
                 None,
                 now,
@@ -1156,6 +1152,10 @@ impl PermissionManager {
                 InteractionSource::Timeout,
                 None,
             );
+            self.contexts
+                .lock()
+                .map(|mut contexts| contexts.remove(id))
+                .ok();
             return Ok(QuestionResolution {
                 interaction_id: id.clone(),
                 applied,
@@ -1173,10 +1173,10 @@ impl PermissionManager {
             });
         }
 
-        let Some(stored) = stored else {
-            self.audit_from_interaction(
+        let Some(stored_ref) = stored.as_ref() else {
+            self.audit_from_interaction_with_context(
                 &interaction,
-                "question",
+                &stored,
                 "rejected",
                 Some(responder_user_id.to_string()),
                 now,
@@ -1195,7 +1195,7 @@ impl PermissionManager {
             ));
         };
 
-        if !self.is_authorized(&stored.context, responder_user_id) {
+        if !self.is_authorized(&stored_ref.context, responder_user_id) {
             self.audit_from_interaction(
                 &interaction,
                 "question",
@@ -1257,9 +1257,9 @@ impl PermissionManager {
                 .await?
                 .map(|interaction| interaction.status)
                 .unwrap_or(interaction.status);
-            self.audit_from_interaction(
+            self.audit_from_interaction_with_context(
                 &interaction,
-                "question",
+                &stored,
                 "rejected",
                 Some(responder_user_id.to_string()),
                 now,
@@ -1277,13 +1277,10 @@ impl PermissionManager {
                 ResolutionDenialReason::AlreadyResolved,
             ));
         }
-        self.contexts
-            .lock()
-            .map(|mut contexts| contexts.remove(id))
-            .ok();
-        self.audit_from_interaction(
+        // Build the audit record before removing the stored initiator context.
+        self.audit_from_interaction_with_context(
             &interaction,
-            "question",
+            &stored,
             "resolved",
             Some(responder_user_id.to_string()),
             now,
@@ -1295,6 +1292,10 @@ impl PermissionManager {
             source,
             None,
         );
+        self.contexts
+            .lock()
+            .map(|mut contexts| contexts.remove(id))
+            .ok();
         Ok(QuestionResolution {
             interaction_id: id.clone(),
             applied: true,
@@ -1320,7 +1321,7 @@ impl PermissionManager {
                 status: InteractionStatus::Cancelled,
             });
         };
-        if interaction.status != InteractionStatus::Pending {
+        if interaction.status.is_terminal() {
             return Ok(CancelResolution {
                 interaction_id: id.clone(),
                 cancelled: false,
@@ -1377,7 +1378,7 @@ impl PermissionManager {
         let cancelled = self.repository.cancel_for_turn(turn_id, reason).await?;
         for interaction in pending
             .into_iter()
-            .filter(|interaction| interaction.status == InteractionStatus::Pending)
+            .filter(|interaction| !interaction.status.is_terminal())
         {
             let stored = self.context_for(&interaction.id);
             self.contexts
@@ -1441,41 +1442,20 @@ impl PermissionManager {
         let pending = self.repository.list_pending().await?;
         let mut expired_count = 0usize;
         for interaction in pending {
-            if interaction.status != InteractionStatus::Pending {
+            if interaction.status.is_terminal() {
                 continue;
             }
-            let payload_expired = match &interaction.payload {
-                InteractionPayload::Permission(request) => request
-                    .expires_at
-                    .is_some_and(|expires_at| now >= expires_at),
-                InteractionPayload::Question(request) => request
-                    .expires_at
-                    .is_some_and(|expires_at| now >= expires_at),
-            };
-            if !interaction.is_expired(now) && !payload_expired {
+            let deadline = interaction_deadline(&interaction);
+            if deadline.is_some_and(|deadline| now < deadline) {
                 continue;
             }
-            let (response, decision, option_id, unified_id) = match &interaction.payload {
+            let response = expiry_response_for(&interaction);
+            let (decision, option_id, unified_id) = match &interaction.payload {
                 InteractionPayload::Permission(request) => {
                     let (decision, option_id, unified_id) = deny_fallback(request);
-                    (
-                        InteractionResponse::Permission {
-                            decision: decision.clone(),
-                            provider_option_id: option_id.clone(),
-                        },
-                        Some(decision),
-                        option_id,
-                        unified_id,
-                    )
+                    (Some(decision), option_id, unified_id)
                 }
-                InteractionPayload::Question(_) => (
-                    InteractionResponse::Cancelled {
-                        reason: "expired".to_string(),
-                    },
-                    None,
-                    None,
-                    None,
-                ),
+                InteractionPayload::Question(_) => (None, None, None),
             };
             let applied = self
                 .repository
@@ -1522,9 +1502,10 @@ impl PermissionManager {
         let now = self.now();
         let pending = self.repository.list_pending().await?;
         let mut count = 0usize;
-        for interaction in pending.into_iter().filter(|interaction| {
-            interaction.status == InteractionStatus::Pending && matches(interaction)
-        }) {
+        for interaction in pending
+            .into_iter()
+            .filter(|interaction| !interaction.status.is_terminal() && matches(interaction))
+        {
             let response = InteractionResponse::Cancelled {
                 reason: reason.to_string(),
             };
@@ -1859,6 +1840,38 @@ fn resolve_permission_choice(
     })
 }
 
+/// Effective local deadline for a persisted interaction. Rows created before
+/// local-deadline enforcement may lack a stored deadline; callers fail closed
+/// by treating `None` as immediately expired.
+pub(crate) fn interaction_deadline(interaction: &PendingInteraction) -> Option<DateTime<Utc>> {
+    let payload_deadline = match &interaction.payload {
+        InteractionPayload::Permission(request) => request.expires_at,
+        InteractionPayload::Question(request) => request.expires_at,
+    };
+    match (interaction.expires_at, payload_deadline) {
+        (Some(stored), Some(payload)) => Some(stored.min(payload)),
+        (Some(stored), None) => Some(stored),
+        (None, Some(payload)) => Some(payload),
+        (None, None) => None,
+    }
+}
+
+/// Default-deny/cancel response persisted when an interaction expires.
+pub(crate) fn expiry_response_for(interaction: &PendingInteraction) -> InteractionResponse {
+    match &interaction.payload {
+        InteractionPayload::Permission(request) => {
+            let (decision, provider_option_id, _) = deny_fallback(request);
+            InteractionResponse::Permission {
+                decision,
+                provider_option_id,
+            }
+        }
+        InteractionPayload::Question(_) => InteractionResponse::Cancelled {
+            reason: "expired".to_string(),
+        },
+    }
+}
+
 fn deny_fallback(
     request: &PermissionRequest,
 ) -> (PermissionDecision, Option<String>, Option<String>) {
@@ -2011,7 +2024,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .values()
-                .filter(|row| row.status == InteractionStatus::Pending)
+                .filter(|row| !row.status.is_terminal())
                 .cloned()
                 .collect())
         }
@@ -2042,7 +2055,7 @@ mod tests {
             let Some(row) = rows.get_mut(id) else {
                 return Ok(false);
             };
-            if row.status != InteractionStatus::Pending {
+            if row.status.is_terminal() || !status.is_terminal() {
                 return Ok(false);
             }
             row.status = status;
@@ -2060,7 +2073,7 @@ mod tests {
             let mut rows = self.rows.lock().unwrap();
             let mut count = 0;
             for row in rows.values_mut() {
-                if row.turn_id == *turn_id && row.status == InteractionStatus::Pending {
+                if row.turn_id == *turn_id && !row.status.is_terminal() {
                     row.status = InteractionStatus::Cancelled;
                     row.response = Some(InteractionResponse::Cancelled {
                         reason: reason.to_string(),
@@ -2076,7 +2089,7 @@ mod tests {
             let mut rows = self.rows.lock().unwrap();
             let mut count = 0;
             for row in rows.values_mut() {
-                if row.status == InteractionStatus::Pending && row.is_expired(now) {
+                if !row.status.is_terminal() && row.is_expired(now) {
                     row.status = InteractionStatus::Expired;
                     row.responded_at = Some(now);
                     count += 1;
@@ -2302,6 +2315,11 @@ mod tests {
             .find(|event| event.action == "resolved")
             .expect("resolved audit event");
         assert_eq!(resolved.operator.as_deref(), Some("initiator"));
+        assert_eq!(
+            resolved.initiator_user_id.as_deref(),
+            Some("initiator"),
+            "resolved audit must preserve the initiator context"
+        );
         assert_eq!(resolved.result, "allowed_always");
         assert_eq!(resolved.original_option_id.as_deref(), Some("prov-always"));
         assert!(resolved.allow_always_scope.is_some());
@@ -2474,6 +2492,7 @@ mod tests {
             event.interaction_kind == "question"
                 && event.result == "answered"
                 && event.operator.as_deref() == Some("initiator")
+                && event.initiator_user_id.as_deref() == Some("initiator")
         }));
     }
 
@@ -2724,5 +2743,209 @@ mod tests {
             .await
             .unwrap();
         assert!(!denied.is_allowed());
+    }
+
+    #[tokio::test]
+    async fn provider_deadline_is_clamped_to_local_default_and_earlier_wins() {
+        let repo = Arc::new(FakeRepo::default());
+        let clock = Arc::new(TestClock::new(BASE_MS));
+        let manager = PermissionManager::new(repo.clone())
+            .with_clock(clock.clone())
+            .with_default_timeout_secs(50);
+        let now = base_time();
+
+        let far_future = permission_request("p-far", "turn-far", PermissionKind::Command, None);
+        let far_future = PermissionRequest {
+            expires_at: Some(now + Duration::seconds(3_600)),
+            ..far_future
+        };
+        let view = manager
+            .create_permission(far_future, "initiator")
+            .await
+            .unwrap();
+        assert_eq!(view.expires_at, Some(now + Duration::seconds(50)));
+        let stored = repo.get_row(&InteractionId::new("p-far")).unwrap();
+        assert_eq!(stored.expires_at, Some(now + Duration::seconds(50)));
+
+        let earlier =
+            permission_request("p-earlier", "turn-earlier", PermissionKind::Command, None);
+        let earlier = PermissionRequest {
+            expires_at: Some(now + Duration::seconds(5)),
+            ..earlier
+        };
+        let view = manager
+            .create_permission(earlier, "initiator")
+            .await
+            .unwrap();
+        assert_eq!(view.expires_at, Some(now + Duration::seconds(5)));
+
+        let question = question_request("q-far", "turn-q-far");
+        let question = QuestionRequest {
+            expires_at: Some(now + Duration::seconds(3_600)),
+            ..question
+        };
+        let view = manager
+            .create_question(question, "initiator")
+            .await
+            .unwrap();
+        assert_eq!(view.expires_at, Some(now + Duration::seconds(50)));
+    }
+
+    #[tokio::test]
+    async fn missing_deadline_and_resolving_rows_fail_closed() {
+        let repo = Arc::new(FakeRepo::default());
+        let clock = Arc::new(TestClock::new(BASE_MS));
+        let manager = PermissionManager::new(repo.clone()).with_clock(clock.clone());
+
+        // A legacy row with no local or payload deadline is treated as expired.
+        let missing =
+            permission_request("p-missing", "turn-missing", PermissionKind::Command, None);
+        let mut row = PendingInteraction {
+            id: missing.id.clone(),
+            session_id: missing.session_id.clone(),
+            agent_session_id: missing.agent_session_id.clone(),
+            turn_id: missing.turn_id.clone(),
+            provider_id: missing.provider_id.clone(),
+            payload: InteractionPayload::Permission(missing.clone()),
+            status: InteractionStatus::Pending,
+            requested_at: base_time(),
+            expires_at: None,
+            responded_at: None,
+            responder_user_id: None,
+            response: None,
+        };
+        row.requested_at = base_time();
+        repo.insert(&row).await.unwrap();
+        let resolution = manager
+            .resolve_permission(
+                &missing.id,
+                "initiator",
+                PermissionDecision::AllowOnce,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(resolution.applied);
+        assert!(resolution.is_expired());
+        assert!(!resolution.is_allowed());
+        assert_eq!(resolution.decision, PermissionDecision::DenyOnce);
+        let stored = repo.get_row(&missing.id).unwrap();
+        assert_eq!(stored.status, InteractionStatus::Expired);
+        assert!(matches!(
+            stored.response,
+            Some(InteractionResponse::Permission {
+                decision: PermissionDecision::DenyOnce,
+                ..
+            })
+        ));
+
+        // Resolving rows are non-terminal: callbacks are rejected, but
+        // expire_due still closes them with a default-deny response.
+        let mut resolving = permission_request(
+            "p-resolving",
+            "turn-resolving",
+            PermissionKind::Command,
+            None,
+        );
+        resolving.expires_at = Some(base_time() + Duration::seconds(10));
+        let mut row = PendingInteraction {
+            id: resolving.id.clone(),
+            session_id: resolving.session_id.clone(),
+            agent_session_id: resolving.agent_session_id.clone(),
+            turn_id: resolving.turn_id.clone(),
+            provider_id: resolving.provider_id.clone(),
+            payload: InteractionPayload::Permission(resolving.clone()),
+            status: InteractionStatus::Resolving,
+            requested_at: base_time(),
+            expires_at: resolving.expires_at,
+            responded_at: None,
+            responder_user_id: None,
+            response: None,
+        };
+        row.expires_at = resolving.expires_at;
+        repo.insert(&row).await.unwrap();
+
+        let rejected = manager
+            .resolve_permission(
+                &resolving.id,
+                "initiator",
+                PermissionDecision::AllowOnce,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!rejected.applied);
+        assert_eq!(
+            rejected.denial_reason,
+            Some(ResolutionDenialReason::AlreadyResolved)
+        );
+        clock.advance_ms(11_000);
+        assert_eq!(manager.expire_due().await.unwrap(), 1);
+        let stored = repo.get_row(&resolving.id).unwrap();
+        assert_eq!(stored.status, InteractionStatus::Expired);
+        assert!(matches!(
+            &stored.response,
+            Some(InteractionResponse::Permission {
+                decision: PermissionDecision::DenyOnce,
+                provider_option_id: Some(id),
+                ..
+            }) if id == "prov-deny"
+        ));
+
+        // Missing-deadline rows are also closed by expire_due.
+        let missing_q = question_request("q-missing", "turn-missing-q");
+        let mut row = PendingInteraction {
+            id: missing_q.id.clone(),
+            session_id: missing_q.session_id.clone(),
+            agent_session_id: missing_q.agent_session_id.clone(),
+            turn_id: missing_q.turn_id.clone(),
+            provider_id: missing_q.provider_id.clone(),
+            payload: InteractionPayload::Question(missing_q.clone()),
+            status: InteractionStatus::Pending,
+            requested_at: base_time(),
+            expires_at: None,
+            responded_at: None,
+            responder_user_id: None,
+            response: None,
+        };
+        row.expires_at = None;
+        repo.insert(&row).await.unwrap();
+        assert_eq!(manager.expire_due().await.unwrap(), 1);
+        let stored = repo.get_row(&missing_q.id).unwrap();
+        assert_eq!(stored.status, InteractionStatus::Expired);
+        assert!(matches!(
+            stored.response,
+            Some(InteractionResponse::Cancelled { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn allow_once_never_pairs_with_allow_always_provider_option() {
+        let repo = Arc::new(FakeRepo::default());
+        let clock = Arc::new(TestClock::new(BASE_MS));
+        let manager = PermissionManager::new(repo.clone()).with_clock(clock.clone());
+        let request = permission_request("p-mix", "turn-mix", PermissionKind::Command, None);
+        manager
+            .create_permission(request.clone(), "initiator")
+            .await
+            .unwrap();
+        let resolution = manager
+            .resolve_permission(
+                &request.id,
+                "initiator",
+                PermissionDecision::AllowOnce,
+                Some("prov-always"),
+            )
+            .await
+            .unwrap();
+        assert!(!resolution.applied);
+        assert!(matches!(
+            resolution.denial_reason,
+            Some(ResolutionDenialReason::IllegalOption(_))
+        ));
+        assert_eq!(
+            repo.get_row(&request.id).unwrap().status,
+            InteractionStatus::Pending
+        );
     }
 }

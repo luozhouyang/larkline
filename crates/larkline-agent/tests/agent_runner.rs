@@ -53,6 +53,8 @@ async fn streams_and_folds_a_fake_claude_run() {
         images: Vec::new(),
         bot_open_id: Some("ou_bot".into()),
         bot_name: None,
+        extra_args: Vec::new(),
+        codex_mode: None,
     })
     .await
     .expect("fake agent should spawn");
@@ -94,6 +96,8 @@ async fn missing_binary_is_reported() {
         images: Vec::new(),
         bot_open_id: None,
         bot_name: None,
+        extra_args: Vec::new(),
+        codex_mode: None,
     })
     .await;
     assert!(result.is_err());
@@ -142,6 +146,8 @@ async fn answers_a_claude_permission_request_over_stdin() {
         images: Vec::new(),
         bot_open_id: Some("ou_bot".into()),
         bot_name: None,
+        extra_args: Vec::new(),
+        codex_mode: None,
     })
     .await
     .expect("fake agent should spawn");
@@ -278,6 +284,8 @@ async fn codex_app_server_approval_round_trip() {
         images: Vec::new(),
         bot_open_id: None,
         bot_name: None,
+        extra_args: Vec::new(),
+        codex_mode: None,
     })
     .await
     .expect("fake app-server should spawn");
@@ -393,6 +401,8 @@ for line in sys.stdin:
         images: Vec::new(),
         bot_open_id: None,
         bot_name: None,
+        extra_args: Vec::new(),
+        codex_mode: None,
     })
     .await
     .expect("fake app-server should spawn");

@@ -91,8 +91,7 @@ impl SessionStore {
     pub fn resume_for_agent(&self, chat_id: &str, agent: AgentKind, cwd: &str) -> Option<&str> {
         self.data
             .get(chat_id)
-            .filter(|entry| entry.agent_id == Some(agent) && entry.cwd.as_deref() == Some(cwd))
-            .and_then(|entry| entry.session_id.as_deref())
+            .and_then(|entry| entry.resume_for_agent(agent, cwd))
     }
 
     pub fn raw(&self, chat_id: &str) -> Option<&SessionEntry> {
@@ -106,10 +105,11 @@ impl SessionStore {
     /// `agent_id: None`, matching the pre-multi-agent on-disk format. New
     /// production code must use [`Self::set_agent`].
     pub fn set(&mut self, chat_id: &str, session_id: &str, cwd: &str) -> Result<()> {
-        let idle = self
-            .data
-            .get(chat_id)
-            .and_then(|entry| entry.idle_timeout_minutes);
+        let existing = self.data.get(chat_id);
+        let idle = existing.and_then(|entry| entry.idle_timeout_minutes);
+        let agent_sessions = existing
+            .map(|entry| entry.agent_sessions.clone())
+            .unwrap_or_default();
         self.data.insert(
             chat_id.to_string(),
             SessionEntry {
@@ -118,6 +118,7 @@ impl SessionStore {
                 agent_id: None,
                 updated_at: now_ms(),
                 idle_timeout_minutes: idle,
+                agent_sessions,
             },
         );
         self.save()
@@ -132,18 +133,29 @@ impl SessionStore {
         session_id: &str,
         cwd: &str,
     ) -> Result<()> {
-        let idle = self
-            .data
-            .get(chat_id)
-            .and_then(|entry| entry.idle_timeout_minutes);
+        let existing = self.data.get(chat_id);
+        let idle = existing.and_then(|entry| entry.idle_timeout_minutes);
+        let mut agent_sessions = existing
+            .map(|entry| entry.agent_sessions.clone())
+            .unwrap_or_default();
+        let now = now_ms();
+        agent_sessions.insert(
+            agent,
+            larkline_core::domain::scope_session::AgentSessionSlot {
+                session_id: session_id.to_string(),
+                cwd: cwd.to_string(),
+                updated_at: now,
+            },
+        );
         self.data.insert(
             chat_id.to_string(),
             SessionEntry {
                 session_id: Some(session_id.to_string()),
                 cwd: Some(cwd.to_string()),
                 agent_id: Some(agent),
-                updated_at: now_ms(),
+                updated_at: now,
                 idle_timeout_minutes: idle,
+                agent_sessions,
             },
         );
         self.save()
@@ -202,6 +214,7 @@ impl SessionStore {
                 agent_id: None,
                 updated_at: now_ms(),
                 idle_timeout_minutes: None,
+                ..Default::default()
             });
         entry.idle_timeout_minutes = Some(minutes);
         entry.updated_at = now_ms();
@@ -235,6 +248,10 @@ impl SessionStore {
         match self.data.get(chat_id) {
             None => Ok(()),
             Some(entry) if entry.idle_timeout_minutes.is_some() || entry.agent_id.is_some() => {
+                let mut agent_sessions = entry.agent_sessions.clone();
+                if let Some(agent) = entry.agent_id {
+                    agent_sessions.remove(&agent);
+                }
                 self.data.insert(
                     chat_id.to_string(),
                     SessionEntry {
@@ -243,6 +260,7 @@ impl SessionStore {
                         agent_id: entry.agent_id,
                         updated_at: now_ms(),
                         idle_timeout_minutes: entry.idle_timeout_minutes,
+                        agent_sessions,
                     },
                 );
                 self.save()
@@ -355,7 +373,7 @@ mod tests {
         );
         assert_eq!(
             store.resume_for_agent("oc_1", AgentKind::Claude, "/work"),
-            None
+            Some("sess-c")
         );
         assert_eq!(
             store.resume_for_agent("oc_1", AgentKind::Opencode, "/other"),
@@ -376,6 +394,51 @@ mod tests {
         );
         let raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(raw["oc_1"]["agentId"], "opencode");
+    }
+
+    #[test]
+    fn provider_switch_preserves_each_providers_native_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        let mut store = SessionStore::load(&path).unwrap();
+        store
+            .set_agent("oc_1", AgentKind::Claude, "sess-c", "/work")
+            .unwrap();
+        store
+            .set_agent("oc_1", AgentKind::Opencode, "sess-o", "/work")
+            .unwrap();
+
+        assert_eq!(
+            store.resume_for_agent("oc_1", AgentKind::Claude, "/work"),
+            Some("sess-c")
+        );
+        assert_eq!(
+            store.resume_for_agent("oc_1", AgentKind::Opencode, "/work"),
+            Some("sess-o")
+        );
+
+        let reloaded = SessionStore::load(&path).unwrap();
+        assert_eq!(
+            reloaded.resume_for_agent("oc_1", AgentKind::Claude, "/work"),
+            Some("sess-c")
+        );
+        assert_eq!(
+            reloaded.resume_for_agent("oc_1", AgentKind::Opencode, "/work"),
+            Some("sess-o")
+        );
+
+        // Clearing the active provider must not erase another provider's
+        // stored native session binding.
+        let mut store = reloaded;
+        store.clear("oc_1").unwrap();
+        assert_eq!(
+            store.resume_for_agent("oc_1", AgentKind::Claude, "/work"),
+            Some("sess-c")
+        );
+        assert_eq!(
+            store.resume_for_agent("oc_1", AgentKind::Opencode, "/work"),
+            None
+        );
     }
 
     #[test]

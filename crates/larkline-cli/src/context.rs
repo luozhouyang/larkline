@@ -269,25 +269,32 @@ pub fn preflight_binary(
     })
 }
 
-fn probe_command(binary: &Path, args: &[&str]) -> Command {
+fn probe_command(binary: &Path, args: &[&str]) -> Result<Command, String> {
     #[cfg(windows)]
     {
         if larkline_agent::needs_cmd_shim(binary) {
-            let mut command = Command::new("cmd");
-            command.arg("/d").arg("/s").arg("/c").arg(binary);
-            command.args(args);
-            return command;
+            let owned: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let mut command = larkline_agent::process::cmd_shim_std_command(binary, &owned, &cwd)?;
+            larkline_agent::process::apply_agent_env_std(
+                &mut command,
+                &std::collections::BTreeMap::new(),
+            );
+            larkline_agent::process::configure_std_process_group(&mut command);
+            return Ok(command);
         }
     }
     let mut command = Command::new(binary);
     command.args(args);
-    command
+    larkline_agent::process::apply_agent_env_std(&mut command, &std::collections::BTreeMap::new());
+    larkline_agent::process::configure_std_process_group(&mut command);
+    Ok(command)
 }
 
 /// Run a short-lived probe process. Returns combined output on exit status 0;
-/// kills and reaps the child when it exceeds `timeout`.
+/// kills and reaps the child (and its process tree) when it exceeds `timeout`.
 fn run_probe(binary: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let mut command = probe_command(binary, args);
+    let mut command = probe_command(binary, args)?;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -303,10 +310,13 @@ fn run_probe(binary: &Path, args: &[&str], timeout: Duration) -> Result<String, 
             Err(err) => return Err(format!("cannot spawn: {err}")),
         }
     };
+    let pid = child.id();
     let started = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                // Reap any descendants left behind before collecting pipes.
+                larkline_agent::process::kill_process_tree_sync(pid, true);
                 let output = child
                     .wait_with_output()
                     .map_err(|err| format!("cannot collect output: {err}"))?;
@@ -322,6 +332,7 @@ fn run_probe(binary: &Path, args: &[&str], timeout: Duration) -> Result<String, 
             }
             Ok(None) => {
                 if started.elapsed() >= timeout {
+                    larkline_agent::process::kill_process_tree_sync(pid, true);
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(format!("timed out after {}ms", timeout.as_millis()));
@@ -329,6 +340,7 @@ fn run_probe(binary: &Path, args: &[&str], timeout: Duration) -> Result<String, 
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(err) => {
+                larkline_agent::process::kill_process_tree_sync(pid, true);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!("failed waiting for process: {err}"));
@@ -340,12 +352,13 @@ fn run_probe(binary: &Path, args: &[&str], timeout: Duration) -> Result<String, 
 fn combined_output(stdout: &[u8], stderr: &[u8]) -> String {
     let out = String::from_utf8_lossy(stdout).trim().to_string();
     let err = String::from_utf8_lossy(stderr).trim().to_string();
-    match (out.is_empty(), err.is_empty()) {
+    let combined = match (out.is_empty(), err.is_empty()) {
         (true, true) => String::new(),
         (false, true) => out,
         (true, false) => err,
         (false, false) => format!("{out} {err}"),
-    }
+    };
+    larkline_agent::process::redact_for_log(&combined, 2048)
 }
 
 fn first_nonempty_line(text: &str) -> String {
@@ -518,6 +531,66 @@ exit 1
             .expect_err("non-executable file must fail");
         assert!(matches!(err, PreflightError::Binary { .. }), "{err:?}");
         assert!(err.to_string().contains("not executable"), "{err}");
+    }
+
+    #[test]
+    fn combined_probe_output_is_redacted_and_bounded() {
+        let long = format!(
+            "api_key=sk-live-123 Authorization: Bearer tok.secret {}",
+            "x".repeat(4096)
+        );
+        let output = combined_output(long.as_bytes(), b"password=hunter2");
+        assert!(!output.contains("sk-live-123"));
+        assert!(!output.contains("tok.secret"));
+        assert!(!output.contains("hunter2"));
+        assert!(output.chars().count() <= 2049, "{}", output.chars().count());
+    }
+
+    #[test]
+    fn preflight_probe_clears_inherited_secrets() {
+        let _guard = TEST_ENV_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_executable_script(
+            dir.path(),
+            "env-probe",
+            r#"
+if [ -n "$LARKLINE_CALLBACK_SECRET" ]; then
+    echo "leaked=$LARKLINE_CALLBACK_SECRET" >&2
+    exit 9
+fi
+echo "probe 1.0"
+"#,
+        );
+        let previous = std::env::var_os("LARKLINE_CALLBACK_SECRET");
+        // SAFETY: serialized through TEST_ENV_LOCK.
+        unsafe {
+            std::env::set_var("LARKLINE_CALLBACK_SECRET", "top-secret");
+        }
+        let result = preflight_binary(AgentKind::Codex, &script, Duration::from_secs(5));
+        // SAFETY: serialized through TEST_ENV_LOCK.
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("LARKLINE_CALLBACK_SECRET", value),
+                None => std::env::remove_var("LARKLINE_CALLBACK_SECRET"),
+            }
+        }
+        let preflight = result.expect("probe must not see inherited callback secret");
+        assert_eq!(preflight.version, "probe 1.0");
+    }
+
+    #[test]
+    fn preflight_redacts_probe_stderr_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_executable_script(
+            dir.path(),
+            "leaky",
+            "echo 'api_key=sk-live-secret' >&2; exit 7",
+        );
+        let err = preflight_binary(AgentKind::Codex, &script, Duration::from_secs(5))
+            .expect_err("failing version probe must error");
+        let text = err.to_string();
+        assert!(!text.contains("sk-live-secret"), "{text}");
+        assert!(text.contains("api_key=***"), "{text}");
     }
 
     #[test]
