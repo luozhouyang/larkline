@@ -34,16 +34,49 @@ pub enum AgentKind {
     Claude,
     Codex,
     Opencode,
+    Pi,
+    Omp,
 }
 
 impl AgentKind {
-    pub const ALL: [AgentKind; 3] = [AgentKind::Claude, AgentKind::Codex, AgentKind::Opencode];
+    /// Providers enabled when a profile has no explicit `agents.enabled`
+    /// list. Oh My Pi remains opt-in until its native protocol is configured.
+    pub const ALL: [AgentKind; 5] = [
+        AgentKind::Claude,
+        AgentKind::Codex,
+        AgentKind::Opencode,
+        AgentKind::Pi,
+        AgentKind::Omp,
+    ];
+    pub const DEFAULT_ENABLED: [AgentKind; 4] = [
+        AgentKind::Claude,
+        AgentKind::Codex,
+        AgentKind::Opencode,
+        AgentKind::Pi,
+    ];
 
     pub fn binary_name(self) -> &'static str {
         match self {
             AgentKind::Claude => "claude",
             AgentKind::Codex => "codex",
             AgentKind::Opencode => "opencode",
+            AgentKind::Pi => "pi",
+            AgentKind::Omp => "omp",
+        }
+    }
+
+    pub fn provider_id(self) -> &'static str {
+        self.binary_name()
+    }
+
+    pub fn from_provider_id(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "claude" => Some(AgentKind::Claude),
+            "codex" => Some(AgentKind::Codex),
+            "opencode" | "open-code" => Some(AgentKind::Opencode),
+            "pi" | "pi-coding-agent" => Some(AgentKind::Pi),
+            "omp" | "oh-my-pi" => Some(AgentKind::Omp),
+            _ => None,
         }
     }
 
@@ -52,6 +85,18 @@ impl AgentKind {
             AgentKind::Claude => "Claude Code",
             AgentKind::Codex => "Codex",
             AgentKind::Opencode => "OpenCode",
+            AgentKind::Pi => "Pi Coding Agent",
+            AgentKind::Omp => "Oh My Pi",
+        }
+    }
+
+    /// Default transport for this provider. Existing providers keep their
+    /// stable native/ACP path; Pi defaults to ACP and OMP is native.
+    pub fn default_transport(self) -> crate::domain::runtime::AgentTransport {
+        use crate::domain::runtime::AgentTransport;
+        match self {
+            AgentKind::Claude | AgentKind::Codex | AgentKind::Omp => AgentTransport::NativeStdio,
+            AgentKind::Opencode | AgentKind::Pi => AgentTransport::AcpStdio,
         }
     }
 }
@@ -264,7 +309,39 @@ pub struct AgentsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<Vec<AgentKind>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<AgentKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binaries: Option<BTreeMap<AgentKind, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub providers: Option<BTreeMap<AgentKind, ProviderConfig>>,
+}
+
+/// Per-provider launch overrides (`agents.providers.<id>`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl ProviderConfig {
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
+    }
+
+    pub fn transport(&self) -> Option<crate::domain::runtime::AgentTransport> {
+        self.transport
+            .as_deref()
+            .and_then(crate::domain::runtime::AgentTransport::parse)
+    }
 }
 
 /// Per-profile defaults for new sessions (`defaults`).
@@ -416,13 +493,29 @@ impl ProfileConfig {
             Some(enabled) => {
                 let mut deduped = Vec::new();
                 for &agent in enabled {
-                    if !deduped.contains(&agent) {
+                    let explicitly_disabled = self
+                        .agents
+                        .as_ref()
+                        .and_then(|agents| agents.providers.as_ref())
+                        .and_then(|providers| providers.get(&agent))
+                        .is_some_and(|provider| !provider.is_enabled());
+                    if !explicitly_disabled && !deduped.contains(&agent) {
                         deduped.push(agent);
                     }
                 }
                 deduped
             }
-            None => AgentKind::ALL.to_vec(),
+            None => AgentKind::DEFAULT_ENABLED
+                .into_iter()
+                .filter(|agent| {
+                    !self
+                        .agents
+                        .as_ref()
+                        .and_then(|agents| agents.providers.as_ref())
+                        .and_then(|providers| providers.get(agent))
+                        .is_some_and(|provider| !provider.is_enabled())
+                })
+                .collect(),
         }
     }
 
@@ -430,6 +523,14 @@ impl ProfileConfig {
     /// `agentKind`, then the first enabled agent.
     pub fn default_agent(&self) -> AgentKind {
         let enabled = self.enabled_agents();
+        if let Some(agent) = self
+            .agents
+            .as_ref()
+            .and_then(|agents| agents.default)
+            .filter(|agent| enabled.contains(agent))
+        {
+            return agent;
+        }
         if let Some(agent) = self.defaults.as_ref().and_then(|defaults| defaults.agent)
             && enabled.contains(&agent)
         {
@@ -646,9 +747,15 @@ mod tests {
         assert_eq!(decoded.binary_name(), "opencode");
         assert_eq!(decoded.display_name(), "OpenCode");
         assert_eq!(
-            AgentKind::ALL,
-            [AgentKind::Claude, AgentKind::Codex, AgentKind::Opencode]
+            AgentKind::DEFAULT_ENABLED,
+            [
+                AgentKind::Claude,
+                AgentKind::Codex,
+                AgentKind::Opencode,
+                AgentKind::Pi
+            ]
         );
+        assert!(AgentKind::ALL.contains(&AgentKind::Omp));
     }
 
     #[test]

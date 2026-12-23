@@ -89,8 +89,9 @@ pub(crate) fn initialize_new_profile_agents(
         larkline_persistence::CoreError::Message(format!("profile {name} missing after creation"))
     })?;
     profile.agents = Some(larkline_core::AgentsConfig {
-        enabled: Some(larkline_core::AgentKind::ALL.to_vec()),
+        enabled: Some(larkline_core::AgentKind::DEFAULT_ENABLED.to_vec()),
         binaries: None,
+        ..Default::default()
     });
     Ok(())
 }

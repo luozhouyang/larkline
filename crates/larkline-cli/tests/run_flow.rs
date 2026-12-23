@@ -3594,6 +3594,7 @@ async fn new_session_wizard_revalidates_agent_project_model_and_effort() {
                 is_default: true,
             }],
             efforts: static_efforts(AgentKind::Claude),
+            ..static_capabilities(AgentKind::Claude)
         };
     }
     let step2 = last_session_updated_card(&transport, &opened.message_id);

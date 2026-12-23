@@ -342,6 +342,12 @@ fn build_agent_args(
     system_prompt_file: &Path,
 ) -> anyhow::Result<(Vec<String>, String)> {
     match spec.kind {
+        AgentKind::Pi | AgentKind::Omp => {
+            anyhow::bail!(
+                "{} runs require the unified AgentDriver runtime",
+                spec.kind.display_name()
+            )
+        }
         AgentKind::Claude => {
             let approvals = spec.approvals && spec.permissions.claude_approvals_enabled();
             Ok((
@@ -487,8 +493,11 @@ impl AgentProcess {
         let translator = match spec.kind {
             AgentKind::Claude => Translator::Claude(ClaudeStreamTranslator::new()),
             AgentKind::Codex => Translator::Codex(CodexJsonlTranslator::new()),
-            AgentKind::Opencode => {
-                return Err(anyhow!("opencode runs require the OpenCode ACP adapter"));
+            AgentKind::Opencode | AgentKind::Pi | AgentKind::Omp => {
+                return Err(anyhow!(
+                    "{} runs require a dedicated runtime adapter",
+                    spec.kind.display_name()
+                ));
             }
         };
 

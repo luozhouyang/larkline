@@ -331,6 +331,12 @@ impl AgentRegistry {
             AgentKind::Opencode => {
                 Arc::new(OpenCodeAdapter::with_overrides(Arc::clone(&self.overrides)))
             }
+            AgentKind::Pi | AgentKind::Omp => {
+                bail!(
+                    "{} runtime is not registered yet",
+                    kind.display_name()
+                );
+            }
         };
         let mut adapters = self
             .adapters
@@ -560,6 +566,7 @@ mod tests {
                         label: "Fake Effort".into(),
                         is_default: false,
                     }],
+                    ..crate::agent_settings::static_capabilities(kind)
                 },
                 availability_calls: AtomicUsize::new(0),
                 capabilities_calls: AtomicUsize::new(0),

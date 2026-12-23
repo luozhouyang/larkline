@@ -1,0 +1,94 @@
+//! Durable runtime records shared by persistence adapters and application
+//! services.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use larkline_kernel::domain::{
+    AgentSession, AgentSessionRecordId, AgentSessionStatus, Conversation, ConversationScopeId,
+    EventId, InteractionResponse, InteractionStatus, PendingInteraction, ProfileId,
+    ProviderId, SessionId, Turn, TurnId, TurnStatus, Workspace, WorkspaceId,
+};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredEvent {
+    pub envelope: larkline_kernel::domain::agent_event::AgentEventEnvelope,
+    pub persisted_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxStatus {
+    Pending,
+    Sending,
+    Retry,
+    Sent,
+    DeadLetter,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OutboxEntry {
+    pub id: String,
+    pub profile_id: ProfileId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<ConversationScopeId>,
+    pub aggregate_id: String,
+    pub aggregate_version: u64,
+    pub destination: String,
+    pub payload: Value,
+    pub status: OutboxStatus,
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_attempt_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at: Option<DateTime<Utc>>,
+}
+
+impl OutboxEntry {
+    pub fn is_due(&self, now: DateTime<Utc>) -> bool {
+        matches!(self.status, OutboxStatus::Pending | OutboxStatus::Retry)
+            && self.next_attempt_at.is_none_or(|due| due <= now)
+    }
+}
+
+/// Recovery summary emitted at startup so operators can diagnose how many
+/// runs require manual attention.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryReport {
+    pub recovered_turns: usize,
+    pub interrupted_turns: usize,
+    pub unknown_turns: usize,
+    pub closed_interactions: usize,
+    pub due_outbox: usize,
+}
+
+/// A turn row plus the provider/session metadata needed to check whether a
+/// recovered run is still alive.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecoverableTurn {
+    pub turn: Turn,
+    pub provider_id: ProviderId,
+    pub native_session_id: Option<String>,
+    pub runtime_id: Option<larkline_kernel::domain::RuntimeId>,
+}
+
+/// Persisted session aggregate used by session/agent-session repositories.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionBundle {
+    pub session: larkline_kernel::domain::Session,
+    pub agent_sessions: Vec<AgentSession>,
+    pub turns: Vec<Turn>,
+}
+
+pub type ConversationRecord = Conversation;
+pub type WorkspaceRecord = Workspace;
+pub type AgentSessionRecord = AgentSession;
+pub type InteractionRecord = PendingInteraction;
+
+// Keep imports used by generated serde schemas and downstream adapters visible.
+const _: () =
+    { let _ = std::mem::size_of::<Option<(TurnStatus, InteractionStatus, EventId, InteractionResponse, AgentSessionStatus, TurnId, SessionId, AgentSessionRecordId, WorkspaceId)>>(); };

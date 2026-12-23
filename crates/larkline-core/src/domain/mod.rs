@@ -6,6 +6,7 @@ pub use larkline_kernel::domain::{capabilities, card, event, ids, message, permi
 pub mod chat;
 pub mod command;
 pub mod cot;
+pub mod durable;
 pub mod interaction;
 pub mod keepalive;
 pub mod new_session;
@@ -25,6 +26,7 @@ pub mod workspace_alias;
 
 pub use action::{CallbackError, CardActionEvent, PlatformRawEvent};
 pub use chat::CreatedChat;
+pub use durable::{OutboxEntry, OutboxStatus, RecoveryReport, RecoverableTurn, SessionBundle, StoredEvent};
 pub use command::{
     SessionCommand, canonical_command, is_admin_command, is_owned_command, new_chat_alias_args,
     parse_session, parse_session_agent, preserves_pending,

@@ -27,6 +27,7 @@ larkline-agent = { path = "crates/larkline-agent" }
 larkline-meeting = { path = "crates/larkline-meeting" }
 larkline-comments = { path = "crates/larkline-comments" }
 agent-client-protocol = { version = "5.9", features = ["process", "unstable_end_turn_token_usage"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
 
 anyhow = "1"
 thiserror = "2"

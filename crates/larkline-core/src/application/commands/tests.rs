@@ -1490,6 +1490,7 @@ async fn session_agent_validates_and_resets_invalid_options() {
             AgentKind::Codex,
             codex_binary.to_string_lossy().to_string(),
         )])),
+        ..Default::default()
     });
     let bridge = test_bridge(root.path(), profile);
     let cwd = root.path().join("agent-ws");
@@ -1605,6 +1606,7 @@ async fn session_agent_validates_and_resets_invalid_options() {
                 .to_string_lossy()
                 .to_string(),
         )])),
+        ..Default::default()
     });
     let bridge2 = test_bridge(root2.path(), profile2);
     let cwd2 = root2.path().join("ws");
@@ -1934,6 +1936,7 @@ async fn doctor_reports_effective_agent_project_and_registry_availability() {
             AgentKind::Codex,
             codex_binary.to_string_lossy().to_string(),
         )])),
+        ..Default::default()
     });
     let bridge = test_bridge(root.path(), profile);
     bridge
@@ -2082,6 +2085,7 @@ async fn session_agent_write_failure_preserves_old_state_and_live_run() {
             AgentKind::Codex,
             codex_binary.to_string_lossy().to_string(),
         )])),
+        ..Default::default()
     });
     let bridge = test_bridge(root.path(), profile);
     let cwd = root.path().join("agent-failure-ws");

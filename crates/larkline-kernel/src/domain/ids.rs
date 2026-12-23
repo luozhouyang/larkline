@@ -83,3 +83,36 @@ impl ScopeKey {
         Self(format!("meeting:{id}"))
     }
 }
+
+string_id!(ProfileId);
+string_id!(ProviderId);
+string_id!(RuntimeId);
+string_id!(ConversationScopeId);
+string_id!(SessionId);
+string_id!(AgentSessionRecordId);
+string_id!(TurnId);
+string_id!(EventId);
+string_id!(InteractionId);
+string_id!(WorkspaceId);
+
+impl ProviderId {
+    pub const CLAUDE: &'static str = "claude";
+    pub const CODEX: &'static str = "codex";
+    pub const OPENCODE: &'static str = "opencode";
+    pub const PI: &'static str = "pi";
+    pub const OMP: &'static str = "omp";
+
+    pub fn from_agent_kind(kind: crate::config::AgentKind) -> Self {
+        Self(kind.provider_id().to_string())
+    }
+
+    pub fn as_agent_kind(&self) -> Option<crate::config::AgentKind> {
+        crate::config::AgentKind::from_provider_id(self.as_str())
+    }
+}
+
+impl From<crate::config::AgentKind> for ProviderId {
+    fn from(kind: crate::config::AgentKind) -> Self {
+        Self::from_agent_kind(kind)
+    }
+}

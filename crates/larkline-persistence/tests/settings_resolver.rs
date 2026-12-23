@@ -170,6 +170,7 @@ fn disabled_scope_agent_falls_back_to_profile_default_with_notice() {
     profile.agents = Some(AgentsConfig {
         enabled: Some(vec![AgentKind::Claude]),
         binaries: None,
+        ..Default::default()
     });
     stores
         .scopes

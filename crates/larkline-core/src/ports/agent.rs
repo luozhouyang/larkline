@@ -10,27 +10,7 @@ use larkline_kernel::domain::acp::AgentRunRequest;
 use larkline_kernel::domain::capabilities::{AgentAvailability, AgentCapabilities};
 use larkline_kernel::domain::event::{AgentEvent, PermissionResponse, QuestionAnswer};
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct AgentError(pub String);
-
-impl AgentError {
-    pub fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
-    }
-}
-
-impl From<String> for AgentError {
-    fn from(value: String) -> Self {
-        Self(value)
-    }
-}
-
-impl From<&str> for AgentError {
-    fn from(value: &str) -> Self {
-        Self(value.to_string())
-    }
-}
+pub use larkline_kernel::domain::AgentError;
 
 /// One historical session returned by an adapter that supports listing.
 #[derive(Debug, Clone, PartialEq, Eq)]

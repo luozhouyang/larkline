@@ -409,6 +409,8 @@ pub fn agent_kind_label(kind: AgentKind) -> &'static str {
         AgentKind::Claude => "claude",
         AgentKind::Codex => "codex",
         AgentKind::Opencode => "opencode",
+        AgentKind::Pi => "pi",
+        AgentKind::Omp => "omp",
     }
 }
 

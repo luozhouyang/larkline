@@ -245,6 +245,7 @@ mod tests {
             agents: Some(AgentsConfig {
                 enabled: Some(enabled),
                 binaries: None,
+                ..Default::default()
             }),
             ..ProfileConfig::default()
         }

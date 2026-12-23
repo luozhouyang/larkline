@@ -1,0 +1,210 @@
+//! Provider-neutral Agent Driver Port.
+//!
+//! Core orchestrators depend on this trait only. Concrete drivers live in
+//! `larkline-agent`; ACP and native protocol types never cross this boundary.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
+use larkline_kernel::domain::{
+    AgentCapabilities, AgentError, AgentEventEnvelope, AgentSessionRecordId, AgentTransport,
+    ContentBlock, ConversationScopeId, PermissionDecision, ProfileId, ProviderDescriptor,
+    ProviderId, QuestionResponse, RunPermissions, SessionId, TurnId, WorkspaceId,
+};
+use larkline_kernel::domain::interaction::PermissionRequest;
+
+/// Sink injected into a driver session. Implementations must apply
+/// backpressure rather than silently dropping critical events.
+#[async_trait]
+pub trait AgentEventSink: Send + Sync {
+    async fn publish(&self, event: AgentEventEnvelope) -> Result<(), AgentError>;
+}
+
+/// Identity and workspace context for one logical Larkline Session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverContext {
+    pub profile_id: ProfileId,
+    pub conversation_id: ConversationScopeId,
+    pub session_id: SessionId,
+    pub workspace_id: WorkspaceId,
+    pub cwd: PathBuf,
+}
+
+#[derive(Clone)]
+pub struct StartSessionRequest {
+    pub context: DriverContext,
+    pub cwd: PathBuf,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permissions: RunPermissions,
+    pub event_sink: Arc<dyn AgentEventSink>,
+}
+
+impl std::fmt::Debug for StartSessionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartSessionRequest")
+            .field("context", &self.context)
+            .field("cwd", &self.cwd)
+            .field("model", &self.model)
+            .field("effort", &self.effort)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
+pub struct ResumeSessionRequest {
+    pub context: DriverContext,
+    pub agent_session_id: AgentSessionRecordId,
+    pub native_session_id: String,
+    pub cwd: PathBuf,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permissions: RunPermissions,
+    pub event_sink: Arc<dyn AgentEventSink>,
+}
+
+impl std::fmt::Debug for ResumeSessionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResumeSessionRequest")
+            .field("context", &self.context)
+            .field("agent_session_id", &self.agent_session_id)
+            .field("native_session_id", &self.native_session_id)
+            .field("cwd", &self.cwd)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
+pub struct SendMessageRequest {
+    pub turn_id: TurnId,
+    pub message_id: Option<String>,
+    pub idempotency_key: String,
+    pub content: Vec<ContentBlock>,
+}
+
+impl std::fmt::Debug for SendMessageRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SendMessageRequest")
+            .field("turn_id", &self.turn_id)
+            .field("idempotency_key", &self.idempotency_key)
+            .field("content_blocks", &self.content.len())
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetConfigRequest {
+    pub model: Option<Option<String>>,
+    pub effort: Option<Option<String>>,
+    pub options: BTreeMap<String, String>,
+}
+
+impl Default for SetConfigRequest {
+    fn default() -> Self {
+        Self {
+            model: None,
+            effort: None,
+            options: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigSnapshot {
+    pub options: Vec<larkline_kernel::domain::agent_event::ConfigOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSessionHandle {
+    pub session_id: SessionId,
+    pub agent_session_id: AgentSessionRecordId,
+    pub provider_id: ProviderId,
+    pub transport: AgentTransport,
+    pub native_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnHandle {
+    pub turn_id: TurnId,
+    pub session_id: SessionId,
+    pub agent_session_id: AgentSessionRecordId,
+}
+
+#[async_trait]
+pub trait AgentDriver: Send + Sync {
+    async fn describe(&self) -> Result<ProviderDescriptor, AgentError>;
+
+    async fn capabilities(
+        &self,
+        context: &DriverContext,
+    ) -> Result<AgentCapabilities, AgentError>;
+
+    async fn start_session(
+        &self,
+        request: StartSessionRequest,
+    ) -> Result<AgentSessionHandle, AgentError>;
+
+    async fn resume_session(
+        &self,
+        request: ResumeSessionRequest,
+    ) -> Result<AgentSessionHandle, AgentError>;
+
+    async fn send_message(
+        &self,
+        session: &AgentSessionHandle,
+        request: SendMessageRequest,
+    ) -> Result<TurnHandle, AgentError>;
+
+    async fn cancel_turn(
+        &self,
+        session: &AgentSessionHandle,
+        turn: &TurnHandle,
+    ) -> Result<(), AgentError>;
+
+    async fn respond_permission(
+        &self,
+        session: &AgentSessionHandle,
+        request_id: &str,
+        decision: PermissionDecision,
+        provider_option_id: Option<String>,
+    ) -> Result<(), AgentError> {
+        let _ = (session, request_id, decision, provider_option_id);
+        Err(AgentError::unsupported(
+            "driver does not support permission responses",
+        ))
+    }
+
+    async fn respond_question(
+        &self,
+        session: &AgentSessionHandle,
+        response: QuestionResponse,
+    ) -> Result<(), AgentError> {
+        let _ = (session, response);
+        Err(AgentError::unsupported(
+            "driver does not support user question responses",
+        ))
+    }
+
+    async fn respond_permission_request(
+        &self,
+        session: &AgentSessionHandle,
+        request: &PermissionRequest,
+        decision: PermissionDecision,
+    ) -> Result<(), AgentError> {
+        let option_id = decision.default_option_id(&request.options);
+        self.respond_permission(session, request.id.as_str(), decision, option_id)
+            .await
+    }
+
+    async fn set_config(
+        &self,
+        session: &AgentSessionHandle,
+        request: SetConfigRequest,
+    ) -> Result<ConfigSnapshot, AgentError>;
+
+    async fn shutdown(&self) -> Result<(), AgentError>;
+}

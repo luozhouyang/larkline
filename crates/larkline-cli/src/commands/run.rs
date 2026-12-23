@@ -295,6 +295,7 @@ mod tests {
             agents: Some(AgentsConfig {
                 enabled: Some(vec![AgentKind::Claude]),
                 binaries: None,
+                ..Default::default()
             }),
             ..ProfileConfig::default()
         };

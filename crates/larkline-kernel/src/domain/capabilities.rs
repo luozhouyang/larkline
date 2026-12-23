@@ -9,10 +9,12 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::AgentKind;
 
 /// Result of checking whether an adapter's binary is usable.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentAvailability {
     pub available: bool,
     pub binary: Option<PathBuf>,
@@ -38,7 +40,7 @@ impl AgentAvailability {
 }
 
 /// One selectable model or effort option in capability/selection UIs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentOption {
     /// `None` means "follow the agent default".
     pub id: Option<String>,
@@ -46,14 +48,67 @@ pub struct AgentOption {
     pub is_default: bool,
 }
 
-/// Static or dynamic capabilities reported by an adapter.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Protocol/runtime capability support state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilitySupport {
+    Unsupported,
+    Supported,
+    Experimental,
+    #[default]
+    Unknown,
+}
+
+impl CapabilitySupport {
+    pub fn is_available(self) -> bool {
+        matches!(self, Self::Supported | Self::Experimental)
+    }
+}
+
+/// Capability snapshot reported by a provider runtime.
+///
+/// The legacy `agent`/`available`/`models`/`efforts` fields remain populated
+/// for existing selection and diagnostics code. New consumers should use the
+/// protocol-neutral capability flags negotiated from the runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCapabilities {
     pub agent: AgentKind,
     pub available: bool,
     pub unavailable_reason: Option<String>,
     pub models: Vec<AgentOption>,
     pub efforts: Vec<AgentOption>,
+    #[serde(default)]
+    pub streaming: bool,
+    #[serde(default)]
+    pub thinking: CapabilitySupport,
+    #[serde(default)]
+    pub tool_updates: bool,
+    #[serde(default)]
+    pub permission_requests: bool,
+    #[serde(default)]
+    pub user_questions: bool,
+    #[serde(default)]
+    pub image_input: bool,
+    #[serde(default)]
+    pub file_attachments: bool,
+    #[serde(default)]
+    pub session_resume: bool,
+    #[serde(default)]
+    pub model_selection: bool,
+    #[serde(default)]
+    pub effort_selection: bool,
+    #[serde(default)]
+    pub mode_selection: bool,
+    #[serde(default)]
+    pub plan_updates: bool,
+    #[serde(default)]
+    pub diff_updates: bool,
+    #[serde(default)]
+    pub usage: bool,
+    #[serde(default)]
+    pub subagents: bool,
+    #[serde(default)]
+    pub native_extensions: Vec<String>,
 }
 
 impl AgentCapabilities {
@@ -70,6 +125,22 @@ impl AgentCapabilities {
             unavailable_reason: availability.reason.clone(),
             models: static_models(kind),
             efforts: static_efforts(kind),
+            streaming: false,
+            thinking: CapabilitySupport::Unknown,
+            tool_updates: false,
+            permission_requests: false,
+            user_questions: false,
+            image_input: false,
+            file_attachments: false,
+            session_resume: false,
+            model_selection: false,
+            effort_selection: false,
+            mode_selection: false,
+            plan_updates: false,
+            diff_updates: false,
+            usage: false,
+            subagents: false,
+            native_extensions: Vec::new(),
         }
     }
 
@@ -99,6 +170,26 @@ pub fn static_capabilities(agent: AgentKind) -> AgentCapabilities {
         unavailable_reason: None,
         models: static_models(agent),
         efforts: static_efforts(agent),
+        streaming: true,
+        thinking: if agent == AgentKind::Opencode {
+            CapabilitySupport::Unknown
+        } else {
+            CapabilitySupport::Supported
+        },
+        tool_updates: true,
+        permission_requests: true,
+        user_questions: agent != AgentKind::Opencode,
+        image_input: agent != AgentKind::Opencode,
+        file_attachments: true,
+        session_resume: true,
+        model_selection: true,
+        effort_selection: true,
+        mode_selection: agent != AgentKind::Opencode,
+        plan_updates: true,
+        diff_updates: true,
+        usage: true,
+        subagents: false,
+        native_extensions: Vec::new(),
     }
 }
 
@@ -182,16 +273,17 @@ pub fn static_models(kind: AgentKind) -> Vec<AgentOption> {
     match kind {
         AgentKind::Claude => claude_models(),
         AgentKind::Codex => codex_models(),
-        AgentKind::Opencode => vec![default_option()],
+        AgentKind::Opencode | AgentKind::Pi | AgentKind::Omp => vec![default_option()],
     }
 }
 
-/// Static effort options for a built-in agent (default-only for OpenCode).
+/// Static effort options for a built-in agent (default-only for dynamic ACP
+/// and native providers until they report options).
 pub fn static_efforts(kind: AgentKind) -> Vec<AgentOption> {
     match kind {
         AgentKind::Claude => claude_efforts(),
         AgentKind::Codex => codex_efforts(),
-        AgentKind::Opencode => vec![default_option()],
+        AgentKind::Opencode | AgentKind::Pi | AgentKind::Omp => vec![default_option()],
     }
 }
 

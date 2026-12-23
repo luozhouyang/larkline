@@ -196,7 +196,7 @@ fn parse_agent_value(raw: &str) -> Result<AgentKind, String> {
         "codex" => Ok(AgentKind::Codex),
         "opencode" | "open-code" => Ok(AgentKind::Opencode),
         other => Err(format!(
-            "未知的 agent `{other}`；可选：claude、codex、opencode。
+            "未知的 agent `{other}`；可选：claude、codex、opencode、pi、omp。
 {NEW_SESSION_USAGE}"
         )),
     }
@@ -207,6 +207,8 @@ pub fn agent_action_value(kind: AgentKind) -> &'static str {
         AgentKind::Claude => "claude",
         AgentKind::Codex => "codex",
         AgentKind::Opencode => "opencode",
+        AgentKind::Pi => "pi",
+        AgentKind::Omp => "omp",
     }
 }
 

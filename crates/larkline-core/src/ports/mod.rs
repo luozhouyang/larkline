@@ -1,16 +1,26 @@
 //! Application ports implemented by platform adapters and injected by the CLI.
 
 pub mod agent;
+pub mod agent_driver;
 pub mod callback;
 pub mod cards;
 pub use larkline_kernel::ports::{AtomicIdGenerator, Clock, IdGenerator, SystemClock, time};
 pub mod chat;
 pub mod cot;
+pub mod durable;
 pub mod media;
 pub mod owner;
 pub mod platform;
 pub mod repositories;
 
+pub use agent_driver::{
+    AgentDriver, AgentEventSink, AgentSessionHandle, ConfigSnapshot, DriverContext,
+    ResumeSessionRequest, SendMessageRequest, SetConfigRequest, StartSessionRequest, TurnHandle,
+};
+pub use durable::{
+    AgentSessionRepository, ConversationRepository, EventRepository, InteractionRepository,
+    OutboxRepository, RetentionPolicy, TurnRepository, WorkspaceRecordRepository,
+};
 pub use agent::{
     AgentConfigOptionView, AgentError, AgentRun, AgentRunCommand, AgentRuntime,
     AgentRuntimeSnapshot, AgentSessionSummary,

@@ -38,6 +38,8 @@ pub(crate) fn agent_label(kind: larkline_core::AgentKind) -> &'static str {
         larkline_core::AgentKind::Claude => "claude",
         larkline_core::AgentKind::Codex => "codex",
         larkline_core::AgentKind::Opencode => "opencode",
+        larkline_core::AgentKind::Pi => "pi",
+        larkline_core::AgentKind::Omp => "omp",
     }
 }
 
