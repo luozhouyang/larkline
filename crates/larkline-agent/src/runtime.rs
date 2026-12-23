@@ -15,12 +15,15 @@ use async_trait::async_trait;
 
 use crate::runtime_manager::{AgentRuntimeManager, RuntimeLimits};
 use larkline_core::ports::agent::{AgentRuntime, AgentRuntimeSnapshot, AgentSessionSummary};
-use larkline_core::ports::agent_driver::AgentDriver;
+use larkline_core::ports::agent_driver::{
+    AgentDriver, AgentEventSink, AgentSessionHandle, ConfigSnapshot, DriverContext,
+    ResumeSessionRequest, SendMessageRequest, SetConfigRequest, StartSessionRequest, TurnHandle,
+};
 use larkline_kernel::config::{AgentKind, ProfileConfig};
-use larkline_kernel::domain::agent_event::ConfigOption;
+use larkline_kernel::domain::agent_event::{AgentEvent, AgentEventEnvelope, ConfigOption};
 use larkline_kernel::domain::{
     AgentAvailability, AgentCapabilities, AgentError, AgentErrorKind, AgentTransport, ProfileId,
-    ProviderId, WorkspaceId,
+    ProviderDescriptor, ProviderId, QuestionResponse, RuntimeId, TurnStatus, WorkspaceId,
 };
 
 use crate::detect::resolve_executable;
@@ -38,6 +41,279 @@ struct CachedSessionConfig {
 #[derive(Default)]
 struct RuntimeState {
     session_configs: BTreeMap<String, CachedSessionConfig>,
+    managed: BTreeMap<RuntimeId, Arc<dyn AgentDriver>>,
+}
+
+/// Event sink wrapper that completes turn/session accounting in the manager
+/// before forwarding unified events to the caller.
+struct ManagedEventSink {
+    inner: Arc<dyn AgentEventSink>,
+    manager: AgentRuntimeManager,
+    runtime_id: RuntimeId,
+}
+
+#[async_trait]
+impl AgentEventSink for ManagedEventSink {
+    async fn publish(&self, event: AgentEventEnvelope) -> Result<(), AgentError> {
+        let terminal = match &event.event {
+            AgentEvent::TurnCompleted => Some(TurnStatus::Completed),
+            AgentEvent::TurnFailed { .. } => Some(TurnStatus::Failed),
+            AgentEvent::TurnCancelled => Some(TurnStatus::Cancelled),
+            _ => None,
+        };
+        let session_ended = matches!(event.event, AgentEvent::SessionEnded);
+        // Update manager accounting before forwarding: consumers may react to
+        // a terminal event immediately and end the session, which must not
+        // observe the turn as still active or park it as Unknown.
+        if let (Some(status), Some(turn_id)) = (terminal, event.turn_id.as_ref()) {
+            let _ = self
+                .manager
+                .complete_turn(&self.runtime_id, turn_id, status);
+        }
+        if session_ended && self.manager.is_runtime_alive(&self.runtime_id) {
+            let _ = self
+                .manager
+                .end_session(&self.runtime_id, &event.session_id);
+        }
+        self.inner.publish(event).await
+    }
+}
+
+/// Driver wrapper bound to one manager runtime. Enforces session/turn limits
+/// and translates driver lifecycle events into manager callbacks.
+struct ManagedDriver {
+    inner: Arc<dyn AgentDriver>,
+    manager: AgentRuntimeManager,
+    runtime_id: RuntimeId,
+}
+
+impl ManagedDriver {
+    fn new(
+        inner: Arc<dyn AgentDriver>,
+        manager: AgentRuntimeManager,
+        runtime_id: RuntimeId,
+    ) -> Self {
+        Self {
+            inner,
+            manager,
+            runtime_id,
+        }
+    }
+
+    fn wrap_sink(&self, inner: Arc<dyn AgentEventSink>) -> Arc<dyn AgentEventSink> {
+        Arc::new(ManagedEventSink {
+            inner,
+            manager: self.manager.clone(),
+            runtime_id: self.runtime_id.clone(),
+        })
+    }
+
+    fn cleanup_failed_start(
+        &self,
+        session_id: &larkline_kernel::domain::SessionId,
+    ) -> Result<(), AgentError> {
+        self.manager.end_session(&self.runtime_id, session_id)
+    }
+}
+
+#[async_trait]
+impl AgentDriver for ManagedDriver {
+    async fn describe(&self) -> Result<ProviderDescriptor, AgentError> {
+        self.inner.describe().await
+    }
+
+    async fn capabilities(&self, context: &DriverContext) -> Result<AgentCapabilities, AgentError> {
+        self.inner.capabilities(context).await
+    }
+
+    async fn start_session(
+        &self,
+        mut request: StartSessionRequest,
+    ) -> Result<AgentSessionHandle, AgentError> {
+        let session_id = request.context.session_id.clone();
+        if self
+            .manager
+            .bound_agent_session(&self.runtime_id, &session_id)
+            .is_some()
+        {
+            return Err(AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                format!("session `{session_id}` is already active on this runtime"),
+            ));
+        }
+        self.manager
+            .acquire_session(&self.runtime_id, &session_id)?;
+        request.event_sink = self.wrap_sink(request.event_sink);
+        match self.inner.start_session(request).await {
+            Ok(handle) => {
+                if handle.session_id != session_id {
+                    let _ = self.inner.end_session(&handle).await;
+                    let _ = self.cleanup_failed_start(&session_id);
+                    return Err(AgentError::with_kind(
+                        AgentErrorKind::InvalidState,
+                        format!(
+                            "driver returned session {} for requested session {session_id}",
+                            handle.session_id
+                        ),
+                    ));
+                }
+                if let Err(error) = self.manager.bind_agent_session(
+                    &self.runtime_id,
+                    &session_id,
+                    handle.agent_session_id.clone(),
+                ) {
+                    let _ = self.inner.end_session(&handle).await;
+                    let _ = self.cleanup_failed_start(&session_id);
+                    return Err(error);
+                }
+                Ok(handle)
+            }
+            Err(error) => {
+                let _ = self.cleanup_failed_start(&session_id);
+                Err(error)
+            }
+        }
+    }
+
+    async fn resume_session(
+        &self,
+        mut request: ResumeSessionRequest,
+    ) -> Result<AgentSessionHandle, AgentError> {
+        let session_id = request.context.session_id.clone();
+        if self
+            .manager
+            .bound_agent_session(&self.runtime_id, &session_id)
+            .is_some()
+        {
+            return Err(AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                format!("session `{session_id}` is already active on this runtime"),
+            ));
+        }
+        self.manager
+            .acquire_session(&self.runtime_id, &session_id)?;
+        request.event_sink = self.wrap_sink(request.event_sink);
+        match self.inner.resume_session(request).await {
+            Ok(handle) => {
+                if handle.session_id != session_id {
+                    let _ = self.inner.end_session(&handle).await;
+                    let _ = self.cleanup_failed_start(&session_id);
+                    return Err(AgentError::with_kind(
+                        AgentErrorKind::InvalidState,
+                        format!(
+                            "driver returned session {} for requested session {session_id}",
+                            handle.session_id
+                        ),
+                    ));
+                }
+                if let Err(error) = self.manager.bind_agent_session(
+                    &self.runtime_id,
+                    &session_id,
+                    handle.agent_session_id.clone(),
+                ) {
+                    let _ = self.inner.end_session(&handle).await;
+                    let _ = self.cleanup_failed_start(&session_id);
+                    return Err(error);
+                }
+                Ok(handle)
+            }
+            Err(error) => {
+                let _ = self.cleanup_failed_start(&session_id);
+                Err(error)
+            }
+        }
+    }
+
+    async fn end_session(&self, session: &AgentSessionHandle) -> Result<(), AgentError> {
+        let result = self.inner.end_session(session).await;
+        let _ = self
+            .manager
+            .end_session(&self.runtime_id, &session.session_id);
+        result
+    }
+
+    async fn send_message(
+        &self,
+        session: &AgentSessionHandle,
+        request: SendMessageRequest,
+    ) -> Result<TurnHandle, AgentError> {
+        let turn_id = request.turn_id.clone();
+        self.manager
+            .register_turn(&self.runtime_id, &session.session_id, &turn_id)?;
+        match self.inner.send_message(session, request).await {
+            Ok(handle) => Ok(handle),
+            Err(error) => {
+                let _ = self
+                    .manager
+                    .complete_turn(&self.runtime_id, &turn_id, TurnStatus::Failed);
+                Err(error)
+            }
+        }
+    }
+
+    async fn cancel_turn(
+        &self,
+        session: &AgentSessionHandle,
+        turn: &TurnHandle,
+    ) -> Result<(), AgentError> {
+        let result = self.inner.cancel_turn(session, turn).await;
+        if result.is_ok() {
+            let _ =
+                self.manager
+                    .complete_turn(&self.runtime_id, &turn.turn_id, TurnStatus::Cancelled);
+        }
+        result
+    }
+
+    async fn respond_permission(
+        &self,
+        session: &AgentSessionHandle,
+        request_id: &str,
+        decision: larkline_kernel::domain::PermissionDecision,
+        provider_option_id: Option<String>,
+    ) -> Result<(), AgentError> {
+        self.inner
+            .respond_permission(session, request_id, decision, provider_option_id)
+            .await
+    }
+
+    async fn respond_question(
+        &self,
+        session: &AgentSessionHandle,
+        response: QuestionResponse,
+    ) -> Result<(), AgentError> {
+        self.inner.respond_question(session, response).await
+    }
+
+    async fn decline_interaction(
+        &self,
+        session: &AgentSessionHandle,
+        request_id: &str,
+    ) -> Result<(), AgentError> {
+        self.inner.decline_interaction(session, request_id).await
+    }
+
+    async fn set_config(
+        &self,
+        session: &AgentSessionHandle,
+        request: SetConfigRequest,
+    ) -> Result<ConfigSnapshot, AgentError> {
+        self.inner.set_config(session, request).await
+    }
+
+    fn session_native_id(&self, session: &AgentSessionHandle) -> Option<String> {
+        self.inner.session_native_id(session)
+    }
+
+    async fn shutdown(&self) -> Result<(), AgentError> {
+        if !self.manager.is_runtime_alive(&self.runtime_id) {
+            return Ok(());
+        }
+        self.manager
+            .shutdown_runtime(&self.runtime_id)
+            .await
+            .map(|_| ())
+    }
 }
 
 /// Runtime catalog backed by the unified driver registry.
@@ -334,22 +610,40 @@ impl AgentRuntime for DriverAgentRuntime {
             project.map(Path::to_path_buf).unwrap_or_default(),
         );
         let key = request.runtime_key();
-        if let Some(runtime_id) = self.manager.runtime_id_for_key(&key)
-            && self.manager.is_runtime_alive(&runtime_id)
-            && let Some(driver) = self.manager.driver(&runtime_id)
-        {
-            return Ok(driver);
+        if let Some(runtime_id) = self.manager.runtime_id_for_key(&key) {
+            if self.manager.is_runtime_alive(&runtime_id) {
+                if let Some(driver) = self.lock().managed.get(&runtime_id).cloned() {
+                    return Ok(driver);
+                }
+                if let Some(inner) = self.manager.driver(&runtime_id) {
+                    let managed: Arc<dyn AgentDriver> = Arc::new(ManagedDriver::new(
+                        inner,
+                        self.manager.clone(),
+                        runtime_id.clone(),
+                    ));
+                    self.lock().managed.insert(runtime_id, Arc::clone(&managed));
+                    return Ok(managed);
+                }
+            }
+            self.lock().managed.remove(&runtime_id);
         }
         let driver = self.registry.build_driver(request)?;
         let runtime_id = self
             .manager
             .register_runtime_with_limits(key, driver, self.limits)?;
-        self.manager.driver(&runtime_id).ok_or_else(|| {
+        let inner = self.manager.driver(&runtime_id).ok_or_else(|| {
             AgentError::with_kind(
                 AgentErrorKind::InvalidState,
                 format!("runtime `{runtime_id}` was not retained after registration"),
             )
-        })
+        })?;
+        let managed: Arc<dyn AgentDriver> = Arc::new(ManagedDriver::new(
+            inner,
+            self.manager.clone(),
+            runtime_id.clone(),
+        ));
+        self.lock().managed.insert(runtime_id, Arc::clone(&managed));
+        Ok(managed)
     }
 
     async fn close_all(&self) {
@@ -361,7 +655,9 @@ impl AgentRuntime for DriverAgentRuntime {
                 "failed to close agent runtime"
             );
         }
-        self.lock().session_configs.clear();
+        let mut state = self.lock();
+        state.session_configs.clear();
+        state.managed.clear();
     }
 }
 

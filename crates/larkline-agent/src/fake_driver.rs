@@ -1606,6 +1606,35 @@ impl AgentDriver for FakeAgentDriver {
         Ok(handle)
     }
 
+    async fn end_session(&self, session: &AgentSessionHandle) -> Result<(), AgentError> {
+        let active_turn = {
+            let state = self.lock();
+            let Some(existing) = state.sessions.get(&session.session_id) else {
+                return Ok(());
+            };
+            existing.active_turn.clone()
+        };
+        if let Some(turn_id) = active_turn {
+            let state = self.lock();
+            if let Some(cancel) = state.cancellations.get(&turn_id) {
+                cancel.cancel();
+            }
+        }
+        let _ = self
+            .publish_session_event(session, AgentEvent::SessionEnded)
+            .await;
+        let prefix = session.session_id.as_str().to_string();
+        let mut state = self.lock();
+        state.sessions.remove(&session.session_id);
+        state
+            .pending_permissions
+            .retain(|(session_id, _), _| session_id != &prefix);
+        state
+            .pending_questions
+            .retain(|(session_id, _), _| session_id != &prefix);
+        Ok(())
+    }
+
     async fn send_message(
         &self,
         session: &AgentSessionHandle,

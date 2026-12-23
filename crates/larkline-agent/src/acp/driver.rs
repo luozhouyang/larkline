@@ -584,6 +584,55 @@ impl AgentDriver for AcpDriver {
         Ok(handle)
     }
 
+    async fn end_session(&self, session: &AgentSessionHandle) -> Result<(), AgentError> {
+        let entry = {
+            let registry = lock(&self.state.sessions);
+            registry.get_logical(session.session_id.as_str())
+        };
+        let Some(entry) = entry else {
+            return Ok(());
+        };
+        if entry.handle.agent_session_id != session.agent_session_id
+            || entry.handle.provider_id != session.provider_id
+        {
+            return Err(AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                format!(
+                    "session handle {} does not match the registered ACP session",
+                    session.session_id
+                ),
+            ));
+        }
+        let active_turn = lock(&entry.state).active_turn.clone();
+        if active_turn.is_some() {
+            let runtime = self
+                .runtime
+                .lock()
+                .await
+                .as_ref()
+                .map(|slot| Arc::clone(&slot.runtime));
+            if let Some(runtime) = runtime {
+                let _ = runtime.cancel_session(entry.native_session_id.clone());
+            }
+        }
+        self.unregister_session(&entry);
+        {
+            let mut pending = lock(&self.state.pending);
+            pending.retain(|_, interaction| match interaction {
+                PendingInteraction::Permission { session_id, .. }
+                | PendingInteraction::Elicitation { session_id, .. } => {
+                    session_id != &entry.handle.session_id
+                }
+            });
+        }
+        let envelope = {
+            let mut mapper = lock(&entry.mapper);
+            mapper.emit(AgentEvent::SessionEnded, None)
+        };
+        let _ = entry.event_sink.publish(envelope).await;
+        Ok(())
+    }
+
     async fn send_message(
         &self,
         session: &AgentSessionHandle,

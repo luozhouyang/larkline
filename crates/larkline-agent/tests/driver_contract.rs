@@ -548,3 +548,136 @@ async fn runtime_reuses_drivers_by_runtime_key_and_tracks_manager_health() {
         "closed runtime manager must reject new drivers"
     );
 }
+
+#[tokio::test]
+async fn runtime_manager_enforces_session_turn_limits_with_lifecycle_release() {
+    use larkline_agent::RuntimeLimits;
+    use larkline_agent::fake_driver::FakeTurnScript;
+
+    let temp = tempfile::tempdir().unwrap();
+    let binary = dummy_binary(temp.path(), "claude-limits");
+    let profile = ProfileConfig {
+        agents: Some(AgentsConfig {
+            enabled: Some(vec![AgentKind::Claude]),
+            ..AgentsConfig::default()
+        }),
+        ..ProfileConfig::default()
+    };
+    let runtime = DriverAgentRuntime::new(
+        profile,
+        BTreeMap::from([(AgentKind::Claude, binary)]),
+        Arc::new(DriverRegistry::new()),
+    )
+    .with_runtime_limits(RuntimeLimits::new(1, 1));
+    let fake = Arc::new(FakeAgentDriver::with_kind(AgentKind::Claude));
+    runtime.register_driver(AgentKind::Claude, fake.clone() as Arc<dyn AgentDriver>);
+
+    let driver = runtime
+        .driver(AgentKind::Claude, Some(temp.path()))
+        .await
+        .unwrap();
+    let runtime_id = runtime.runtime_manager().runtime_ids()[0].clone();
+    let sink = Arc::new(RecordingEventSink::default());
+    let request = start_request(AgentKind::Claude, "same-session", Arc::clone(&sink));
+
+    let session = driver.start_session(request.clone()).await.unwrap();
+    assert_eq!(
+        runtime.runtime_manager().active_session_count(&runtime_id),
+        1
+    );
+    let second = driver
+        .start_session(start_request(
+            AgentKind::Claude,
+            "second-session",
+            Arc::clone(&sink),
+        ))
+        .await;
+    assert!(
+        second
+            .as_ref()
+            .unwrap_err()
+            .message
+            .contains("session limit reached"),
+        "{second:?}"
+    );
+
+    fake.push_script(FakeTurnScript::new().delay(Duration::from_secs(10)));
+    let slow = driver
+        .send_message(&session, send_request("turn-slow", "slow"))
+        .await
+        .unwrap();
+    let overflow = driver
+        .send_message(&session, send_request("turn-overflow", "too many"))
+        .await;
+    assert!(
+        overflow
+            .as_ref()
+            .unwrap_err()
+            .message
+            .contains("active turn limit reached"),
+        "{overflow:?}"
+    );
+    driver.cancel_turn(&session, &slow).await.unwrap();
+    assert!(!runtime.runtime_manager().is_turn_active(&slow.turn_id));
+
+    let other = driver
+        .start_session(start_request(
+            AgentKind::Claude,
+            "other-session",
+            Arc::clone(&sink),
+        ))
+        .await;
+    assert!(
+        other
+            .as_ref()
+            .unwrap_err()
+            .message
+            .contains("session limit reached"),
+        "{other:?}"
+    );
+
+    driver.end_session(&session).await.unwrap();
+    assert_eq!(
+        runtime.runtime_manager().active_session_count(&runtime_id),
+        0
+    );
+
+    fake.push_script(FakeTurnScript::new().text("ok"));
+    fake.push_script(FakeTurnScript::new().text("after"));
+    let sink2 = Arc::new(RecordingEventSink::default());
+    let session = driver
+        .start_session(start_request(
+            AgentKind::Claude,
+            "same-session",
+            Arc::clone(&sink2),
+        ))
+        .await
+        .unwrap();
+    let turn = driver
+        .send_message(&session, send_request("turn-complete", "fast"))
+        .await
+        .unwrap();
+    wait_for_event(&sink2, |event| matches!(event, AgentEvent::TurnCompleted)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while runtime.runtime_manager().is_turn_active(&turn.turn_id) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "terminal event did not complete turn in manager"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let next = driver
+        .send_message(&session, send_request("turn-after", "next"))
+        .await;
+    assert!(
+        next.is_ok(),
+        "turn limit must release after terminal event: {next:?}"
+    );
+
+    driver.end_session(&session).await.unwrap();
+    assert_eq!(
+        runtime.runtime_manager().active_session_count(&runtime_id),
+        0
+    );
+    driver.shutdown().await.unwrap();
+}

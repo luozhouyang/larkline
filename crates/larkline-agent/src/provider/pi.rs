@@ -314,6 +314,10 @@ impl AgentDriver for PiProvider {
         self.driver.resume_session(request).await
     }
 
+    async fn end_session(&self, session: &AgentSessionHandle) -> Result<(), AgentError> {
+        self.driver.end_session(session).await
+    }
+
     async fn send_message(
         &self,
         session: &AgentSessionHandle,

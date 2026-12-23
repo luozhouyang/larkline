@@ -145,6 +145,7 @@ fi
         .driver(AgentKind::Claude, Some(temp.path()))
         .await
         .expect("claude driver");
+    let runtime_id = runtime.runtime_manager().runtime_ids()[0].clone();
     let sink = Arc::new(RecordingEventSink::default());
     let handle = driver
         .start_session(larkline_core::ports::agent_driver::StartSessionRequest {
@@ -158,6 +159,10 @@ fi
         })
         .await
         .expect("start session");
+    assert_eq!(
+        runtime.runtime_manager().active_session_count(&runtime_id),
+        1
+    );
     driver
         .send_message(&handle, send_request("turn-1", "hello"))
         .await
@@ -232,6 +237,15 @@ fi
             .windows(2)
             .any(|pair| pair == ["--resume", "sess-claude-1"]),
         "second turn should resume learned native session; args:\n{args}"
+    );
+    driver.end_session(&handle).await.unwrap();
+    wait_for_event(&sink, "claude session ended", |event| {
+        matches!(event, AgentEvent::SessionEnded)
+    })
+    .await;
+    assert_eq!(
+        runtime.runtime_manager().active_session_count(&runtime_id),
+        0
     );
     driver.shutdown().await.unwrap();
 }
@@ -578,6 +592,7 @@ async fn acp_process_contract_roundtrips_permission_for_opencode_and_pi() {
             .driver(kind, Some(temp.path()))
             .await
             .expect("ACP driver");
+        let runtime_id = runtime.runtime_manager().runtime_ids()[0].clone();
         let sink = Arc::new(RecordingEventSink::default());
         let handle = driver
             .start_session(larkline_core::ports::agent_driver::StartSessionRequest {
@@ -597,6 +612,10 @@ async fn acp_process_contract_roundtrips_permission_for_opencode_and_pi() {
         assert_eq!(
             handle.native_session_id.as_deref(),
             Some("native-session-1")
+        );
+        assert_eq!(
+            runtime.runtime_manager().active_session_count(&runtime_id),
+            1
         );
         driver
             .send_message(&handle, send_request("turn-acp", "hello"))
@@ -633,6 +652,15 @@ async fn acp_process_contract_roundtrips_permission_for_opencode_and_pi() {
         assert!(
             permission_log.contains("\"optionId\":\"allow\""),
             "{permission_log}"
+        );
+        driver.end_session(&handle).await.unwrap();
+        wait_for_event(&sink, "ACP session ended", |event| {
+            matches!(event, AgentEvent::SessionEnded)
+        })
+        .await;
+        assert_eq!(
+            runtime.runtime_manager().active_session_count(&runtime_id),
+            0
         );
         driver.shutdown().await.unwrap();
     }
@@ -721,6 +749,7 @@ printf '{"id":%s,"result":{"session_id":"omp-sess-1","ok":true}}\n' "$prompt_id"
         .driver(AgentKind::Omp, Some(temp.path()))
         .await
         .unwrap();
+    let runtime_id = runtime.runtime_manager().runtime_ids()[0].clone();
     let sink = Arc::new(RecordingEventSink::default());
     let handle = driver
         .start_session(larkline_core::ports::agent_driver::StartSessionRequest {
@@ -734,6 +763,10 @@ printf '{"id":%s,"result":{"session_id":"omp-sess-1","ok":true}}\n' "$prompt_id"
         })
         .await
         .unwrap();
+    assert_eq!(
+        runtime.runtime_manager().active_session_count(&runtime_id),
+        1
+    );
     driver
         .send_message(&handle, send_request("turn-omp", "hello"))
         .await
@@ -806,6 +839,15 @@ printf '{"id":%s,"result":{"session_id":"omp-sess-1","ok":true}}\n' "$prompt_id"
         std::fs::read_to_string(&args_log)
             .unwrap()
             .contains("--jsonl")
+    );
+    driver.end_session(&handle).await.unwrap();
+    wait_for_event(&sink, "OMP session ended", |event| {
+        matches!(event, AgentEvent::SessionEnded)
+    })
+    .await;
+    assert_eq!(
+        runtime.runtime_manager().active_session_count(&runtime_id),
+        0
     );
     driver.shutdown().await.unwrap();
 }

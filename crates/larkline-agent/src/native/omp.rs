@@ -1288,6 +1288,39 @@ impl AgentDriver for OmpNativeDriver {
         Ok(handle)
     }
 
+    async fn end_session(&self, session: &AgentSessionHandle) -> Result<(), AgentError> {
+        let Some(state) = lock_omp(&self.state).sessions.remove(&session.session_id) else {
+            return Ok(());
+        };
+        let active: Vec<(TurnId, mpsc::Sender<OmpTurnCommand>)> = state
+            .active
+            .iter()
+            .map(|(turn_id, active)| (turn_id.clone(), active.commands.clone()))
+            .collect();
+        for (turn_id, commands) in active {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if commands
+                .send(OmpTurnCommand::Cancel {
+                    turn_id,
+                    reply: reply_tx,
+                })
+                .await
+                .is_ok()
+            {
+                let _ = tokio::time::timeout(Duration::from_secs(5), reply_rx).await;
+            }
+        }
+        let mut emitter = NativeEnvelopeEmitter::new(
+            state.handle.session_id.clone(),
+            state.handle.agent_session_id.clone(),
+            state.handle.provider_id.clone(),
+            state.sequence,
+        );
+        let envelope = emitter.emit(None, UnifiedEvent::SessionEnded, None);
+        let _ = state.event_sink.publish(envelope).await;
+        Ok(())
+    }
+
     async fn send_message(
         &self,
         session: &AgentSessionHandle,
@@ -1521,34 +1554,14 @@ impl AgentDriver for OmpNativeDriver {
     }
 
     async fn shutdown(&self) -> Result<(), AgentError> {
-        let commands: Vec<mpsc::Sender<OmpTurnCommand>> = {
-            let mut guard = lock_omp(&self.state);
-            let mut commands = Vec::new();
-            for session in guard.sessions.values_mut() {
-                for (_, active) in session.active.drain() {
-                    commands.push(active.commands);
-                }
-            }
-            commands
-        };
-        let mut waits = Vec::new();
-        for sender in commands {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            if sender
-                .send(OmpTurnCommand::Cancel {
-                    turn_id: TurnId::new("shutdown"),
-                    reply: reply_tx,
-                })
-                .await
-                .is_ok()
-            {
-                waits.push(reply_rx);
-            }
+        let sessions: Vec<AgentSessionHandle> = lock_omp(&self.state)
+            .sessions
+            .values()
+            .map(|state| state.handle.clone())
+            .collect();
+        for session in sessions {
+            self.end_session(&session).await?;
         }
-        for wait in waits {
-            let _ = tokio::time::timeout(Duration::from_secs(5), wait).await;
-        }
-        lock_omp(&self.state).sessions.clear();
         Ok(())
     }
 }

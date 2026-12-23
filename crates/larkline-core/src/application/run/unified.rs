@@ -296,7 +296,7 @@ impl CoreRuntime {
             )
             .await
         {
-            descriptor.shutdown().await.ok();
+            descriptor.end_session(&session).await.ok();
             self.finish_failed_run(&mut durable_run, &mut view, error.clone(), agent)
                 .await;
             let _ = self
@@ -554,7 +554,7 @@ impl CoreRuntime {
             .await;
         durable_run.finish(final_status, final_error.as_ref()).await;
         self.metrics.run_finished(final_status);
-        descriptor.shutdown().await.ok();
+        descriptor.end_session(&session).await.ok();
 
         if let Some(native) = native_session.as_deref() {
             self.save_scope_session_if_current(&scope, agent, native, &cwd_str, generation)
@@ -1484,7 +1484,7 @@ impl CoreRuntime {
                 alt: None,
             });
         }
-        driver
+        if let Err(error) = driver
             .send_message(
                 &session,
                 SendMessageRequest {
@@ -1494,7 +1494,11 @@ impl CoreRuntime {
                     content,
                 },
             )
-            .await?;
+            .await
+        {
+            driver.end_session(&session).await.ok();
+            return Err(error);
+        }
         drop(sink);
 
         let mut view = ConversationView::new(
@@ -1504,9 +1508,13 @@ impl CoreRuntime {
         let mut status = TurnStatus::Running;
         let mut error: Option<AgentError> = None;
         while status == TurnStatus::Running {
-            let envelope = rx.recv().await.ok_or_else(|| {
-                AgentError::new("driver event channel closed before terminal event")
-            })?;
+            let Some(envelope) = rx.recv().await else {
+                status = TurnStatus::Failed;
+                error = Some(AgentError::new(
+                    "driver event channel closed before terminal event",
+                ));
+                break;
+            };
             if envelope.agent_session_id != session.agent_session_id {
                 continue;
             }
@@ -1516,12 +1524,17 @@ impl CoreRuntime {
             let _ = view.apply(&envelope);
             match &envelope.event {
                 AgentEvent::PermissionRequested { request } => {
-                    driver
+                    if let Err(failure) = driver
                         .respond_permission_request(&session, request, PermissionDecision::DenyOnce)
-                        .await?;
+                        .await
+                    {
+                        status = TurnStatus::Failed;
+                        error = Some(failure);
+                        break;
+                    }
                 }
                 AgentEvent::QuestionRequested { request } => {
-                    driver
+                    if let Err(failure) = driver
                         .respond_question(
                             &session,
                             KernelQuestionResponse {
@@ -1529,7 +1542,12 @@ impl CoreRuntime {
                                 answers: Vec::new(),
                             },
                         )
-                        .await?;
+                        .await
+                    {
+                        status = TurnStatus::Failed;
+                        error = Some(failure);
+                        break;
+                    }
                 }
                 AgentEvent::TurnCompleted => status = TurnStatus::Completed,
                 AgentEvent::TurnFailed { error: failure } => {
@@ -1552,7 +1570,7 @@ impl CoreRuntime {
             )
             .await;
         durable_run.finish(status, error.as_ref()).await;
-        driver.shutdown().await.ok();
+        driver.end_session(&session).await.ok();
         Ok(crate::ports::agent::HeadlessAgentOutcome {
             answer: view.best_answer(),
             native_session_id,
@@ -1594,13 +1612,20 @@ mod tests {
 
     struct EchoDriver {
         sinks: Mutex<HashMap<SessionId, Arc<dyn AgentEventSink>>>,
+        ended_sessions: std::sync::atomic::AtomicUsize,
     }
 
     impl EchoDriver {
         fn new() -> Self {
             Self {
                 sinks: Mutex::new(HashMap::new()),
+                ended_sessions: std::sync::atomic::AtomicUsize::new(0),
             }
+        }
+
+        fn ended_sessions(&self) -> usize {
+            self.ended_sessions
+                .load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
@@ -1647,6 +1672,12 @@ mod tests {
             Err(AgentError::unsupported(
                 "resume not implemented by test driver",
             ))
+        }
+        async fn end_session(&self, session: &AgentSessionHandle) -> Result<(), AgentError> {
+            self.sinks.lock().unwrap().remove(&session.session_id);
+            self.ended_sessions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
         }
         async fn send_message(
             &self,
@@ -2370,6 +2401,7 @@ mod tests {
             .agent_session(&AgentSessionRecordId::new("agent-session:oc_live:claude"))
             .expect("agent session persisted");
         assert_eq!(session.native_session_id.as_deref(), Some("native-test-1"));
+        assert_eq!(driver.ended_sessions(), 1, "core run must end its session");
     }
 
     #[tokio::test]

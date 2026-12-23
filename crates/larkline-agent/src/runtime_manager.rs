@@ -431,6 +431,50 @@ impl AgentRuntimeManager {
         Ok(())
     }
 
+    /// End one logical session, releasing its slot and parking any still
+    /// active turns in the replay-blocked `Unknown` set.
+    ///
+    /// Idempotent: ending an already removed session or an entry whose
+    /// runtime has exited returns `Ok(())`.
+    pub fn end_session(
+        &self,
+        runtime_id: &RuntimeId,
+        session_id: &SessionId,
+    ) -> Result<(), AgentError> {
+        let mut state = self.lock_state();
+        let active_turns = {
+            let Some(entry) = state.runtimes.get_mut(runtime_id) else {
+                return Ok(());
+            };
+            if entry.sessions.remove(session_id).is_none() {
+                return Ok(());
+            }
+            let active_turns: Vec<TurnId> = entry
+                .active_turns
+                .iter()
+                .filter(|(_, owner)| *owner == session_id)
+                .map(|(turn_id, _)| turn_id.clone())
+                .collect();
+            active_turns
+        };
+        if state.session_owner.get(session_id) == Some(runtime_id) {
+            state.session_owner.remove(session_id);
+        }
+        for turn_id in active_turns {
+            if let Some(entry) = state.runtimes.get_mut(runtime_id) {
+                entry.active_turns.remove(&turn_id);
+            }
+            if state.turn_owner.get(&turn_id) == Some(runtime_id) {
+                state.turn_owner.remove(&turn_id);
+            }
+            state.unknown_turns.insert(
+                turn_id.clone(),
+                InterruptedTurn::unknown(runtime_id.clone(), session_id.clone(), turn_id),
+            );
+        }
+        Ok(())
+    }
+
     pub fn bind_agent_session(
         &self,
         runtime_id: &RuntimeId,
@@ -1392,5 +1436,26 @@ mod tests {
         assert_eq!(first.total, 1);
         let second = manager.shutdown_all().await;
         assert_eq!(second.total, 0);
+    }
+    #[test]
+    fn end_session_releases_slot_and_parks_active_turns_unknown() {
+        let manager = AgentRuntimeManager::new();
+        let runtime_id = manager
+            .register_runtime(key("p", "fake", "w", "fp"), fake_driver())
+            .unwrap();
+        let session = SessionId::from("session-end");
+        let turn = TurnId::from("turn-end");
+        manager.acquire_session(&runtime_id, &session).unwrap();
+        manager.register_turn(&runtime_id, &session, &turn).unwrap();
+        assert_eq!(manager.active_session_count(&runtime_id), 1);
+        assert!(manager.is_turn_active(&turn));
+
+        manager.end_session(&runtime_id, &session).unwrap();
+        assert_eq!(manager.active_session_count(&runtime_id), 0);
+        assert!(!manager.is_turn_active(&turn));
+        assert!(manager.is_unknown_turn(&turn));
+        assert!(!manager.can_replay_turn(&turn));
+        // Idempotent second end.
+        manager.end_session(&runtime_id, &session).unwrap();
     }
 }

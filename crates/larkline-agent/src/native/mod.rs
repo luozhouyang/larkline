@@ -964,6 +964,36 @@ impl<P: NativeProvider> AgentDriver for NativeLineDriver<P> {
         Ok(handle)
     }
 
+    async fn end_session(&self, session: &AgentSessionHandle) -> Result<(), AgentError> {
+        let Some(state) = self.lock_state().sessions.remove(&session.session_id) else {
+            return Ok(());
+        };
+        let commands: Vec<mpsc::Sender<TurnCommand>> = state
+            .active
+            .values()
+            .map(|active| active.commands.clone())
+            .collect();
+        for commands in commands {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if commands
+                .send(TurnCommand::Cancel { reply: reply_tx })
+                .await
+                .is_ok()
+            {
+                let _ = tokio::time::timeout(Duration::from_secs(5), reply_rx).await;
+            }
+        }
+        let mut emitter = NativeEnvelopeEmitter::new(
+            state.handle.session_id.clone(),
+            state.handle.agent_session_id.clone(),
+            state.handle.provider_id.clone(),
+            state.sequence,
+        );
+        let envelope = emitter.emit(None, AgentEvent::SessionEnded, None);
+        let _ = state.event_sink.publish(envelope).await;
+        Ok(())
+    }
+
     async fn send_message(
         &self,
         session: &AgentSessionHandle,

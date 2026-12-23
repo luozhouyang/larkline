@@ -390,7 +390,7 @@ async fn run_task(
         )
         .await
     {
-        driver.shutdown().await.ok();
+        driver.end_session(&session).await.ok();
         return Err(TaskFailure::Failed(error.message));
     }
     drop(sink);
@@ -460,7 +460,7 @@ async fn run_task(
             }
         }
     }
-    driver.shutdown().await.ok();
+    driver.end_session(&session).await.ok();
     if let Err(TaskFailure::Failed(_)) = &result {
         let worktree = workspace.clone();
         if spec.worktree_isolated {

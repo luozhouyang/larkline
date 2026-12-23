@@ -145,6 +145,16 @@ pub trait AgentDriver: Send + Sync {
         request: ResumeSessionRequest,
     ) -> Result<AgentSessionHandle, AgentError>;
 
+    /// End one logical session and release its provider resources.
+    ///
+    /// Drivers must be idempotent for unknown/already-ended sessions and
+    /// should emit [`larkline_kernel::domain::AgentEvent::SessionEnded`] when
+    /// they still hold an event sink. The default is a no-op for test drivers.
+    async fn end_session(&self, session: &AgentSessionHandle) -> Result<(), AgentError> {
+        let _ = session;
+        Ok(())
+    }
+
     async fn send_message(
         &self,
         session: &AgentSessionHandle,
