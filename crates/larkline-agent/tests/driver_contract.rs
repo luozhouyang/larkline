@@ -772,3 +772,87 @@ async fn process_exit_notification_marks_runtime_dead_and_rebuilds_next_driver()
     assert_eq!(health.iter().filter(|entry| entry.process_alive).count(), 1);
     runtime.close_all().await;
 }
+
+#[tokio::test]
+async fn runtime_exposes_cached_provider_snapshot_version_and_capabilities() {
+    use larkline_agent::FakeAgentConfig;
+
+    let temp = tempfile::tempdir().unwrap();
+    let binary = dummy_binary(temp.path(), "claude-snapshot");
+    let profile = ProfileConfig {
+        agents: Some(AgentsConfig {
+            enabled: Some(vec![AgentKind::Claude]),
+            ..AgentsConfig::default()
+        }),
+        ..ProfileConfig::default()
+    };
+    let runtime = DriverAgentRuntime::new(
+        profile,
+        BTreeMap::from([(AgentKind::Claude, binary)]),
+        Arc::new(DriverRegistry::new()),
+    );
+    let mut capabilities = larkline_kernel::domain::static_capabilities(AgentKind::Claude);
+    capabilities.usage = false;
+    capabilities.plan_updates = false;
+    runtime.register_driver(
+        AgentKind::Claude,
+        Arc::new(FakeAgentDriver::from_config(FakeAgentConfig {
+            provider_id: ProviderId::from(ProviderId::CLAUDE),
+            version: Some("7.8.9".into()),
+            capabilities,
+            ..FakeAgentConfig::default()
+        })) as Arc<dyn AgentDriver>,
+    );
+
+    assert!(
+        runtime
+            .runtime_snapshot(AgentKind::Claude, Some(temp.path()), None)
+            .await
+            .version
+            .is_none(),
+        "no provider probe runs before a runtime is created"
+    );
+    assert!(
+        runtime
+            .capabilities(AgentKind::Claude, Some(temp.path()))
+            .await
+            .usage,
+        "static fallback applies before a runtime snapshot exists"
+    );
+
+    let _driver = runtime
+        .driver(AgentKind::Claude, Some(temp.path()))
+        .await
+        .unwrap();
+    let snapshot = runtime
+        .runtime_snapshot(AgentKind::Claude, Some(temp.path()), None)
+        .await;
+    assert_eq!(snapshot.version.as_deref(), Some("7.8.9"));
+    assert_eq!(
+        snapshot.transport,
+        Some(larkline_kernel::domain::AgentTransport::NativeStdio)
+    );
+    let capabilities = runtime
+        .capabilities(AgentKind::Claude, Some(temp.path()))
+        .await;
+    assert!(
+        !capabilities.usage,
+        "runtime cache overrides static capabilities"
+    );
+    assert!(!capabilities.plan_updates);
+
+    let runtime_id = runtime.runtime_manager().runtime_ids()[0].clone();
+    let stored = runtime
+        .runtime_manager()
+        .provider_snapshot(&runtime_id)
+        .expect("snapshot cached for runtime");
+    assert_eq!(stored.descriptor.version.as_deref(), Some("7.8.9"));
+    assert_eq!(
+        runtime
+            .runtime_manager()
+            .latest_provider_snapshot(&ProviderId::from(ProviderId::CLAUDE))
+            .and_then(|snapshot| snapshot.descriptor.version),
+        Some("7.8.9".into())
+    );
+    runtime.close_all().await;
+}

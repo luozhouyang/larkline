@@ -329,7 +329,10 @@ async fn doctor_summarizes_in_process_facts() {
         reply.contains("connection: unknown (host did not report a status)"),
         "{reply}"
     );
-    assert!(reply.contains("agent echo check: skipped"), "{reply}");
+    assert!(
+        reply.contains("agent echo check: not run (use `/doctor echo` for opt-in probe)"),
+        "{reply}"
+    );
     assert_eq!(outcome.effect, CommandEffect::None);
 
     assert_admin_denied(root.path(), "/doctor").await;

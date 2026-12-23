@@ -14,8 +14,8 @@ use serde_json::json;
 use larkline_kernel::config::AgentKind;
 use larkline_kernel::domain::agent_event::{AgentEvent, AgentEventEnvelope};
 use larkline_kernel::domain::{
-    AgentError, AgentSession, AgentSessionRecordId, AgentSessionStatus, AgentTransport, ProfileId,
-    ProviderId, Resumability, SessionId, Turn, TurnId, TurnStatus,
+    AgentError, AgentErrorKind, AgentSession, AgentSessionRecordId, AgentSessionStatus,
+    AgentTransport, ProfileId, ProviderId, Resumability, SessionId, Turn, TurnId, TurnStatus,
 };
 
 use crate::application::events::{
@@ -30,6 +30,17 @@ use crate::ports::durable::{
     OutboxRepository, TurnRepository,
 };
 use crate::ports::repositories::RepositoryError;
+
+/// Map a provider failure to its durable terminal status. A confirmed process
+/// exit is an unconfirmable/crashed turn (`Unknown`, replay-blocked) rather
+/// than an ordinary completed failure.
+pub fn failure_turn_status(error: &AgentError) -> TurnStatus {
+    if error.kind == Some(AgentErrorKind::ProcessExited) {
+        TurnStatus::Unknown
+    } else {
+        TurnStatus::Failed
+    }
+}
 
 #[derive(Clone)]
 pub struct DurableRuntime {
@@ -253,7 +264,9 @@ impl DurableRun {
         envelope.sequence = outcome.sequence();
         let terminal = match &envelope.event {
             AgentEvent::TurnCompleted => Some((TurnStatus::Completed, None)),
-            AgentEvent::TurnFailed { error } => Some((TurnStatus::Failed, Some(error.clone()))),
+            AgentEvent::TurnFailed { error } => {
+                Some((failure_turn_status(error), Some(error.clone())))
+            }
             AgentEvent::TurnCancelled => Some((TurnStatus::Cancelled, None)),
             _ => None,
         };
@@ -475,6 +488,65 @@ mod diagnostics_tests {
                 interactions_pending: 1,
                 turns_unknown: 1,
             }
+        );
+    }
+    #[tokio::test]
+    async fn process_exit_maps_to_unknown_and_final_failed_does_not_overwrite() {
+        use crate::application::durable_runtime::{BeginRun, DurableRuntime};
+        use crate::ports::durable::TurnRepository;
+        use larkline_kernel::domain::agent_event::AgentEvent;
+        use larkline_kernel::domain::{AgentError, AgentErrorKind, AgentTransport, TurnId};
+
+        let store = Arc::new(TestDurableStore::default());
+        let durable = DurableRuntime::new(
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            store.clone(),
+        );
+        let BeginRun::Active(mut run) = durable
+            .begin_run(
+                "scope-crash",
+                AgentKind::Claude,
+                AgentTransport::NativeStdio,
+                PathBuf::new(),
+                "key-crash",
+                std::time::Duration::from_secs(60),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected active run");
+        };
+        let error = AgentError::with_kind(AgentErrorKind::ProcessExited, "provider crashed");
+        run.record_event(
+            AgentEvent::TurnFailed {
+                error: error.clone(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let turn_id = TurnId::new(run.turn_id().as_str());
+        assert_eq!(
+            TurnRepository::get(store.as_ref(), &turn_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TurnStatus::Unknown
+        );
+        run.finish(TurnStatus::Failed, Some(&error)).await;
+        assert_eq!(
+            TurnRepository::get(store.as_ref(), &turn_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TurnStatus::Unknown,
+            "terminal Unknown must not be overwritten by final Failed"
         );
     }
 }

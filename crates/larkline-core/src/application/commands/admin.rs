@@ -47,6 +47,7 @@ pub fn mask_app_id(id: &str) -> String {
 pub(super) async fn handle_doctor(
     bridge: &Arc<CoreRuntime>,
     message: &InboundMessage,
+    args: &str,
 ) -> CommandOutcome {
     let profile = bridge.live_profile();
     let scope = scope_key(message);
@@ -92,6 +93,37 @@ pub(super) async fn handle_doctor(
             diagnostics.outbox_pending, diagnostics.interactions_pending, diagnostics.turns_unknown
         ),
         Err(error) => format!("durable: diagnostics unavailable ({error})"),
+    };
+
+    let echo_requested = args.split_whitespace().any(|arg| arg == "echo");
+    let echo_line = if echo_requested {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            bridge.probe_agent_echo(effective.agent, &effective.cwd, &profile),
+        )
+        .await
+        {
+            Ok(Ok(answer)) => {
+                let summary: String = answer
+                    .trim()
+                    .chars()
+                    .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
+                    .take(60)
+                    .collect();
+                format!(
+                    "agent echo check: ok ({})",
+                    if summary.is_empty() {
+                        "empty response"
+                    } else {
+                        &summary
+                    }
+                )
+            }
+            Ok(Err(error)) => format!("agent echo check: failed ({})", error.message),
+            Err(_) => "agent echo check: failed (timeout after 15s)".to_string(),
+        }
+    } else {
+        "agent echo check: not run (use `/doctor echo` for opt-in probe)".to_string()
     };
 
     let workspace = format!(
@@ -199,6 +231,7 @@ pub(super) async fn handle_doctor(
             format!("run slots: {}/{} active", limiter.active(), limiter.cap()),
             runtime_health_line,
             durable_line,
+            bridge.metrics.format_line(),
             match bridge.connection_status() {
                 Some(status) => format!(
                     "connection: {} (reconnect attempts: {})",
@@ -206,7 +239,7 @@ pub(super) async fn handle_doctor(
                 ),
                 None => "connection: unknown (host did not report a status)".to_string(),
             },
-            "agent echo check: skipped (not implemented in this build)".to_string(),
+            echo_line,
         ]
         .join("\n"),
     )

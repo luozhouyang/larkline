@@ -11,7 +11,7 @@
 //! | `/account` | `handleAccount` | current app/profile; credential changes are guidance only (no CardKit form) |
 //! | `/cd` | `handleCd` | admin-only; expands `~`, interrupts the live run, resets the scope session |
 //! | `/doc` | `handleDoc` | exact TS reply |
-//! | `/doctor` | `handleDoctor` | in-process self-check summary; no agent echo probe |
+//! | `/doctor` | `handleDoctor` | in-process self-check summary; `/doctor echo` runs an opt-in bounded agent probe |
 //! | `/exit` | `handleExit` | CLI guidance (`larkline kill` / `larkline stop`); never fakes a shutdown |
 //! | `/invite` | `handleInvite` | access-list mutation under the config lock; `all group` is guidance only |
 //! | `/ps` | `handlePs` | live run scopes and queued batches from bridge state |
@@ -256,7 +256,7 @@ pub async fn handle(
         "/agent" => handle_agent(bridge, message, args).await,
         "/cd" => handle_cd(bridge, message, args).await,
         "/doc" => CommandOutcome::reply(DOC_REPLY),
-        "/doctor" => handle_doctor(bridge, message).await,
+        "/doctor" => handle_doctor(bridge, message, args).await,
         "/exit" => handle_exit(args),
         "/invite" => handle_invite(bridge, message, args).await,
         "/clear" | "/reset" => handle_clear(bridge, message).await,

@@ -246,6 +246,123 @@ impl CoreRuntime {
         self.durable.diagnostics().await
     }
 
+    /// Run one explicit, bounded, durable-free echo turn for `/doctor echo`.
+    pub async fn probe_agent_echo(
+        &self,
+        kind: AgentKind,
+        cwd: &std::path::Path,
+        profile: &ProfileConfig,
+    ) -> Result<String, larkline_kernel::domain::AgentError> {
+        use crate::ports::agent_driver::{
+            AgentEventSink, DriverContext, SendMessageRequest, StartSessionRequest,
+        };
+        use larkline_kernel::domain::agent_event::{AgentEvent, AgentEventEnvelope};
+        use larkline_kernel::domain::interaction::{PermissionDecision, QuestionResponse};
+        type AgentError = larkline_kernel::domain::AgentError;
+
+        struct ProbeSink {
+            tx: tokio::sync::mpsc::UnboundedSender<AgentEventEnvelope>,
+        }
+        #[async_trait]
+        impl AgentEventSink for ProbeSink {
+            async fn publish(&self, event: AgentEventEnvelope) -> Result<(), AgentError> {
+                self.tx
+                    .send(event)
+                    .map_err(|_| AgentError::new("doctor echo event channel closed"))
+            }
+        }
+        let driver = self.agent_registry.driver(kind, Some(cwd)).await?;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentEventEnvelope>();
+        let sink: Arc<dyn AgentEventSink> = Arc::new(ProbeSink { tx });
+        let suffix = uuid::Uuid::new_v4();
+        let session_id = larkline_kernel::domain::SessionId::new(format!("doctor-echo:{suffix}"));
+        let agent_session_id = larkline_kernel::domain::AgentSessionRecordId::new(format!(
+            "doctor-echo-agent:{suffix}"
+        ));
+        let context = DriverContext {
+            profile_id: larkline_kernel::domain::ProfileId::new(self.profile_name.clone()),
+            conversation_id: larkline_kernel::domain::ConversationScopeId::new(format!(
+                "doctor:echo:{suffix}"
+            )),
+            session_id,
+            workspace_id: larkline_kernel::domain::WorkspaceId::new(cwd.display().to_string()),
+            cwd: cwd.to_path_buf(),
+        };
+        let session = driver
+            .start_session(StartSessionRequest {
+                context,
+                agent_session_id,
+                cwd: cwd.to_path_buf(),
+                model: None,
+                effort: None,
+                permissions: larkline_kernel::domain::RunPermissions::from_profile(profile),
+                event_sink: Arc::clone(&sink),
+            })
+            .await?;
+        let turn_id = larkline_kernel::domain::TurnId::new(format!("doctor-echo-turn:{suffix}"));
+        let probe = async {
+            driver
+                .send_message(
+                    &session,
+                    SendMessageRequest {
+                        turn_id,
+                        message_id: None,
+                        idempotency_key: format!("doctor-echo:{suffix}"),
+                        content: vec![larkline_kernel::domain::agent_event::ContentBlock::text(
+                            "Reply with OK.",
+                        )],
+                    },
+                )
+                .await?;
+            let mut answer = String::new();
+            loop {
+                let Some(envelope) = rx.recv().await else {
+                    return Err(AgentError::new(
+                        "doctor echo event stream closed before terminal state",
+                    ));
+                };
+                if envelope.agent_session_id != session.agent_session_id {
+                    continue;
+                }
+                match &envelope.event {
+                    AgentEvent::TextDelta { text, .. } => answer.push_str(text),
+                    AgentEvent::PermissionRequested { request } => {
+                        driver
+                            .respond_permission_request(
+                                &session,
+                                request,
+                                PermissionDecision::DenyOnce,
+                            )
+                            .await?;
+                    }
+                    AgentEvent::QuestionRequested { request } => {
+                        driver
+                            .respond_question(
+                                &session,
+                                QuestionResponse {
+                                    id: request.id.clone(),
+                                    answers: Vec::new(),
+                                },
+                            )
+                            .await?;
+                    }
+                    AgentEvent::TurnCompleted => return Ok(answer),
+                    AgentEvent::TurnFailed { error } => return Err(error.clone()),
+                    AgentEvent::TurnCancelled => {
+                        return Err(AgentError::with_kind(
+                            larkline_kernel::domain::AgentErrorKind::Cancelled,
+                            "doctor echo turn cancelled",
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .await;
+        let _ = driver.end_session(&session).await;
+        probe
+    }
+
     /// Scopes with a live run, sorted. Used by `/ps` and `/status`.
     pub(crate) fn active_scope_list(&self) -> Vec<String> {
         let mut scopes: Vec<String> = lock(&self.active)

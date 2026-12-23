@@ -225,7 +225,7 @@ impl CoreRuntime {
                         "{} 不支持恢复旧会话，已开始新会话",
                         agent.display_name()
                     ));
-                    descriptor
+                    match descriptor
                         .start_session(crate::ports::agent_driver::StartSessionRequest {
                             context: context.clone(),
                             agent_session_id: durable_run.agent_session_id().clone(),
@@ -235,7 +235,34 @@ impl CoreRuntime {
                             permissions: run_permissions,
                             event_sink: Arc::clone(&sink),
                         })
-                        .await?
+                        .await
+                    {
+                        Ok(session) => session,
+                        Err(error) => {
+                            self.finish_failed_run(
+                                &mut durable_run,
+                                &mut view,
+                                error.clone(),
+                                agent,
+                            )
+                            .await;
+                            let _ = self
+                                .finalize_conversation(
+                                    &scope,
+                                    &chat_id,
+                                    &mut streaming,
+                                    message_id.as_deref(),
+                                    Some(&last_message_id),
+                                    &view,
+                                    reply_mode,
+                                    started,
+                                    paused,
+                                    agent,
+                                )
+                                .await;
+                            return Err(error.into());
+                        }
+                    }
                 }
                 Err(error) => {
                     self.finish_failed_run(&mut durable_run, &mut view, error.clone(), agent)
@@ -258,7 +285,7 @@ impl CoreRuntime {
                 }
             }
         } else {
-            descriptor
+            match descriptor
                 .start_session(crate::ports::agent_driver::StartSessionRequest {
                     context: context.clone(),
                     agent_session_id: durable_run.agent_session_id().clone(),
@@ -268,7 +295,29 @@ impl CoreRuntime {
                     permissions: run_permissions,
                     event_sink: Arc::clone(&sink),
                 })
-                .await?
+                .await
+            {
+                Ok(session) => session,
+                Err(error) => {
+                    self.finish_failed_run(&mut durable_run, &mut view, error.clone(), agent)
+                        .await;
+                    let _ = self
+                        .finalize_conversation(
+                            &scope,
+                            &chat_id,
+                            &mut streaming,
+                            message_id.as_deref(),
+                            Some(&last_message_id),
+                            &view,
+                            reply_mode,
+                            started,
+                            paused,
+                            agent,
+                        )
+                        .await;
+                    return Err(error.into());
+                }
+            }
         };
 
         let content = {
@@ -415,7 +464,7 @@ impl CoreRuntime {
                 }
                 RunTick::Closed => {
                     if final_status == TurnStatus::Running {
-                        final_status = TurnStatus::Failed;
+                        final_status = TurnStatus::Unknown;
                         final_error = Some(AgentError::new(
                             "agent event stream closed before terminal state",
                         ));
@@ -488,7 +537,8 @@ impl CoreRuntime {
                             break;
                         }
                         AgentEvent::TurnFailed { error } => {
-                            final_status = TurnStatus::Failed;
+                            final_status =
+                                crate::application::durable_runtime::failure_turn_status(error);
                             final_error = Some(error.clone());
                             break;
                         }
@@ -614,6 +664,7 @@ impl CoreRuntime {
         error: AgentError,
         agent: AgentKind,
     ) {
+        let status = crate::application::durable_runtime::failure_turn_status(&error);
         let _ = run
             .record_event(
                 AgentEvent::TurnFailed {
@@ -629,12 +680,12 @@ impl CoreRuntime {
             agent.display_name(),
             error.message
         ));
-        self.metrics.run_finished(TurnStatus::Failed);
+        self.metrics.run_finished(status);
         let _ = self
             .permissions
             .cancel_for_turn(run.turn_id(), "run failed before interaction resolution")
             .await;
-        run.finish(TurnStatus::Failed, Some(&error)).await;
+        run.finish(status, Some(&error)).await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1496,6 +1547,16 @@ impl CoreRuntime {
             )
             .await
         {
+            let status = crate::application::durable_runtime::failure_turn_status(&error);
+            let _ = durable_run
+                .record_event(
+                    AgentEvent::TurnFailed {
+                        error: error.clone(),
+                    },
+                    None,
+                )
+                .await;
+            durable_run.finish(status, Some(&error)).await;
             driver.end_session(&session).await.ok();
             return Err(error);
         }
@@ -1509,7 +1570,7 @@ impl CoreRuntime {
         let mut error: Option<AgentError> = None;
         while status == TurnStatus::Running {
             let Some(envelope) = rx.recv().await else {
-                status = TurnStatus::Failed;
+                status = TurnStatus::Unknown;
                 error = Some(AgentError::new(
                     "driver event channel closed before terminal event",
                 ));
@@ -1528,7 +1589,7 @@ impl CoreRuntime {
                         .respond_permission_request(&session, request, PermissionDecision::DenyOnce)
                         .await
                     {
-                        status = TurnStatus::Failed;
+                        status = crate::application::durable_runtime::failure_turn_status(&failure);
                         error = Some(failure);
                         break;
                     }
@@ -1544,14 +1605,14 @@ impl CoreRuntime {
                         )
                         .await
                     {
-                        status = TurnStatus::Failed;
+                        status = crate::application::durable_runtime::failure_turn_status(&failure);
                         error = Some(failure);
                         break;
                     }
                 }
                 AgentEvent::TurnCompleted => status = TurnStatus::Completed,
                 AgentEvent::TurnFailed { error: failure } => {
-                    status = TurnStatus::Failed;
+                    status = crate::application::durable_runtime::failure_turn_status(failure);
                     error = Some(failure.clone());
                 }
                 AgentEvent::TurnCancelled => status = TurnStatus::Cancelled,
@@ -1564,7 +1625,7 @@ impl CoreRuntime {
                 native_session_id.as_deref(),
                 match status {
                     TurnStatus::Completed => AgentSessionStatus::Idle,
-                    TurnStatus::Failed => AgentSessionStatus::Failed,
+                    TurnStatus::Failed | TurnStatus::Unknown => AgentSessionStatus::Failed,
                     _ => AgentSessionStatus::Closed,
                 },
             )
@@ -1613,6 +1674,7 @@ mod tests {
     struct EchoDriver {
         sinks: Mutex<HashMap<SessionId, Arc<dyn AgentEventSink>>>,
         ended_sessions: std::sync::atomic::AtomicUsize,
+        failure: Option<AgentError>,
     }
 
     impl EchoDriver {
@@ -1620,6 +1682,14 @@ mod tests {
             Self {
                 sinks: Mutex::new(HashMap::new()),
                 ended_sessions: std::sync::atomic::AtomicUsize::new(0),
+                failure: None,
+            }
+        }
+
+        fn crashing(failure: AgentError) -> Self {
+            Self {
+                failure: Some(failure),
+                ..Self::new()
             }
         }
 
@@ -1693,6 +1763,36 @@ mod tests {
                 .get(&session.session_id)
                 .cloned()
                 .unwrap();
+            if let Some(error) = &self.failure {
+                let mut sequence = 0u64;
+                for event in [
+                    Event::TurnStarted,
+                    Event::TurnFailed {
+                        error: error.clone(),
+                    },
+                ] {
+                    sequence += 1;
+                    sink.publish(AgentEventEnvelope {
+                        event_id: larkline_kernel::domain::EventId::new(format!(
+                            "evt-crash-{sequence}"
+                        )),
+                        session_id: session.session_id.clone(),
+                        agent_session_id: session.agent_session_id.clone(),
+                        turn_id: Some(request.turn_id.clone()),
+                        provider_id: session.provider_id.clone(),
+                        sequence,
+                        occurred_at: Utc::now(),
+                        event,
+                        native: None,
+                    })
+                    .await?;
+                }
+                return Ok(crate::ports::agent_driver::TurnHandle {
+                    turn_id: request.turn_id,
+                    session_id: session.session_id.clone(),
+                    agent_session_id: session.agent_session_id.clone(),
+                });
+            }
             let mut sequence = 0u64;
             for event in [
                 Event::TurnStarted,
@@ -2625,6 +2725,107 @@ mod tests {
         assert!(
             bridge.delivered_outbox().is_empty(),
             "recovery must not replay a prompt or deliver a fabricated reply"
+        );
+    }
+
+    #[tokio::test]
+    async fn unified_run_records_process_exit_as_unknown_durable_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let mut profile = ProfileConfig::new(
+            AgentKind::Claude,
+            "cli_test_app",
+            larkline_kernel::config::SecretInput::Plain("secret".into()),
+            larkline_kernel::config::TenantBrand::Feishu,
+        );
+        profile.preferences = Some(Preferences {
+            message_reply: Some(larkline_kernel::config::MessageReplyMode::Text),
+            message_reply_migrated: Some(true),
+            ..Default::default()
+        });
+        let bridge = TestBridge::new(root.path(), profile);
+        let driver = Arc::new(EchoDriver::crashing(AgentError::with_kind(
+            larkline_kernel::domain::error::AgentErrorKind::ProcessExited,
+            "fake provider crashed",
+        )));
+        bridge
+            .agent_registry()
+            .register(Arc::new(EchoAdapter(driver.clone())));
+        let message: InboundMessage = serde_json::from_value(json!({
+            "message_id": "om_crash_1",
+            "chat_id": "oc_crash",
+            "chat_type": "p2p",
+            "sender_id": "ou_user",
+            "sender": { "open_id": "ou_user", "sender_type": "user" },
+            "text": "hi",
+        }))
+        .unwrap();
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let interrupt = Arc::new(super::super::RunInterrupt::default());
+        bridge
+            .core
+            .clone()
+            .run_batch(
+                vec![message],
+                interrupt,
+                bridge.core.scope_generation("oc_crash"),
+                9,
+                "ou_user".into(),
+                rx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            bridge.durable.turn_statuses(),
+            vec![TurnStatus::Unknown],
+            "process exit must be recorded as Unknown, not Failed"
+        );
+        assert_eq!(driver.ended_sessions(), 1);
+    }
+
+    #[tokio::test]
+    async fn doctor_echo_runs_opt_in_probe_without_durable_side_effects() {
+        let root = tempfile::tempdir().unwrap();
+        let mut profile = ProfileConfig::new(
+            AgentKind::Claude,
+            "cli_test_app",
+            larkline_kernel::config::SecretInput::Plain("secret".into()),
+            larkline_kernel::config::TenantBrand::Feishu,
+        );
+        profile.access = Some(crate::config::Access {
+            admins: vec!["ou_user".into()],
+            ..crate::config::Access::default()
+        });
+        let bridge = TestBridge::new(root.path(), profile);
+        let driver = Arc::new(EchoDriver::new());
+        bridge
+            .agent_registry()
+            .register(Arc::new(EchoAdapter(driver.clone())));
+        let message: InboundMessage = serde_json::from_value(json!({
+            "message_id": "om_doctor_echo",
+            "chat_id": "oc_doctor",
+            "chat_type": "group",
+            "sender_id": "ou_user",
+            "sender": { "open_id": "ou_user", "sender_type": "user" },
+            "text": "/doctor echo",
+        }))
+        .unwrap();
+        let before_turns = bridge.durable.turn_count();
+        let outcome =
+            crate::application::commands::handle(&bridge.core, &message, "/doctor", "echo")
+                .await
+                .expect("doctor command handled");
+        assert!(
+            outcome
+                .reply
+                .contains("agent echo check: ok (hello unified)"),
+            "{}",
+            outcome.reply
+        );
+        assert_eq!(driver.ended_sessions(), 1);
+        assert_eq!(
+            bridge.durable.turn_count(),
+            before_turns,
+            "opt-in echo probe must not write a durable turn"
         );
     }
 }

@@ -22,8 +22,9 @@ use larkline_core::ports::agent_driver::{
 use larkline_kernel::config::{AgentKind, ProfileConfig};
 use larkline_kernel::domain::agent_event::{AgentEvent, AgentEventEnvelope, ConfigOption};
 use larkline_kernel::domain::{
-    AgentAvailability, AgentCapabilities, AgentError, AgentErrorKind, AgentTransport, ProfileId,
-    ProviderDescriptor, ProviderId, QuestionResponse, RuntimeId, TurnStatus, WorkspaceId,
+    AgentAvailability, AgentCapabilities, AgentError, AgentErrorKind, AgentTransport,
+    ConversationScopeId, ProfileId, ProviderDescriptor, ProviderId, QuestionResponse, RuntimeId,
+    SessionId, TurnStatus, WorkspaceId,
 };
 
 use crate::detect::resolve_executable;
@@ -505,6 +506,36 @@ impl DriverAgentRuntime {
             .unwrap_or_default();
         WorkspaceId::new(path.to_string_lossy().into_owned())
     }
+
+    async fn ensure_provider_snapshot(
+        &self,
+        runtime_id: &RuntimeId,
+        kind: AgentKind,
+        project: Option<&Path>,
+    ) {
+        if self.manager.provider_snapshot(runtime_id).is_some() {
+            return;
+        }
+        let context = DriverContext {
+            profile_id: self.profile_id.clone(),
+            conversation_id: ConversationScopeId::new(format!("diagnostic:{}", kind.binary_name())),
+            session_id: SessionId::new("diagnostic-snapshot"),
+            workspace_id: Self::workspace_id_for(project),
+            cwd: project.map(Path::to_path_buf).unwrap_or_default(),
+        };
+        if let Err(error) = self
+            .manager
+            .refresh_provider_snapshot(runtime_id, &context)
+            .await
+        {
+            tracing::warn!(
+                runtime = %runtime_id,
+                provider = %ProviderId::from_agent_kind(kind),
+                error = %error,
+                "provider snapshot refresh failed"
+            );
+        }
+    }
 }
 
 #[async_trait]
@@ -535,7 +566,9 @@ impl AgentRuntime for DriverAgentRuntime {
         if !availability.available {
             return AgentCapabilities::from_availability(kind, &availability);
         }
-        larkline_kernel::domain::static_capabilities(kind)
+        self.manager
+            .provider_capabilities_for(&ProviderId::from_agent_kind(kind))
+            .unwrap_or_else(|| larkline_kernel::domain::static_capabilities(kind))
     }
 
     async fn runtime_snapshot(
@@ -551,6 +584,10 @@ impl AgentRuntime for DriverAgentRuntime {
             .resolve_selection(kind)
             .ok()
             .map(|selection| selection.transport);
+        let version = self
+            .manager
+            .latest_provider_snapshot(&ProviderId::from_agent_kind(kind))
+            .and_then(|snapshot| snapshot.descriptor.version);
         let cached =
             session_id.and_then(|session_id| self.lock().session_configs.get(session_id).cloned());
         let (current_model, current_effort) = cached
@@ -575,7 +612,7 @@ impl AgentRuntime for DriverAgentRuntime {
         }
         AgentRuntimeSnapshot {
             runtime_started: (self.live_driver_count(kind) > 0).then_some(true),
-            version: None,
+            version,
             transport,
             current_model,
             current_effort,
@@ -644,7 +681,10 @@ impl AgentRuntime for DriverAgentRuntime {
         let key = request.runtime_key();
         if let Some(runtime_id) = self.manager.runtime_id_for_key(&key) {
             if self.manager.is_runtime_alive(&runtime_id) {
-                if let Some(driver) = self.lock().managed.get(&runtime_id).cloned() {
+                let cached = self.lock().managed.get(&runtime_id).cloned();
+                if let Some(driver) = cached {
+                    self.ensure_provider_snapshot(&runtime_id, kind, project)
+                        .await;
                     return Ok(driver);
                 }
                 if let Some(inner) = self.manager.driver(&runtime_id) {
@@ -653,7 +693,11 @@ impl AgentRuntime for DriverAgentRuntime {
                         self.manager.clone(),
                         runtime_id.clone(),
                     ));
-                    self.lock().managed.insert(runtime_id, Arc::clone(&managed));
+                    self.lock()
+                        .managed
+                        .insert(runtime_id.clone(), Arc::clone(&managed));
+                    self.ensure_provider_snapshot(&runtime_id, kind, project)
+                        .await;
                     return Ok(managed);
                 }
             }
@@ -674,7 +718,11 @@ impl AgentRuntime for DriverAgentRuntime {
             self.manager.clone(),
             runtime_id.clone(),
         ));
-        self.lock().managed.insert(runtime_id, Arc::clone(&managed));
+        self.lock()
+            .managed
+            .insert(runtime_id.clone(), Arc::clone(&managed));
+        self.ensure_provider_snapshot(&runtime_id, kind, project)
+            .await;
         Ok(managed)
     }
 
