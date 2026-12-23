@@ -32,9 +32,9 @@ use crate::ports::cards::CardRenderer;
 use crate::ports::chat::{ChatInfo, ChatProvisionError, ChatProvisioner};
 use crate::ports::cot::{CotPortError, CotTransportPort};
 use crate::ports::durable::{
-    AgentSessionRepository, DurableTransactionPort, EventRepository, EventWriteResult,
-    InboundMessageRepository, InteractionRepository, InteractionWriteResult, OutboxRepository,
-    TurnFinalizeResult, TurnRepository, TurnTransition,
+    AgentSessionRepository, CleanupReport, DurableMaintenancePort, DurableTransactionPort,
+    EventRepository, EventWriteResult, InboundMessageRepository, InteractionRepository,
+    InteractionWriteResult, OutboxRepository, TurnFinalizeResult, TurnRepository, TurnTransition,
 };
 use crate::ports::media::{MediaResolverPort, NormalizedAttachment};
 use crate::ports::owner::{OwnerDirectory, OwnerInfo};
@@ -2206,7 +2206,8 @@ impl TestBridge {
             durable_store.clone(),
             durable_store.clone(),
             durable_store.clone(),
-        );
+        )
+        .with_maintenance(durable_store.clone());
 
         let core = Arc::new(CoreRuntime::new(CoreRuntimeDeps {
             transport: platform.clone(),
@@ -2269,5 +2270,40 @@ impl TestBridge {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
+    }
+}
+
+#[async_trait]
+impl DurableMaintenancePort for TestDurableStore {
+    async fn cleanup_before(
+        &self,
+        _session_cutoff: Option<chrono::DateTime<chrono::Utc>>,
+        outbox_cutoff: Option<chrono::DateTime<chrono::Utc>>,
+        _inbound_cutoff: Option<chrono::DateTime<chrono::Utc>>,
+        delete_audit: bool,
+        dry_run: bool,
+    ) -> Result<CleanupReport, RepositoryError> {
+        let mut data = self.lock();
+        let is_old_settled = |entry: &OutboxEntry| {
+            matches!(
+                entry.status,
+                crate::domain::durable::OutboxStatus::Sent
+                    | crate::domain::durable::OutboxStatus::DeadLetter
+            ) && outbox_cutoff.is_some_and(|cutoff| entry.created_at < cutoff)
+        };
+        let outbox_candidates = data
+            .outbox
+            .iter()
+            .filter(|entry| is_old_settled(entry))
+            .count();
+        if !dry_run && outbox_candidates > 0 {
+            data.outbox.retain(|entry| !is_old_settled(entry));
+        }
+        Ok(CleanupReport {
+            dry_run,
+            audit_deleted: delete_audit,
+            outbox: outbox_candidates,
+            ..CleanupReport::default()
+        })
     }
 }

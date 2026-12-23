@@ -410,7 +410,7 @@ fn db_cleanup_command_reports_dry_run_and_cleanup_counts() {
     );
     assert!(
         stdout.contains(
-            "dry-run: sessions=0 turns=0 events=0 interactions=0 outbox=0 audit_deleted=false"
+            "dry-run: sessions=0 top_level_sessions=0 turns=0 events=0 messages=0 interactions=0 inbound=0 outbox=0 audit_deleted=false"
         ),
         "stdout:\n{stdout}"
     );
@@ -424,8 +424,103 @@ fn db_cleanup_command_reports_dry_run_and_cleanup_counts() {
     );
     assert!(
         stdout.contains(
-            "cleaned: sessions=0 turns=0 events=0 interactions=0 outbox=0 audit_deleted=true"
+            "cleaned: sessions=0 top_level_sessions=0 turns=0 events=0 messages=0 interactions=0 inbound=0 outbox=0 audit_deleted=true"
         ),
         "stdout:\n{stdout}"
     );
+}
+
+#[test]
+fn db_turns_command_lists_unknown_turn_and_resolves_conditionally() {
+    use larkline_core::ports::durable::TurnRepository;
+    use larkline_kernel::domain::{AgentSessionRecordId, SessionId, Turn, TurnId, TurnStatus};
+    use larkline_persistence::paths::AppPaths;
+    use larkline_persistence::sqlite::SqliteStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let config = serde_json::json!({
+        "schemaVersion": 2,
+        "activeProfile": "test",
+        "profiles": {
+            "test": {
+                "schemaVersion": 2,
+                "agentKind": "claude"
+            }
+        }
+    });
+    fs::write(
+        home.join("config.json"),
+        serde_json::to_vec_pretty(&config).unwrap(),
+    )
+    .unwrap();
+    let paths = AppPaths::resolve(home.clone(), "test").unwrap();
+    let store = SqliteStore::open(&paths.runtime_db_file).unwrap();
+    let turn = Turn {
+        id: TurnId::new("turn-cli-unknown"),
+        session_id: SessionId::new("session-cli"),
+        agent_session_id: AgentSessionRecordId::new("agent-cli"),
+        sequence: 1,
+        status: TurnStatus::Unknown,
+        idempotency_key: "key-cli-unknown".into(),
+        started_at: None,
+        completed_at: None,
+        error: None,
+    };
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(TurnRepository::insert(&store, &turn))
+        .unwrap();
+    drop(store);
+
+    let list = run_cli(&home, &["db", "turns", "list"]);
+    let stdout = String::from_utf8_lossy(&list.stdout);
+    assert!(list.status.success(), "stdout:\n{stdout}");
+    assert!(stdout.contains("turn-cli-unknown"), "stdout:\n{stdout}");
+    assert!(stdout.contains("status=Unknown"), "stdout:\n{stdout}");
+
+    let show = run_cli(&home, &["db", "turns", "show", "turn-cli-unknown"]);
+    let stdout = String::from_utf8_lossy(&show.stdout);
+    assert!(show.status.success(), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("idempotency_key=key-cli-unknown"),
+        "stdout:\n{stdout}"
+    );
+
+    let resolved = run_cli(
+        &home,
+        &[
+            "db",
+            "turns",
+            "resolve",
+            "turn-cli-unknown",
+            "--outcome",
+            "failed",
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&resolved.stdout);
+    assert!(resolved.status.success(), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("resolved unknown turn"),
+        "stdout:\n{stdout}"
+    );
+
+    let again = run_cli(
+        &home,
+        &[
+            "db",
+            "turns",
+            "resolve",
+            "turn-cli-unknown",
+            "--outcome",
+            "abandoned",
+        ],
+    );
+    assert!(!again.status.success(), "second resolution must fail");
+
+    let empty = run_cli(&home, &["db", "turns", "list"]);
+    let stdout = String::from_utf8_lossy(&empty.stdout);
+    assert!(empty.status.success());
+    assert!(stdout.contains("none"), "stdout:\n{stdout}");
 }

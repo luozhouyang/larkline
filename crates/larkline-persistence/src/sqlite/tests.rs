@@ -2329,7 +2329,7 @@ async fn cleanup_prunes_expired_sessions_and_settled_outbox_with_audit_choice() 
 
     let cutoff = ts(1000);
     let preview = store
-        .cleanup_before(Some(cutoff), Some(cutoff), true, true)
+        .cleanup_before(Some(cutoff), Some(cutoff), None, true, true)
         .await
         .unwrap();
     assert!(preview.dry_run);
@@ -2346,7 +2346,7 @@ async fn cleanup_prunes_expired_sessions_and_settled_outbox_with_audit_choice() 
     );
 
     let retained = store
-        .cleanup_before(Some(cutoff), Some(cutoff), false, false)
+        .cleanup_before(Some(cutoff), Some(cutoff), None, false, false)
         .await
         .unwrap();
     assert!(!retained.audit_deleted);
@@ -2448,7 +2448,7 @@ async fn cleanup_prunes_expired_sessions_and_settled_outbox_with_audit_choice() 
         )
         .unwrap();
     let deleted = store
-        .cleanup_before(Some(cutoff), None, true, false)
+        .cleanup_before(Some(cutoff), None, None, true, false)
         .await
         .unwrap();
     assert!(deleted.audit_deleted);
@@ -2479,5 +2479,312 @@ async fn cleanup_prunes_expired_sessions_and_settled_outbox_with_audit_choice() 
             .await
             .unwrap()
             .is_none()
+    );
+}
+
+#[tokio::test]
+async fn cleanup_removes_messages_top_sessions_and_inbound_for_fully_expired_sessions() {
+    use larkline_core::ports::durable::{
+        AgentSessionRepository, DurableMaintenancePort, EventRepository, InteractionRepository,
+        OutboxRepository, TurnRepository,
+    };
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    // Fully expired logical session: old top-level row, agent session, terminal
+    // turn, event, interaction, message and inbound dedup key.
+    let mut old_agent = agent_session("agent-cross", AgentSessionStatus::Closed);
+    old_agent.session_id = SessionId::new("session-cross");
+    AgentSessionRepository::upsert(&store, &old_agent)
+        .await
+        .unwrap();
+    let mut old_turn = turn("turn-cross", "key-cross", 1, TurnStatus::Completed);
+    old_turn.session_id = SessionId::new("session-cross");
+    old_turn.agent_session_id = AgentSessionRecordId::new("agent-cross");
+    TurnRepository::insert(&store, &old_turn).await.unwrap();
+    let mut old_event = event_envelope("evt-cross", 1, "cross");
+    old_event.session_id = SessionId::new("session-cross");
+    old_event.agent_session_id = AgentSessionRecordId::new("agent-cross");
+    EventRepository::append(&store, &old_event, ts(0))
+        .await
+        .unwrap();
+    let mut old_interaction = interaction("int-cross", "turn-cross", None);
+    old_interaction.session_id = SessionId::new("session-cross");
+    old_interaction.agent_session_id = AgentSessionRecordId::new("agent-cross");
+    InteractionRepository::insert(&store, &old_interaction)
+        .await
+        .unwrap();
+    let old_ts = "2000-01-01T00:00:00Z";
+    store
+        .lock_conn()
+        .execute(
+            "INSERT INTO sessions (id, conversation_id, workspace_id, active_provider_id, status, created_at, updated_at) \
+             VALUES ('session-cross', 'conversation-cross', 'workspace-cross', 'claude', 'closed', ?1, ?1)",
+            [old_ts],
+        )
+        .unwrap();
+    store
+        .lock_conn()
+        .execute(
+            "INSERT INTO messages (id, session_id, turn_id, role, content_json, source_json, created_at) \
+             VALUES ('message-cross', 'session-cross', 'turn-cross', 'assistant', '{}', '{}', ?1)",
+            [old_ts],
+        )
+        .unwrap();
+    store
+        .lock_conn()
+        .execute(
+            "INSERT INTO inbound_messages (message_id, scope, received_at) VALUES ('om-old', 'scope-cross', ?1)",
+            [old_ts],
+        )
+        .unwrap();
+
+    // A logical session that still has an active turn must retain its messages.
+    let mut active_agent = agent_session("agent-cross-active", AgentSessionStatus::Active);
+    active_agent.session_id = SessionId::new("session-cross-active");
+    AgentSessionRepository::upsert(&store, &active_agent)
+        .await
+        .unwrap();
+    let mut active_turn = turn(
+        "turn-cross-active",
+        "key-cross-active",
+        2,
+        TurnStatus::Running,
+    );
+    active_turn.session_id = SessionId::new("session-cross-active");
+    active_turn.agent_session_id = AgentSessionRecordId::new("agent-cross-active");
+    TurnRepository::insert(&store, &active_turn).await.unwrap();
+    store
+        .lock_conn()
+        .execute(
+            "INSERT INTO messages (id, session_id, turn_id, role, content_json, source_json, created_at) \
+             VALUES ('message-cross-active', 'session-cross-active', 'turn-cross-active', 'assistant', '{}', '{}', ?1)",
+            [old_ts],
+        )
+        .unwrap();
+
+    store
+        .lock_conn()
+        .execute(
+            "UPDATE agent_sessions SET updated_at = ?1 WHERE id IN ('agent-cross', 'agent-cross-active')",
+            [old_ts],
+        )
+        .unwrap();
+
+    let cutoff = ts(1000);
+    let preview = store
+        .cleanup_before(Some(cutoff), None, Some(cutoff), true, true)
+        .await
+        .unwrap();
+    assert_eq!(preview.sessions, 1);
+    assert_eq!(preview.top_level_sessions, 1);
+    assert_eq!(preview.turns, 1);
+    assert_eq!(preview.events, 1);
+    assert_eq!(preview.messages, 1);
+    assert_eq!(preview.interactions, 1);
+    assert_eq!(preview.inbound_messages, 1);
+
+    let cleaned = store
+        .cleanup_before(Some(cutoff), None, Some(cutoff), true, false)
+        .await
+        .unwrap();
+    assert_eq!(cleaned.sessions, 1);
+    assert_eq!(cleaned.top_level_sessions, 1);
+    assert_eq!(cleaned.messages, 1);
+    assert_eq!(cleaned.inbound_messages, 1);
+
+    let count = |sql: &str| -> i64 {
+        store
+            .lock_conn()
+            .query_row(sql, [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(
+        count("SELECT COUNT(*) FROM sessions WHERE id = 'session-cross'"),
+        0
+    );
+    assert_eq!(
+        count("SELECT COUNT(*) FROM messages WHERE id = 'message-cross'"),
+        0
+    );
+    assert_eq!(
+        count("SELECT COUNT(*) FROM inbound_messages WHERE message_id = 'om-old'"),
+        0
+    );
+    assert_eq!(
+        count("SELECT COUNT(*) FROM messages WHERE id = 'message-cross-active'"),
+        1
+    );
+    assert_eq!(
+        count("SELECT COUNT(*) FROM agent_sessions WHERE id = 'agent-cross'"),
+        0
+    );
+    assert_eq!(
+        count("SELECT COUNT(*) FROM agent_sessions WHERE id = 'agent-cross-active'"),
+        1
+    );
+    let _ = OutboxRepository::pending_count(&store).await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_blocks_replay_when_terminal_event_written_before_finalization() {
+    use larkline_core::application::recovery::{RecoveryManager, UnknownProviderInspector};
+    use larkline_core::ports::durable::{
+        AgentSessionRepository, EventRepository, InteractionRepository, OutboxRepository,
+        TurnRepository,
+    };
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    AgentSessionRepository::upsert(
+        &store,
+        &agent_session("agent-recover", AgentSessionStatus::Active),
+    )
+    .await
+    .unwrap();
+    let mut recover_turn = turn("turn-recover", "key-recover", 1, TurnStatus::Running);
+    recover_turn.agent_session_id = AgentSessionRecordId::new("agent-recover");
+    TurnRepository::insert(&store, &recover_turn).await.unwrap();
+    let mut completed = event_envelope("evt-recover", 1, "terminal");
+    completed.agent_session_id = AgentSessionRecordId::new("agent-recover");
+    completed.turn_id = Some(TurnId::new("turn-recover"));
+    completed.event = AgentEvent::TurnCompleted;
+    EventRepository::append(&store, &completed, ts(0))
+        .await
+        .unwrap();
+
+    let manager = RecoveryManager::new(
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+        Arc::new(UnknownProviderInspector),
+        Arc::new(larkline_kernel::ports::SystemClock),
+    )
+    .with_events(Arc::new(store.clone()));
+    let report = manager.recover().await.unwrap();
+    assert_eq!(report.recovered_turns, 1);
+    assert_eq!(report.unknown_turns, 1);
+    assert_eq!(report.terminal_event_turns, 1);
+    assert_eq!(report.due_outbox, 0);
+
+    let recovered = TurnRepository::get(&store, &TurnId::new("turn-recover"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.status, TurnStatus::Unknown);
+    assert!(
+        recovered
+            .error
+            .as_ref()
+            .is_some_and(|error| error.message.contains("terminal event"))
+    );
+    let session = AgentSessionRepository::get(&store, &AgentSessionRecordId::new("agent-recover"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.status, AgentSessionStatus::Failed);
+    // No fabricated final reply or duplicate dispatch was created.
+    assert_eq!(OutboxRepository::pending_count(&store).await.unwrap(), 0);
+    let _ = InteractionRepository::list_pending(&store).await.unwrap();
+}
+
+#[tokio::test]
+async fn unknown_turns_can_be_listed_shown_and_conditionally_resolved() {
+    use larkline_core::ports::durable::TurnRepository;
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    TurnRepository::insert(
+        &store,
+        &turn(
+            "turn-unknown-ops",
+            "key-unknown-ops",
+            1,
+            TurnStatus::Unknown,
+        ),
+    )
+    .await
+    .unwrap();
+    TurnRepository::insert(
+        &store,
+        &turn(
+            "turn-completed-ops",
+            "key-completed-ops",
+            2,
+            TurnStatus::Completed,
+        ),
+    )
+    .await
+    .unwrap();
+
+    let unknown = TurnRepository::list_by_status(&store, TurnStatus::Unknown, 10)
+        .await
+        .unwrap();
+    assert_eq!(unknown.len(), 1);
+    assert_eq!(unknown[0].id, TurnId::new("turn-unknown-ops"));
+    assert!(
+        TurnRepository::list_by_status(&store, TurnStatus::Completed, 10)
+            .await
+            .unwrap()
+            .iter()
+            .any(|turn| turn.id == TurnId::new("turn-completed-ops"))
+    );
+
+    let error = AgentError::new("operator marked failed");
+    assert!(
+        TurnRepository::resolve_unknown(
+            &store,
+            &TurnId::new("turn-unknown-ops"),
+            TurnStatus::Failed,
+            Some(&error),
+        )
+        .await
+        .unwrap()
+    );
+    // Conditional: resolving the same turn again fails.
+    assert!(
+        !TurnRepository::resolve_unknown(
+            &store,
+            &TurnId::new("turn-unknown-ops"),
+            TurnStatus::Cancelled,
+            None,
+        )
+        .await
+        .unwrap()
+    );
+    let resolved = TurnRepository::get(&store, &TurnId::new("turn-unknown-ops"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resolved.status, TurnStatus::Failed);
+    assert_eq!(
+        resolved.error.as_ref().map(|error| error.message.as_str()),
+        Some("operator marked failed")
+    );
+    assert!(
+        TurnRepository::list_by_status(&store, TurnStatus::Unknown, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Invalid target status is rejected.
+    TurnRepository::insert(
+        &store,
+        &turn(
+            "turn-unknown-invalid",
+            "key-unknown-invalid",
+            3,
+            TurnStatus::Unknown,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !TurnRepository::resolve_unknown(
+            &store,
+            &TurnId::new("turn-unknown-invalid"),
+            TurnStatus::Running,
+            None,
+        )
+        .await
+        .unwrap()
     );
 }

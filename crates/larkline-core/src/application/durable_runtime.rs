@@ -27,8 +27,9 @@ use crate::application::events::{
 use crate::domain::durable::OutboxEntry;
 use crate::domain::view_model::ConversationView;
 use crate::ports::durable::{
-    AgentSessionRepository, DurableTransactionPort, EventRepository, InboundMessageRepository,
-    InteractionRepository, OutboxRepository, TurnRepository, TurnTransition,
+    AgentSessionRepository, DurableMaintenancePort, DurableTransactionPort, EventRepository,
+    InboundMessageRepository, InteractionRepository, OutboxRepository, TurnRepository,
+    TurnTransition,
 };
 use crate::ports::repositories::RepositoryError;
 
@@ -55,6 +56,7 @@ pub struct DurableRuntime {
     pub ingestor: Arc<EventIngestor>,
     pub dispatcher: Arc<EventDispatcher>,
     transactions: Option<Arc<dyn DurableTransactionPort>>,
+    maintenance: Option<Arc<dyn DurableMaintenancePort>>,
 }
 
 /// Result of beginning one durable run.
@@ -145,11 +147,22 @@ impl DurableRuntime {
             ingestor: Arc::new(ingestor),
             dispatcher: Arc::new(EventDispatcher::new()),
             transactions,
+            maintenance: None,
         }
     }
 
     pub fn transactions(&self) -> Option<Arc<dyn DurableTransactionPort>> {
         self.transactions.clone()
+    }
+
+    /// Attach durable maintenance cleanup for scheduled retention passes.
+    pub fn with_maintenance(mut self, maintenance: Arc<dyn DurableMaintenancePort>) -> Self {
+        self.maintenance = Some(maintenance);
+        self
+    }
+
+    pub fn maintenance(&self) -> Option<Arc<dyn DurableMaintenancePort>> {
+        self.maintenance.clone()
     }
 
     pub fn backpressure_status(&self) -> BackpressureStatus {

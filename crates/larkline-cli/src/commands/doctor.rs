@@ -448,12 +448,20 @@ fn check_runtime_store(ctx: &AppContext) -> Check {
         .profile()
         .map(larkline_core::application::retention::DurableCleanupPolicy::from_profile)
         .unwrap_or_default();
-    let (session_cutoff, outbox_cutoff) = cleanup_policy.cutoffs(chrono::Utc::now());
-    let cleanup_label = if session_cutoff.is_none() && outbox_cutoff.is_none() {
+    let (session_cutoff, outbox_cutoff, inbound_cutoff) =
+        cleanup_policy.cutoffs(chrono::Utc::now());
+    let cleanup_label = if !cleanup_policy.is_enabled() {
         "disabled".to_string()
     } else {
-        match store.cleanup_preview(session_cutoff, outbox_cutoff, false) {
-            Ok(report) => format!("sessions={} outbox={}", report.sessions, report.outbox),
+        match store.cleanup_preview(session_cutoff, outbox_cutoff, inbound_cutoff, false) {
+            Ok(report) => format!(
+                "sessions={} top_sessions={} outbox={} inbound={} messages={}",
+                report.sessions,
+                report.top_level_sessions,
+                report.outbox,
+                report.inbound_messages,
+                report.messages
+            ),
             Err(error) => format!("error({error})"),
         }
     };

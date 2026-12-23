@@ -272,6 +272,10 @@ pub struct Preferences {
     /// retained before cleanup. `0` or unset disables outbox pruning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbox_audit_retention_days: Option<u64>,
+    /// Number of days inbound message deduplication keys are retained.
+    /// `0` or unset disables pruning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbound_dedup_retention_days: Option<u64>,
     /// Legacy per-profile default model, superseded by `defaults.model`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -294,6 +298,7 @@ impl Default for Preferences {
             event_retention_days: None,
             session_retention_days: None,
             outbox_audit_retention_days: None,
+            inbound_dedup_retention_days: None,
             model: None,
             extra: Map::new(),
         }

@@ -334,6 +334,8 @@ async fn doctor_summarizes_in_process_facts() {
     assert!(reply.contains("retention_pruned=0"), "{reply}");
     assert!(reply.contains("provider cache age="), "{reply}");
     assert!(reply.contains("transaction_failures=0"), "{reply}");
+    assert!(reply.contains("cleanup: disabled"), "{reply}");
+    assert!(reply.contains("cleanup_runs=0"), "{reply}");
     assert!(
         reply.contains("connection: unknown (host did not report a status)"),
         "{reply}"
@@ -2882,4 +2884,69 @@ async fn session_show_model_validation_and_doctor_expose_dynamic_options_and_run
             doctor.reply
         );
     }
+}
+
+#[tokio::test]
+async fn maintenance_cleanup_updates_status_metrics_and_doctor() {
+    use crate::application::retention::DurableCleanupPolicy;
+    use crate::domain::durable::OutboxEntry;
+    use crate::domain::durable::OutboxStatus;
+    use crate::ports::durable::OutboxRepository;
+    use chrono::{Duration as ChronoDuration, Utc};
+    use larkline_kernel::domain::ProfileId;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut profile = admin_profile();
+    profile.preferences = Some(Preferences {
+        session_retention_days: Some(1),
+        outbox_audit_retention_days: Some(1),
+        inbound_dedup_retention_days: Some(1),
+        ..Preferences::default()
+    });
+    let bridge = test_bridge(root.path(), profile);
+    let created = Utc::now() - ChronoDuration::days(2);
+    let old_sent = OutboxEntry {
+        id: "outbox-old-sent".into(),
+        profile_id: ProfileId::new("test"),
+        conversation_id: None,
+        aggregate_id: "agg-old".into(),
+        aggregate_version: 1,
+        destination: "feishu:card".into(),
+        payload: json!({}),
+        status: OutboxStatus::Sent,
+        attempts: 1,
+        next_attempt_at: None,
+        last_error: None,
+        created_at: created,
+        sent_at: Some(created),
+    };
+    OutboxRepository::enqueue(bridge.durable.as_ref(), &old_sent)
+        .await
+        .unwrap();
+
+    let policy = bridge.core.durable_cleanup_policy();
+    assert!(policy.is_enabled());
+    assert_eq!(policy.session_days, 1);
+    assert_eq!(policy.outbox_days, 1);
+    assert_eq!(policy.inbound_days, 1);
+
+    let (events, cleanup) = bridge.core.run_maintenance_once().await;
+    assert!(events.is_ok());
+    let cleanup = cleanup.unwrap().expect("cleanup report");
+    assert_eq!(cleanup.outbox, 1);
+    assert!(!cleanup.audit_deleted);
+    assert!(
+        OutboxRepository::get(bridge.durable.as_ref(), &old_sent.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let status = bridge.core.retention_status();
+    assert_eq!(status.last_cleanup.unwrap().outbox, 1);
+    assert!(status.last_cleanup_error.is_none());
+    let metrics = bridge.core.metrics.snapshot();
+    assert_eq!(metrics.cleanup_runs, 1);
+    assert_eq!(metrics.cleanup_deleted_rows, 1);
+    let _ = DurableCleanupPolicy::from_profile(&bridge.core.live_profile());
 }

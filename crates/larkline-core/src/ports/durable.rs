@@ -40,6 +40,28 @@ pub trait TurnRepository: Send + Sync {
         let _ = limit;
         Ok(Vec::new())
     }
+
+    /// List turns in one status, oldest first, capped by `limit`.
+    async fn list_by_status(
+        &self,
+        status: TurnStatus,
+        limit: usize,
+    ) -> Result<Vec<Turn>, RepositoryError> {
+        let _ = (status, limit);
+        Ok(Vec::new())
+    }
+
+    /// Operator reconciliation for a turn parked in `Unknown`. This is the only
+    /// explicit bypass of normal transition rules and only matches `Unknown`.
+    async fn resolve_unknown(
+        &self,
+        id: &TurnId,
+        next: TurnStatus,
+        error: Option<&larkline_kernel::domain::AgentError>,
+    ) -> Result<bool, RepositoryError> {
+        let _ = (id, next, error);
+        Ok(false)
+    }
 }
 
 #[async_trait]
@@ -291,22 +313,26 @@ pub struct CleanupReport {
     pub dry_run: bool,
     pub audit_deleted: bool,
     pub sessions: usize,
+    pub top_level_sessions: usize,
     pub turns: usize,
     pub events: usize,
+    pub messages: usize,
     pub interactions: usize,
+    pub inbound_messages: usize,
     pub outbox: usize,
 }
 
 #[async_trait]
 pub trait DurableMaintenancePort: Send + Sync {
-    /// Delete terminal agent sessions older than `session_cutoff` and settled
-    /// outbox rows older than `outbox_cutoff`. When `delete_audit` is false,
-    /// session rows are removed while turn/event/interaction audit rows stay.
+    /// Delete terminal sessions older than the cutoffs and settled outbox /
+    /// inbound-dedup rows. When `delete_audit` is false, session rows are
+    /// removed while turn/event/message/interaction audit rows stay.
     /// `dry_run` only computes the projected counts.
     async fn cleanup_before(
         &self,
         session_cutoff: Option<chrono::DateTime<chrono::Utc>>,
         outbox_cutoff: Option<chrono::DateTime<chrono::Utc>>,
+        inbound_cutoff: Option<chrono::DateTime<chrono::Utc>>,
         delete_audit: bool,
         dry_run: bool,
     ) -> Result<CleanupReport, RepositoryError>;

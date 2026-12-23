@@ -81,6 +81,9 @@ pub struct RecoveryReport {
     pub recovered_turns: usize,
     pub interrupted_turns: usize,
     pub unknown_turns: usize,
+    /// Active turns that already had a persisted terminal event before a
+    /// crash; they are forced to Unknown so prompts are never replayed.
+    pub terminal_event_turns: usize,
     pub closed_interactions: usize,
     pub due_outbox: usize,
 }

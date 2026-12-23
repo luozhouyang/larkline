@@ -111,10 +111,42 @@ pub enum DbCommand {
         /// Print projected counts without deleting rows.
         #[arg(long)]
         dry_run: bool,
-        /// Also delete turn/event/interaction audit rows for pruned sessions.
+        /// Also delete turn/event/message/interaction audit rows for pruned sessions.
         #[arg(long)]
         delete_audit: bool,
     },
+    /// Inspect and reconcile durable turns, including parked Unknown turns.
+    Turns {
+        #[command(subcommand)]
+        command: TurnsCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TurnsCommand {
+    /// List turns in one status, oldest first.
+    List {
+        /// Turn status: unknown, running, completed, failed, cancelled, interrupted.
+        #[arg(long, default_value = "unknown")]
+        status: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Show one durable turn by id.
+    Show { id: String },
+    /// Resolve an Unknown turn to a terminal outcome.
+    Resolve {
+        id: String,
+        #[arg(long, value_enum)]
+        outcome: TurnOutcome,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TurnOutcome {
+    Failed,
+    Abandoned,
+    Reconciled,
 }
 
 #[derive(Debug, Subcommand)]

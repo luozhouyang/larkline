@@ -285,6 +285,88 @@ impl CoreRuntime {
         result
     }
 
+    pub fn durable_cleanup_policy(&self) -> crate::application::retention::DurableCleanupPolicy {
+        crate::application::retention::DurableCleanupPolicy::from_profile(&self.live_profile())
+    }
+
+    /// Run one configured durable session/outbox/inbound cleanup pass.
+    /// Returns `Ok(None)` when cleanup is disabled or no maintenance port is
+    /// configured. Automatic runtime passes retain audit rows unless the
+    /// caller explicitly requests `delete_audit`.
+    pub async fn cleanup_durable(
+        &self,
+        delete_audit: bool,
+        dry_run: bool,
+    ) -> Result<
+        Option<crate::ports::durable::CleanupReport>,
+        crate::ports::repositories::RepositoryError,
+    > {
+        let policy = self.durable_cleanup_policy();
+        if !policy.is_enabled() {
+            return Ok(None);
+        }
+        let Some(maintenance) = self.durable.maintenance() else {
+            return Ok(None);
+        };
+        let (session_cutoff, outbox_cutoff, inbound_cutoff) = policy.cutoffs(chrono::Utc::now());
+        let result = maintenance
+            .cleanup_before(
+                session_cutoff,
+                outbox_cutoff,
+                inbound_cutoff,
+                delete_audit,
+                dry_run,
+            )
+            .await;
+        if !dry_run {
+            let mut status = lock(&self.retention_status);
+            match &result {
+                Ok(report) => {
+                    status.last_cleanup_at = Some(chrono::Utc::now());
+                    status.last_cleanup = Some(*report);
+                    status.last_cleanup_error = None;
+                    let deleted = report.sessions
+                        + report.top_level_sessions
+                        + report.turns
+                        + report.events
+                        + report.messages
+                        + report.interactions
+                        + report.inbound_messages
+                        + report.outbox;
+                    self.metrics.cleanup_completed(deleted);
+                }
+                Err(error) => {
+                    status.last_cleanup_error = Some(error.to_string());
+                    self.metrics.cleanup_failed();
+                }
+            }
+        }
+        result.map(Some)
+    }
+
+    /// Record startup recovery outcome in process metrics.
+    pub fn record_recovery(&self, report: &crate::domain::durable::RecoveryReport) {
+        self.metrics.recovery_completed(report.recovered_turns);
+    }
+
+    /// Run event retention and durable cleanup together for one maintenance tick.
+    pub async fn run_maintenance_once(
+        &self,
+    ) -> (
+        Result<
+            crate::application::retention::RetentionReport,
+            crate::ports::repositories::RepositoryError,
+        >,
+        Result<
+            Option<crate::ports::durable::CleanupReport>,
+            crate::ports::repositories::RepositoryError,
+        >,
+    ) {
+        let events = self.prune_expired_events().await;
+        let cleanup = self.cleanup_durable(false, false).await;
+        (events, cleanup)
+    }
+
     /// Durable runtime counters for in-chat `/doctor`.
     pub async fn durable_diagnostics(
         &self,

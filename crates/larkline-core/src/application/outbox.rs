@@ -246,6 +246,9 @@ impl OutboxDispatcher {
                     report.sent += 1;
                 }
                 Err(error) => {
+                    if let Some(metrics) = &self.metrics {
+                        metrics.outbox_dispatch_failure();
+                    }
                     let attempts = claimed.attempts.saturating_add(1);
                     if !error.retryable || attempts >= self.config.max_attempts {
                         self.repository
@@ -275,6 +278,30 @@ impl OutboxDispatcher {
     /// Alias for [`Self::dispatch_due`] for callers that run one pump pass.
     pub async fn dispatch_once(&self) -> Result<DispatchReport, RepositoryError> {
         self.dispatch_due().await
+    }
+
+    /// Requeue one dead-letter entry while recording the process metric.
+    pub async fn requeue_dead_letter(
+        &self,
+        id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, RepositoryError> {
+        let requeued = self.repository.requeue_dead_letter(id, now).await?;
+        if requeued && let Some(metrics) = &self.metrics {
+            metrics.outbox_dead_letter_requeued();
+        }
+        Ok(requeued)
+    }
+
+    /// Purge one or all dead-letter entries while recording the process metric.
+    pub async fn purge_dead_letters(&self, id: Option<&str>) -> Result<usize, RepositoryError> {
+        let purged = self.repository.purge_dead_letters(id).await?;
+        if purged > 0
+            && let Some(metrics) = &self.metrics
+        {
+            metrics.outbox_dead_letter_purged(purged);
+        }
+        Ok(purged)
     }
 
     /// Count entries that are currently due without claiming them.

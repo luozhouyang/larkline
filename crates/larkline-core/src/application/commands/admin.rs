@@ -143,6 +143,33 @@ pub(super) async fn handle_doctor(
         )
     };
 
+    let cleanup_policy = bridge.durable_cleanup_policy();
+    let cleanup_line = if !cleanup_policy.is_enabled() {
+        "cleanup: disabled".to_string()
+    } else if let Some(error) = retention_status.last_cleanup_error.as_deref() {
+        format!("cleanup: last failed ({error})")
+    } else if let Some(report) = retention_status.last_cleanup {
+        format!(
+            "cleanup: {}d/{}d/{}d · last sessions={} top={} turns={} events={} messages={} interactions={} inbound={} outbox={}",
+            cleanup_policy.session_days,
+            cleanup_policy.outbox_days,
+            cleanup_policy.inbound_days,
+            report.sessions,
+            report.top_level_sessions,
+            report.turns,
+            report.events,
+            report.messages,
+            report.interactions,
+            report.inbound_messages,
+            report.outbox
+        )
+    } else {
+        format!(
+            "cleanup: {}d/{}d/{}d · last run: not yet",
+            cleanup_policy.session_days, cleanup_policy.outbox_days, cleanup_policy.inbound_days
+        )
+    };
+
     let echo_requested = args.split_whitespace().any(|arg| arg == "echo");
     let echo_line = if echo_requested {
         match tokio::time::timeout(
@@ -285,6 +312,7 @@ pub(super) async fn handle_doctor(
             runtime_health_line,
             durable_line,
             retention_line,
+            cleanup_line,
             bridge.metrics.format_line(),
             match bridge.connection_status() {
                 Some(status) => format!(

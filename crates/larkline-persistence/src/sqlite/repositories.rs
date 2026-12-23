@@ -1894,7 +1894,7 @@ impl TurnRepository for SqliteStore {
         let conn = self.lock_conn();
         let mut stmt = conn
             .prepare(
-                "SELECT id FROM turns WHERE status = 'unknown'                  ORDER BY created_at ASC LIMIT ?1",
+                "SELECT id FROM turns WHERE status = 'unknown' ORDER BY created_at ASC LIMIT ?1",
             )
             .map_err(repo_err)?;
         let rows = stmt
@@ -1903,6 +1903,64 @@ impl TurnRepository for SqliteStore {
             .collect::<Result<Vec<_>, _>>()
             .map_err(repo_err)?;
         Ok(rows.into_iter().map(TurnId::new).collect())
+    }
+
+    async fn list_by_status(
+        &self,
+        status: TurnStatus,
+        limit: usize,
+    ) -> Result<Vec<Turn>, RepositoryError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {TURN_COLUMNS} FROM turns WHERE status = ?1 ORDER BY created_at ASC LIMIT ?2"
+            ))
+            .map_err(repo_err)?;
+        let rows = stmt
+            .query_map(
+                params![codec::turn_status_str(status), limit as i64],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                    ))
+                },
+            )
+            .map_err(repo_err)?
+            .collect::<Result<Vec<TurnRow>, _>>()
+            .map_err(repo_err)?;
+        rows.into_iter().map(parse_turn).collect()
+    }
+
+    async fn resolve_unknown(
+        &self,
+        id: &TurnId,
+        next: TurnStatus,
+        error: Option<&AgentError>,
+    ) -> Result<bool, RepositoryError> {
+        if !matches!(
+            next,
+            TurnStatus::Failed | TurnStatus::Cancelled | TurnStatus::Completed
+        ) {
+            return Ok(false);
+        }
+        let conn = self.lock_conn();
+        let error_json = codec::error_json(error)?;
+        let now = codec::fmt_ts(Utc::now());
+        let changed = conn
+            .execute(
+                "UPDATE turns SET status = ?1, error_json = ?2, completed_at = COALESCE(completed_at, ?3) WHERE id = ?4 AND status = 'unknown'",
+                params![codec::turn_status_str(next), error_json, now, id.as_str()],
+            )
+            .map_err(repo_err)?;
+        Ok(changed == 1)
     }
 }
 
@@ -2342,6 +2400,7 @@ impl larkline_core::ports::durable::DurableMaintenancePort for SqliteStore {
         &self,
         session_cutoff: Option<DateTime<Utc>>,
         outbox_cutoff: Option<DateTime<Utc>>,
+        inbound_cutoff: Option<DateTime<Utc>>,
         delete_audit: bool,
         dry_run: bool,
     ) -> Result<larkline_core::ports::durable::CleanupReport, RepositoryError> {
@@ -2350,6 +2409,7 @@ impl larkline_core::ports::durable::DurableMaintenancePort for SqliteStore {
             &conn,
             session_cutoff,
             outbox_cutoff,
+            inbound_cutoff,
             delete_audit,
             dry_run,
         )

@@ -38,7 +38,8 @@ use larkline_kernel::ports::Clock;
 use crate::application::permissions::{expiry_response_for, interaction_deadline};
 use crate::domain::durable::{RecoverableTurn, RecoveryReport};
 use crate::ports::durable::{
-    AgentSessionRepository, InteractionRepository, OutboxRepository, TurnRepository,
+    AgentSessionRepository, EventRepository, InteractionRepository, OutboxRepository,
+    TurnRepository,
 };
 use crate::ports::repositories::RepositoryError;
 
@@ -76,6 +77,7 @@ impl ProviderTurnInspector for UnknownProviderInspector {
 /// Coordinates startup recovery over durable repository ports.
 pub struct RecoveryManager {
     turns: Arc<dyn TurnRepository>,
+    events: Option<Arc<dyn EventRepository>>,
     interactions: Arc<dyn InteractionRepository>,
     outbox: Arc<dyn OutboxRepository>,
     agent_sessions: Arc<dyn AgentSessionRepository>,
@@ -94,12 +96,20 @@ impl RecoveryManager {
     ) -> Self {
         Self {
             turns,
+            events: None,
             interactions,
             outbox,
             agent_sessions,
             inspector,
             clock,
         }
+    }
+
+    /// Attach the event repository so recovery can detect a terminal event
+    /// persisted before its turn/outbox transaction completed.
+    pub fn with_events(mut self, events: Arc<dyn EventRepository>) -> Self {
+        self.events = Some(events);
+        self
     }
 
     /// Run one startup recovery pass and return what changed.
@@ -111,7 +121,12 @@ impl RecoveryManager {
         let mut session_cache: HashMap<SessionId, Vec<AgentSession>> = HashMap::new();
 
         for recoverable_turn in &recoverable {
-            let state = self.inspector.inspect(recoverable_turn).await;
+            let persisted_terminal = self.persisted_terminal_event(recoverable_turn).await?;
+            let state = if persisted_terminal.is_some() {
+                ProviderTurnState::Unknown
+            } else {
+                self.inspector.inspect(recoverable_turn).await
+            };
             let (next, error) = match state {
                 ProviderTurnState::Interrupted => (
                     TurnStatus::Interrupted,
@@ -124,7 +139,13 @@ impl RecoveryManager {
                     TurnStatus::Unknown,
                     AgentError::with_kind(
                         AgentErrorKind::Unknown,
-                        "turn state could not be confirmed during recovery",
+                        if let Some(kind) = persisted_terminal {
+                            format!(
+                                "terminal event `{kind}` was persisted before turn/outbox finalization; replay blocked"
+                            )
+                        } else {
+                            "turn state could not be confirmed during recovery".to_string()
+                        },
                     ),
                 ),
                 ProviderTurnState::Running => continue,
@@ -140,6 +161,9 @@ impl RecoveryManager {
             }
 
             report.recovered_turns += 1;
+            if persisted_terminal.is_some() {
+                report.terminal_event_turns += 1;
+            }
             match next {
                 TurnStatus::Interrupted => report.interrupted_turns += 1,
                 TurnStatus::Unknown => report.unknown_turns += 1,
@@ -215,6 +239,33 @@ impl RecoveryManager {
     /// Alias for [`Self::recover`].
     pub async fn run(&self) -> Result<RecoveryReport, RepositoryError> {
         self.recover().await
+    }
+
+    async fn persisted_terminal_event(
+        &self,
+        recoverable_turn: &RecoverableTurn,
+    ) -> Result<Option<&'static str>, RepositoryError> {
+        let Some(events) = self.events.as_ref() else {
+            return Ok(None);
+        };
+        for stored in events.list_by_turn(&recoverable_turn.turn.id).await? {
+            let kind = match &stored.envelope.event {
+                larkline_kernel::domain::agent_event::AgentEvent::TurnCompleted => {
+                    Some("turn_completed")
+                }
+                larkline_kernel::domain::agent_event::AgentEvent::TurnFailed { .. } => {
+                    Some("turn_failed")
+                }
+                larkline_kernel::domain::agent_event::AgentEvent::TurnCancelled => {
+                    Some("turn_cancelled")
+                }
+                _ => None,
+            };
+            if kind.is_some() {
+                return Ok(kind);
+            }
+        }
+        Ok(None)
     }
 
     async fn mark_agent_session(
@@ -884,6 +935,7 @@ mod tests {
                 recovered_turns: 2,
                 interrupted_turns: 1,
                 unknown_turns: 1,
+                terminal_event_turns: 0,
                 closed_interactions: 2,
                 due_outbox: 1,
             }

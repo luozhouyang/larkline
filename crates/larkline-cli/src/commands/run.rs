@@ -116,21 +116,44 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
         && (report.recovered_turns > 0 || report.closed_interactions > 0)
     {
         println!(
-            "durable recovery: {} turn(s) ({} interrupted, {} unknown), {} interaction(s) closed, {} outbox due",
+            "durable recovery: {} turn(s) ({} interrupted, {} unknown, {} terminal-event blocked), {} interaction(s) closed, {} outbox due",
             report.recovered_turns,
             report.interrupted_turns,
             report.unknown_turns,
+            report.terminal_event_turns,
             report.closed_interactions,
             report.due_outbox
         );
     }
-    match runtime.prune_expired_events().await {
+    let (event_result, cleanup_result) = runtime.core.run_maintenance_once().await;
+    match event_result {
         Ok(report) if report.pruned_events > 0 => println!(
             "retention: pruned {} event(s) older than {} day(s)",
             report.pruned_events, report.retention_days
         ),
         Ok(_) => {}
         Err(error) => tracing::warn!(%error, "startup event retention failed"),
+    }
+    match cleanup_result {
+        Ok(Some(report))
+            if report.sessions
+                + report.top_level_sessions
+                + report.outbox
+                + report.inbound_messages
+                + report.messages
+                > 0 =>
+        {
+            println!(
+                "cleanup: sessions={} top_sessions={} messages={} inbound={} outbox={}",
+                report.sessions,
+                report.top_level_sessions,
+                report.messages,
+                report.inbound_messages,
+                report.outbox
+            );
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "startup durable cleanup failed"),
     }
     runtime.start_maintenance();
     runtime.start_outbox_dispatcher();

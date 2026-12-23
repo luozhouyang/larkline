@@ -177,6 +177,17 @@ impl Runtime {
         self.core.prune_expired_events().await
     }
 
+    pub async fn cleanup_durable(
+        &self,
+        delete_audit: bool,
+        dry_run: bool,
+    ) -> Result<
+        Option<larkline_core::ports::durable::CleanupReport>,
+        larkline_core::ports::repositories::RepositoryError,
+    > {
+        self.core.cleanup_durable(delete_audit, dry_run).await
+    }
+
     /// Start the periodic event-retention maintenance loop (idempotent).
     pub fn start_maintenance(&self) -> bool {
         let mut slot = self
@@ -197,7 +208,8 @@ impl Runtime {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 ticker.tick().await;
-                match core.prune_expired_events().await {
+                let (event_result, cleanup_result) = core.run_maintenance_once().await;
+                match event_result {
                     Ok(report) if report.pruned_events > 0 => tracing::info!(
                         pruned_events = report.pruned_events,
                         retention_days = report.retention_days,
@@ -205,6 +217,18 @@ impl Runtime {
                     ),
                     Ok(_) => {}
                     Err(error) => tracing::warn!(%error, "durable event retention failed"),
+                }
+                match cleanup_result {
+                    Ok(Some(report)) => tracing::info!(
+                        sessions = report.sessions,
+                        top_level_sessions = report.top_level_sessions,
+                        messages = report.messages,
+                        inbound = report.inbound_messages,
+                        outbox = report.outbox,
+                        "durable audit cleanup completed"
+                    ),
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!(%error, "durable audit cleanup failed"),
                 }
             }
         });
@@ -230,10 +254,12 @@ impl Runtime {
             ProviderTurnInspector, RecoveryManager, UnknownProviderInspector,
         };
         use larkline_core::ports::durable::{
-            AgentSessionRepository, InteractionRepository, OutboxRepository, TurnRepository,
+            AgentSessionRepository, EventRepository, InteractionRepository, OutboxRepository,
+            TurnRepository,
         };
         let store = self.durable.clone();
         let turns: Arc<dyn TurnRepository> = store.clone();
+        let events: Arc<dyn EventRepository> = store.clone();
         let interactions: Arc<dyn InteractionRepository> = store.clone();
         let outbox: Arc<dyn OutboxRepository> = store.clone();
         let agent_sessions: Arc<dyn AgentSessionRepository> = store;
@@ -245,13 +271,16 @@ impl Runtime {
             agent_sessions,
             inspector,
             Arc::new(larkline_kernel::ports::SystemClock),
-        );
+        )
+        .with_events(events);
         match manager.recover().await {
             Ok(report) => {
+                self.core.record_recovery(&report);
                 tracing::info!(
                     recovered_turns = report.recovered_turns,
                     interrupted_turns = report.interrupted_turns,
                     unknown_turns = report.unknown_turns,
+                    terminal_event_turns = report.terminal_event_turns,
                     closed_interactions = report.closed_interactions,
                     due_outbox = report.due_outbox,
                     "durable runtime recovery complete"
@@ -591,6 +620,7 @@ pub fn build_runtime(
             inbound,
             store.clone(),
         )
+        .with_maintenance(store.clone())
     };
 
     let run_limit = Arc::new(RunLimiter::new(profile.max_concurrent_runs()));

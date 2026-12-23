@@ -22,6 +22,12 @@ pub struct RuntimeMetrics {
     outbox_dead_letters: AtomicU64,
     retention_pruned_events: AtomicU64,
     transaction_failures: AtomicU64,
+    cleanup_runs: AtomicU64,
+    cleanup_deleted_rows: AtomicU64,
+    recovery_runs: AtomicU64,
+    recovery_turns: AtomicU64,
+    outbox_dead_letter_requeues: AtomicU64,
+    outbox_dead_letter_purges: AtomicU64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +44,12 @@ pub struct RuntimeMetricsSnapshot {
     pub outbox_dead_letters: u64,
     pub retention_pruned_events: u64,
     pub transaction_failures: u64,
+    pub cleanup_runs: u64,
+    pub cleanup_deleted_rows: u64,
+    pub recovery_runs: u64,
+    pub recovery_turns: u64,
+    pub outbox_dead_letter_requeues: u64,
+    pub outbox_dead_letter_purges: u64,
 }
 
 impl RuntimeMetrics {
@@ -91,6 +103,28 @@ impl RuntimeMetrics {
         Self::add(&self.transaction_failures, 1);
     }
 
+    pub fn cleanup_completed(&self, deleted_rows: usize) {
+        Self::add(&self.cleanup_runs, 1);
+        Self::add(&self.cleanup_deleted_rows, deleted_rows as u64);
+    }
+
+    pub fn cleanup_failed(&self) {
+        Self::add(&self.transaction_failures, 1);
+    }
+
+    pub fn recovery_completed(&self, recovered_turns: usize) {
+        Self::add(&self.recovery_runs, 1);
+        Self::add(&self.recovery_turns, recovered_turns as u64);
+    }
+
+    pub fn outbox_dead_letter_requeued(&self) {
+        Self::add(&self.outbox_dead_letter_requeues, 1);
+    }
+
+    pub fn outbox_dead_letter_purged(&self, count: usize) {
+        Self::add(&self.outbox_dead_letter_purges, count as u64);
+    }
+
     pub fn snapshot(&self) -> RuntimeMetricsSnapshot {
         RuntimeMetricsSnapshot {
             runs_started: self.runs_started.load(Ordering::Relaxed),
@@ -105,13 +139,19 @@ impl RuntimeMetrics {
             outbox_dead_letters: self.outbox_dead_letters.load(Ordering::Relaxed),
             retention_pruned_events: self.retention_pruned_events.load(Ordering::Relaxed),
             transaction_failures: self.transaction_failures.load(Ordering::Relaxed),
+            cleanup_runs: self.cleanup_runs.load(Ordering::Relaxed),
+            cleanup_deleted_rows: self.cleanup_deleted_rows.load(Ordering::Relaxed),
+            recovery_runs: self.recovery_runs.load(Ordering::Relaxed),
+            recovery_turns: self.recovery_turns.load(Ordering::Relaxed),
+            outbox_dead_letter_requeues: self.outbox_dead_letter_requeues.load(Ordering::Relaxed),
+            outbox_dead_letter_purges: self.outbox_dead_letter_purges.load(Ordering::Relaxed),
         }
     }
 
     pub fn format_line(&self) -> String {
         let snapshot = self.snapshot();
         format!(
-            "metrics: runs={} (ok={} failed={} cancelled={}) duplicate_inbound={} durable_errors={} interactions_resolved={} outbox={} (dispatch_errors={} dead_letters={}) retention_pruned={} transaction_failures={}",
+            "metrics: runs={} (ok={} failed={} cancelled={}) duplicate_inbound={} durable_errors={} interactions_resolved={} outbox={} (dispatch_errors={} dead_letters={}) retention_pruned={} transaction_failures={} cleanup_runs={} cleanup_deleted={} recovery_runs={} recovery_turns={} dead_letter_requeues={} dead_letter_purges={}",
             snapshot.runs_started,
             snapshot.runs_completed,
             snapshot.runs_failed,
@@ -124,6 +164,12 @@ impl RuntimeMetrics {
             snapshot.outbox_dead_letters,
             snapshot.retention_pruned_events,
             snapshot.transaction_failures,
+            snapshot.cleanup_runs,
+            snapshot.cleanup_deleted_rows,
+            snapshot.recovery_runs,
+            snapshot.recovery_turns,
+            snapshot.outbox_dead_letter_requeues,
+            snapshot.outbox_dead_letter_purges,
         )
     }
 }
@@ -145,6 +191,10 @@ mod tests {
         metrics.outbox_dead_letter();
         metrics.retention_pruned(3);
         metrics.transaction_failure();
+        metrics.cleanup_completed(4);
+        metrics.recovery_completed(2);
+        metrics.outbox_dead_letter_requeued();
+        metrics.outbox_dead_letter_purged(2);
         let snapshot = metrics.snapshot();
         assert_eq!(snapshot.runs_started, 1);
         assert_eq!(snapshot.runs_completed, 1);
@@ -154,10 +204,21 @@ mod tests {
         assert_eq!(snapshot.outbox_dead_letters, 1);
         assert_eq!(snapshot.retention_pruned_events, 3);
         assert_eq!(snapshot.transaction_failures, 1);
+        assert_eq!(snapshot.cleanup_runs, 1);
+        assert_eq!(snapshot.cleanup_deleted_rows, 4);
+        assert_eq!(snapshot.recovery_runs, 1);
+        assert_eq!(snapshot.recovery_turns, 2);
+        assert_eq!(snapshot.outbox_dead_letter_requeues, 1);
+        assert_eq!(snapshot.outbox_dead_letter_purges, 2);
         let line = metrics.format_line();
         assert!(line.contains("runs=1"));
         assert!(line.contains("dead_letters=1"));
         assert!(line.contains("retention_pruned=3"));
         assert!(line.contains("transaction_failures=1"));
+        assert!(line.contains("cleanup_runs=1"));
+        assert!(line.contains("cleanup_deleted=4"));
+        assert!(line.contains("recovery_runs=1"));
+        assert!(line.contains("dead_letter_requeues=1"));
+        assert!(line.contains("dead_letter_purges=2"));
     }
 }

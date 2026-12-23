@@ -749,10 +749,14 @@ impl CoreRuntime {
             watchdog.interaction_resolved(&request_id, tokio::time::Instant::now());
             return Ok(());
         }
-        self.permissions
+        if let Err(error) = self
+            .permissions
             .create_permission(request.clone(), operator.to_string())
             .await
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        {
+            self.metrics.transaction_failure();
+            return Err(anyhow::anyhow!("{error}"));
+        }
         durable_run.set_tracked_status(TurnStatus::WaitingForPermission);
         let options: Vec<crate::application::presentation::PermissionCardOption> = request
             .options
@@ -910,10 +914,14 @@ impl CoreRuntime {
             watchdog.interaction_resolved(&request_id, tokio::time::Instant::now());
             return Ok(());
         }
-        self.permissions
+        if let Err(error) = self
+            .permissions
             .create_question(request.clone(), operator.to_string())
             .await
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        {
+            self.metrics.transaction_failure();
+            return Err(anyhow::anyhow!("{error}"));
+        }
         durable_run.set_tracked_status(TurnStatus::WaitingForUserInput);
         let mut selected: Vec<Vec<usize>> = vec![Vec::new(); request.questions.len()];
         let option_actions: Vec<Vec<(String, String)>> = request

@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 
 use larkline_kernel::config::ProfileConfig;
 
-use crate::ports::durable::{EventRepository, RetentionPolicy};
+use crate::ports::durable::{CleanupReport, EventRepository, RetentionPolicy};
 use crate::ports::repositories::RepositoryError;
 
 /// Default number of days non-critical events are retained.
@@ -64,6 +64,7 @@ impl RetentionPolicy for EventRetentionPolicy {
 pub struct DurableCleanupPolicy {
     pub session_days: u64,
     pub outbox_days: u64,
+    pub inbound_days: u64,
 }
 
 impl DurableCleanupPolicy {
@@ -76,16 +77,34 @@ impl DurableCleanupPolicy {
             outbox_days: preferences
                 .and_then(|preferences| preferences.outbox_audit_retention_days)
                 .unwrap_or(0),
+            inbound_days: preferences
+                .and_then(|preferences| preferences.inbound_dedup_retention_days)
+                .unwrap_or(0),
         }
     }
 
-    pub fn cutoffs(&self, now: DateTime<Utc>) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
+    pub fn cutoffs(&self, now: DateTime<Utc>) -> CleanupCutoffs {
         let cutoff = |days: u64| {
             (days > 0).then(|| now - chrono::Duration::days(days.min(i64::MAX as u64) as i64))
         };
-        (cutoff(self.session_days), cutoff(self.outbox_days))
+        (
+            cutoff(self.session_days),
+            cutoff(self.outbox_days),
+            cutoff(self.inbound_days),
+        )
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.session_days > 0 || self.outbox_days > 0 || self.inbound_days > 0
     }
 }
+
+/// Session, outbox and inbound-dedup cleanup cutoffs.
+pub type CleanupCutoffs = (
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
+);
 
 /// Result of one retention/pruning pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -100,6 +119,9 @@ pub struct RetentionStatus {
     pub last_pruned_events: Option<usize>,
     pub last_run_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
+    pub last_cleanup_at: Option<DateTime<Utc>>,
+    pub last_cleanup: Option<CleanupReport>,
+    pub last_cleanup_error: Option<String>,
 }
 
 /// Prune non-critical events older than the configured policy window.

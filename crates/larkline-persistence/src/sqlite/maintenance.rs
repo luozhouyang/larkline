@@ -1,4 +1,7 @@
-//! Dry-run/atomic cleanup of terminal agent sessions and settled outbox rows.
+//! Dry-run/atomic cleanup of expired sessions, audit rows, outbox and inbound
+//! deduplication records.
+
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
@@ -14,13 +17,19 @@ fn count_query(conn: &Connection, sql: &str, value: &str) -> Result<usize, Repos
         .map_err(|err| RepositoryError::new(format!("cleanup count: {err}")))
 }
 
+/// Candidate terminal agent sessions and the logical session they belong to.
+struct CandidateSession {
+    agent_session_id: String,
+    session_id: String,
+}
+
 fn candidate_sessions(
     conn: &Connection,
     cutoff: DateTime<Utc>,
-) -> Result<Vec<String>, RepositoryError> {
+) -> Result<Vec<CandidateSession>, RepositoryError> {
     let mut statement = conn
         .prepare(
-            "SELECT s.id FROM agent_sessions s \
+            "SELECT s.id, s.session_id FROM agent_sessions s \
              WHERE s.updated_at < ?1 \
                AND NOT EXISTS ( \
                    SELECT 1 FROM turns t \
@@ -31,38 +40,134 @@ fn candidate_sessions(
         .map_err(|err| RepositoryError::new(format!("cleanup sessions query: {err}")))?;
     let rows = statement
         .query_map(params![codec::fmt_ts(cutoff)], |row| {
-            row.get::<_, String>(0)
+            Ok(CandidateSession {
+                agent_session_id: row.get(0)?,
+                session_id: row.get(1)?,
+            })
         })
         .map_err(|err| RepositoryError::new(format!("cleanup sessions query: {err}")))?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|err| RepositoryError::new(format!("cleanup sessions rows: {err}")))
 }
 
+/// Logical sessions whose every agent-session child is a cleanup candidate.
+fn fully_removed_logical_sessions(
+    conn: &Connection,
+    candidates: &[CandidateSession],
+) -> Result<Vec<String>, RepositoryError> {
+    let candidate_ids: HashSet<&str> = candidates
+        .iter()
+        .map(|candidate| candidate.agent_session_id.as_str())
+        .collect();
+    let candidate_session_ids: HashSet<&str> = candidates
+        .iter()
+        .map(|candidate| candidate.session_id.as_str())
+        .collect();
+    let mut statement = conn
+        .prepare("SELECT id, session_id FROM agent_sessions")
+        .map_err(|err| RepositoryError::new(format!("cleanup logical sessions query: {err}")))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|err| RepositoryError::new(format!("cleanup logical sessions query: {err}")))?;
+    let mut has_remaining: HashMap<String, bool> = HashMap::new();
+    for row in rows {
+        let (id, session_id) =
+            row.map_err(|err| RepositoryError::new(format!("cleanup logical sessions: {err}")))?;
+        if !candidate_ids.contains(id.as_str())
+            && candidate_session_ids.contains(session_id.as_str())
+        {
+            has_remaining.insert(session_id, true);
+        }
+    }
+    let mut logical: Vec<String> = candidate_session_ids
+        .into_iter()
+        .filter(|session_id| !has_remaining.contains_key(*session_id))
+        .map(str::to_string)
+        .collect();
+    logical.sort();
+    Ok(logical)
+}
+
+fn top_level_session_ids(
+    conn: &Connection,
+    logical_sessions: &[String],
+    cutoff: DateTime<Utc>,
+) -> Result<Vec<String>, RepositoryError> {
+    let mut eligible = Vec::new();
+    for session_id in logical_sessions {
+        let updated: Option<String> = conn
+            .query_row(
+                "SELECT updated_at FROM sessions WHERE id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional_session()
+            .map_err(|err| RepositoryError::new(format!("cleanup top session query: {err}")))?;
+        if let Some(updated) = updated
+            && codec::parse_ts(&updated)? < cutoff
+        {
+            eligible.push(session_id.clone());
+        }
+    }
+    Ok(eligible)
+}
+
+trait OptionalRow<T> {
+    fn optional_session(self) -> Result<Option<T>, rusqlite::Error>;
+}
+
+impl<T> OptionalRow<T> for Result<T, rusqlite::Error> {
+    fn optional_session(self) -> Result<Option<T>, rusqlite::Error> {
+        match self {
+            Ok(value) => Ok(Some(value)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 fn audit_counts_for_sessions(
     conn: &Connection,
-    sessions: &[String],
+    sessions: &[CandidateSession],
 ) -> Result<(usize, usize, usize), RepositoryError> {
     let mut turns = 0;
     let mut events = 0;
     let mut interactions = 0;
-    for id in sessions {
+    for candidate in sessions {
         turns += count_query(
             conn,
             "SELECT COUNT(*) FROM turns WHERE agent_session_id = ?1",
-            id,
+            &candidate.agent_session_id,
         )?;
         events += count_query(
             conn,
             "SELECT COUNT(*) FROM events WHERE agent_session_id = ?1",
-            id,
+            &candidate.agent_session_id,
         )?;
         interactions += count_query(
             conn,
             "SELECT COUNT(*) FROM pending_interactions WHERE agent_session_id = ?1",
-            id,
+            &candidate.agent_session_id,
         )?;
     }
     Ok((turns, events, interactions))
+}
+
+fn messages_count(
+    conn: &Connection,
+    logical_sessions: &[String],
+) -> Result<usize, RepositoryError> {
+    let mut total = 0;
+    for session_id in logical_sessions {
+        total += count_query(
+            conn,
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+            session_id,
+        )?;
+    }
+    Ok(total)
 }
 
 fn settled_outbox_count(
@@ -80,34 +185,63 @@ fn settled_outbox_count(
     .map_err(|err| RepositoryError::new(format!("cleanup outbox count: {err}")))
 }
 
+fn inbound_count(conn: &Connection, cutoff: DateTime<Utc>) -> Result<usize, RepositoryError> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM inbound_messages WHERE received_at < ?1",
+        params![codec::fmt_ts(cutoff)],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|count| count.max(0) as usize)
+    .map_err(|err| RepositoryError::new(format!("cleanup inbound count: {err}")))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cleanup_before(
     conn: &Connection,
     session_cutoff: Option<DateTime<Utc>>,
     outbox_cutoff: Option<DateTime<Utc>>,
+    inbound_cutoff: Option<DateTime<Utc>>,
     delete_audit: bool,
     dry_run: bool,
 ) -> Result<CleanupReport, RepositoryError> {
-    let sessions = match session_cutoff {
+    let candidates = match session_cutoff {
         Some(cutoff) => candidate_sessions(conn, cutoff)?,
         None => Vec::new(),
     };
+    let logical_sessions = fully_removed_logical_sessions(conn, &candidates)?;
+    let top_sessions = match session_cutoff {
+        Some(cutoff) => top_level_session_ids(conn, &logical_sessions, cutoff)?,
+        None => Vec::new(),
+    };
     let (projected_turns, projected_events, projected_interactions) = if delete_audit {
-        audit_counts_for_sessions(conn, &sessions)?
+        audit_counts_for_sessions(conn, &candidates)?
     } else {
         (0, 0, 0)
     };
+    let projected_messages = if delete_audit {
+        messages_count(conn, &logical_sessions)?
+    } else {
+        0
+    };
     let projected_outbox = match outbox_cutoff {
         Some(cutoff) => settled_outbox_count(conn, cutoff)?,
+        None => 0,
+    };
+    let projected_inbound = match inbound_cutoff {
+        Some(cutoff) => inbound_count(conn, cutoff)?,
         None => 0,
     };
     if dry_run {
         return Ok(CleanupReport {
             dry_run: true,
             audit_deleted: delete_audit,
-            sessions: sessions.len(),
+            sessions: candidates.len(),
+            top_level_sessions: top_sessions.len(),
             turns: projected_turns,
             events: projected_events,
+            messages: projected_messages,
             interactions: projected_interactions,
+            inbound_messages: projected_inbound,
             outbox: projected_outbox,
         });
     }
@@ -117,31 +251,57 @@ pub(crate) fn cleanup_before(
         .map_err(|err| RepositoryError::new(format!("cleanup transaction: {err}")))?;
     let mut deleted_turns = 0;
     let mut deleted_events = 0;
+    let mut deleted_messages = 0;
     let mut deleted_interactions = 0;
     if delete_audit {
-        for id in &sessions {
+        for candidate in &candidates {
             deleted_events += tx
                 .execute(
                     "DELETE FROM events WHERE agent_session_id = ?1",
-                    params![id],
+                    params![candidate.agent_session_id],
                 )
                 .map_err(|err| RepositoryError::new(format!("cleanup events: {err}")))?;
             deleted_interactions += tx
                 .execute(
                     "DELETE FROM pending_interactions WHERE agent_session_id = ?1",
-                    params![id],
+                    params![candidate.agent_session_id],
                 )
                 .map_err(|err| RepositoryError::new(format!("cleanup interactions: {err}")))?;
             deleted_turns += tx
-                .execute("DELETE FROM turns WHERE agent_session_id = ?1", params![id])
+                .execute(
+                    "DELETE FROM turns WHERE agent_session_id = ?1",
+                    params![candidate.agent_session_id],
+                )
                 .map_err(|err| RepositoryError::new(format!("cleanup turns: {err}")))?;
+        }
+        for session_id in &logical_sessions {
+            deleted_messages += tx
+                .execute(
+                    "DELETE FROM messages WHERE session_id = ?1",
+                    params![session_id],
+                )
+                .map_err(|err| RepositoryError::new(format!("cleanup messages: {err}")))?;
         }
     }
     let mut deleted_sessions = 0;
-    for id in &sessions {
+    for candidate in &candidates {
         deleted_sessions += tx
-            .execute("DELETE FROM agent_sessions WHERE id = ?1", params![id])
+            .execute(
+                "DELETE FROM agent_sessions WHERE id = ?1",
+                params![candidate.agent_session_id],
+            )
             .map_err(|err| RepositoryError::new(format!("cleanup sessions: {err}")))?;
+    }
+    let mut deleted_top_sessions = 0;
+    if let Some(cutoff) = session_cutoff {
+        for session_id in &top_sessions {
+            deleted_top_sessions += tx
+                .execute(
+                    "DELETE FROM sessions WHERE id = ?1 AND updated_at < ?2",
+                    params![session_id, codec::fmt_ts(cutoff)],
+                )
+                .map_err(|err| RepositoryError::new(format!("cleanup top sessions: {err}")))?;
+        }
     }
     let deleted_outbox = match outbox_cutoff {
         Some(cutoff) => tx
@@ -154,15 +314,27 @@ pub(crate) fn cleanup_before(
             .map_err(|err| RepositoryError::new(format!("cleanup outbox: {err}")))?,
         None => 0,
     };
+    let deleted_inbound = match inbound_cutoff {
+        Some(cutoff) => tx
+            .execute(
+                "DELETE FROM inbound_messages WHERE received_at < ?1",
+                params![codec::fmt_ts(cutoff)],
+            )
+            .map_err(|err| RepositoryError::new(format!("cleanup inbound: {err}")))?,
+        None => 0,
+    };
     tx.commit()
         .map_err(|err| RepositoryError::new(format!("cleanup commit: {err}")))?;
     Ok(CleanupReport {
         dry_run: false,
         audit_deleted: delete_audit,
         sessions: deleted_sessions,
+        top_level_sessions: deleted_top_sessions,
         turns: deleted_turns,
         events: deleted_events,
+        messages: deleted_messages,
         interactions: deleted_interactions,
+        inbound_messages: deleted_inbound,
         outbox: deleted_outbox,
     })
 }
