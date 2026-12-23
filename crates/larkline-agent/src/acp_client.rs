@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::acp::protocol::{PROTOCOL_VERSION, initialize_request};
-use crate::types::truncate_chars;
+use crate::event_context::truncate_chars;
 use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent, Client, ConnectTo, Dispatch, Error as SdkError, Handled,
     JsonRpcRequest, LineDirection, UntypedMessage, V1, is_connection_terminated,
@@ -1337,7 +1337,6 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
-    use crate::AgentEvent;
     use crate::acp::{AcpTranslator, InitializeResponseExt};
     use agent_client_protocol::{
         Agent, Channel,
@@ -1350,6 +1349,7 @@ mod tests {
             Usage,
         },
     };
+    use larkline_kernel::domain::agent_event::AgentEvent;
     use tokio::sync::Notify;
 
     fn opencode_init_response() -> InitializeResponse {
@@ -1591,20 +1591,18 @@ mod tests {
         assert!(
             terminal_events.iter().any(|event| matches!(
                 event,
-                AgentEvent::Usage {
-                    input_tokens: Some(12),
-                    output_tokens: Some(7),
-                    cached_input_tokens: Some(3),
-                    reasoning_output_tokens: Some(2),
-                    ..
-                }
+                AgentEvent::UsageUpdated { usage }
+                    if usage.input_tokens == Some(12)
+                        && usage.output_tokens == Some(7)
+                        && usage.cached_input_tokens == Some(3)
+                        && usage.reasoning_output_tokens == Some(2)
             )),
-            "prompt usage must reach translator/AgentEvent: {terminal_events:?}"
+            "prompt usage must reach translator/unified AgentEvent: {terminal_events:?}"
         );
         assert!(
             terminal_events
                 .iter()
-                .any(|event| matches!(event, AgentEvent::Done { .. }))
+                .any(|event| matches!(event, AgentEvent::TurnCompleted))
         );
         let first = updates.recv().await.expect("first update");
         let second = updates.recv().await.expect("second update");

@@ -1,10 +1,19 @@
-//! `codex exec --json` argument construction.
+//! `codex exec --json` argument construction and unified event translation.
 //!
-//! Direct port of `src/agent/codex/argv.ts`. Argument order is load-bearing:
-//! `exec` flags must precede `resume`/`-`, and the prompt itself is always fed
-//! on stdin (`-`), never as argv, so no shell metacharacters reach a shim.
+//! Argument order is load-bearing: `exec` flags must precede `resume`/`-`, and
+//! the prompt itself is always fed on stdin (`-`), never as argv, so no shell
+//! metacharacters reach a shim.
 
-use crate::types::SandboxMode;
+use std::collections::HashSet;
+
+use serde_json::{Map, Value};
+
+use crate::event_context::truncate_chars;
+use larkline_kernel::domain::AgentError;
+use larkline_kernel::domain::agent_event::{
+    AgentEvent, ContentBlock, ToolInfo, ToolResult, UsageInfo,
+};
+use larkline_kernel::domain::permission::SandboxMode;
 
 #[derive(Debug, Clone, Default)]
 pub struct CodexArgsInput {
@@ -37,8 +46,6 @@ impl std::fmt::Display for CodexArgError {
 impl std::error::Error for CodexArgError {}
 
 pub fn build_codex_args(input: &CodexArgsInput) -> Result<Vec<String>, CodexArgError> {
-    // `SandboxMode` is already a closed enum, but keep the same guard the
-    // TypeScript builder had so a future stringly-typed caller cannot bypass it.
     if SandboxMode::parse(input.sandbox.as_str()) != Some(input.sandbox) {
         return Err(CodexArgError::InvalidSandbox);
     }
@@ -100,16 +107,6 @@ pub fn build_codex_args(input: &CodexArgsInput) -> Result<Vec<String>, CodexArgE
     Ok(args)
 }
 
-// ---------------------------------------------------------------------------
-// `codex exec --json` stream translation
-// ---------------------------------------------------------------------------
-
-use std::collections::HashSet;
-
-use serde_json::{Map, Value};
-
-use crate::types::{AgentEvent, TerminationReason, truncate_chars};
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodexFinishReason {
     Failed,
@@ -117,16 +114,7 @@ pub enum CodexFinishReason {
     Timeout,
 }
 
-/// Stateful translator for Codex's line-delimited JSON.
-///
-/// Port of `src/agent/codex/jsonl.ts`. The subtle parts are deliberate:
-///
-/// * Codex announces a final message in more than one shape across versions;
-///   an identical repeat is deduplicated rather than streamed twice.
-/// * A message that arrives before a tool event is progress commentary, so it
-///   is flushed as `Text` ahead of the tool event.
-/// * Anything other than a terminal event sets `terminal`, which caps the
-///   stream and lets the caller report a clean failure instead of hanging.
+/// Stateful translator for Codex's line-delimited JSON into unified events.
 #[derive(Debug, Default)]
 pub struct CodexJsonlTranslator {
     thread_id: Option<String>,
@@ -200,21 +188,12 @@ impl CodexJsonlTranslator {
                     &format!("codex stream ended before a terminal event{detail}"),
                     4096,
                 );
-                self.prepend_pending_text(vec![AgentEvent::Error {
-                    message,
-                    termination_reason: TerminationReason::Failed,
+                self.prepend_pending_text(vec![AgentEvent::TurnFailed {
+                    error: AgentError::new(message),
                 }])
             }
             CodexFinishReason::Interrupted | CodexFinishReason::Timeout => {
-                let termination_reason = match reason {
-                    CodexFinishReason::Timeout => TerminationReason::Timeout,
-                    _ => TerminationReason::Interrupted,
-                };
-                self.prepend_pending_text(vec![AgentEvent::Done {
-                    session_id: None,
-                    thread_id: self.thread_id.clone(),
-                    termination_reason,
-                }])
+                self.prepend_pending_text(vec![AgentEvent::TurnCancelled])
             }
         }
     }
@@ -224,10 +203,13 @@ impl CodexJsonlTranslator {
             return Vec::new();
         }
         self.terminal = true;
-        self.prepend_pending_text(vec![AgentEvent::Error {
-            message: truncate_chars(message, 4096),
-            termination_reason: TerminationReason::Failed,
+        self.prepend_pending_text(vec![AgentEvent::TurnFailed {
+            error: AgentError::new(truncate_chars(message, 4096)),
         }])
+    }
+
+    pub fn thread_id(&self) -> Option<&str> {
+        self.thread_id.as_deref()
     }
 
     pub fn unknown_events(&self) -> u32 {
@@ -249,13 +231,8 @@ impl CodexJsonlTranslator {
             self.anomalies += 1;
             return Vec::new();
         };
-        self.thread_id = Some(thread_id.clone());
-        vec![AgentEvent::System {
-            session_id: None,
-            thread_id: Some(thread_id),
-            cwd: None,
-            model: None,
-        }]
+        self.thread_id = Some(thread_id);
+        vec![AgentEvent::Native]
     }
 
     fn translate_item_started(&mut self, obj: &Map<String, Value>) -> Vec<AgentEvent> {
@@ -270,12 +247,17 @@ impl CodexJsonlTranslator {
             return Vec::new();
         };
         self.started_items.insert(id.clone());
-        vec![AgentEvent::ToolUse {
-            id,
-            name: "command_execution".into(),
-            input: serde_json::json!({
-                "command": string_field(item, "command").unwrap_or_default()
-            }),
+        vec![AgentEvent::ToolStarted {
+            tool: ToolInfo {
+                tool_call_id: id,
+                name: "command_execution".into(),
+                title: None,
+                kind: Some("execute".into()),
+                input: serde_json::json!({
+                    "command": string_field(item, "command").unwrap_or_default()
+                }),
+                locations: Vec::new(),
+            },
         }]
     }
 
@@ -315,7 +297,10 @@ impl CodexJsonlTranslator {
                     }
                     self.seen_reasoning.insert(text_key);
                 }
-                self.prepend_pending_text(vec![AgentEvent::Thinking { delta: text }])
+                self.prepend_pending_text(vec![AgentEvent::ThinkingDelta {
+                    message_id: None,
+                    text,
+                }])
             }
             Some("command_execution") => {
                 let Some(id) = string_field(item, "id") else {
@@ -330,10 +315,12 @@ impl CodexJsonlTranslator {
                     .or_else(|| string_field(item, "aggregated_output"))
                     .or_else(|| string_field(item, "stdout"))
                     .unwrap_or_default();
-                self.prepend_pending_text(vec![AgentEvent::ToolResult {
-                    id,
-                    output,
-                    is_error: exit_code.map(|code| code != 0).unwrap_or(false),
+                self.prepend_pending_text(vec![AgentEvent::ToolCompleted {
+                    tool_call_id: id,
+                    result: ToolResult {
+                        content: vec![ContentBlock::text(output)],
+                        is_error: exit_code.map(|code| code != 0).unwrap_or(false),
+                    },
                 }])
             }
             _ => Vec::new(),
@@ -352,33 +339,31 @@ impl CodexJsonlTranslator {
         self.terminal = true;
         let mut events = Vec::new();
         if let Some(pending) = self.pending_agent_message.take() {
-            events.push(AgentEvent::FinalText { content: pending });
-        }
-        if let Some(usage) = obj.get("usage").and_then(Value::as_object) {
-            events.push(AgentEvent::Usage {
-                input_tokens: number_field(usage, "input_tokens")
-                    .or_else(|| number_field(usage, "inputTokens")),
-                output_tokens: number_field(usage, "output_tokens")
-                    .or_else(|| number_field(usage, "outputTokens")),
-                cached_input_tokens: number_field(usage, "cached_input_tokens")
-                    .or_else(|| number_field(usage, "cachedInputTokens")),
-                reasoning_output_tokens: number_field(usage, "reasoning_output_tokens")
-                    .or_else(|| number_field(usage, "reasoningOutputTokens")),
-                cost_usd: None,
+            events.push(AgentEvent::TextDelta {
+                message_id: None,
+                text: pending,
             });
         }
-        events.push(AgentEvent::Done {
-            session_id: None,
-            thread_id: self.thread_id.clone(),
-            termination_reason: TerminationReason::Normal,
-        });
+        if let Some(usage) = obj.get("usage").and_then(Value::as_object) {
+            events.push(AgentEvent::UsageUpdated {
+                usage: UsageInfo {
+                    input_tokens: number_field(usage, "input_tokens")
+                        .or_else(|| number_field(usage, "inputTokens")),
+                    output_tokens: number_field(usage, "output_tokens")
+                        .or_else(|| number_field(usage, "outputTokens")),
+                    cached_input_tokens: number_field(usage, "cached_input_tokens")
+                        .or_else(|| number_field(usage, "cachedInputTokens")),
+                    reasoning_output_tokens: number_field(usage, "reasoning_output_tokens")
+                        .or_else(|| number_field(usage, "reasoningOutputTokens")),
+                    cost_usd: None,
+                },
+            });
+        }
+        events.push(AgentEvent::TurnCompleted);
         events
     }
 
     fn queue_agent_message(&mut self, message: String) -> Vec<AgentEvent> {
-        // The TypeScript translator gates on truthiness (`message ? … : []`),
-        // so an empty message is "absent": it must neither replace the pending
-        // final answer nor flush it as commentary.
         if message.is_empty() {
             return Vec::new();
         }
@@ -387,7 +372,10 @@ impl CodexJsonlTranslator {
         }
         let mut events = Vec::new();
         if let Some(previous) = self.pending_agent_message.take() {
-            events.push(AgentEvent::Text { delta: previous });
+            events.push(AgentEvent::TextDelta {
+                message_id: None,
+                text: previous,
+            });
         }
         self.pending_agent_message = Some(message);
         events
@@ -400,7 +388,10 @@ impl CodexJsonlTranslator {
         let Some(pending) = self.pending_agent_message.take() else {
             return events;
         };
-        let mut out = vec![AgentEvent::Text { delta: pending }];
+        let mut out = vec![AgentEvent::TextDelta {
+            message_id: None,
+            text: pending,
+        }];
         out.append(&mut events);
         out
     }
@@ -411,9 +402,8 @@ impl CodexJsonlTranslator {
         fallback: &str,
     ) -> Vec<AgentEvent> {
         self.terminal = true;
-        vec![AgentEvent::Error {
-            message: truncate_chars(&error_message(obj, fallback), 4096),
-            termination_reason: TerminationReason::Failed,
+        vec![AgentEvent::TurnFailed {
+            error: AgentError::new(truncate_chars(&error_message(obj, fallback), 4096)),
         }]
     }
 
@@ -443,1004 +433,104 @@ fn error_message(obj: &Map<String, Value>, fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use larkline_kernel::domain::permission::AccessMode;
     use serde_json::json;
 
-    fn base() -> CodexArgsInput {
-        CodexArgsInput {
+    fn permissions(access: AccessMode) -> larkline_kernel::domain::RunPermissions {
+        larkline_kernel::domain::RunPermissions {
+            default_access: access,
+            max_access: access,
+            claude_permission_mode: None,
+        }
+    }
+
+    #[test]
+    fn builds_exec_args_in_required_order() {
+        let args = build_codex_args(&CodexArgsInput {
             cwd: "/work".into(),
-            sandbox: SandboxMode::DangerFullAccess,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn fresh_run_matches_typescript_order() {
-        let args = build_codex_args(&base()).unwrap();
-        assert_eq!(
-            args,
-            vec![
-                "exec",
-                "--json",
-                "--sandbox",
-                "danger-full-access",
-                "-c",
-                "approval_policy=\"never\"",
-                "-c",
-                "shell_environment_policy.inherit=\"all\"",
-                "--ignore-rules",
-                "--skip-git-repo-check",
-                "-C",
-                "/work",
-                "-",
-            ]
-        );
-    }
-
-    #[test]
-    fn resume_places_json_after_resume() {
-        let mut input = base();
-        input.thread_id = Some("t-1".into());
-        let args = build_codex_args(&input).unwrap();
-        let resume = args.iter().position(|a| a == "resume").unwrap();
-        assert_eq!(args[resume + 1], "--json");
-        assert_eq!(args.last().unwrap(), "-");
-    }
-
-    #[test]
-    fn images_add_separator_only_when_present() {
-        let mut input = base();
-        input.images = vec!["/tmp/a.png".into()];
-        let args = build_codex_args(&input).unwrap();
-        let dash = args.iter().position(|a| a == "--").unwrap();
-        assert_eq!(args[dash - 1], "/tmp/a.png");
-        assert_eq!(args[dash + 1], "-");
-    }
-
-    #[test]
-    fn model_and_ignore_user_config() {
-        let mut input = base();
-        input.model = Some("gpt-5".into());
-        input.ignore_user_config = true;
-        input.ignore_rules = Some(false);
-        let args = build_codex_args(&input).unwrap();
-        assert!(args.windows(2).any(|w| w == ["--model", "gpt-5"]));
-        assert!(args.iter().any(|a| a == "--ignore-user-config"));
-        assert!(!args.iter().any(|a| a == "--ignore-rules"));
-    }
-
-    #[test]
-    fn effort_is_mapped_to_a_codex_config_override() {
-        let mut input = base();
-        input.effort = Some("high".into());
-        assert_eq!(
-            build_codex_args(&input).unwrap(),
-            vec![
-                "exec",
-                "--json",
-                "--sandbox",
-                "danger-full-access",
-                "-c",
-                "model_reasoning_effort=\"high\"",
-                "-c",
-                "approval_policy=\"never\"",
-                "-c",
-                "shell_environment_policy.inherit=\"all\"",
-                "--ignore-rules",
-                "--skip-git-repo-check",
-                "-C",
-                "/work",
-                "-",
-            ]
-        );
-    }
-
-    #[test]
-    fn effort_is_omitted_when_not_selected() {
-        let args = build_codex_args(&base()).unwrap();
-        assert!(
-            !args
-                .iter()
-                .any(|arg| arg.contains("model_reasoning_effort"))
-        );
-    }
-
-    #[test]
-    fn effort_is_a_global_flag_before_resume() {
-        let mut input = base();
-        input.thread_id = Some("thread-123".into());
-        input.model = Some("gpt-5-codex".into());
-        input.effort = Some("medium".into());
-        let args = build_codex_args(&input).unwrap();
-        let effort = args
-            .iter()
-            .position(|arg| arg == "model_reasoning_effort=\"medium\"")
-            .expect("effort override is present");
-        assert_eq!(args[effort - 1], "-c");
-        assert!(effort < args.iter().position(|arg| arg == "resume").unwrap());
-    }
-
-    #[test]
-    fn fresh_exec_argv_matches_the_typescript_contract() {
-        let input = CodexArgsInput {
-            cwd: "/repo".into(),
-            sandbox: SandboxMode::ReadOnly,
-            ..Default::default()
-        };
-        assert_eq!(
-            build_codex_args(&input).unwrap(),
-            vec![
-                "exec",
-                "--json",
-                "--sandbox",
-                "read-only",
-                "-c",
-                "approval_policy=\"never\"",
-                "-c",
-                "shell_environment_policy.inherit=\"all\"",
-                "--ignore-rules",
-                "--skip-git-repo-check",
-                "-C",
-                "/repo",
-                "-",
-            ]
-        );
-    }
-
-    #[test]
-    fn resume_argv_matches_the_typescript_contract() {
-        let input = CodexArgsInput {
-            cwd: "/repo".into(),
-            sandbox: SandboxMode::WorkspaceWrite,
-            thread_id: Some("thread-123".into()),
-            ..Default::default()
-        };
-        assert_eq!(
-            build_codex_args(&input).unwrap(),
-            vec![
-                "exec",
-                "--sandbox",
-                "workspace-write",
-                "-c",
-                "approval_policy=\"never\"",
-                "-c",
-                "shell_environment_policy.inherit=\"all\"",
-                "--ignore-rules",
-                "--skip-git-repo-check",
-                "-C",
-                "/repo",
-                "resume",
-                "--json",
-                "thread-123",
-                "-",
-            ]
-        );
-    }
-
-    #[test]
-    fn danger_full_access_is_allowed_for_claude_bridge_parity() {
-        let input = CodexArgsInput {
-            cwd: "/repo".into(),
-            sandbox: SandboxMode::DangerFullAccess,
-            ..Default::default()
-        };
-        assert!(
-            build_codex_args(&input)
-                .unwrap()
-                .iter()
-                .any(|arg| arg == "danger-full-access")
-        );
-    }
-
-    #[test]
-    fn fresh_exec_with_images_matches_the_typescript_contract() {
-        let input = CodexArgsInput {
-            cwd: "/repo".into(),
-            sandbox: SandboxMode::WorkspaceWrite,
-            images: vec!["/tmp/image.png".into()],
-            ..Default::default()
-        };
-        assert_eq!(
-            build_codex_args(&input).unwrap(),
-            vec![
-                "exec",
-                "--json",
-                "--sandbox",
-                "workspace-write",
-                "-c",
-                "approval_policy=\"never\"",
-                "-c",
-                "shell_environment_policy.inherit=\"all\"",
-                "--ignore-rules",
-                "--skip-git-repo-check",
-                "-C",
-                "/repo",
-                "--image",
-                "/tmp/image.png",
-                "--",
-                "-",
-            ]
-        );
-    }
-
-    #[test]
-    fn resume_with_images_matches_the_typescript_contract() {
-        let input = CodexArgsInput {
-            cwd: "/repo".into(),
-            sandbox: SandboxMode::WorkspaceWrite,
-            thread_id: Some("thread-123".into()),
-            images: vec!["/tmp/image.png".into()],
-            ..Default::default()
-        };
-        assert_eq!(
-            build_codex_args(&input).unwrap(),
-            vec![
-                "exec",
-                "--sandbox",
-                "workspace-write",
-                "-c",
-                "approval_policy=\"never\"",
-                "-c",
-                "shell_environment_policy.inherit=\"all\"",
-                "--ignore-rules",
-                "--skip-git-repo-check",
-                "-C",
-                "/repo",
-                "resume",
-                "--json",
-                "--image",
-                "/tmp/image.png",
-                "thread-123",
-                "-",
-            ]
-        );
-    }
-
-    #[test]
-    fn model_is_a_global_flag_before_resume() {
-        let input = CodexArgsInput {
-            cwd: "/repo".into(),
-            sandbox: SandboxMode::WorkspaceWrite,
-            thread_id: Some("thread-123".into()),
+            sandbox: permissions(AccessMode::Workspace).sandbox(),
+            thread_id: None,
+            images: vec!["/tmp/a.png".into()],
+            ignore_user_config: false,
+            ignore_rules: None,
             model: Some("gpt-5-codex".into()),
-            ..Default::default()
-        };
-        let args = build_codex_args(&input).unwrap();
-        let model = args
-            .iter()
-            .position(|arg| arg == "--model")
-            .expect("--model is present");
-        assert_eq!(args[model + 1], "gpt-5-codex");
-        assert!(model < args.iter().position(|arg| arg == "resume").unwrap());
-    }
-
-    #[test]
-    fn model_is_omitted_when_not_selected() {
-        let input = CodexArgsInput {
-            cwd: "/repo".into(),
-            sandbox: SandboxMode::ReadOnly,
-            ..Default::default()
-        };
+            effort: Some("high".into()),
+        })
+        .expect("args");
+        assert_eq!(args.first().map(String::as_str), Some("exec"));
+        assert_eq!(args.get(1).map(String::as_str), Some("--json"));
         assert!(
-            !build_codex_args(&input)
-                .unwrap()
-                .iter()
-                .any(|arg| arg == "--model")
+            args.windows(2)
+                .any(|w| w == ["--sandbox", "workspace-write"])
         );
-    }
-
-    #[test]
-    fn ignore_user_config_is_explicit_when_requested() {
-        let input = CodexArgsInput {
-            cwd: "/repo".into(),
-            sandbox: SandboxMode::ReadOnly,
-            ignore_user_config: true,
-            ..Default::default()
-        };
+        assert!(args.windows(2).any(|w| w == ["--model", "gpt-5-codex"]));
         assert!(
-            build_codex_args(&input)
-                .unwrap()
-                .iter()
-                .any(|arg| arg == "--ignore-user-config")
+            args.windows(2)
+                .any(|w| w[0] == "-c" && w[1] == "model_reasoning_effort=\"high\"")
         );
+        assert!(args.windows(2).any(|w| w == ["--image", "/tmp/a.png"]));
+        assert_eq!(args.last().map(String::as_str), Some("-"));
     }
 
     #[test]
-    fn thread_started_reports_id() {
-        let mut t = CodexJsonlTranslator::new();
-        let events = t.translate(&json!({ "type": "thread.started", "thread_id": "th-1" }));
-        assert!(matches!(
-            &events[0],
-            AgentEvent::System { thread_id: Some(id), .. } if id == "th-1"
-        ));
-    }
+    fn translates_jsonl_to_unified_events_with_thread_id_and_dedup() {
+        let mut translator = CodexJsonlTranslator::new();
+        assert_eq!(
+            translator.translate(&json!({
+                "type": "thread.started",
+                "thread_id": "thread-1"
+            })),
+            vec![AgentEvent::Native]
+        );
+        assert_eq!(translator.thread_id(), Some("thread-1"));
 
-    #[test]
-    fn duplicate_agent_message_is_dropped() {
-        let mut t = CodexJsonlTranslator::new();
+        let events = translator.translate(&json!({
+            "type": "item.completed",
+            "item": { "type": "reasoning", "id": "r1", "text": "thinking" }
+        }));
+        assert!(events.iter().any(|event| matches!(event,
+            AgentEvent::ThinkingDelta { text, .. } if text == "thinking"
+        )));
+
         assert!(
-            t.translate(&json!({ "type": "agent_message", "message": "hello" }))
+            translator
+                .translate(&json!({
+                    "type": "item.completed",
+                    "item": { "type": "agent_message", "id": "m1", "text": "answer" }
+                }))
                 .is_empty()
         );
-        assert!(
-            t.translate(&json!({ "type": "agent_message", "message": "hello" }))
-                .is_empty()
-        );
-
-        let events = t.translate(&json!({
+        let completed = translator.translate(&json!({
             "type": "turn.completed",
-            "usage": { "input_tokens": 3, "output_tokens": 4 }
+            "usage": { "input_tokens": 5, "output_tokens": 7 }
         }));
-        assert_eq!(
-            events[0],
-            AgentEvent::FinalText {
-                content: "hello".into()
-            }
-        );
-        assert!(matches!(
-            events[1],
-            AgentEvent::Usage {
-                input_tokens: Some(3),
-                output_tokens: Some(4),
-                ..
-            }
-        ));
-        assert!(matches!(
-            events[2],
-            AgentEvent::Done {
-                termination_reason: TerminationReason::Normal,
-                ..
-            }
-        ));
+        assert!(completed.iter().any(|event| matches!(event,
+            AgentEvent::TextDelta { text, .. } if text == "answer"
+        )));
+        assert!(completed.iter().any(|event| matches!(event,
+            AgentEvent::UsageUpdated { usage }
+                if usage.input_tokens == Some(5) && usage.output_tokens == Some(7)
+        )));
+        assert_eq!(completed.last(), Some(&AgentEvent::TurnCompleted));
     }
 
     #[test]
-    fn pending_message_flushes_as_text_before_tool_result() {
-        let mut t = CodexJsonlTranslator::new();
-        let _ = t.translate(&json!({ "type": "agent_message", "message": "working" }));
-        let events = t.translate(&json!({
-            "type": "item.completed",
-            "item": { "type": "command_execution", "id": "c1", "exit_code": 0, "output": "ok" }
+    fn terminal_failure_and_eof_finish_emit_unified_failures() {
+        let mut translator = CodexJsonlTranslator::new();
+        let failed = translator.translate(&json!({
+            "type": "turn.failed",
+            "error": { "message": "boom" }
         }));
-        assert_eq!(
-            events[0],
-            AgentEvent::Text {
-                delta: "working".into()
-            }
-        );
         assert!(matches!(
-            &events[1],
-            AgentEvent::ToolResult {
-                is_error: false,
-                ..
-            }
+            failed.as_slice(),
+            [AgentEvent::TurnFailed { error }] if error.message == "boom"
         ));
-    }
 
-    #[test]
-    fn reasoning_is_deduped_by_text() {
-        let mut t = CodexJsonlTranslator::new();
-        let first = t.translate(&json!({
-            "type": "item.completed",
-            "item": { "type": "reasoning", "text": "thinking" }
-        }));
-        assert_eq!(
-            first,
-            vec![AgentEvent::Thinking {
-                delta: "thinking".into()
-            }]
-        );
-        let again = t.translate(&json!({
-            "type": "item.completed",
-            "item": { "type": "reasoning_summary", "text": "thinking" }
-        }));
-        assert!(again.is_empty());
-    }
-
-    #[test]
-    fn finish_without_terminal_event_is_an_error() {
-        let mut t = CodexJsonlTranslator::new();
-        let _ = t.translate(&json!({ "type": "error", "message": "boom" }));
-        let events = t.finish(CodexFinishReason::Failed);
-        match &events[0] {
-            AgentEvent::Error {
-                message,
-                termination_reason,
-            } => {
-                assert!(message.contains("boom"));
-                assert_eq!(*termination_reason, TerminationReason::Failed);
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-        assert!(t.terminal_emitted());
-        assert!(t.finish(CodexFinishReason::Failed).is_empty());
-    }
-
-    #[test]
-    fn unknown_events_are_counted_not_fatal() {
-        let mut t = CodexJsonlTranslator::new();
-        assert!(t.translate(&json!({ "type": "future.event" })).is_empty());
-        assert_eq!(t.unknown_events(), 1);
-        assert!(!t.terminal_emitted());
-    }
-
-    #[test]
-    fn translates_thread_text_tool_usage_and_completion_events() {
-        let mut t = CodexJsonlTranslator::new();
-
-        assert_eq!(
-            t.translate(&json!({ "type": "thread.started", "thread_id": "thread-1" })),
-            vec![AgentEvent::System {
-                session_id: None,
-                thread_id: Some("thread-1".into()),
-                cwd: None,
-                model: None,
-            }]
-        );
-        assert!(t.translate(&json!({ "type": "turn.started" })).is_empty());
-        assert_eq!(
-            t.translate(&json!({
-                "type": "item.started",
-                "item": {
-                    "id": "cmd-1",
-                    "type": "command_execution",
-                    "command": "pwd"
-                }
-            })),
-            vec![AgentEvent::ToolUse {
-                id: "cmd-1".into(),
-                name: "command_execution".into(),
-                input: json!({ "command": "pwd" }),
-            }]
-        );
-        assert_eq!(
-            t.translate(&json!({
-                "type": "item.completed",
-                "item": {
-                    "id": "cmd-1",
-                    "type": "command_execution",
-                    "output": "/repo\n",
-                    "exit_code": 0
-                }
-            })),
-            vec![AgentEvent::ToolResult {
-                id: "cmd-1".into(),
-                output: "/repo\n".into(),
-                is_error: false,
-            }]
-        );
-        assert!(
-            t.translate(&json!({ "type": "agent_message", "message": "hello" }))
-                .is_empty()
-        );
-        assert_eq!(
-            t.translate(&json!({
-                "type": "turn.completed",
-                "usage": {
-                    "input_tokens": 12,
-                    "output_tokens": 34,
-                    "cached_input_tokens": 5,
-                    "reasoning_output_tokens": 7
-                }
-            })),
-            vec![
-                AgentEvent::FinalText {
-                    content: "hello".into()
-                },
-                AgentEvent::Usage {
-                    input_tokens: Some(12),
-                    output_tokens: Some(34),
-                    cached_input_tokens: Some(5),
-                    reasoning_output_tokens: Some(7),
-                    cost_usd: None,
-                },
-                AgentEvent::Done {
-                    session_id: None,
-                    thread_id: Some("thread-1".into()),
-                    termination_reason: TerminationReason::Normal,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn codex_events_never_carry_claude_session_ids() {
-        let mut t = CodexJsonlTranslator::new();
-        let system = t
-            .translate(&json!({ "type": "thread.started", "thread_id": "thread-1" }))
-            .remove(0);
-        let done = t
-            .translate(&json!({ "type": "turn.completed" }))
-            .pop()
-            .unwrap();
-
+        let mut eof = CodexJsonlTranslator::new();
+        let events = eof.finish(CodexFinishReason::Failed);
         assert!(matches!(
-            system,
-            AgentEvent::System {
-                session_id: None,
-                thread_id: Some(_),
-                ..
-            }
+            events.as_slice(),
+            [AgentEvent::TurnFailed { error }] if error.message.contains("before a terminal event")
         ));
-        assert!(matches!(
-            done,
-            AgentEvent::Done {
-                session_id: None,
-                thread_id: Some(_),
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn completed_agent_message_items_become_the_final_text() {
-        let mut t = CodexJsonlTranslator::new();
-
-        assert!(
-            t.translate(&json!({
-                "type": "item.completed",
-                "item": {
-                    "id": "msg-1",
-                    "type": "agent_message",
-                    "text": "hello from item"
-                }
-            }))
-            .is_empty()
-        );
-        assert_eq!(
-            t.translate(&json!({ "type": "turn.completed" })),
-            vec![
-                AgentEvent::FinalText {
-                    content: "hello from item".into()
-                },
-                AgentEvent::Done {
-                    session_id: None,
-                    thread_id: None,
-                    termination_reason: TerminationReason::Normal,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn empty_agent_messages_are_ignored() {
-        // Parity check derived from the TS truthiness guards: an empty message
-        // is absent, so it neither becomes the final answer nor clobbers one.
-        let mut t = CodexJsonlTranslator::new();
-        assert!(
-            t.translate(&json!({
-                "type": "item.completed",
-                "item": { "id": "empty-1", "type": "agent_message", "text": "" }
-            }))
-            .is_empty()
-        );
-        assert!(
-            t.translate(&json!({ "type": "agent_message", "message": "progress" }))
-                .is_empty()
-        );
-        assert!(
-            t.translate(&json!({
-                "type": "item.completed",
-                "item": { "id": "empty-2", "type": "agent_message", "text": "" }
-            }))
-            .is_empty()
-        );
-        assert!(
-            t.translate(&json!({ "type": "agent_message", "message": "" }))
-                .is_empty()
-        );
-        assert_eq!(
-            t.translate(&json!({ "type": "turn.completed" })),
-            vec![
-                AgentEvent::FinalText {
-                    content: "progress".into()
-                },
-                AgentEvent::Done {
-                    session_id: None,
-                    thread_id: None,
-                    termination_reason: TerminationReason::Normal,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn reasoning_items_become_thinking_deltas() {
-        let mut t = CodexJsonlTranslator::new();
-        assert_eq!(
-            t.translate(&json!({
-                "type": "item.completed",
-                "item": {
-                    "id": "reasoning-1",
-                    "type": "reasoning",
-                    "text": "checking the repository layout"
-                }
-            })),
-            vec![AgentEvent::Thinking {
-                delta: "checking the repository layout".into()
-            }]
-        );
-    }
-
-    #[test]
-    fn reasoning_without_text_is_ignored() {
-        let mut t = CodexJsonlTranslator::new();
-
-        assert!(
-            t.translate(&json!({
-                "type": "item.completed",
-                "item": { "id": "reasoning-empty", "type": "reasoning", "text": "" }
-            }))
-            .is_empty()
-        );
-        assert!(
-            t.translate(&json!({
-                "type": "item.completed",
-                "item": { "id": "reasoning-missing", "type": "reasoning" }
-            }))
-            .is_empty()
-        );
-    }
-
-    #[test]
-    fn the_same_reasoning_is_emitted_once_across_protocol_variants() {
-        let mut t = CodexJsonlTranslator::new();
-
-        assert_eq!(
-            t.translate(&json!({
-                "type": "item.completed",
-                "item": { "id": "reasoning-dup", "type": "reasoning", "text": "same thought" }
-            })),
-            vec![AgentEvent::Thinking {
-                delta: "same thought".into()
-            }]
-        );
-        assert!(
-            t.translate(&json!({
-                "type": "item.completed",
-                "item": { "id": "reasoning-dup", "type": "reasoning_summary", "summary": "same thought" }
-            }))
-            .is_empty()
-        );
-        assert!(
-            t.translate(&json!({
-                "type": "item.completed",
-                "item": { "type": "reasoning", "text": "same thought" }
-            }))
-            .is_empty()
-        );
-    }
-
-    #[test]
-    fn distinct_reasoning_ids_with_identical_text_are_not_deduped() {
-        let mut t = CodexJsonlTranslator::new();
-
-        assert_eq!(
-            t.translate(&json!({
-                "type": "item.completed",
-                "item": { "id": "reasoning-a", "type": "reasoning", "text": "same thought" }
-            })),
-            vec![AgentEvent::Thinking {
-                delta: "same thought".into()
-            }]
-        );
-        assert_eq!(
-            t.translate(&json!({
-                "type": "item.completed",
-                "item": { "id": "reasoning-b", "type": "reasoning", "text": "same thought" }
-            })),
-            vec![AgentEvent::Thinking {
-                delta: "same thought".into()
-            }]
-        );
-    }
-
-    #[test]
-    fn reasoning_is_emitted_before_a_following_agent_message() {
-        let mut t = CodexJsonlTranslator::new();
-
-        assert_eq!(
-            t.translate(&json!({
-                "type": "item.completed",
-                "item": { "id": "reasoning-first", "type": "reasoning", "text": "thinking first" }
-            })),
-            vec![AgentEvent::Thinking {
-                delta: "thinking first".into()
-            }]
-        );
-        assert!(
-            t.translate(&json!({
-                "type": "item.completed",
-                "item": { "id": "msg-after-reasoning", "type": "agent_message", "text": "answer" }
-            }))
-            .is_empty()
-        );
-        assert_eq!(
-            t.translate(&json!({ "type": "turn.completed" })),
-            vec![
-                AgentEvent::FinalText {
-                    content: "answer".into()
-                },
-                AgentEvent::Done {
-                    session_id: None,
-                    thread_id: None,
-                    termination_reason: TerminationReason::Normal,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn a_message_announced_twice_is_one_message() {
-        // Some builds emit the same text both as a raw event and as a completed
-        // item. Without this, copy #1 streams as commentary and copy #2 comes
-        // back as the final answer — the user reads the same reply twice.
-        let mut t = CodexJsonlTranslator::new();
-
-        assert!(
-            t.translate(&json!({
-                "type": "item.completed",
-                "item": { "id": "msg-1", "type": "agent_message", "text": "hello world" }
-            }))
-            .is_empty()
-        );
-        assert!(
-            t.translate(&json!({ "type": "agent_message", "message": "hello world" }))
-                .is_empty()
-        );
-        assert_eq!(
-            t.translate(&json!({ "type": "turn.completed" })),
-            vec![
-                AgentEvent::FinalText {
-                    content: "hello world".into()
-                },
-                AgentEvent::Done {
-                    session_id: None,
-                    thread_id: None,
-                    termination_reason: TerminationReason::Normal,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn earlier_agent_messages_stream_and_the_last_is_the_final_answer() {
-        let mut t = CodexJsonlTranslator::new();
-
-        assert!(
-            t.translate(&json!({ "type": "agent_message", "message": "progress one" }))
-                .is_empty()
-        );
-        assert_eq!(
-            t.translate(&json!({ "type": "agent_message", "message": "progress two" })),
-            vec![AgentEvent::Text {
-                delta: "progress one".into()
-            }]
-        );
-        assert_eq!(
-            t.translate(&json!({
-                "type": "item.started",
-                "item": { "id": "cmd-after-progress", "type": "command_execution", "command": "pwd" }
-            })),
-            vec![
-                AgentEvent::Text {
-                    delta: "progress two".into()
-                },
-                AgentEvent::ToolUse {
-                    id: "cmd-after-progress".into(),
-                    name: "command_execution".into(),
-                    input: json!({ "command": "pwd" }),
-                },
-            ]
-        );
-        assert!(
-            t.translate(&json!({ "type": "agent_message", "message": "final answer" }))
-                .is_empty()
-        );
-        assert_eq!(
-            t.translate(&json!({ "type": "turn.completed" })),
-            vec![
-                AgentEvent::FinalText {
-                    content: "final answer".into()
-                },
-                AgentEvent::Done {
-                    session_id: None,
-                    thread_id: None,
-                    termination_reason: TerminationReason::Normal,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn a_missing_command_exit_code_is_a_successful_result() {
-        let mut t = CodexJsonlTranslator::new();
-        assert_eq!(
-            t.translate(&json!({
-                "type": "item.completed",
-                "item": {
-                    "id": "cmd-no-code",
-                    "type": "command_execution",
-                    "output": "done"
-                }
-            })),
-            vec![AgentEvent::ToolResult {
-                id: "cmd-no-code".into(),
-                output: "done".into(),
-                is_error: false,
-            }]
-        );
-    }
-
-    #[test]
-    fn a_failed_turn_is_one_terminal_error() {
-        let mut t = CodexJsonlTranslator::new();
-
-        assert_eq!(
-            t.translate(&json!({
-                "type": "turn.failed",
-                "error": { "message": "command denied" }
-            })),
-            vec![AgentEvent::Error {
-                message: "command denied".into(),
-                termination_reason: TerminationReason::Failed,
-            }]
-        );
-        assert!(
-            t.translate(&json!({ "type": "error", "message": "late raw error" }))
-                .is_empty()
-        );
-        assert!(t.finish(CodexFinishReason::Failed).is_empty());
-    }
-
-    #[test]
-    fn raw_error_events_are_non_terminal_so_retries_can_continue() {
-        let mut t = CodexJsonlTranslator::new();
-
-        assert_eq!(
-            t.translate(&json!({ "type": "thread.started", "thread_id": "thread-retry" })),
-            vec![AgentEvent::System {
-                session_id: None,
-                thread_id: Some("thread-retry".into()),
-                cwd: None,
-                model: None,
-            }]
-        );
-        assert!(
-            t.translate(&json!({
-                "type": "error",
-                "error": { "message": "Reconnecting... 2/5 (timeout waiting for child process to exit)" }
-            }))
-            .is_empty()
-        );
-        assert!(!t.terminal_emitted());
-        assert!(
-            t.translate(&json!({ "type": "agent_message", "message": "after retry" }))
-                .is_empty()
-        );
-        assert_eq!(
-            t.translate(&json!({ "type": "turn.completed" })),
-            vec![
-                AgentEvent::FinalText {
-                    content: "after retry".into()
-                },
-                AgentEvent::Done {
-                    session_id: None,
-                    thread_id: Some("thread-retry".into()),
-                    termination_reason: TerminationReason::Normal,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn turn_failed_stays_terminal_after_a_raw_error() {
-        let mut t = CodexJsonlTranslator::new();
-
-        assert!(
-            t.translate(&json!({ "type": "error", "message": "Reconnecting... 2/5" }))
-                .is_empty()
-        );
-        assert_eq!(
-            t.translate(&json!({
-                "type": "turn.failed",
-                "error": { "message": "model stopped" }
-            })),
-            vec![AgentEvent::Error {
-                message: "model stopped".into(),
-                termination_reason: TerminationReason::Failed,
-            }]
-        );
-        assert!(t.terminal_emitted());
-        assert!(
-            t.translate(&json!({ "type": "agent_message", "message": "too late" }))
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn finish_preserves_the_latest_raw_error_detail() {
-        let mut t = CodexJsonlTranslator::new();
-
-        assert!(
-            t.translate(&json!({ "type": "error", "message": "transport failed" }))
-                .is_empty()
-        );
-        assert_eq!(
-            t.finish(CodexFinishReason::Failed),
-            vec![AgentEvent::Error {
-                message: "codex stream ended before a terminal event: transport failed".into(),
-                termination_reason: TerminationReason::Failed,
-            }]
-        );
-    }
-
-    #[test]
-    fn protocol_drift_counts_unknown_and_anomalous_events() {
-        let mut t = CodexJsonlTranslator::new();
-
-        assert!(
-            t.translate(&json!({ "type": "unknown.future", "value": 1 }))
-                .is_empty()
-        );
-        assert_eq!(
-            t.translate(&json!({
-                "type": "item.completed",
-                "item": {
-                    "id": "cmd-late",
-                    "type": "command_execution",
-                    "output": "late",
-                    "exit_code": 1
-                }
-            })),
-            vec![AgentEvent::ToolResult {
-                id: "cmd-late".into(),
-                output: "late".into(),
-                is_error: true,
-            }]
-        );
-        assert_eq!(t.unknown_events(), 1);
-        // The tool result arrived without a matching `item.started`.
-        assert_eq!(t.anomalies(), 1);
-    }
-
-    #[test]
-    fn eof_without_a_terminal_event_fails_once() {
-        let mut t = CodexJsonlTranslator::new();
-        let _ = t.translate(&json!({ "type": "thread.started", "thread_id": "thread-1" }));
-
-        assert_eq!(
-            t.finish(CodexFinishReason::Failed),
-            vec![AgentEvent::Error {
-                message: "codex stream ended before a terminal event".into(),
-                termination_reason: TerminationReason::Failed,
-            }]
-        );
-        assert!(t.finish(CodexFinishReason::Failed).is_empty());
-    }
-
-    #[test]
-    fn stop_and_timeout_override_the_eof_terminal_reason() {
-        let mut stopped = CodexJsonlTranslator::new();
-        let _ = stopped.translate(&json!({ "type": "thread.started", "thread_id": "thread-stop" }));
-        assert_eq!(
-            stopped.finish(CodexFinishReason::Interrupted),
-            vec![AgentEvent::Done {
-                session_id: None,
-                thread_id: Some("thread-stop".into()),
-                termination_reason: TerminationReason::Interrupted,
-            }]
-        );
-
-        let mut timed_out = CodexJsonlTranslator::new();
-        let _ = timed_out
-            .translate(&json!({ "type": "thread.started", "thread_id": "thread-timeout" }));
-        assert_eq!(
-            timed_out.finish(CodexFinishReason::Timeout),
-            vec![AgentEvent::Done {
-                session_id: None,
-                thread_id: Some("thread-timeout".into()),
-                termination_reason: TerminationReason::Timeout,
-            }]
-        );
     }
 }

@@ -5,9 +5,8 @@ use larkline_core::ProfileConfig;
 use larkline_core::application::run::RunLimiter;
 use larkline_core::config::{Access, AgentKind};
 use larkline_core::domain::settings::EffectiveSessionSettings;
-use larkline_core::ports::agent::{AgentError, AgentRun};
-use larkline_kernel::domain::acp::AgentRunRequest;
-use larkline_kernel::domain::event::{PermissionResponse, QuestionAnswer};
+use larkline_core::ports::agent::{AgentError, HeadlessAgentOutcome, HeadlessAgentRequest};
+use larkline_kernel::domain::UsageInfo;
 use serde_json::json;
 
 use crate::domain::CommentRef;
@@ -375,50 +374,45 @@ fn prompt_has_three_sections_and_comment_source() {
 
 #[test]
 fn reply_text_strips_markdown_and_caps_at_2000_chars() {
-    let mut view = RunView::default();
-    view.apply(&AgentEvent::FinalText {
-        content:
+    let outcome = CommentAgentOutcome {
+        answer:
             "## 标题\n**粗体** 和 _斜体_ 以及 `代码`\n- 列表\n> 引用\n```rust\nfn main() {}\n```"
                 .into(),
-    });
+        ..Default::default()
+    };
     assert_eq!(
-        comment_reply_text(&view, "Claude Code"),
+        comment_reply_text(&outcome, "Claude Code"),
         "标题\n粗体 和 斜体 以及 代码\n列表\n引用\nfn main() {}"
     );
-
-    let mut view = RunView::default();
-    view.apply(&AgentEvent::FinalText {
-        content: "x".repeat(2_500),
-    });
-    let text = comment_reply_text(&view, "Claude Code");
+    let long = CommentAgentOutcome {
+        answer: "x".repeat(2_500),
+        ..Default::default()
+    };
+    let text = comment_reply_text(&long, "Claude Code");
     assert_eq!(text.chars().count(), 2_000);
     assert!(text.ends_with('…'));
 }
 
 #[test]
 fn reply_text_handles_errors_and_empty_answers() {
-    let mut view = RunView::default();
-    view.apply(&AgentEvent::Error {
-        message: "boom".into(),
-        termination_reason: TerminationReason::Failed,
-    });
+    let error = CommentAgentOutcome {
+        error: Some("boom".into()),
+        ..Default::default()
+    };
     assert_eq!(
-        comment_reply_text(&view, "Claude Code"),
+        comment_reply_text(&error, "Claude Code"),
         "⚠️ Claude Code 报错：boom"
     );
-
     assert_eq!(
-        comment_reply_text(&RunView::default(), "Codex"),
+        comment_reply_text(&CommentAgentOutcome::default(), "Codex"),
         "（无回复内容）"
     );
-
-    let mut timed_out = RunView::default();
-    timed_out.apply(&AgentEvent::Error {
-        message: "运行超时（30 分钟），已终止。".into(),
-        termination_reason: TerminationReason::Timeout,
-    });
+    let timeout = CommentAgentOutcome {
+        timed_out: true,
+        ..Default::default()
+    };
     assert_eq!(
-        comment_reply_text(&timed_out, "Claude Code"),
+        comment_reply_text(&timeout, "Claude Code"),
         "本次评论任务已超时，请重新 @ 我。"
     );
 }
@@ -497,46 +491,6 @@ impl CommentGateway for FakeGateway {
     }
 }
 
-struct ScriptedRun {
-    events: Vec<AgentEvent>,
-}
-
-#[async_trait]
-impl AgentRun for ScriptedRun {
-    async fn next_events(&mut self) -> Option<Vec<AgentEvent>> {
-        if self.events.is_empty() {
-            None
-        } else {
-            Some(std::mem::take(&mut self.events))
-        }
-    }
-
-    async fn respond_to_permission(
-        &mut self,
-        _request_id: &str,
-        _response: PermissionResponse,
-    ) -> Result<(), AgentError> {
-        Ok(())
-    }
-
-    async fn respond_to_question(
-        &mut self,
-        _request_id: &str,
-        _raw_input: &Value,
-        _answers: &[QuestionAnswer],
-    ) -> Result<(), AgentError> {
-        Ok(())
-    }
-
-    async fn close_stdin(&mut self) {}
-
-    async fn finish(&mut self) -> Vec<AgentEvent> {
-        Vec::new()
-    }
-
-    async fn kill(&mut self) {}
-}
-
 struct FakeHost {
     profile: ProfileConfig,
     limiter: Arc<RunLimiter>,
@@ -570,6 +524,10 @@ impl CommentHost for FakeHost {
         self.profile.clone()
     }
 
+    fn profile_name(&self) -> String {
+        "test".to_string()
+    }
+
     fn bot_open_id(&self) -> Option<String> {
         None
     }
@@ -596,7 +554,10 @@ impl CommentHost for FakeHost {
 
     async fn save_session(&self, _scope: &str, _agent: AgentKind, _session_key: &str, _cwd: &str) {}
 
-    async fn start_run(&self, _request: AgentRunRequest) -> Result<Box<dyn AgentRun>, AgentError> {
+    async fn run_headless(
+        &self,
+        _request: HeadlessAgentRequest,
+    ) -> Result<HeadlessAgentOutcome, AgentError> {
         let gate = self.gate.lock().unwrap().take();
         if let Some((started, release)) = gate {
             started.notify_one();
@@ -606,22 +567,17 @@ impl CommentHost for FakeHost {
         let Some(response) = response else {
             return Err(AgentError::new("no scripted comment agent"));
         };
-        Ok(Box::new(ScriptedRun {
-            events: vec![
-                AgentEvent::System {
-                    session_id: Some("sess-comment".to_string()),
-                    thread_id: None,
-                    cwd: None,
-                    model: None,
-                },
-                AgentEvent::FinalText { content: response },
-                AgentEvent::Done {
-                    session_id: Some("sess-comment".to_string()),
-                    thread_id: None,
-                    termination_reason: TerminationReason::Normal,
-                },
-            ],
-        }))
+        Ok(HeadlessAgentOutcome {
+            answer: response,
+            native_session_id: Some("sess-comment".to_string()),
+            usage: UsageInfo {
+                input_tokens: None,
+                output_tokens: None,
+                cached_input_tokens: None,
+                reasoning_output_tokens: None,
+                cost_usd: None,
+            },
+        })
     }
 
     fn run_limiter(&self) -> Arc<RunLimiter> {
@@ -684,7 +640,7 @@ async fn comment_run_holds_a_global_slot_for_the_whole_fake_run() {
         .await
         .expect("scripted comment run finished")
         .expect("comment task");
-    assert_eq!(view.best_answer(), "comment done");
+    assert_eq!(view.answer, "comment done");
     assert_eq!(host.limiter.active(), 0);
     assert!(host.limiter.try_acquire().is_some());
 }
@@ -775,7 +731,7 @@ async fn comment_run_waits_for_the_slot_an_im_run_holds() {
         .await
         .expect("comment run finishes after the slot is released")
         .expect("comment task");
-    assert_eq!(view.best_answer(), "comment done");
+    assert_eq!(view.answer, "comment done");
     assert_eq!(host.limiter.active(), 0);
 }
 

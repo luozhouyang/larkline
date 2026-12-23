@@ -12,14 +12,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
-use crate::event_map::EventMapContext;
+use crate::event_context::EventContext;
 use larkline_core::AgentKind;
 use larkline_core::domain::AgentCapabilities;
 use larkline_core::domain::AgentError;
@@ -351,7 +351,7 @@ impl OmpEventParser {
         self.finished
     }
 
-    pub fn parse_line(&mut self, line: &str, context: &EventMapContext) -> Option<OmpParsedEvent> {
+    pub fn parse_line(&mut self, line: &str, context: &EventContext) -> Option<OmpParsedEvent> {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return None;
@@ -360,7 +360,7 @@ impl OmpEventParser {
         Some(self.parse_value(&value, context))
     }
 
-    pub fn parse_value(&mut self, value: &Value, context: &EventMapContext) -> OmpParsedEvent {
+    pub fn parse_value(&mut self, value: &Value, context: &EventContext) -> OmpParsedEvent {
         let mut out = OmpParsedEvent::default();
         if self.finished {
             return out;
@@ -634,7 +634,7 @@ impl OmpEventParser {
         &mut self,
         payload: &Value,
         outer: &Value,
-        context: &EventMapContext,
+        context: &EventContext,
     ) -> PermissionRequest {
         let request_id = self.request_id(payload, outer);
         let command = string_in(payload, outer, &["command", "cmd"]);
@@ -673,7 +673,7 @@ impl OmpEventParser {
         &mut self,
         payload: &Value,
         outer: &Value,
-        context: &EventMapContext,
+        context: &EventContext,
     ) -> QuestionRequest {
         let request_id = self.request_id(payload, outer);
         let options_source = payload.get("options").or_else(|| outer.get("options"));
@@ -1137,17 +1137,23 @@ enum PendingOmpServerRequest {
     },
 }
 
+fn lock_omp(state: &StdMutex<OmpDriverState>) -> MutexGuard<'_, OmpDriverState> {
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Independent Oh My Pi native provider driver.
 pub struct OmpNativeDriver {
     config: OmpNativeConfig,
-    state: Arc<Mutex<OmpDriverState>>,
+    state: Arc<StdMutex<OmpDriverState>>,
 }
 
 impl OmpNativeDriver {
     pub fn new(config: OmpNativeConfig) -> Self {
         Self {
             config,
-            state: Arc::new(Mutex::new(OmpDriverState {
+            state: Arc::new(StdMutex::new(OmpDriverState {
                 sessions: HashMap::new(),
             })),
         }
@@ -1202,7 +1208,7 @@ impl AgentDriver for OmpNativeDriver {
             session_started_emitted: false,
             active: HashMap::new(),
         };
-        let mut guard = self.state.lock().await;
+        let mut guard = lock_omp(&self.state);
         if guard.sessions.contains_key(&handle.session_id) {
             return Err(AgentError::with_kind(
                 AgentErrorKind::InvalidState,
@@ -1258,7 +1264,7 @@ impl AgentDriver for OmpNativeDriver {
             session_started_emitted: false,
             active: HashMap::new(),
         };
-        let mut guard = self.state.lock().await;
+        let mut guard = lock_omp(&self.state);
         if guard.sessions.contains_key(&handle.session_id) {
             return Err(AgentError::with_kind(
                 AgentErrorKind::InvalidState,
@@ -1290,7 +1296,7 @@ impl AgentDriver for OmpNativeDriver {
         let turn_id = request.turn_id.clone();
         let rendered = render_prompt(&request.content);
         let snapshot = {
-            let mut guard = self.state.lock().await;
+            let mut guard = lock_omp(&self.state);
             let state = guard.sessions.get_mut(&session.session_id).ok_or_else(|| {
                 AgentError::with_kind(
                     AgentErrorKind::InvalidState,
@@ -1341,9 +1347,7 @@ impl AgentDriver for OmpNativeDriver {
         let process = match SpawnedProcess::spawn(&self.config.binary, &args, &snapshot.cwd) {
             Ok(process) => process,
             Err(err) => {
-                self.state
-                    .lock()
-                    .await
+                lock_omp(&self.state)
                     .sessions
                     .get_mut(&session.session_id)
                     .map(|state| state.active.remove(&turn_id));
@@ -1381,7 +1385,7 @@ impl AgentDriver for OmpNativeDriver {
         turn: &TurnHandle,
     ) -> Result<(), AgentError> {
         let commands = {
-            let guard = self.state.lock().await;
+            let guard = lock_omp(&self.state);
             let Some(state) = guard.sessions.get(&session.session_id) else {
                 return Ok(());
             };
@@ -1483,7 +1487,7 @@ impl AgentDriver for OmpNativeDriver {
         session: &AgentSessionHandle,
         request: SetConfigRequest,
     ) -> Result<ConfigSnapshot, AgentError> {
-        let mut guard = self.state.lock().await;
+        let mut guard = lock_omp(&self.state);
         let state = guard.sessions.get_mut(&session.session_id).ok_or_else(|| {
             AgentError::with_kind(
                 AgentErrorKind::InvalidState,
@@ -1508,9 +1512,17 @@ impl AgentDriver for OmpNativeDriver {
         ))
     }
 
+    fn session_native_id(&self, session: &AgentSessionHandle) -> Option<String> {
+        lock_omp(&self.state)
+            .sessions
+            .get(&session.session_id)
+            .and_then(|state| state.native_session_id.clone())
+            .or_else(|| session.native_session_id.clone())
+    }
+
     async fn shutdown(&self) -> Result<(), AgentError> {
         let commands: Vec<mpsc::Sender<OmpTurnCommand>> = {
-            let mut guard = self.state.lock().await;
+            let mut guard = lock_omp(&self.state);
             let mut commands = Vec::new();
             for session in guard.sessions.values_mut() {
                 for (_, active) in session.active.drain() {
@@ -1536,7 +1548,7 @@ impl AgentDriver for OmpNativeDriver {
         for wait in waits {
             let _ = tokio::time::timeout(Duration::from_secs(5), wait).await;
         }
-        self.state.lock().await.sessions.clear();
+        lock_omp(&self.state).sessions.clear();
         Ok(())
     }
 }
@@ -1546,7 +1558,7 @@ impl OmpNativeDriver {
         &self,
         session: &AgentSessionHandle,
     ) -> Result<mpsc::Sender<OmpTurnCommand>, AgentError> {
-        let guard = self.state.lock().await;
+        let guard = lock_omp(&self.state);
         let state = guard.sessions.get(&session.session_id).ok_or_else(|| {
             AgentError::with_kind(
                 AgentErrorKind::InvalidState,
@@ -1586,7 +1598,7 @@ async fn run_omp_turn(
     prompt: String,
     images: Vec<String>,
     mut commands: mpsc::Receiver<OmpTurnCommand>,
-    state: Arc<Mutex<OmpDriverState>>,
+    state: Arc<StdMutex<OmpDriverState>>,
     session_id: SessionId,
     cleanup_turn_id: TurnId,
 ) {
@@ -1608,7 +1620,7 @@ async fn run_omp_turn(
     let mut native_session_id = snapshot.native_session_id.clone();
     let mut terminal = false;
     let mut cancelled = false;
-    let context = EventMapContext {
+    let context = EventContext {
         session_id: snapshot.session_id.clone(),
         agent_session_id: snapshot.agent_session_id.clone(),
         turn_id: turn_id.clone(),
@@ -1796,7 +1808,7 @@ async fn run_omp_turn(
                                 if let Some(metadata) = parsed.metadata
                                     && let Some(session) = metadata.session_id {
                                         native_session_id = Some(session.clone());
-                                        let mut guard = state.lock().await;
+                                        let mut guard = lock_omp(&state);
                                         if let Some(session_state) = guard.sessions.get_mut(&session_id) {
                                             session_state.native_session_id = Some(session);
                                         }
@@ -1956,7 +1968,7 @@ async fn run_omp_turn(
         process.kill().await;
     }
     let sequence = emitter.sequence();
-    let mut guard = state.lock().await;
+    let mut guard = lock_omp(&state);
     if let Some(session_state) = guard.sessions.get_mut(&session_id) {
         session_state.sequence = sequence;
         session_state.native_session_id = native_session_id;
@@ -2044,11 +2056,10 @@ fn omp_question_decline_frame(raw_id: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event_map::EventMapper;
     use larkline_core::domain::agent_event::AgentEvent as UnifiedEvent;
 
-    fn context() -> EventMapContext {
-        EventMapContext::new("s1", "a1", "t1", "omp")
+    fn context() -> EventContext {
+        EventContext::new("s1", "a1", "t1", "omp")
     }
 
     #[test]
@@ -2448,6 +2459,6 @@ mod tests {
         );
         assert_eq!(driver.config().binary, PathBuf::from("/opt/omp"));
         // A stopped driver still answers static queries without spawning.
-        let _ = EventMapper::new(context());
+        assert!(context().has_turn());
     }
 }

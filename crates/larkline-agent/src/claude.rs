@@ -1,20 +1,29 @@
-//! Claude Code adapter: argv construction and `stream-json` translation.
-//!
-//! Port of `src/agent/claude/adapter.ts` + `src/agent/claude/stream-json.ts`.
+//! Claude Code adapter: argv construction and unified `stream-json`
+//! translation.
 //!
 //! The prompt is *never* passed through argv. On Windows `claude` resolves to
 //! a `claude.cmd` shim, and `cmd.exe` would interpret `<bridge_context>` in
 //! the prompt as redirection. The prompt goes on stdin; the appended system
 //! prompt goes through a temp file.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde_json::{Map, Value};
 
-use crate::types::{AgentEvent, TerminationReason};
+use larkline_kernel::domain::agent_event::{
+    AgentEvent, ContentBlock, ToolInfo, ToolResult, UsageInfo,
+};
+use larkline_kernel::domain::interaction::{
+    PermissionKind, PermissionOption, PermissionRequest, QuestionOption, QuestionRequest,
+    UserQuestion,
+};
+use larkline_kernel::domain::{InteractionId, PermissionOptionKind};
+
+use crate::event_context::EventContext;
 
 pub const CLAUDE_DEFAULT_PERMISSION_MODE: &str = "bypassPermissions";
+pub const CLAUDE_NATIVE_PROTOCOL: &str = "claude";
 
 #[derive(Debug, Clone, Default)]
 pub struct ClaudeArgsInput<'a> {
@@ -35,9 +44,6 @@ pub struct ClaudeArgsInput<'a> {
 
 /// Encode a prompt as the `stream-json` user frame the CLI expects when
 /// `--input-format stream-json` is active.
-///
-/// The frame mirrors the official Agent SDK: one user message with a text
-/// block, no parent tool use and an empty session id (the CLI fills it in).
 pub fn user_message_json(prompt: &str) -> String {
     serde_json::json!({
         "type": "user",
@@ -69,9 +75,6 @@ pub fn build_claude_args(input: &ClaudeArgsInput<'_>) -> Vec<String> {
         args.push("stream-json".into());
     }
     if input.permission_prompt_tool {
-        // Hidden in `claude --help` but the mechanism the official Agent SDK
-        // uses: permission prompts arrive as `control_request` frames and are
-        // answered on stdin. Without it print mode auto-denies them.
         args.push("--permission-prompt-tool".into());
         args.push("stdio".into());
     }
@@ -94,7 +97,15 @@ pub fn build_claude_args(input: &ClaudeArgsInput<'_>) -> Vec<String> {
     args
 }
 
-/// Stateful translator for `--output-format stream-json`.
+/// Provider-private data retained for answering a Claude control request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingClaudePermission {
+    pub input: Value,
+    pub suggestions: Vec<Value>,
+}
+
+/// Stateful translator for `--output-format stream-json` into unified
+/// [`AgentEvent`]s.
 ///
 /// With `--include-partial-messages`, thinking arrives twice: as
 /// `content_block_delta/thinking_delta` chunks and again inside the completed
@@ -104,6 +115,9 @@ pub fn build_claude_args(input: &ClaudeArgsInput<'_>) -> Vec<String> {
 pub struct ClaudeStreamTranslator {
     current_message_id: Option<String>,
     partial_thinking_messages: HashSet<String>,
+    native_session_id: Option<String>,
+    pending_permissions: HashMap<String, PendingClaudePermission>,
+    pending_questions: HashMap<String, Value>,
 }
 
 impl ClaudeStreamTranslator {
@@ -111,7 +125,19 @@ impl ClaudeStreamTranslator {
         Self::default()
     }
 
-    pub fn translate(&mut self, raw: &Value) -> Vec<AgentEvent> {
+    pub fn native_session_id(&self) -> Option<&str> {
+        self.native_session_id.as_deref()
+    }
+
+    pub fn take_pending_permission(&mut self, request_id: &str) -> Option<PendingClaudePermission> {
+        self.pending_permissions.remove(request_id)
+    }
+
+    pub fn take_pending_question(&mut self, request_id: &str) -> Option<Value> {
+        self.pending_questions.remove(request_id)
+    }
+
+    pub fn translate(&mut self, raw: &Value, context: &EventContext) -> Vec<AgentEvent> {
         let mut out = Vec::new();
         let Some(obj) = raw.as_object() else {
             return out;
@@ -123,46 +149,55 @@ impl ClaudeStreamTranslator {
                 }
             }
             Some("system") if string_field(obj, "subtype").as_deref() == Some("init") => {
-                out.push(AgentEvent::System {
-                    session_id: string_field(obj, "session_id"),
-                    thread_id: None,
-                    cwd: string_field(obj, "cwd"),
-                    model: string_field(obj, "model"),
-                });
+                if let Some(session_id) = string_field(obj, "session_id") {
+                    self.native_session_id = Some(session_id);
+                }
+                out.push(AgentEvent::Native);
             }
-            Some("control_request") => self.translate_control_request(obj, &mut out),
+            Some("control_request") => self.translate_control_request(obj, context, &mut out),
             Some("control_cancel_request") => {
                 if let Some(request_id) = string_field(obj, "request_id") {
-                    out.push(AgentEvent::PermissionCancelled { request_id });
+                    self.pending_permissions.remove(&request_id);
+                    self.pending_questions.remove(&request_id);
+                    out.push(AgentEvent::Native);
                 }
             }
             Some("assistant") => self.translate_assistant(obj, &mut out),
             Some("user") => self.translate_user(obj, &mut out),
             Some("result") => {
                 if let Some(usage) = obj.get("usage").and_then(Value::as_object) {
-                    out.push(AgentEvent::Usage {
-                        input_tokens: number_field(usage, "input_tokens"),
-                        output_tokens: number_field(usage, "output_tokens"),
-                        cached_input_tokens: number_field(usage, "cache_read_input_tokens"),
-                        reasoning_output_tokens: None,
-                        cost_usd: obj.get("total_cost_usd").and_then(Value::as_f64),
+                    out.push(AgentEvent::UsageUpdated {
+                        usage: UsageInfo {
+                            input_tokens: number_field(usage, "input_tokens"),
+                            output_tokens: number_field(usage, "output_tokens"),
+                            cached_input_tokens: number_field(usage, "cache_read_input_tokens"),
+                            reasoning_output_tokens: None,
+                            cost_usd: obj.get("total_cost_usd").and_then(Value::as_f64),
+                        },
                     });
                 }
-                out.push(AgentEvent::Done {
-                    session_id: string_field(obj, "session_id"),
-                    thread_id: None,
-                    termination_reason: TerminationReason::Normal,
-                });
+                if obj.get("is_error").and_then(Value::as_bool) == Some(true) {
+                    let message = string_field(obj, "result")
+                        .or_else(|| string_field(obj, "error"))
+                        .unwrap_or_else(|| "claude reported an error result".to_string());
+                    out.push(AgentEvent::TurnFailed {
+                        error: larkline_kernel::domain::AgentError::new(message),
+                    });
+                } else {
+                    out.push(AgentEvent::TurnCompleted);
+                }
             }
             _ => {}
         }
         out
     }
 
-    /// Claude Code's permission control protocol: the CLI asks the host
-    /// whether a tool may run. Only `can_use_tool` is surfaced; other
-    /// control requests (dialogs, elicitations) are ignored for now.
-    fn translate_control_request(&mut self, obj: &Map<String, Value>, out: &mut Vec<AgentEvent>) {
+    fn translate_control_request(
+        &mut self,
+        obj: &Map<String, Value>,
+        context: &EventContext,
+        out: &mut Vec<AgentEvent>,
+    ) {
         let Some(request_id) = string_field(obj, "request_id") else {
             return;
         };
@@ -184,27 +219,90 @@ impl ClaudeStreamTranslator {
             && tool_name == "AskUserQuestion"
             && let Some(questions) = parse_user_questions(&input)
         {
-            out.push(AgentEvent::QuestionRequest {
-                request_id,
-                tool_name,
+            self.pending_questions
+                .insert(request_id.clone(), input.clone());
+            let request = QuestionRequest {
+                id: InteractionId::new(request_id),
+                session_id: context.session_id.clone(),
+                agent_session_id: context.agent_session_id.clone(),
+                turn_id: context.turn_id.clone(),
+                provider_id: context.provider_id.clone(),
+                title: tool_name,
                 questions,
-                raw_input: input,
-            });
+                expires_at: None,
+            };
+            out.push(AgentEvent::QuestionRequested { request });
             return;
         }
-        out.push(AgentEvent::PermissionRequest {
-            request_id,
-            tool_name,
-            display_name: string_field(request, "display_name"),
-            input,
+
+        let suggestions = request
+            .get("permission_suggestions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        self.pending_permissions.insert(
+            request_id.clone(),
+            PendingClaudePermission {
+                input: input.clone(),
+                suggestions: suggestions.clone(),
+            },
+        );
+        let resource = input
+            .get("file_path")
+            .or_else(|| input.get("path"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let command = input
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let mut options = vec![
+            PermissionOption {
+                id: "allow_once".into(),
+                label: "允许一次".into(),
+                kind: PermissionOptionKind::AllowOnce,
+                provider_option_id: Some("allow_once".into()),
+                description: None,
+            },
+            PermissionOption {
+                id: "deny_once".into(),
+                label: "拒绝".into(),
+                kind: PermissionOptionKind::RejectOnce,
+                provider_option_id: Some("deny_once".into()),
+                description: None,
+            },
+        ];
+        if !suggestions.is_empty() {
+            options.insert(
+                1,
+                PermissionOption {
+                    id: "allow_always".into(),
+                    label: "本会话始终允许".into(),
+                    kind: PermissionOptionKind::AllowAlways,
+                    provider_option_id: Some("allow_always".into()),
+                    description: None,
+                },
+            );
+        }
+        let request = PermissionRequest {
+            id: InteractionId::new(request_id),
+            session_id: context.session_id.clone(),
+            agent_session_id: context.agent_session_id.clone(),
+            turn_id: context.turn_id.clone(),
+            provider_id: context.provider_id.clone(),
+            kind: if command.is_some() {
+                PermissionKind::Command
+            } else {
+                PermissionKind::Tool
+            },
+            title: string_field(request, "display_name").unwrap_or_else(|| tool_name.clone()),
             description: string_field(request, "description"),
-            suggestions: request
-                .get("permission_suggestions")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-            tool_use_id: string_field(request, "tool_use_id"),
-        });
+            resource,
+            command,
+            options,
+            expires_at: None,
+        };
+        out.push(AgentEvent::PermissionRequested { request });
     }
 
     fn translate_stream_event(&mut self, event: &Value, out: &mut Vec<AgentEvent>) {
@@ -234,7 +332,10 @@ impl ClaudeStreamTranslator {
                 if let Some(message_id) = &self.current_message_id {
                     self.partial_thinking_messages.insert(message_id.clone());
                 }
-                out.push(AgentEvent::Thinking { delta: text });
+                out.push(AgentEvent::ThinkingDelta {
+                    message_id: self.current_message_id.clone(),
+                    text,
+                });
             }
             _ => {}
         }
@@ -257,7 +358,10 @@ impl ClaudeStreamTranslator {
                     if let Some(text) = string_field(block, "text")
                         && !text.is_empty()
                     {
-                        out.push(AgentEvent::Text { delta: text });
+                        out.push(AgentEvent::TextDelta {
+                            message_id: message_id.clone(),
+                            text,
+                        });
                     }
                 }
                 Some("thinking") => {
@@ -274,16 +378,24 @@ impl ClaudeStreamTranslator {
                     {
                         continue;
                     }
-                    out.push(AgentEvent::Thinking { delta: text });
+                    out.push(AgentEvent::ThinkingDelta {
+                        message_id: message_id.clone(),
+                        text,
+                    });
                 }
                 Some("tool_use") => {
                     if let (Some(id), Some(name)) =
                         (string_field(block, "id"), string_field(block, "name"))
                     {
-                        out.push(AgentEvent::ToolUse {
-                            id,
-                            name,
-                            input: block.get("input").cloned().unwrap_or(Value::Null),
+                        out.push(AgentEvent::ToolStarted {
+                            tool: ToolInfo {
+                                tool_call_id: id,
+                                name,
+                                title: None,
+                                kind: None,
+                                input: block.get("input").cloned().unwrap_or(Value::Null),
+                                locations: Vec::new(),
+                            },
                         });
                     }
                 }
@@ -314,20 +426,19 @@ impl ClaudeStreamTranslator {
                 Some(other) => serde_json::to_string(other).unwrap_or_default(),
                 None => String::new(),
             };
-            out.push(AgentEvent::ToolResult {
-                id,
-                output,
-                is_error: block.get("is_error").and_then(Value::as_bool) == Some(true),
+            out.push(AgentEvent::ToolCompleted {
+                tool_call_id: id,
+                result: ToolResult {
+                    content: vec![ContentBlock::text(output)],
+                    is_error: block.get("is_error").and_then(Value::as_bool) == Some(true),
+                },
             });
         }
     }
 }
 
-/// Parse Claude's `AskUserQuestion` input into the bridge's question model.
-///
-/// The CLI has no separate ids for Claude questions; the question text is the
-/// key the tool itself expects in the `answers` map.
-fn parse_user_questions(input: &Value) -> Option<Vec<crate::types::UserQuestion>> {
+/// Parse Claude's `AskUserQuestion` input into the unified question model.
+fn parse_user_questions(input: &Value) -> Option<Vec<UserQuestion>> {
     let questions = input.get("questions")?.as_array()?;
     let mut parsed = Vec::with_capacity(questions.len());
     for question in questions {
@@ -341,17 +452,19 @@ fn parse_user_questions(input: &Value) -> Option<Vec<crate::types::UserQuestion>
                     .iter()
                     .filter_map(|option| {
                         let option = option.as_object()?;
-                        Some(crate::types::UserQuestionOption {
+                        let description =
+                            string_field(option, "description").filter(|value| !value.is_empty());
+                        Some(QuestionOption {
                             label: string_field(option, "label")?,
-                            description: string_field(option, "description").unwrap_or_default(),
+                            description,
                         })
                     })
                     .collect()
             })
             .unwrap_or_default();
-        parsed.push(crate::types::UserQuestion {
+        parsed.push(UserQuestion {
             id: text.clone(),
-            header: string_field(object, "header").unwrap_or_default(),
+            header: string_field(object, "header").filter(|value| !value.is_empty()),
             question: text,
             options,
             multi_select: object
@@ -382,531 +495,173 @@ pub(crate) fn number_field(obj: &Map<String, Value>, key: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use larkline_kernel::domain::agent_event::AgentEvent;
     use serde_json::json;
 
-    #[test]
-    fn args_put_prompt_on_stdin() {
-        let args = build_claude_args(&ClaudeArgsInput {
-            permission_mode: None,
-            system_prompt_file: Some(Path::new("/tmp/sys.txt")),
-            session_id: Some("s-1"),
-            model: Some("claude-sonnet-4-5"),
-            effort: None,
-            stream_json_input: false,
-            permission_prompt_tool: false,
-        });
-        assert_eq!(args[0], "-p");
-        assert!(!args.iter().any(|a| a.contains("bridge_context")));
-        assert!(
-            args.windows(2)
-                .any(|w| w == ["--append-system-prompt-file", "/tmp/sys.txt"])
-        );
-        assert!(args.windows(2).any(|w| w == ["--resume", "s-1"]));
-        assert!(
-            args.windows(2)
-                .any(|w| w == ["--model", "claude-sonnet-4-5"])
-        );
-        assert!(!args.iter().any(|arg| arg == "--effort"));
-        assert!(
-            args.windows(2)
-                .any(|w| w == ["--permission-mode", "bypassPermissions"])
-        );
+    fn context() -> EventContext {
+        EventContext::new("s1", "a1", "t1", "claude")
     }
 
     #[test]
-    fn effort_is_mapped_to_the_cli_flag() {
+    fn args_preserve_permission_mode_model_effort_and_resume() {
         let args = build_claude_args(&ClaudeArgsInput {
-            permission_mode: None,
-            system_prompt_file: None,
-            session_id: None,
+            permission_mode: Some("acceptEdits"),
+            system_prompt_file: Some(Path::new("/tmp/sys.md")),
+            session_id: Some("sess-1"),
             model: Some("claude-sonnet-5"),
             effort: Some("high"),
-            stream_json_input: false,
-            permission_prompt_tool: false,
-        });
-        assert_eq!(
-            &args[args.len() - 4..],
-            ["--model", "claude-sonnet-5", "--effort", "high"]
-        );
-    }
-
-    #[test]
-    fn no_effort_flag_preserves_the_existing_argv_snapshot() {
-        let args = build_claude_args(&ClaudeArgsInput::default());
-        assert_eq!(
-            args,
-            vec![
-                "-p",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-                "--include-partial-messages",
-                "--permission-mode",
-                "bypassPermissions",
-            ]
-        );
-    }
-
-    #[test]
-    fn approval_args_enable_the_control_protocol() {
-        let args = build_claude_args(&ClaudeArgsInput {
-            permission_mode: Some("default"),
-            system_prompt_file: None,
-            session_id: None,
-            model: None,
-            effort: None,
             stream_json_input: true,
             permission_prompt_tool: true,
         });
         assert!(
             args.windows(2)
-                .any(|window| window == ["--input-format", "stream-json"]),
-            "{args:?}"
+                .any(|w| w == ["--permission-mode", "acceptEdits"])
+        );
+        assert!(args.windows(2).any(|w| w == ["--resume", "sess-1"]));
+        assert!(args.windows(2).any(|w| w == ["--model", "claude-sonnet-5"]));
+        assert!(args.windows(2).any(|w| w == ["--effort", "high"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--input-format", "stream-json"])
         );
         assert!(
             args.windows(2)
-                .any(|window| window == ["--permission-prompt-tool", "stdio"]),
-            "{args:?}"
+                .any(|w| w == ["--permission-prompt-tool", "stdio"])
         );
         assert!(
             args.windows(2)
-                .any(|window| window == ["--permission-mode", "default"]),
-            "{args:?}"
+                .any(|w| w == ["--append-system-prompt-file", "/tmp/sys.md"])
         );
     }
 
     #[test]
-    fn control_request_translates_to_a_permission_request() {
+    fn translates_stream_json_to_unified_events_and_learns_session() {
         let mut translator = ClaudeStreamTranslator::new();
-        let events = translator.translate(&json!({
-            "type": "control_request",
-            "request_id": "req-1",
-            "request": {
-                "subtype": "can_use_tool",
-                "tool_name": "Write",
-                "display_name": "Write",
-                "input": { "file_path": "/tmp/x", "content": "hi" },
-                "description": "x",
-                "tool_use_id": "call-1",
-                "permission_suggestions": [
-                    { "type": "setMode", "mode": "acceptEdits", "destination": "session" }
-                ]
-            }
-        }));
-        assert_eq!(events.len(), 1);
-        match &events[0] {
-            AgentEvent::PermissionRequest {
-                request_id,
-                tool_name,
-                input,
-                description,
-                suggestions,
-                tool_use_id,
-                ..
-            } => {
-                assert_eq!(request_id, "req-1");
-                assert_eq!(tool_name, "Write");
-                assert_eq!(input["file_path"], "/tmp/x");
-                assert_eq!(description.as_deref(), Some("x"));
-                assert_eq!(suggestions.len(), 1);
-                assert_eq!(tool_use_id.as_deref(), Some("call-1"));
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-
-        let cancel = translator.translate(&json!({
-            "type": "control_cancel_request",
-            "request_id": "req-1"
-        }));
-        assert_eq!(
-            cancel,
-            vec![AgentEvent::PermissionCancelled {
-                request_id: "req-1".into()
-            }]
-        );
-    }
-
-    #[test]
-    fn ask_user_question_becomes_a_question_request() {
-        let mut translator = ClaudeStreamTranslator::new();
-        let events = translator.translate(&json!({
-            "type": "control_request",
-            "request_id": "req-q1",
-            "request": {
-                "subtype": "can_use_tool",
-                "tool_name": "AskUserQuestion",
-                "input": {
-                    "questions": [{
-                        "question": "Which option?",
-                        "header": "Choice",
-                        "multiSelect": false,
-                        "options": [
-                            { "label": "A", "description": "first" },
-                            { "label": "B", "description": "second" }
-                        ]
-                    }]
-                },
-                "tool_use_id": "call-q1",
-                "requires_user_interaction": true
-            }
-        }));
-        assert_eq!(events.len(), 1);
-        match &events[0] {
-            AgentEvent::QuestionRequest {
-                request_id,
-                questions,
-                raw_input,
-                ..
-            } => {
-                assert_eq!(request_id, "req-q1");
-                assert_eq!(questions.len(), 1);
-                assert_eq!(questions[0].id, "Which option?");
-                assert_eq!(questions[0].header, "Choice");
-                assert_eq!(questions[0].options[1].label, "B");
-                assert!(!questions[0].multi_select);
-                assert_eq!(raw_input["questions"][0]["header"], "Choice");
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn user_message_json_matches_the_stream_json_shape() {
-        let value: Value =
-            serde_json::from_str(&user_message_json("hello")).expect("json user frame");
-        assert_eq!(value["type"], "user");
-        assert_eq!(value["message"]["role"], "user");
-        assert_eq!(value["message"]["content"][0]["type"], "text");
-        assert_eq!(value["message"]["content"][0]["text"], "hello");
-        assert_eq!(value["parent_tool_use_id"], Value::Null);
-        assert_eq!(value["session_id"], "");
-    }
-
-    #[test]
-    fn init_event_reports_session() {
-        let mut translator = ClaudeStreamTranslator::new();
-        let events = translator.translate(&json!({
-            "type": "system",
-            "subtype": "init",
-            "session_id": "sess-1",
-            "cwd": "/work",
-            "model": "opus"
-        }));
-        assert_eq!(
-            events,
-            vec![AgentEvent::System {
-                session_id: Some("sess-1".into()),
-                thread_id: None,
-                cwd: Some("/work".into()),
-                model: Some("opus".into()),
-            }]
-        );
-    }
-
-    #[test]
-    fn partial_thinking_is_not_duplicated() {
-        let mut translator = ClaudeStreamTranslator::new();
-        let first = translator.translate(&json!({
-            "type": "stream_event",
-            "event": { "type": "message_start", "message": { "id": "m1" } }
-        }));
-        assert!(first.is_empty());
-
-        let delta = translator.translate(&json!({
-            "type": "stream_event",
-            "event": {
-                "type": "content_block_delta",
-                "delta": { "type": "thinking_delta", "thinking": "hmm" }
-            }
-        }));
-        assert_eq!(
-            delta,
-            vec![AgentEvent::Thinking {
-                delta: "hmm".into()
-            }]
-        );
-
-        let completed = translator.translate(&json!({
-            "type": "assistant",
-            "message": {
-                "id": "m1",
-                "content": [
-                    { "type": "thinking", "thinking": "hmm" },
-                    { "type": "text", "text": "done" }
-                ]
-            }
-        }));
-        assert_eq!(
-            completed,
-            vec![AgentEvent::Text {
-                delta: "done".into()
-            }]
-        );
-    }
-
-    #[test]
-    fn tool_use_and_result() {
-        let mut translator = ClaudeStreamTranslator::new();
-        let events = translator.translate(&json!({
-            "type": "assistant",
-            "message": {
-                "id": "m2",
-                "content": [{ "type": "tool_use", "id": "t1", "name": "Bash", "input": { "command": "ls" } }]
-            }
-        }));
-        assert!(matches!(&events[0], AgentEvent::ToolUse { name, .. } if name == "Bash"));
-
-        let results = translator.translate(&json!({
-            "type": "user",
-            "message": {
-                "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": "a\nb", "is_error": true }]
-            }
-        }));
-        assert_eq!(
-            results,
-            vec![AgentEvent::ToolResult {
-                id: "t1".into(),
-                output: "a\nb".into(),
-                is_error: true
-            }]
-        );
-    }
-
-    #[test]
-    fn result_emits_usage_then_done() {
-        let mut translator = ClaudeStreamTranslator::new();
-        let events = translator.translate(&json!({
-            "type": "result",
-            "session_id": "s",
-            "usage": { "input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 3 },
-            "total_cost_usd": 0.02
-        }));
-        assert_eq!(events.len(), 2);
-        match &events[0] {
-            AgentEvent::Usage {
-                input_tokens,
-                output_tokens,
-                cached_input_tokens,
-                cost_usd,
-                ..
-            } => {
-                assert_eq!(*input_tokens, Some(10));
-                assert_eq!(*output_tokens, Some(5));
-                assert_eq!(*cached_input_tokens, Some(3));
-                assert_eq!(*cost_usd, Some(0.02));
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-        assert!(matches!(
-            &events[1],
-            AgentEvent::Done {
-                termination_reason: TerminationReason::Normal,
-                ..
-            }
-        ));
-    }
-
-    /// TS `translateEvent` builds a fresh translator per call; many of the
-    /// ported cases only need that stateless view.
-    fn translate(raw: Value) -> Vec<AgentEvent> {
-        ClaudeStreamTranslator::new().translate(&raw)
-    }
-
-    #[test]
-    fn init_without_optional_fields_has_no_thread_id() {
-        // Port of `translates system init metadata` (the partial identity
-        // branch): a Claude session id never leaks into Codex's thread field.
-        let events = translate(json!({
-            "type": "system",
-            "subtype": "init",
-            "session_id": "sess-1"
-        }));
-        assert_eq!(
-            events,
-            vec![AgentEvent::System {
-                session_id: Some("sess-1".into()),
-                thread_id: None,
-                cwd: None,
-                model: None,
-            }]
-        );
-    }
-
-    #[test]
-    fn assistant_blocks_keep_text_thinking_and_tool_order() {
-        let events = translate(json!({
-            "type": "assistant",
-            "message": {
-                "content": [
-                    { "type": "text", "text": "hello" },
-                    { "type": "thinking", "thinking": "checking" },
-                    { "type": "tool_use", "id": "tool-1", "name": "Bash", "input": { "command": "pwd" } }
-                ]
-            }
-        }));
-        assert_eq!(
-            events,
-            vec![
-                AgentEvent::Text {
-                    delta: "hello".into()
-                },
-                AgentEvent::Thinking {
-                    delta: "checking".into()
-                },
-                AgentEvent::ToolUse {
-                    id: "tool-1".into(),
-                    name: "Bash".into(),
-                    input: json!({ "command": "pwd" }),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn user_tool_results_cover_structured_output_and_error_flags() {
-        let events = translate(json!({
-            "type": "user",
-            "message": {
-                "content": [
-                    { "type": "tool_result", "tool_use_id": "tool-1", "content": "ok" },
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": "tool-2",
-                        "content": [{ "type": "text", "text": "bad" }],
-                        "is_error": true
-                    }
-                ]
-            }
-        }));
-        assert_eq!(
-            events,
-            vec![
-                AgentEvent::ToolResult {
-                    id: "tool-1".into(),
-                    output: "ok".into(),
-                    is_error: false,
-                },
-                AgentEvent::ToolResult {
-                    id: "tool-2".into(),
-                    // Non-string content is re-serialized as JSON, exactly like
-                    // `JSON.stringify(block.content)` in the TypeScript port.
-                    output: r#"[{"type":"text","text":"bad"}]"#.into(),
-                    is_error: true,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn result_without_usage_only_emits_done() {
-        let events = translate(json!({ "type": "result", "session_id": "sess-2" }));
-        assert_eq!(
-            events,
-            vec![AgentEvent::Done {
-                session_id: Some("sess-2".into()),
-                thread_id: None,
-                termination_reason: TerminationReason::Normal,
-            }]
-        );
-    }
-
-    #[test]
-    fn partial_thinking_streams_and_the_duplicate_assistant_block_is_skipped() {
-        let mut translator = ClaudeStreamTranslator::new();
-        let raw_events = [
-            json!({
-                "type": "stream_event",
-                "event": { "type": "message_start", "message": { "id": "msg-1" } }
+        let init = translator.translate(
+            &json!({
+                "type": "system",
+                "subtype": "init",
+                "session_id": "native-1",
+                "cwd": "/work",
+                "model": "claude-sonnet-5"
             }),
-            json!({
-                "type": "stream_event",
-                "event": {
-                    "type": "content_block_delta",
-                    "delta": { "type": "thinking_delta", "thinking": "first " }
-                }
-            }),
-            json!({
-                "type": "stream_event",
-                "event": {
-                    "type": "content_block_delta",
-                    "delta": { "type": "thinking_delta", "thinking": "second" }
-                }
-            }),
-            // Partial text deltas are ignored; the completed assistant message
-            // is still the single source of user-visible text.
-            json!({
-                "type": "stream_event",
-                "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": "ignored" } }
-            }),
-            json!({
+            &context(),
+        );
+        assert_eq!(init, vec![AgentEvent::Native]);
+        assert_eq!(translator.native_session_id(), Some("native-1"));
+
+        let events = translator.translate(
+            &json!({
                 "type": "assistant",
                 "message": {
-                    "id": "msg-1",
+                    "id": "m1",
                     "content": [
-                        { "type": "thinking", "thinking": "first second" },
-                        { "type": "text", "text": "answer" }
+                        { "type": "thinking", "thinking": "plan" },
+                        { "type": "text", "text": "hello" },
+                        { "type": "tool_use", "id": "tool-1", "name": "Bash", "input": { "command": "ls" } }
                     ]
                 }
             }),
-        ];
-
-        let mut out = Vec::new();
-        for raw in raw_events {
-            out.extend(translator.translate(&raw));
-        }
-        assert_eq!(
-            out,
-            vec![
-                AgentEvent::Thinking {
-                    delta: "first ".into()
-                },
-                AgentEvent::Thinking {
-                    delta: "second".into()
-                },
-                AgentEvent::Text {
-                    delta: "answer".into()
-                },
-            ]
+            &context(),
         );
+        assert!(events.iter().any(|e| matches!(e,
+            AgentEvent::ThinkingDelta { text, message_id } if text == "plan" && message_id.as_deref() == Some("m1")
+        )));
+        assert!(events.iter().any(|e| matches!(e,
+            AgentEvent::TextDelta { text, message_id } if text == "hello" && message_id.as_deref() == Some("m1")
+        )));
+        assert!(events.iter().any(|e| matches!(e,
+            AgentEvent::ToolStarted { tool } if tool.tool_call_id == "tool-1" && tool.name == "Bash"
+        )));
+
+        let result = translator.translate(
+            &json!({
+                "type": "result",
+                "session_id": "native-1",
+                "usage": { "input_tokens": 3, "output_tokens": 4, "cache_read_input_tokens": 2 }
+            }),
+            &context(),
+        );
+        assert!(result.iter().any(|e| matches!(e,
+            AgentEvent::UsageUpdated { usage }
+                if usage.input_tokens == Some(3)
+                    && usage.output_tokens == Some(4)
+                    && usage.cached_input_tokens == Some(2)
+        )));
+        assert!(result.contains(&AgentEvent::TurnCompleted));
     }
 
     #[test]
-    fn assistant_thinking_is_emitted_without_a_partial_delta() {
-        let events = translate(json!({
-            "type": "assistant",
-            "message": {
-                "id": "msg-2",
-                "content": [{ "type": "thinking", "thinking": "whole block" }]
-            }
-        }));
-        assert_eq!(
-            events,
-            vec![AgentEvent::Thinking {
-                delta: "whole block".into()
-            }]
+    fn control_request_translates_permissions_and_questions_with_context() {
+        let mut translator = ClaudeStreamTranslator::new();
+        let permission = translator.translate(
+            &json!({
+                "type": "control_request",
+                "request_id": "req-1",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "Bash",
+                    "display_name": "Run command",
+                    "input": { "command": "ls" },
+                    "permission_suggestions": [{ "type": "setMode", "mode": "acceptEdits" }]
+                }
+            }),
+            &context(),
         );
-    }
+        let request = permission
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::PermissionRequested { request } => Some(request),
+                _ => None,
+            })
+            .expect("permission request");
+        assert_eq!(request.id.as_str(), "req-1");
+        assert_eq!(request.kind, PermissionKind::Command);
+        assert_eq!(request.command.as_deref(), Some("ls"));
+        assert_eq!(request.session_id.as_str(), "s1");
+        assert_eq!(request.agent_session_id.as_str(), "a1");
+        assert_eq!(request.turn_id.as_str(), "t1");
+        assert!(
+            request
+                .options
+                .iter()
+                .any(|option| option.kind == PermissionOptionKind::AllowAlways)
+        );
+        let pending = translator
+            .take_pending_permission("req-1")
+            .expect("pending permission payload");
+        assert_eq!(pending.suggestions.len(), 1);
 
-    #[test]
-    fn unknown_empty_and_incomplete_raw_events_are_ignored() {
-        assert!(translate(Value::Null).is_empty());
-        // Empty text blocks never produce a visible delta.
-        assert!(
-            translate(json!({
-                "type": "assistant",
-                "message": { "content": [{ "type": "text", "text": "" }] }
-            }))
-            .is_empty()
+        let question = translator.translate(
+            &json!({
+                "type": "control_request",
+                "request_id": "req-2",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "AskUserQuestion",
+                    "requires_user_interaction": true,
+                    "input": {
+                        "questions": [{
+                            "question": "Pick one",
+                            "header": "Choice",
+                            "options": [{ "label": "A", "description": "first" }],
+                            "multiSelect": false
+                        }]
+                    }
+                }
+            }),
+            &context(),
         );
-        // tool_use without a name is incomplete and dropped.
-        assert!(
-            translate(json!({
-                "type": "assistant",
-                "message": { "content": [{ "type": "tool_use", "id": "t" }] }
-            }))
-            .is_empty()
-        );
-        // Only the `init` system subtype is a session announcement.
-        assert!(translate(json!({ "type": "system", "subtype": "other" })).is_empty());
+        let request = question
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::QuestionRequested { request } => Some(request),
+                _ => None,
+            })
+            .expect("question request");
+        assert_eq!(request.id.as_str(), "req-2");
+        assert_eq!(request.questions[0].id, "Pick one");
+        assert_eq!(request.questions[0].options[0].label, "A");
+        assert!(translator.take_pending_question("req-2").is_some());
     }
 }

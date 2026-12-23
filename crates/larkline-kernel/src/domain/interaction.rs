@@ -215,3 +215,105 @@ impl PendingInteraction {
         self.expires_at.is_some_and(|expires_at| now >= expires_at)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Card callback action contracts (shared by core signer and platform adapter)
+// ---------------------------------------------------------------------------
+
+pub const PERMISSION_ACTION_PREFIX: &str = "permission:";
+pub const QUESTION_ACTION_PREFIX: &str = "answer:";
+
+/// Signed action name for one unified permission option button.
+pub fn permission_action(
+    option_index: usize,
+    run_id: u64,
+    request_id: &str,
+    operator: &str,
+) -> String {
+    format!("{PERMISSION_ACTION_PREFIX}{option_index}:{run_id}:{request_id}:{operator}")
+}
+
+/// Whether a callback action addresses a unified permission interaction.
+pub fn is_permission_action(action: &str) -> bool {
+    action.starts_with(PERMISSION_ACTION_PREFIX)
+}
+
+pub struct ParsedPermissionAction<'a> {
+    pub option_index: usize,
+    pub run_id: u64,
+    pub request_id: &'a str,
+    pub operator: &'a str,
+}
+
+pub fn parse_permission_action(action: &str) -> Option<ParsedPermissionAction<'_>> {
+    let rest = action.strip_prefix(PERMISSION_ACTION_PREFIX)?;
+    let mut parts = rest.splitn(4, ':');
+    let option_index = parts.next()?.parse().ok()?;
+    let run_id = parts.next()?.parse().ok()?;
+    let request_id = parts.next()?;
+    let operator = parts.next()?;
+    if request_id.is_empty() || operator.is_empty() {
+        return None;
+    }
+    Some(ParsedPermissionAction {
+        option_index,
+        run_id,
+        request_id,
+        operator,
+    })
+}
+
+/// Signed action name for one unified question option/submit button.
+pub fn question_action(
+    request_id: &str,
+    question_index: usize,
+    option_index: usize,
+    submit: bool,
+    operator: &str,
+    run_id: u64,
+) -> String {
+    format!(
+        "{QUESTION_ACTION_PREFIX}{request_id}:{question_index}:{option_index}:{}:{operator}:{run_id}",
+        if submit { "submit" } else { "option" }
+    )
+}
+
+pub fn is_question_action(action: &str) -> bool {
+    action.starts_with(QUESTION_ACTION_PREFIX)
+}
+
+pub struct ParsedQuestionAction<'a> {
+    pub request_id: &'a str,
+    pub question_index: usize,
+    pub option_index: usize,
+    pub submit: bool,
+    pub operator: &'a str,
+    pub run_id: u64,
+}
+
+pub fn parse_question_action(action: &str) -> Option<ParsedQuestionAction<'_>> {
+    let rest = action.strip_prefix(QUESTION_ACTION_PREFIX)?;
+    let mut parts = rest.splitn(6, ':');
+    let request_id = parts.next()?;
+    let question_index = parts.next()?.parse().ok()?;
+    let option_index = parts.next()?.parse().ok()?;
+    let kind = parts.next()?;
+    let operator = parts.next()?;
+    let run_id = parts.next()?.parse().ok()?;
+    let submit = match kind {
+        "submit" => true,
+        "option" => false,
+        _ => return None,
+    };
+    if request_id.is_empty() || operator.is_empty() {
+        return None;
+    }
+    Some(ParsedQuestionAction {
+        request_id,
+        question_index,
+        option_index,
+        submit,
+        operator,
+        run_id,
+    })
+}

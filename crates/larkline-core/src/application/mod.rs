@@ -17,3 +17,4 @@ pub mod recovery;
 pub mod reply;
 pub mod run;
 pub mod settings;
+pub mod task;

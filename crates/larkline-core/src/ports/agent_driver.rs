@@ -217,5 +217,11 @@ pub trait AgentDriver: Send + Sync {
         request: SetConfigRequest,
     ) -> Result<ConfigSnapshot, AgentError>;
 
+    /// Current native provider session id, which may become known only
+    /// after the first provider metadata event (for example Oh My Pi).
+    fn session_native_id(&self, session: &AgentSessionHandle) -> Option<String> {
+        session.native_session_id.clone()
+    }
+
     async fn shutdown(&self) -> Result<(), AgentError>;
 }

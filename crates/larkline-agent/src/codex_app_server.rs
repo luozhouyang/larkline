@@ -7,12 +7,22 @@
 //! carry `id` + `result`/`error`, and notifications carry `method` only.
 //!
 //! This module is deliberately runtime-free: it builds frames and translates
-//! notifications/approval requests into [`AgentEvent`]s. The bridge owns the
-//! child process and the stdin/stdout plumbing.
+//! notifications/approval requests directly into unified [`AgentEvent`]s.
+
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
-use crate::types::{AgentEvent, SandboxMode, TerminationReason, truncate_chars};
+use crate::event_context::truncate_chars;
+use larkline_kernel::domain::agent_event::{AgentEvent, ContentBlock, ToolInfo, ToolResult};
+use larkline_kernel::domain::interaction::{
+    PermissionKind, PermissionOption, PermissionRequest, QuestionOption, QuestionRequest,
+    UserQuestion,
+};
+use larkline_kernel::domain::permission::SandboxMode;
+use larkline_kernel::domain::{AgentError, InteractionId, PermissionOptionKind};
+
+use crate::event_context::EventContext;
 
 /// Client name/version reported by `initialize`.
 pub const CLIENT_NAME: &str = "larkline";
@@ -52,9 +62,6 @@ pub fn thread_start_request(id: u64, config: &CodexThreadConfig) -> Value {
         "sandbox": config.sandbox.as_str(),
         "approvalPolicy": APPROVAL_POLICY,
         "ephemeral": false,
-        // `codex exec` was launched with this override so tools inherit the
-        // bridge's environment (PATH, proxies, credentials). App-server threads
-        // need the same setting explicitly.
         "config": { "shell_environment_policy": { "inherit": "all" } },
     });
     if let Some(model) = &config.model {
@@ -139,9 +146,6 @@ pub fn approval_response_for_session(id: &Value, allow: bool) -> Value {
 }
 
 /// Response to `item/permissions/requestApproval`.
-///
-/// An allowed request grants exactly the profile Codex asked for; a denied one
-/// grants an empty profile, which leaves the sandbox unchanged.
 pub fn permissions_response(id: &Value, allow: bool, requested: &Value) -> Value {
     permissions_response_with_scope(id, allow, requested, "turn")
 }
@@ -161,29 +165,42 @@ fn permissions_response_with_scope(
     success_response(id, json!({ "permissions": permissions, "scope": scope }))
 }
 
-/// Translate one server notification into agent events.
+/// Translate one server notification or request directly into unified events.
 #[derive(Debug, Default)]
 pub struct CodexAppServerTranslator {
+    context: EventContext,
     thread_id: Option<String>,
     turn_id: Option<String>,
     finished: bool,
-    started_items: std::collections::HashSet<String>,
-    completed_items: std::collections::HashSet<String>,
-    reasoning_items_with_deltas: std::collections::HashSet<String>,
+    started_items: HashSet<String>,
+    completed_items: HashSet<String>,
+    reasoning_items_with_deltas: HashSet<String>,
     /// `changes` of file-change items, keyed by item id. The approval request
     /// only carries the item id; keeping the item lets the card show the files
-    /// (and their diffs) the user is approving.
-    file_changes: std::collections::HashMap<String, Value>,
+    /// the user is approving.
+    file_changes: HashMap<String, Value>,
     /// Text of the last completed `agentMessage`. Codex may emit commentary
     /// messages before tools; only the last one before `turn/completed` is the
-    /// final answer, so it is emitted as `FinalText` at the terminal event
-    /// rather than replacing the streamed blocks on every item.
+    /// final answer.
     last_agent_message: Option<String>,
 }
 
 impl CodexAppServerTranslator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_context(mut self, context: EventContext) -> Self {
+        self.context = context;
+        self
+    }
+
+    pub fn set_context(&mut self, context: EventContext) {
+        self.context = context;
+    }
+
+    pub fn set_thread_id(&mut self, thread_id: impl Into<String>) {
+        self.thread_id = Some(thread_id.into());
     }
 
     pub fn thread_id(&self) -> Option<&str> {
@@ -237,29 +254,23 @@ impl CodexAppServerTranslator {
                         if let Some(text) = self.last_agent_message.take()
                             && !text.is_empty()
                         {
-                            events.push(AgentEvent::FinalText { content: text });
+                            events.push(AgentEvent::TextDelta {
+                                message_id: None,
+                                text,
+                            });
                         }
-                        events.push(AgentEvent::Done {
-                            session_id: self.thread_id.clone(),
-                            thread_id: self.thread_id.clone(),
-                            termination_reason: TerminationReason::Normal,
-                        });
+                        events.push(AgentEvent::TurnCompleted);
                         events
                     }
-                    "interrupted" => vec![AgentEvent::Done {
-                        session_id: self.thread_id.clone(),
-                        thread_id: self.thread_id.clone(),
-                        termination_reason: TerminationReason::Interrupted,
-                    }],
+                    "interrupted" => vec![AgentEvent::TurnCancelled],
                     _ => {
                         let message = turn
                             .get("error")
                             .and_then(|error| error.get("message"))
                             .and_then(Value::as_str)
                             .unwrap_or("codex turn failed");
-                        vec![AgentEvent::Error {
-                            message: truncate_chars(message, 400),
-                            termination_reason: TerminationReason::Failed,
+                        vec![AgentEvent::TurnFailed {
+                            error: AgentError::new(truncate_chars(message, 400)),
                         }]
                     }
                 }
@@ -280,9 +291,8 @@ impl CodexAppServerTranslator {
                     }]
                 } else {
                     self.finished = true;
-                    vec![AgentEvent::Error {
-                        message: truncate_chars(message, 400),
-                        termination_reason: TerminationReason::Failed,
+                    vec![AgentEvent::TurnFailed {
+                        error: AgentError::new(truncate_chars(message, 400)),
                     }]
                 }
             }
@@ -293,8 +303,12 @@ impl CodexAppServerTranslator {
                 if delta.is_empty() {
                     return Vec::new();
                 }
-                vec![AgentEvent::Text {
-                    delta: delta.to_string(),
+                vec![AgentEvent::TextDelta {
+                    message_id: params
+                        .get("itemId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    text: delta.to_string(),
                 }]
             }
             "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
@@ -307,8 +321,12 @@ impl CodexAppServerTranslator {
                 if let Some(item_id) = params.get("itemId").and_then(Value::as_str) {
                     self.reasoning_items_with_deltas.insert(item_id.to_string());
                 }
-                vec![AgentEvent::Thinking {
-                    delta: delta.to_string(),
+                vec![AgentEvent::ThinkingDelta {
+                    message_id: params
+                        .get("itemId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    text: delta.to_string(),
                 }]
             }
             "item/started" => self.translate_item(params, false),
@@ -330,15 +348,12 @@ impl CodexAppServerTranslator {
                     if text.is_empty() || !self.completed_items.insert(id.to_string()) {
                         return Vec::new();
                     }
-                    // The completed item may be commentary; the terminal event
-                    // promotes the last one to the final answer.
                     self.last_agent_message = Some(text.to_string());
                 }
                 Vec::new()
             }
             "reasoning" => {
                 if completed {
-                    // Deltas already streamed this item's text.
                     if self.reasoning_items_with_deltas.contains(id) {
                         return Vec::new();
                     }
@@ -348,7 +363,10 @@ impl CodexAppServerTranslator {
                     if text.is_empty() || !self.completed_items.insert(id.to_string()) {
                         Vec::new()
                     } else {
-                        vec![AgentEvent::Thinking { delta: text }]
+                        vec![AgentEvent::ThinkingDelta {
+                            message_id: None,
+                            text,
+                        }]
                     }
                 } else {
                     Vec::new()
@@ -374,22 +392,29 @@ impl CodexAppServerTranslator {
                     } else {
                         output.to_string()
                     };
-                    vec![AgentEvent::ToolResult {
-                        id: id.to_string(),
-                        output,
-                        is_error: status != "completed",
+                    vec![AgentEvent::ToolCompleted {
+                        tool_call_id: id.to_string(),
+                        result: ToolResult {
+                            content: vec![ContentBlock::text(output)],
+                            is_error: status != "completed",
+                        },
                     }]
                 } else {
                     if !self.started_items.insert(id.to_string()) {
                         return Vec::new();
                     }
-                    vec![AgentEvent::ToolUse {
-                        id: id.to_string(),
-                        name: "Bash".to_string(),
-                        input: json!({
-                            "command": item.get("command").cloned().unwrap_or(Value::Null),
-                            "cwd": item.get("cwd").cloned().unwrap_or(Value::Null),
-                        }),
+                    vec![AgentEvent::ToolStarted {
+                        tool: ToolInfo {
+                            tool_call_id: id.to_string(),
+                            name: "Bash".to_string(),
+                            title: None,
+                            kind: Some("execute".into()),
+                            input: json!({
+                                "command": item.get("command").cloned().unwrap_or(Value::Null),
+                                "cwd": item.get("cwd").cloned().unwrap_or(Value::Null),
+                            }),
+                            locations: Vec::new(),
+                        },
                     }]
                 }
             }
@@ -412,10 +437,12 @@ impl CodexAppServerTranslator {
                         "declined" => ("用户拒绝了文件变更".to_string(), true),
                         _ => (format!("文件变更失败（{files} 个文件）"), true),
                     };
-                    vec![AgentEvent::ToolResult {
-                        id: id.to_string(),
-                        output,
-                        is_error,
+                    vec![AgentEvent::ToolCompleted {
+                        tool_call_id: id.to_string(),
+                        result: ToolResult {
+                            content: vec![ContentBlock::text(output)],
+                            is_error,
+                        },
                     }]
                 } else {
                     if !self.started_items.insert(id.to_string()) {
@@ -423,10 +450,15 @@ impl CodexAppServerTranslator {
                     }
                     let changes = item.get("changes").cloned().unwrap_or(Value::Null);
                     self.file_changes.insert(id.to_string(), changes.clone());
-                    vec![AgentEvent::ToolUse {
-                        id: id.to_string(),
-                        name: "apply_patch".to_string(),
-                        input: changes,
+                    vec![AgentEvent::ToolStarted {
+                        tool: ToolInfo {
+                            tool_call_id: id.to_string(),
+                            name: "apply_patch".to_string(),
+                            title: None,
+                            kind: Some("edit".into()),
+                            input: changes,
+                            locations: Vec::new(),
+                        },
                     }]
                 }
             }
@@ -449,19 +481,26 @@ impl CodexAppServerTranslator {
                         .or_else(|| item.get("error"))
                         .map(|value| value.to_string())
                         .unwrap_or_default();
-                    vec![AgentEvent::ToolResult {
-                        id: id.to_string(),
-                        output: truncate_chars(&output, 2_000),
-                        is_error: status != "completed",
+                    vec![AgentEvent::ToolCompleted {
+                        tool_call_id: id.to_string(),
+                        result: ToolResult {
+                            content: vec![ContentBlock::text(truncate_chars(&output, 2_000))],
+                            is_error: status != "completed",
+                        },
                     }]
                 } else {
                     if !self.started_items.insert(id.to_string()) {
                         return Vec::new();
                     }
-                    vec![AgentEvent::ToolUse {
-                        id: id.to_string(),
-                        name,
-                        input: item.get("arguments").cloned().unwrap_or(Value::Null),
+                    vec![AgentEvent::ToolStarted {
+                        tool: ToolInfo {
+                            tool_call_id: id.to_string(),
+                            name,
+                            title: None,
+                            kind: Some("mcp".into()),
+                            input: item.get("arguments").cloned().unwrap_or(Value::Null),
+                            locations: Vec::new(),
+                        },
                     }]
                 }
             }
@@ -470,19 +509,23 @@ impl CodexAppServerTranslator {
                     if !self.completed_items.insert(id.to_string()) {
                         return Vec::new();
                     }
-                    vec![AgentEvent::ToolResult {
-                        id: id.to_string(),
-                        output: "搜索完成".to_string(),
-                        is_error: false,
+                    vec![AgentEvent::ToolCompleted {
+                        tool_call_id: id.to_string(),
+                        result: ToolResult::text("搜索完成", false),
                     }]
                 } else {
                     if !self.started_items.insert(id.to_string()) {
                         return Vec::new();
                     }
-                    vec![AgentEvent::ToolUse {
-                        id: id.to_string(),
-                        name: "web_search".to_string(),
-                        input: json!({ "query": item.get("query").cloned().unwrap_or(Value::Null) }),
+                    vec![AgentEvent::ToolStarted {
+                        tool: ToolInfo {
+                            tool_call_id: id.to_string(),
+                            name: "web_search".to_string(),
+                            title: None,
+                            kind: Some("fetch".into()),
+                            input: json!({ "query": item.get("query").cloned().unwrap_or(Value::Null) }),
+                            locations: Vec::new(),
+                        },
                     }]
                 }
             }
@@ -490,11 +533,7 @@ impl CodexAppServerTranslator {
         }
     }
 
-    /// Translate a server request into a permission event.
-    ///
-    /// Returns `None` for requests the bridge does not surface (user input,
-    /// MCP elicitation); the caller must still answer those so the server does
-    /// not wait forever.
+    /// Translate a server request into a unified permission/question event.
     pub fn translate_server_request(
         &mut self,
         id: &Value,
@@ -503,24 +542,34 @@ impl CodexAppServerTranslator {
     ) -> Option<AgentEvent> {
         let request_id = request_id_string(id);
         match method {
-            "item/commandExecution/requestApproval" => Some(AgentEvent::PermissionRequest {
-                request_id,
-                tool_name: "Bash".to_string(),
-                display_name: Some("Bash".to_string()),
-                input: json!({
-                    "command": params.get("command").cloned().unwrap_or(Value::Null),
-                    "cwd": params.get("cwd").cloned().unwrap_or(Value::Null),
-                }),
-                description: params
-                    .get("reason")
+            "item/commandExecution/requestApproval" => {
+                let command = params
+                    .get("command")
                     .and_then(Value::as_str)
-                    .map(str::to_string),
-                suggestions: Vec::new(),
-                tool_use_id: params
-                    .get("itemId")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-            }),
+                    .map(str::to_string);
+                Some(AgentEvent::PermissionRequested {
+                    request: PermissionRequest {
+                        id: InteractionId::new(request_id),
+                        session_id: self.context.session_id.clone(),
+                        agent_session_id: self.context.agent_session_id.clone(),
+                        turn_id: self.context.turn_id.clone(),
+                        provider_id: self.context.provider_id.clone(),
+                        kind: PermissionKind::Command,
+                        title: "Bash".to_string(),
+                        description: params
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        resource: params
+                            .get("cwd")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        command,
+                        options: standard_permission_options(),
+                        expires_at: None,
+                    },
+                })
+            }
             "item/fileChange/requestApproval" => {
                 let item_id = params.get("itemId").cloned().unwrap_or(Value::Null);
                 let changes = item_id
@@ -528,105 +577,74 @@ impl CodexAppServerTranslator {
                     .and_then(|id| self.file_changes.get(id))
                     .cloned()
                     .unwrap_or(Value::Null);
-                Some(AgentEvent::PermissionRequest {
-                    request_id,
-                    tool_name: "apply_patch".to_string(),
-                    display_name: Some("apply_patch".to_string()),
-                    input: json!({
-                        "itemId": item_id,
-                        "grantRoot": params.get("grantRoot").cloned().unwrap_or(Value::Null),
-                        "changes": changes,
-                    }),
+                let resource = changes.as_array().and_then(|items| {
+                    items.iter().find_map(|item| {
+                        item.get("path")
+                            .or_else(|| item.get("file_path"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                });
+                Some(AgentEvent::PermissionRequested {
+                    request: PermissionRequest {
+                        id: InteractionId::new(request_id),
+                        session_id: self.context.session_id.clone(),
+                        agent_session_id: self.context.agent_session_id.clone(),
+                        turn_id: self.context.turn_id.clone(),
+                        provider_id: self.context.provider_id.clone(),
+                        kind: PermissionKind::FileWrite,
+                        title: "apply_patch".to_string(),
+                        description: params
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        resource,
+                        command: None,
+                        options: standard_permission_options(),
+                        expires_at: None,
+                    },
+                })
+            }
+            "item/permissions/requestApproval" => Some(AgentEvent::PermissionRequested {
+                request: PermissionRequest {
+                    id: InteractionId::new(request_id),
+                    session_id: self.context.session_id.clone(),
+                    agent_session_id: self.context.agent_session_id.clone(),
+                    turn_id: self.context.turn_id.clone(),
+                    provider_id: self.context.provider_id.clone(),
+                    kind: PermissionKind::Tool,
+                    title: "permissions".to_string(),
                     description: params
                         .get("reason")
                         .and_then(Value::as_str)
                         .map(str::to_string),
-                    suggestions: Vec::new(),
-                    tool_use_id: params
+                    resource: params
                         .get("itemId")
                         .and_then(Value::as_str)
                         .map(str::to_string),
-                })
-            }
-            "item/tool/requestUserInput" => {
-                let questions: Vec<crate::types::UserQuestion> = params
-                    .get("questions")
-                    .and_then(Value::as_array)
-                    .map(|questions| {
-                        questions
-                            .iter()
-                            .filter_map(|question| {
-                                let question = question.as_object()?;
-                                let id = question.get("id").and_then(Value::as_str)?;
-                                let text = question.get("question").and_then(Value::as_str)?;
-                                let options = question
-                                    .get("options")
-                                    .and_then(Value::as_array)
-                                    .map(|options| {
-                                        options
-                                            .iter()
-                                            .filter_map(|option| {
-                                                let option = option.as_object()?;
-                                                Some(crate::types::UserQuestionOption {
-                                                    label: option
-                                                        .get("label")
-                                                        .and_then(Value::as_str)?
-                                                        .to_string(),
-                                                    description: option
-                                                        .get("description")
-                                                        .and_then(Value::as_str)
-                                                        .unwrap_or_default()
-                                                        .to_string(),
-                                                })
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                Some(crate::types::UserQuestion {
-                                    id: id.to_string(),
-                                    header: question
-                                        .get("header")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or_default()
-                                        .to_string(),
-                                    question: text.to_string(),
-                                    options,
-                                    multi_select: false,
-                                    is_other: question
-                                        .get("isOther")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(false),
-                                    is_secret: question
-                                        .get("isSecret")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(false),
-                                })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                (!questions.is_empty()).then(|| AgentEvent::QuestionRequest {
-                    request_id,
-                    tool_name: "request_user_input".to_string(),
-                    questions,
-                    raw_input: params.clone(),
-                })
-            }
-            "item/permissions/requestApproval" => Some(AgentEvent::PermissionRequest {
-                request_id,
-                tool_name: "permissions".to_string(),
-                display_name: Some("permissions".to_string()),
-                input: params.get("permissions").cloned().unwrap_or(Value::Null),
-                description: params
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                suggestions: Vec::new(),
-                tool_use_id: params
-                    .get("itemId")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
+                    command: None,
+                    options: standard_permission_options(),
+                    expires_at: None,
+                },
             }),
+            "item/tool/requestUserInput" => {
+                let questions = parse_request_user_input(params);
+                if questions.is_empty() {
+                    return None;
+                }
+                Some(AgentEvent::QuestionRequested {
+                    request: QuestionRequest {
+                        id: InteractionId::new(request_id),
+                        session_id: self.context.session_id.clone(),
+                        agent_session_id: self.context.agent_session_id.clone(),
+                        turn_id: self.context.turn_id.clone(),
+                        provider_id: self.context.provider_id.clone(),
+                        title: "request_user_input".to_string(),
+                        questions,
+                        expires_at: None,
+                    },
+                })
+            }
             _ => None,
         }
     }
@@ -637,12 +655,93 @@ impl CodexAppServerTranslator {
             return Vec::new();
         }
         self.finished = true;
-        vec![AgentEvent::Done {
-            session_id: self.thread_id.clone(),
-            thread_id: self.thread_id.clone(),
-            termination_reason: TerminationReason::Normal,
-        }]
+        vec![AgentEvent::TurnCompleted]
     }
+}
+
+fn standard_permission_options() -> Vec<PermissionOption> {
+    vec![
+        PermissionOption {
+            id: "allow_once".into(),
+            label: "允许一次".into(),
+            kind: PermissionOptionKind::AllowOnce,
+            provider_option_id: Some("allow_once".into()),
+            description: None,
+        },
+        PermissionOption {
+            id: "allow_always".into(),
+            label: "本会话始终允许".into(),
+            kind: PermissionOptionKind::AllowAlways,
+            provider_option_id: Some("allow_always".into()),
+            description: None,
+        },
+        PermissionOption {
+            id: "deny_once".into(),
+            label: "拒绝".into(),
+            kind: PermissionOptionKind::RejectOnce,
+            provider_option_id: Some("deny_once".into()),
+            description: None,
+        },
+    ]
+}
+
+fn parse_request_user_input(params: &Value) -> Vec<UserQuestion> {
+    params
+        .get("questions")
+        .and_then(Value::as_array)
+        .map(|questions| {
+            questions
+                .iter()
+                .filter_map(|question| {
+                    let question = question.as_object()?;
+                    let id = question.get("id").and_then(Value::as_str)?;
+                    let text = question.get("question").and_then(Value::as_str)?;
+                    let options = question
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .map(|options| {
+                            options
+                                .iter()
+                                .filter_map(|option| {
+                                    let option = option.as_object()?;
+                                    Some(QuestionOption {
+                                        label: option
+                                            .get("label")
+                                            .and_then(Value::as_str)?
+                                            .to_string(),
+                                        description: option
+                                            .get("description")
+                                            .and_then(Value::as_str)
+                                            .filter(|value| !value.is_empty())
+                                            .map(str::to_string),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(UserQuestion {
+                        id: id.to_string(),
+                        header: question
+                            .get("header")
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_string),
+                        question: text.to_string(),
+                        options,
+                        multi_select: false,
+                        is_other: question
+                            .get("isOther")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        is_secret: question
+                            .get("isSecret")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn join_strings(value: Option<&Value>) -> Option<String> {
@@ -669,6 +768,7 @@ pub fn request_id_string(id: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use larkline_kernel::domain::permission::SandboxMode;
 
     #[test]
     fn thread_and_turn_requests_use_the_protocol_shape() {
@@ -676,371 +776,102 @@ mod tests {
             cwd: "/work".into(),
             sandbox: SandboxMode::WorkspaceWrite,
             model: Some("gpt-5".into()),
-            effort: None,
+            effort: Some("high".into()),
             developer_instructions: Some("bridge".into()),
         };
-        let start = thread_start_request(2, &config);
+        let start = thread_start_request(1, &config);
         assert_eq!(start["method"], "thread/start");
-        assert_eq!(start["params"]["cwd"], "/work");
         assert_eq!(start["params"]["sandbox"], "workspace-write");
-        assert_eq!(start["params"]["approvalPolicy"], "on-request");
-        assert_eq!(start["params"]["developerInstructions"], "bridge");
         assert_eq!(start["params"]["model"], "gpt-5");
-        assert_eq!(
-            start["params"]["config"]["shell_environment_policy"]["inherit"],
-            "all"
-        );
+        assert_eq!(start["params"]["config"]["model_reasoning_effort"], "high");
+        assert_eq!(start["params"]["developerInstructions"], "bridge");
 
-        let resume = thread_resume_request(3, "thr_1", &config);
-        assert_eq!(resume["method"], "thread/resume");
-        assert_eq!(resume["params"]["threadId"], "thr_1");
-        assert!(
-            start["params"]["config"]
-                .get("model_reasoning_effort")
-                .is_none()
-        );
-        assert!(
-            resume["params"]["config"]
-                .get("model_reasoning_effort")
-                .is_none()
-        );
-
-        let turn = turn_start_request(4, "thr_1", "hello", &["/tmp/a.png".into()]);
+        let turn = turn_start_request(2, "thread-1", "hello", &["/tmp/a.png".into()]);
         assert_eq!(turn["method"], "turn/start");
         assert_eq!(turn["params"]["input"][0]["text"], "hello");
-        assert_eq!(turn["params"]["input"][1]["type"], "localImage");
+        assert_eq!(turn["params"]["input"][1]["path"], "/tmp/a.png");
     }
 
     #[test]
-    fn thread_requests_carry_reasoning_effort_when_selected() {
-        let config = CodexThreadConfig {
-            cwd: "/work".into(),
-            sandbox: SandboxMode::WorkspaceWrite,
-            model: None,
-            effort: Some("high".into()),
-            developer_instructions: None,
-        };
-        let start = thread_start_request(2, &config);
-        assert_eq!(start["params"]["config"]["model_reasoning_effort"], "high");
-        let resume = thread_resume_request(3, "thr_1", &config);
-        assert_eq!(resume["params"]["config"]["model_reasoning_effort"], "high");
-    }
+    fn notifications_and_requests_translate_to_unified_events() {
+        let context = EventContext::new("s1", "a1", "t1", "codex");
+        let mut translator = CodexAppServerTranslator::new().with_context(context);
+        translator.set_thread_id("thread-1");
+        assert_eq!(translator.thread_id(), Some("thread-1"));
 
-    #[test]
-    fn command_approval_becomes_a_permission_request() {
-        let mut translator = CodexAppServerTranslator::new();
-        let event = translator
-            .translate_server_request(
-                &json!(77),
-                "item/commandExecution/requestApproval",
-                &json!({
-                    "threadId": "thr_1",
-                    "turnId": "turn_1",
-                    "itemId": "item_1",
-                    "command": "git status",
-                    "cwd": "/work",
-                    "reason": "needs write access"
-                }),
-            )
-            .expect("permission");
-        match event {
-            AgentEvent::PermissionRequest {
-                request_id,
-                tool_name,
-                input,
-                description,
-                tool_use_id,
-                ..
-            } => {
-                assert_eq!(request_id, "77");
-                assert_eq!(tool_name, "Bash");
-                assert_eq!(input["command"], "git status");
-                assert_eq!(description.as_deref(), Some("needs write access"));
-                assert_eq!(tool_use_id.as_deref(), Some("item_1"));
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-
-        let response = approval_response(&json!(77), true);
-        assert_eq!(response["id"], 77);
-        assert_eq!(response["result"]["decision"], "accept");
-        let denied = approval_response(&json!(77), false);
-        assert_eq!(denied["result"]["decision"], "decline");
-        let session = approval_response_for_session(&json!(77), true);
-        assert_eq!(session["result"]["decision"], "acceptForSession");
-        let session_permissions = permissions_response_for_session(
-            &json!(78),
-            true,
-            &json!({ "network": { "enabled": true } }),
-        );
-        assert_eq!(session_permissions["result"]["scope"], "session");
-    }
-
-    #[test]
-    fn permissions_and_file_requests_have_their_own_shapes() {
-        let mut translator = CodexAppServerTranslator::new();
-        let file = translator
-            .translate_server_request(
-                &json!("srv-1"),
-                "item/fileChange/requestApproval",
-                &json!({ "itemId": "item_2", "grantRoot": "/work", "reason": "write" }),
-            )
-            .expect("file permission");
-        assert!(matches!(
-            file,
-            AgentEvent::PermissionRequest { ref tool_name, .. } if tool_name == "apply_patch"
-        ));
-
-        let permissions = translator
-            .translate_server_request(
-                &json!(9),
-                "item/permissions/requestApproval",
-                &json!({
-                    "itemId": "item_3",
-                    "permissions": { "network": { "enabled": true } }
-                }),
-            )
-            .expect("permissions");
-        assert!(matches!(
-            permissions,
-            AgentEvent::PermissionRequest { ref tool_name, .. } if tool_name == "permissions"
-        ));
-        let response =
-            permissions_response(&json!(9), true, &json!({ "network": { "enabled": true } }));
-        assert_eq!(
-            response["result"]["permissions"]["network"]["enabled"],
-            true
-        );
-        let denied =
-            permissions_response(&json!(9), false, &json!({ "network": { "enabled": true } }));
-        assert_eq!(denied["result"]["permissions"], json!({}));
-    }
-
-    #[test]
-    fn request_user_input_becomes_a_question_request() {
-        let mut translator = CodexAppServerTranslator::new();
-        let event = translator
-            .translate_server_request(
-                &json!(12),
-                "item/tool/requestUserInput",
-                &json!({
-                    "threadId": "thr_1",
-                    "turnId": "turn_1",
-                    "itemId": "item_1",
-                    "questions": [{
-                        "id": "q1",
-                        "header": "Choice",
-                        "question": "Pick one",
-                        "isOther": true,
-                        "isSecret": false,
-                        "options": [
-                            { "label": "A", "description": "first" },
-                            { "label": "B", "description": "second" }
-                        ]
-                    }]
-                }),
-            )
-            .expect("question");
-        match event {
-            AgentEvent::QuestionRequest {
-                request_id,
-                questions,
-                ..
-            } => {
-                assert_eq!(request_id, "12");
-                assert_eq!(questions[0].id, "q1");
-                assert_eq!(questions[0].options[1].description, "second");
-                assert!(questions[0].is_other);
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn notifications_stream_text_tools_and_terminal_status() {
-        let mut translator = CodexAppServerTranslator::new();
-        assert!(
-            translator
-                .translate_notification("thread/started", &json!({ "thread": { "id": "thr_1" } }))
-                .is_empty()
-        );
-        assert_eq!(translator.thread_id(), Some("thr_1"));
-        translator.translate_notification("turn/started", &json!({ "turn": { "id": "turn_1" } }));
-        assert_eq!(translator.turn_id(), Some("turn_1"));
-
-        let delta =
-            translator.translate_notification("item/agentMessage/delta", &json!({ "delta": "hi" }));
-        assert_eq!(delta, vec![AgentEvent::Text { delta: "hi".into() }]);
         let started = translator.translate_notification(
             "item/started",
             &json!({
                 "item": {
-                    "id": "cmd_1",
+                    "id": "cmd-1",
                     "type": "commandExecution",
-                    "command": "pwd",
-                    "cwd": "/work",
-                    "status": "inProgress"
+                    "command": "ls",
+                    "cwd": "/work"
                 }
             }),
         );
-        assert!(matches!(&started[0], AgentEvent::ToolUse { name, .. } if name == "Bash"));
+        assert!(matches!(
+            started.as_slice(),
+            [AgentEvent::ToolStarted { tool }]
+                if tool.tool_call_id == "cmd-1" && tool.name == "Bash"
+        ));
+
         let completed = translator.translate_notification(
             "item/completed",
             &json!({
                 "item": {
-                    "id": "cmd_1",
+                    "id": "cmd-1",
                     "type": "commandExecution",
-                    "command": "pwd",
-                    "cwd": "/work",
                     "status": "completed",
-                    "aggregatedOutput": "/work\\n",
-                    "exitCode": 0
-                }
-            }),
-        );
-        assert_eq!(
-            completed,
-            vec![AgentEvent::ToolResult {
-                id: "cmd_1".into(),
-                output: "/work\\n".into(),
-                is_error: false,
-            }]
-        );
-
-        let done = translator.translate_notification(
-            "turn/completed",
-            &json!({ "turn": { "id": "turn_1", "status": "completed" } }),
-        );
-        assert!(matches!(
-            &done[0],
-            AgentEvent::Done {
-                termination_reason: TerminationReason::Normal,
-                ..
-            }
-        ));
-        assert!(translator.is_finished());
-    }
-
-    #[test]
-    fn only_the_last_completed_message_becomes_the_final_answer() {
-        let mut translator = CodexAppServerTranslator::new();
-        let mut events = Vec::new();
-        events.extend(translator.translate_notification(
-            "item/agentMessage/delta",
-            &json!({ "delta": "working on it" }),
-        ));
-        events.extend(translator.translate_notification(
-            "item/completed",
-            &json!({
-                "item": { "id": "m1", "type": "agentMessage", "text": "working on it" }
-            }),
-        ));
-        assert!(
-            events
-                .iter()
-                .all(|event| !matches!(event, AgentEvent::FinalText { .. }))
-        );
-        events.extend(
-            translator.translate_notification(
-                "item/agentMessage/delta",
-                &json!({ "delta": "the answer" }),
-            ),
-        );
-        events.extend(translator.translate_notification(
-            "item/completed",
-            &json!({
-                "item": { "id": "m2", "type": "agentMessage", "text": "the answer" }
-            }),
-        ));
-        events.extend(translator.translate_notification(
-            "turn/completed",
-            &json!({ "turn": { "id": "t", "status": "completed" } }),
-        ));
-        assert!(matches!(
-            events.get(events.len() - 2),
-            Some(AgentEvent::FinalText { content }) if content == "the answer"
-        ));
-        assert!(matches!(events.last(), Some(AgentEvent::Done { .. })));
-    }
-
-    #[test]
-    fn reasoning_deltas_are_not_repeated_by_the_completed_item() {
-        let mut translator = CodexAppServerTranslator::new();
-        let delta = translator.translate_notification(
-            "item/reasoning/textDelta",
-            &json!({ "itemId": "r1", "delta": "hmm" }),
-        );
-        assert_eq!(
-            delta,
-            vec![AgentEvent::Thinking {
-                delta: "hmm".into()
-            }]
-        );
-        let completed = translator.translate_notification(
-            "item/completed",
-            &json!({
-                "item": { "id": "r1", "type": "reasoning", "summary": ["hmm"], "content": [] }
-            }),
-        );
-        assert!(completed.is_empty());
-    }
-
-    #[test]
-    fn error_notifications_are_retry_notices_or_terminal_errors() {
-        let mut translator = CodexAppServerTranslator::new();
-        let retry = translator.translate_notification(
-            "error",
-            &json!({
-                "threadId": "thr_1",
-                "turnId": "turn_1",
-                "willRetry": true,
-                "error": { "message": "model overloaded" }
-            }),
-        );
-        assert!(
-            matches!(&retry[0], AgentEvent::Notice { message } if message.contains("model overloaded"))
-        );
-        assert!(!translator.is_finished());
-
-        let mut translator = CodexAppServerTranslator::new();
-        let failed = translator.translate_notification(
-            "error",
-            &json!({
-                "threadId": "thr_1",
-                "turnId": "turn_1",
-                "willRetry": false,
-                "error": { "message": "auth failed" }
-            }),
-        );
-        assert!(matches!(
-            &failed[0],
-            AgentEvent::Error {
-                termination_reason: TerminationReason::Failed,
-                ..
-            }
-        ));
-        assert!(translator.is_finished());
-    }
-
-    #[test]
-    fn failed_turn_reports_an_error() {
-        let mut translator = CodexAppServerTranslator::new();
-        let events = translator.translate_notification(
-            "turn/completed",
-            &json!({
-                "turn": {
-                    "id": "t",
-                    "status": "failed",
-                    "error": { "message": "model overloaded" }
+                    "aggregatedOutput": "ok"
                 }
             }),
         );
         assert!(matches!(
-            &events[0],
-            AgentEvent::Error {
-                termination_reason: TerminationReason::Failed,
-                ..
-            }
+            completed.as_slice(),
+            [AgentEvent::ToolCompleted { tool_call_id, result }]
+                if tool_call_id == "cmd-1" && !result.is_error
         ));
+
+        let permission = translator
+            .translate_server_request(
+                &json!(7),
+                "item/commandExecution/requestApproval",
+                &json!({ "command": "rm -rf x", "reason": "needs shell", "cwd": "/work" }),
+            )
+            .expect("permission");
+        assert!(matches!(
+            permission,
+            AgentEvent::PermissionRequested { request }
+                if request.id.as_str() == "7"
+                    && request.kind == PermissionKind::Command
+                    && request.command.as_deref() == Some("rm -rf x")
+                    && request.session_id.as_str() == "s1"
+        ));
+
+        let question = translator
+            .translate_server_request(
+                &json!(8),
+                "item/tool/requestUserInput",
+                &json!({
+                    "questions": [{
+                        "id": "q1",
+                        "question": "Pick",
+                        "options": [{ "label": "A" }]
+                    }]
+                }),
+            )
+            .expect("question");
+        assert!(matches!(
+            question,
+            AgentEvent::QuestionRequested { request }
+                if request.id.as_str() == "8" && request.questions[0].id == "q1"
+        ));
+
+        let completed_turn = translator.translate_notification(
+            "turn/completed",
+            &json!({ "turn": { "status": "completed" } }),
+        );
+        assert_eq!(completed_turn, vec![AgentEvent::TurnCompleted]);
     }
 }

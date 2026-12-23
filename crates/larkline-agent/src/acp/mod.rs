@@ -42,8 +42,7 @@ pub use translate::{
 pub type InitializeResult = InitializeResponse;
 /// Backwards-compatible name for the SDK `CreateElicitationResponse`.
 pub type ElicitationResponse = CreateElicitationResponse;
-/// Alias for the ACP permission response, avoiding ambiguity with the shared
-/// [`crate::types::PermissionResponse`] parent answer type.
+/// Alias for the ACP permission response.
 pub use protocol::RequestPermissionResponse as AcpPermissionResponse;
 pub mod driver;
 pub mod event_mapper;

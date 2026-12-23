@@ -1,72 +1,60 @@
-//! Agent runtime ports implemented by `larkline-agent`.
+//! Provider-neutral agent runtime catalog and driver access.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde_json::Value;
 
 use larkline_kernel::config::AgentKind;
-use larkline_kernel::domain::acp::AgentRunRequest;
-use larkline_kernel::domain::capabilities::{AgentAvailability, AgentCapabilities};
-use larkline_kernel::domain::event::{AgentEvent, PermissionResponse, QuestionAnswer};
+use larkline_kernel::domain::{
+    AgentAvailability, AgentCapabilities, AgentTransport, ConfigOption, ProfileId, RunPermissions,
+    UsageInfo,
+};
 
+use crate::ports::agent_driver::AgentDriver;
 pub use larkline_kernel::domain::AgentError;
 
-/// One historical session returned by an adapter that supports listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentSessionSummary {
     pub id: String,
     pub title: Option<String>,
-    /// Milliseconds since the Unix epoch when the session was last updated.
     pub updated_at: Option<i64>,
 }
 
-/// One config option currently cached/reported by an adapter runtime.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentConfigOptionView {
-    pub id: String,
-    pub name: String,
-    pub current: Option<String>,
-}
-
-/// Best-effort runtime snapshot for `/status` / `/doctor`. Querying it must
-/// never start a long-lived agent process.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AgentRuntimeSnapshot {
     pub runtime_started: Option<bool>,
     pub version: Option<String>,
+    pub transport: Option<AgentTransport>,
     pub current_model: Option<String>,
     pub current_effort: Option<String>,
-    pub config_options: Vec<AgentConfigOptionView>,
+    pub config_options: Vec<ConfigOption>,
 }
 
-/// A live agent process/run handle.
-#[async_trait]
-pub trait AgentRun: Send {
-    async fn next_events(&mut self) -> Option<Vec<AgentEvent>>;
-
-    async fn respond_to_permission(
-        &mut self,
-        request_id: &str,
-        response: PermissionResponse,
-    ) -> Result<(), AgentError>;
-
-    async fn respond_to_question(
-        &mut self,
-        request_id: &str,
-        raw_input: &Value,
-        answers: &[QuestionAnswer],
-    ) -> Result<(), AgentError>;
-
-    async fn close_stdin(&mut self);
-
-    /// Flush any final synthesized events after the agent exits.
-    async fn finish(&mut self) -> Vec<AgentEvent>;
-
-    async fn kill(&mut self);
+/// Request for one non-interactive (headless) agent turn used by comment and
+/// meeting flows.
+#[derive(Debug, Clone)]
+pub struct HeadlessAgentRequest {
+    pub profile_id: ProfileId,
+    pub scope: String,
+    pub idempotency_key: String,
+    pub kind: AgentKind,
+    pub cwd: PathBuf,
+    pub prompt: String,
+    pub native_session_id: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permissions: RunPermissions,
+    pub images: Vec<String>,
 }
 
-/// Agent catalog and run starter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeadlessAgentOutcome {
+    pub answer: String,
+    pub native_session_id: Option<String>,
+    pub usage: UsageInfo,
+}
+
 #[async_trait]
 pub trait AgentRuntime: Send + Sync {
     fn is_enabled(&self, kind: AgentKind) -> bool;
@@ -75,7 +63,7 @@ pub trait AgentRuntime: Send + Sync {
 
     async fn capabilities(&self, kind: AgentKind, project: Option<&Path>) -> AgentCapabilities;
 
-    fn runtime_snapshot(
+    async fn runtime_snapshot(
         &self,
         kind: AgentKind,
         project: Option<&Path>,
@@ -90,24 +78,20 @@ pub trait AgentRuntime: Send + Sync {
 
     async fn apply_session_config(
         &self,
-        kind: AgentKind,
-        session_id: &str,
-        cwd: &Path,
-        model: Option<&str>,
-        effort: Option<&str>,
-    ) -> Result<(), AgentError>;
+        _kind: AgentKind,
+        _session_id: &str,
+        _cwd: &Path,
+        _model: Option<&str>,
+        _effort: Option<&str>,
+    ) -> Result<(), AgentError> {
+        Ok(())
+    }
 
-    async fn start_run(&self, request: AgentRunRequest) -> Result<Box<dyn AgentRun>, AgentError>;
+    async fn driver(
+        &self,
+        kind: AgentKind,
+        project: Option<&Path>,
+    ) -> Result<Arc<dyn AgentDriver>, AgentError>;
 
     async fn close_all(&self);
 }
-
-/// Convenience type alias matching the shared contract module.
-pub type AgentRunCommand = AgentRunRequest;
-
-/// Default workspace binary path helper for display/tests.
-pub fn binary_path_for(request: &AgentRunRequest) -> Option<&PathBuf> {
-    request.binary.as_ref()
-}
-
-pub fn _assert_path(_: &Path) {}

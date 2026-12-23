@@ -2,8 +2,7 @@
 //!
 //! OpenCode's shared ACP path is `opencode acp`. Provider-specific launch
 //! arguments and environment policy stay here; the generic ACP driver remains
-//! provider-neutral. The legacy [`crate::opencode::OpenCodeAdapter`] is left
-//! untouched and continues to serve existing callers.
+//! provider-neutral.
 
 use std::path::PathBuf;
 use std::time::Duration;

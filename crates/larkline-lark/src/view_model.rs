@@ -1,55 +1,215 @@
 //! Feishu-facing rendering of the unified [`ConversationView`].
 //!
-//! This module consumes only the platform-neutral view model folded by the
-//! core event pipeline. It never reads provider-native payloads, ACP wire
-//! types or agent driver internals: what is not represented in
-//! `ConversationView` cannot leak into a card.
+//! This module is the single run-card renderer. It consumes only the
+//! platform-neutral view model folded by the core event pipeline and emits
+//! CardKit 2.0 payloads; provider-native payloads, legacy run views and ACP
+//! wire types never enter the renderer.
 
-use larkline_core::domain::card::{CardBlock, CardSpec};
+use larkline_core::application::presentation::{
+    CARD_MAX_BYTES, CardRenderOptions, MAX_CARD_TEXT_CHARS, conversation_summary,
+};
+use larkline_core::domain::redaction::redact_sensitive_text;
+use larkline_core::domain::text::{TextRenderOptions, mask_emails, render_conversation_text};
 use larkline_core::domain::view_model::{
     ConversationStatus, ConversationView, InteractionView, MessagePart, ToolView, ToolViewStatus,
     UsageView,
 };
-use larkline_kernel::domain::MessageRole;
 use larkline_kernel::domain::card::RenderedCard;
 use larkline_kernel::domain::interaction::{InteractionPayload, InteractionStatus};
+use larkline_kernel::domain::{ContentBlock, MessageRole};
 use serde_json::{Value, json};
+
+use crate::streaming::STREAMING_ELEMENT_ID;
 
 const MAX_INPUT_CHARS: usize = 180;
 const MAX_OUTPUT_CHARS: usize = 500;
 
-/// Card title for a conversation snapshot.
-pub fn conversation_title(view: &ConversationView) -> String {
-    format!("Agent 会话 · {}", status_label(view.status))
+/// Max characters kept from the aggregated reasoning section.
+pub const REASONING_MAX_CHARS: usize = 3_000;
+/// Reasoning body cap used by the compact size-degradation step.
+pub const SHORT_REASONING_MAX_CHARS: usize = 600;
+/// Suffix appended to a markdown block when the card had to be truncated.
+pub const CARD_TRUNCATION_SUFFIX: &str = "\n\n…（内容过长，卡片已截断）";
+
+/// Redact secrets and mask e-mail addresses before text reaches a card.
+pub(crate) fn mask_sensitive(input: &str) -> String {
+    mask_emails(&redact_sensitive_text(input))
 }
 
-/// Renders a conversation snapshot to the existing platform-neutral card
-/// model (`CardSpec` / `CardBlock`).
-pub fn render_conversation(view: &ConversationView) -> CardSpec {
-    CardSpec::Custom {
-        title: conversation_title(view),
-        blocks: render_conversation_blocks(view),
+pub(crate) fn into_rendered_card(value: Value) -> RenderedCard {
+    RenderedCard::from_value(value).expect("card renderer must produce a valid schema 2.0 card")
+}
+
+fn mask_card_sensitive(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            let masked = mask_sensitive(text);
+            if masked != *text {
+                *text = masked;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(mask_card_sensitive),
+        Value::Object(map) => map.values_mut().for_each(mask_card_sensitive),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 
-/// Renders the ordered card blocks for a conversation snapshot.
+/// Card title for a conversation snapshot.
+pub fn conversation_title(view: &ConversationView) -> String {
+    format!("Agent 会话 · {}", conversation_summary(view))
+}
+
+/// Render the rich CardKit 2.0 card for a conversation snapshot.
 ///
-/// Section order: answer, thinking, tools, plan, diff, usage, interactions,
-/// notices, error, and the streaming/terminal footer. Empty conversations
-/// always produce at least one placeholder block.
-pub fn render_conversation_blocks(view: &ConversationView) -> Vec<CardBlock> {
-    let mut blocks = Vec::new();
+/// Section order is fixed: answer, thinking, tools, plan, diff, usage,
+/// interactions, notices, error, then the streaming/terminal footer. Live
+/// frames can append the metadata note and signed stop button; terminal
+/// frames never carry the stop button.
+pub fn render_conversation_card(
+    view: &ConversationView,
+    options: &CardRenderOptions,
+) -> RenderedCard {
+    let cap = if options.max_bytes == 0 {
+        CARD_MAX_BYTES
+    } else {
+        options.max_bytes
+    };
+    let title = conversation_title(view);
+    let summary = options.summary_override.as_deref().unwrap_or(&title);
+
+    let mut last = Value::Null;
+    for detail in CardDetail::ALL {
+        let mut card = build_card(view, options, detail, summary);
+        // Mask before measuring: masking can grow the payload (`@` -> `[at]`),
+        // and a later truncation must never cut a raw address back open.
+        mask_card_sensitive(&mut card);
+        if json_len(&card) <= cap {
+            return into_rendered_card(card);
+        }
+        last = card;
+    }
+    into_rendered_card(trim_answer_text(last, cap))
+}
+
+/// Render a markdown reply card for `MessageReplyMode::Markdown`.
+///
+/// Unlike the rich card this is a single markdown element carrying the
+/// view's text/markdown body and no interactive controls.
+pub fn render_markdown_card(view: &ConversationView) -> RenderedCard {
+    let rendered = render_conversation_text(view, &TextRenderOptions::default());
+    let content = if rendered.trim().is_empty() {
+        "（没有输出）".to_string()
+    } else {
+        mask_sensitive(&rendered)
+    };
+    let element = json!({
+        "tag": "markdown",
+        "element_id": STREAMING_ELEMENT_ID,
+        "content": content,
+    });
+    into_rendered_card(json!({
+        "schema": "2.0",
+        "config": {
+            "update_multi": true,
+            "streaming_mode": false,
+            "summary": { "content": conversation_title(view) }
+        },
+        "body": { "elements": [element] }
+    }))
+}
+
+fn build_card(
+    view: &ConversationView,
+    options: &CardRenderOptions,
+    detail: CardDetail,
+    summary: &str,
+) -> Value {
+    json!({
+        "schema": "2.0",
+        "config": {
+            "update_multi": true,
+            "streaming_mode": false,
+            "summary": { "content": summary }
+        },
+        "body": { "elements": build_elements(view, options, detail) }
+    })
+}
+
+/// How much of the card survives the size budget.
+///
+/// Variants are ordered from richest to leanest; [`render_conversation_card`]
+/// picks the first one that fits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardDetail {
+    Full,
+    CollapsedTools,
+    ShortReasoning,
+    NoReasoning,
+    NoTools,
+    NoMeta,
+    Minimal,
+}
+
+impl CardDetail {
+    const ALL: [Self; 7] = [
+        Self::Full,
+        Self::CollapsedTools,
+        Self::ShortReasoning,
+        Self::NoReasoning,
+        Self::NoTools,
+        Self::NoMeta,
+        Self::Minimal,
+    ];
+
+    fn reasoning_limit(self) -> Option<usize> {
+        match self {
+            Self::Full | Self::CollapsedTools => Some(REASONING_MAX_CHARS),
+            Self::ShortReasoning => Some(SHORT_REASONING_MAX_CHARS),
+            Self::NoReasoning | Self::NoTools | Self::NoMeta | Self::Minimal => None,
+        }
+    }
+
+    fn tools_mode(self) -> ToolsMode {
+        match self {
+            Self::Full => ToolsMode::Full,
+            Self::CollapsedTools | Self::ShortReasoning | Self::NoReasoning => ToolsMode::Compact,
+            Self::NoTools | Self::NoMeta | Self::Minimal => ToolsMode::Hidden,
+        }
+    }
+
+    fn shows_metadata(self) -> bool {
+        !matches!(self, Self::NoMeta | Self::Minimal)
+    }
+
+    fn shows_streaming_footer(self) -> bool {
+        !matches!(self, Self::Minimal)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolsMode {
+    Full,
+    Compact,
+    Hidden,
+}
+
+fn build_elements(
+    view: &ConversationView,
+    options: &CardRenderOptions,
+    detail: CardDetail,
+) -> Vec<Value> {
+    let mut elements = Vec::new();
 
     let mut answers = Vec::new();
     for message in &view.messages {
         for part in &message.parts {
             match part {
-                MessagePart::Text { text } if !text.is_empty() => {
+                MessagePart::Text { text } if !text.trim().is_empty() => {
                     answers.push(with_role(message.role, text));
                 }
                 MessagePart::Content { block } => {
                     if let Some(rendered) = content_block_text(block)
-                        && !rendered.is_empty()
+                        && !rendered.trim().is_empty()
                     {
                         answers.push(with_role(message.role, &rendered));
                     }
@@ -59,35 +219,54 @@ pub fn render_conversation_blocks(view: &ConversationView) -> Vec<CardBlock> {
         }
     }
     if !answers.is_empty() {
-        blocks.push(CardBlock::Markdown(format!(
-            "**回答**\n{}",
-            answers.join("\n\n")
-        )));
+        let mut element = markdown(truncate_chars(
+            &format!("**回答**\n{}", answers.join("\n\n")),
+            MAX_CARD_TEXT_CHARS,
+        ));
+        if let Some(id) = options
+            .answer_element_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+        {
+            element["element_id"] = json!(id);
+        }
+        elements.push(element);
     }
 
-    let mut thinking = Vec::new();
-    for message in &view.messages {
-        for part in &message.parts {
-            if let MessagePart::Thinking { text } = part
-                && !text.is_empty()
-            {
-                thinking.push(text.trim().to_string());
+    if options.show_reasoning
+        && let Some(limit) = detail.reasoning_limit()
+    {
+        let mut thinking = Vec::new();
+        for message in &view.messages {
+            for part in &message.parts {
+                if let MessagePart::Thinking { text } = part
+                    && !text.trim().is_empty()
+                {
+                    thinking.push(text.trim().to_string());
+                }
             }
         }
-    }
-    if !thinking.is_empty() {
-        blocks.push(CardBlock::Markdown(format!(
-            "**思考**\n{}",
-            thinking.join("\n\n")
-        )));
+        if !thinking.is_empty() {
+            elements.push(markdown(format!(
+                "**思考**\n{}",
+                truncate_chars(&thinking.join("\n\n"), limit)
+            )));
+        }
     }
 
-    if !view.tools.is_empty() {
-        let mut lines = vec!["**工具调用**".to_string()];
-        for tool in &view.tools {
-            lines.push(render_tool(tool));
+    if options.show_tools {
+        match detail.tools_mode() {
+            ToolsMode::Hidden => {}
+            mode if !view.tools.is_empty() => {
+                let compact = mode == ToolsMode::Compact;
+                let mut lines = vec!["**工具调用**".to_string()];
+                for tool in &view.tools {
+                    lines.push(render_tool(tool, compact));
+                }
+                elements.push(markdown(lines.join("\n")));
+            }
+            _ => {}
         }
-        blocks.push(CardBlock::Markdown(lines.join("\n")));
     }
 
     if let Some(plan) = &view.plan {
@@ -105,7 +284,7 @@ pub fn render_conversation_blocks(view: &ConversationView) -> Vec<CardBlock> {
             };
             lines.push(format!("- {marker} {}（{}）", step.title, step.status));
         }
-        blocks.push(CardBlock::Markdown(lines.join("\n")));
+        elements.push(markdown(lines.join("\n")));
     }
 
     if let Some(diff) = &view.diff {
@@ -125,14 +304,11 @@ pub fn render_conversation_blocks(view: &ConversationView) -> Vec<CardBlock> {
                 None => lines.push(format!("- `{}`（新增 {} 行）", file.path, added)),
             }
         }
-        blocks.push(CardBlock::Markdown(lines.join("\n")));
+        elements.push(markdown(lines.join("\n")));
     }
 
     if view.usage.has_data() {
-        blocks.push(CardBlock::Markdown(format!(
-            "**用量**\n{}",
-            render_usage(&view.usage)
-        )));
+        elements.push(markdown(format!("**用量**\n{}", render_usage(&view.usage))));
     }
 
     if !view.interactions.is_empty() {
@@ -140,7 +316,7 @@ pub fn render_conversation_blocks(view: &ConversationView) -> Vec<CardBlock> {
         for interaction in &view.interactions {
             lines.push(render_interaction(interaction));
         }
-        blocks.push(CardBlock::Markdown(lines.join("\n")));
+        elements.push(markdown(lines.join("\n")));
     }
 
     if !view.notices.is_empty() {
@@ -148,79 +324,81 @@ pub fn render_conversation_blocks(view: &ConversationView) -> Vec<CardBlock> {
         for notice in &view.notices {
             lines.push(format!("- {notice}"));
         }
-        blocks.push(CardBlock::Markdown(lines.join("\n")));
+        elements.push(markdown(lines.join("\n")));
     }
 
     if let Some(error) = &view.error {
-        blocks.push(CardBlock::Markdown(format!("**错误**\n{}", error.message)));
+        elements.push(markdown(format!("**错误**\n{}", error.message)));
     }
 
     if view.is_empty() {
-        blocks.push(CardBlock::Markdown(
-            empty_state_text(view.status).to_string(),
-        ));
+        elements.push(notation(empty_state_text(view.status).to_string()));
     }
 
     if view.status.is_active() {
-        blocks.push(CardBlock::Markdown(
-            streaming_state_text(view.status).to_string(),
-        ));
+        if detail.shows_streaming_footer() {
+            elements.push(notation(streaming_state_text(view.status).to_string()));
+        }
     } else if view.status.is_terminal() {
-        blocks.push(CardBlock::Markdown(format!(
+        elements.push(notation(format!(
             "---\n{}",
             terminal_state_text(view.status)
         )));
     }
 
-    if blocks.is_empty() {
-        blocks.push(CardBlock::Text("（暂无内容）".to_string()));
+    if detail.shows_metadata()
+        && let Some(note) = options
+            .metadata_note
+            .as_deref()
+            .map(str::trim)
+            .filter(|note| !note.is_empty())
+    {
+        elements.push(json!({
+            "tag": "note",
+            "elements": [{ "tag": "plain_text", "content": note }]
+        }));
     }
-    blocks
+
+    // The stop button is last, after the footer, on live frames only.
+    if view.status.is_active()
+        && let Some(value) = &options.stop_value
+    {
+        elements.push(stop_button(value.clone()));
+    }
+
+    if let Some(note) = options.trailing_note.as_deref() {
+        let note = note.trim();
+        if !note.is_empty() {
+            elements.retain(|element| element["tag"] != "button");
+            elements.push(notation(note));
+        }
+    }
+
+    if elements.is_empty() {
+        elements.push(notation("（暂无内容）"));
+    }
+    elements
 }
 
-/// Renders a conversation snapshot directly as a CardKit 2.0 payload.
-///
-/// Adapters can send the returned [`RenderedCard`] to Feishu without
-/// re-reading any native event data.
-pub fn render_conversation_card(view: &ConversationView) -> RenderedCard {
-    let title = conversation_title(view);
-    let blocks = render_conversation_blocks(view);
-    let elements: Vec<Value> = blocks.iter().map(card_block_element).collect();
-    let value = json!({
-        "schema": "2.0",
-        "config": {
-            "update_multi": true,
-            "summary": { "content": title }
-        },
-        "body": { "elements": elements }
-    });
-    RenderedCard::from_value(value).expect("conversation card must be valid schema 2.0")
+fn markdown(content: impl Into<String>) -> Value {
+    json!({ "tag": "markdown", "content": content.into() })
 }
 
-fn card_block_element(block: &CardBlock) -> Value {
-    match block {
-        CardBlock::Text(text) => json!({ "tag": "markdown", "content": text }),
-        CardBlock::Markdown(markdown) => json!({ "tag": "markdown", "content": markdown }),
-        CardBlock::Button(button) => json!({
-            "tag": "markdown",
-            "content": format!("[{}]", button.label)
-        }),
-        CardBlock::Form(form) => json!({
-            "tag": "markdown",
-            "content": format!("[表单：{}]", form.fields.iter().map(|field| field.label.as_str()).collect::<Vec<_>>().join(" / "))
-        }),
-    }
+fn notation(content: impl Into<String>) -> Value {
+    json!({
+        "tag": "markdown",
+        "content": content.into(),
+        "text_size": "notation"
+    })
 }
 
-fn status_label(status: ConversationStatus) -> &'static str {
-    match status {
-        ConversationStatus::Idle => "空闲",
-        ConversationStatus::Running => "运行中",
-        ConversationStatus::WaitingForInteraction => "等待交互",
-        ConversationStatus::Completed => "已完成",
-        ConversationStatus::Failed => "失败",
-        ConversationStatus::Cancelled => "已取消",
-    }
+fn stop_button(value: Value) -> Value {
+    json!({
+        "tag": "button",
+        "text": { "tag": "plain_text", "content": "⏹ 终止" },
+        "type": "danger",
+        "behaviors": [{ "type": "callback", "value": value }]
+    })
 }
 
 fn empty_state_text(status: ConversationStatus) -> &'static str {
@@ -259,7 +437,7 @@ fn with_role(role: MessageRole, content: &str) -> String {
     }
 }
 
-fn render_tool(tool: &ToolView) -> String {
+fn render_tool(tool: &ToolView, compact: bool) -> String {
     let (icon, status) = match tool.status {
         ToolViewStatus::Running => ("⏳", "运行中"),
         ToolViewStatus::Completed => ("✅", "完成"),
@@ -269,6 +447,9 @@ fn render_tool(tool: &ToolView) -> String {
         "- {icon} **{}**（{status}）",
         single_line(tool.display_name(), 120)
     );
+    if compact {
+        return out;
+    }
     if let Some(input) = summarize_input(&tool.input) {
         out.push_str(&format!("\n  输入：`{input}`"));
     }
@@ -374,8 +555,7 @@ fn render_interaction(interaction: &InteractionView) -> String {
     }
 }
 
-fn content_block_text(block: &larkline_kernel::domain::ContentBlock) -> Option<String> {
-    use larkline_kernel::domain::ContentBlock;
+fn content_block_text(block: &ContentBlock) -> Option<String> {
     match block {
         ContentBlock::Text { text } => Some(text.clone()),
         ContentBlock::Image { alt, .. } => Some(match alt {
@@ -410,6 +590,92 @@ fn single_line(value: &str, max_chars: usize) -> String {
     }
 }
 
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        value.to_string()
+    } else {
+        let mut out: String = value.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn json_len(value: &Value) -> usize {
+    serde_json::to_vec(value)
+        .map(|bytes| bytes.len())
+        .unwrap_or(usize::MAX)
+}
+
+/// Shrink markdown elements until the serialized card fits `cap`.
+///
+/// Plain markdown elements (answer blocks) are preferred; notation blocks
+/// (such as a pathological terminal notice) are only shrunk when nothing else
+/// remains. Buttons and note elements are never candidates.
+fn trim_answer_text(value: Value, cap: usize) -> Value {
+    let mut value = value;
+    for _ in 0..128 {
+        let len = json_len(&value);
+        if len <= cap {
+            return value;
+        }
+        let Some(elements) = value["body"]["elements"].as_array_mut() else {
+            return value;
+        };
+        let mut best: Option<usize> = None;
+        let mut best_chars = 0;
+        let mut fallback: Option<(usize, usize)> = None;
+        for (index, element) in elements.iter().enumerate() {
+            if element["tag"] != "markdown" {
+                continue;
+            }
+            let chars = element["content"]
+                .as_str()
+                .map(|content| content.chars().count())
+                .unwrap_or(0);
+            if chars == 0 {
+                continue;
+            }
+            if element.get("text_size").is_none() {
+                if chars > best_chars {
+                    best_chars = chars;
+                    best = Some(index);
+                }
+            } else if fallback.is_none_or(|(_, fallback_chars)| chars > fallback_chars) {
+                fallback = Some((index, chars));
+            }
+        }
+        let (index, best_chars) = match best {
+            Some(index) => (index, best_chars),
+            None => match fallback {
+                Some((index, chars)) => (index, chars),
+                None => return value,
+            },
+        };
+        if best_chars == 0 {
+            return value;
+        }
+        let overflow = len.saturating_sub(cap);
+        let already_suffixed = elements[index]["content"]
+            .as_str()
+            .is_some_and(|content| content.ends_with(CARD_TRUNCATION_SUFFIX));
+        let reserve = if already_suffixed {
+            0
+        } else {
+            CARD_TRUNCATION_SUFFIX.len()
+        };
+        let drop_chars = ((overflow + reserve) / 3).max(1) + 1;
+        let content = elements[index]["content"].as_str().unwrap_or_default();
+        let body = content
+            .strip_suffix(CARD_TRUNCATION_SUFFIX)
+            .unwrap_or(content);
+        let keep = body.chars().count().saturating_sub(drop_chars);
+        let mut next: String = body.chars().take(keep).collect();
+        next.push_str(CARD_TRUNCATION_SUFFIX);
+        elements[index]["content"] = Value::String(next);
+    }
+    value
+}
+
 /// Whether the view has any content that would be rendered (excluding the
 /// status/footer blocks).
 pub fn has_visible_sections(view: &ConversationView) -> bool {
@@ -428,20 +694,13 @@ pub fn has_visible_sections(view: &ConversationView) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use larkline_core::domain::agent_event::{AgentDiff, AgentPlan, DiffFile, PlanStep};
     use larkline_core::domain::view_model::{
-        ConversationView, InteractionView, MessageStatus, MessageView, ToolView, ToolViewStatus,
+        ConversationStatus, ConversationView, MessageStatus, MessageView, ToolView, ToolViewStatus,
         UsageView,
     };
-    use larkline_kernel::domain::agent_event::ContentBlock;
-    use larkline_kernel::domain::ids::{
-        AgentSessionRecordId, InteractionId, ProviderId, SessionId, TurnId,
-    };
-    use larkline_kernel::domain::interaction::{
-        InteractionPayload, PermissionKind, PermissionOption, PermissionRequest, QuestionOption,
-        QuestionRequest, UserQuestion,
-    };
-    use larkline_kernel::domain::permission::PermissionOptionKind;
+    use larkline_kernel::domain::agent_event::{AgentDiff, AgentPlan, DiffFile, PlanStep};
+    use larkline_kernel::domain::ids::{AgentSessionRecordId, SessionId};
+    use serde_json::json;
 
     macro_rules! timestamp {
         () => {
@@ -456,34 +715,15 @@ mod tests {
         )
     }
 
-    fn joined(blocks: &[CardBlock]) -> String {
-        blocks
-            .iter()
-            .map(|block| match block {
-                CardBlock::Text(text) => text.clone(),
-                CardBlock::Markdown(markdown) => markdown.clone(),
-                CardBlock::Button(button) => button.label.clone(),
-                CardBlock::Form(form) => form
-                    .fields
-                    .iter()
-                    .map(|field| field.label.clone())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
     fn rich_view() -> ConversationView {
         let mut view = base_view();
         view.status = ConversationStatus::Running;
-        view.version = 7;
         view.messages.push(MessageView {
             id: "m1".into(),
             role: MessageRole::Assistant,
             parts: vec![
                 MessagePart::Thinking {
-                    text: "consider the tests".into(),
+                    text: "consider the tests for alice@example.com".into(),
                 },
                 MessagePart::Text {
                     text: "final answer".into(),
@@ -526,72 +766,24 @@ mod tests {
             reasoning_output_tokens: None,
             cost_usd: Some(0.0012),
         };
-        let turn = TurnId::new("turn-1");
-        view.interactions.push(InteractionView {
-            id: InteractionId::new("perm-1"),
-            provider_id: ProviderId::new("pi"),
-            turn_id: turn.clone(),
-            status: InteractionStatus::Pending,
-            payload: InteractionPayload::Permission(PermissionRequest {
-                id: InteractionId::new("perm-1"),
-                session_id: SessionId::new("sess-1"),
-                agent_session_id: AgentSessionRecordId::new("agent-1"),
-                turn_id: turn.clone(),
-                provider_id: ProviderId::new("pi"),
-                kind: PermissionKind::Tool,
-                title: "Run command".into(),
-                description: Some("Needs shell access".into()),
-                resource: None,
-                command: Some("cargo test".into()),
-                options: vec![PermissionOption {
-                    id: "allow".into(),
-                    label: "允许".into(),
-                    kind: PermissionOptionKind::AllowOnce,
-                    provider_option_id: None,
-                    description: None,
-                }],
-                expires_at: None,
-            }),
-            requested_at: timestamp!(),
-            resolved_at: None,
-        });
-        view.interactions.push(InteractionView {
-            id: InteractionId::new("q-1"),
-            provider_id: ProviderId::new("pi"),
-            turn_id: turn,
-            status: InteractionStatus::Pending,
-            payload: InteractionPayload::Question(QuestionRequest {
-                id: InteractionId::new("q-1"),
-                session_id: SessionId::new("sess-1"),
-                agent_session_id: AgentSessionRecordId::new("agent-1"),
-                turn_id: TurnId::new("turn-1"),
-                provider_id: ProviderId::new("pi"),
-                title: "Pick a mode".into(),
-                questions: vec![UserQuestion {
-                    id: "q".into(),
-                    header: None,
-                    question: "Which mode?".into(),
-                    options: vec![QuestionOption {
-                        label: "fast".into(),
-                        description: None,
-                    }],
-                    multi_select: false,
-                    is_other: false,
-                    is_secret: false,
-                }],
-                expires_at: None,
-            }),
-            requested_at: timestamp!(),
-            resolved_at: None,
-        });
         view
     }
 
+    fn payload(view: &ConversationView, options: &CardRenderOptions) -> String {
+        serde_json::to_string(render_conversation_card(view, options).as_value()).unwrap()
+    }
+
     #[test]
-    fn renders_all_sections_in_order() {
+    fn renders_sections_and_options_in_order() {
         let view = rich_view();
-        let blocks = render_conversation_blocks(&view);
-        let text = joined(&blocks);
+        let options = CardRenderOptions {
+            metadata_note: Some("Claude Code · 运行中 · 0.1s".into()),
+            stop_value: Some(json!({"__bridge_cb": true, "action": "stop", "token": "tk"})),
+            answer_element_id: Some("stream_md".into()),
+            ..CardRenderOptions::default()
+        };
+        let card = render_conversation_card(&view, &options);
+        let text = serde_json::to_string(card.as_value()).unwrap();
         for needle in [
             "**回答**",
             "final answer",
@@ -606,13 +798,24 @@ mod tests {
             "src/lib.rs",
             "**用量**",
             "输入 10",
-            "输出 20",
-            "**交互**",
-            "Run command",
-            "Which mode?",
+            "正在生成",
+            "Claude Code",
+            "__bridge_cb",
+            "⏹ 终止",
         ] {
             assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
         }
+        assert!(!text.contains("alice@example.com"), "{text}");
+        assert!(text.contains("a[at]example.com"), "{text}");
+
+        let elements = card.as_value()["body"]["elements"].as_array().unwrap();
+        let answer = elements
+            .iter()
+            .find(|element| element.get("element_id").is_some())
+            .expect("answer element id");
+        assert_eq!(answer["element_id"], "stream_md");
+        assert_eq!(elements.last().unwrap()["tag"], "button");
+
         let positions: Vec<usize> = [
             "**回答**",
             "**思考**",
@@ -620,7 +823,6 @@ mod tests {
             "**计划**",
             "**变更**",
             "**用量**",
-            "**交互**",
         ]
         .iter()
         .map(|needle| text.find(needle).unwrap())
@@ -628,100 +830,104 @@ mod tests {
         let mut sorted = positions.clone();
         sorted.sort();
         assert_eq!(positions, sorted);
-        // Streaming view carries a non-terminal footer.
-        assert!(text.contains("正在生成"));
-        assert!(!text.contains("已完成"));
     }
 
     #[test]
-    fn renders_card_spec_and_cardkit_payload() {
-        let view = rich_view();
-        let spec = render_conversation(&view);
-        match spec {
-            CardSpec::Custom { title, blocks } => {
-                assert!(title.contains("运行中"));
-                assert!(blocks.len() >= 7);
-            }
-            other => panic!("unexpected spec: {other:?}"),
-        }
-        let card = render_conversation_card(&view);
-        assert_eq!(card.as_value()["schema"], "2.0");
-        let elements = card.as_value()["body"]["elements"].as_array().unwrap();
-        assert_eq!(elements.len(), render_conversation_blocks(&view).len());
-        assert!(elements.iter().any(|element| {
-            element["content"]
-                .as_str()
-                .is_some_and(|content| content.contains("final answer"))
-        }));
+    fn honours_visibility_switches_and_terminal_frames_drop_stop_and_metadata() {
+        let mut view = rich_view();
+        view.status = ConversationStatus::Completed;
+        let options = CardRenderOptions {
+            show_reasoning: false,
+            show_tools: false,
+            metadata_note: Some("Claude Code · 已完成".into()),
+            stop_value: Some(json!({"action": "stop"})),
+            ..CardRenderOptions::default()
+        };
+        let text = payload(&view, &options);
+        assert!(text.contains("final answer"), "{text}");
+        assert!(!text.contains("**思考**"), "{text}");
+        assert!(!text.contains("**工具调用**"), "{text}");
+        assert!(text.contains("已完成"), "{text}");
+        assert!(!text.contains("正在生成"), "{text}");
+        assert!(!text.contains("__bridge_cb"), "{text}");
     }
 
     #[test]
-    fn renders_empty_streaming_and_terminal_states() {
-        let mut empty = base_view();
-        let text = joined(&render_conversation_blocks(&empty));
-        assert!(text.contains("暂无内容"), "{text}");
+    fn empty_states_render_status_footers() {
+        let mut idle = base_view();
+        assert!(payload(&idle, &CardRenderOptions::default()).contains("暂无内容"));
 
-        empty.status = ConversationStatus::Running;
-        let streaming = joined(&render_conversation_blocks(&empty));
+        idle.status = ConversationStatus::Running;
+        let streaming = payload(&idle, &CardRenderOptions::default());
         assert!(streaming.contains("正在等待模型响应"), "{streaming}");
         assert!(streaming.contains("正在生成"), "{streaming}");
 
-        empty.status = ConversationStatus::Completed;
-        let completed = joined(&render_conversation_blocks(&empty));
+        idle.status = ConversationStatus::Completed;
+        let completed = payload(&idle, &CardRenderOptions::default());
         assert!(completed.contains("未返回内容"), "{completed}");
         assert!(completed.contains("已完成"), "{completed}");
-        assert!(!completed.contains("正在生成"), "{completed}");
 
-        let mut failed = base_view();
-        failed.status = ConversationStatus::Failed;
-        failed.error = Some(larkline_kernel::domain::AgentError::new("kaboom"));
-        let text = joined(&render_conversation_blocks(&failed));
-        assert!(text.contains("kaboom"), "{text}");
-        assert!(text.contains("运行失败"), "{text}");
-
-        let mut cancelled = base_view();
-        cancelled.status = ConversationStatus::Cancelled;
-        let text = joined(&render_conversation_blocks(&cancelled));
-        assert!(text.contains("已取消"), "{text}");
-        assert!(!text.contains("正在生成"), "{text}");
+        idle.status = ConversationStatus::Failed;
+        idle.error = Some(larkline_kernel::domain::AgentError::new("kaboom"));
+        let failed = payload(&idle, &CardRenderOptions::default());
+        assert!(failed.contains("kaboom"), "{failed}");
+        assert!(failed.contains("运行失败"), "{failed}");
     }
 
     #[test]
-    fn renders_tool_error_and_content_blocks() {
-        let mut view = base_view();
-        view.status = ConversationStatus::Running;
-        view.messages.push(MessageView {
-            id: "m1".into(),
-            role: MessageRole::Assistant,
-            parts: vec![MessagePart::Content {
-                block: ContentBlock::Image {
-                    source: larkline_kernel::domain::ImageSource::Url {
-                        url: "https://example.com/a.png".into(),
-                    },
-                    alt: Some("screenshot".into()),
-                },
-            }],
-            status: MessageStatus::Completed,
-            created_at: None,
-            completed_at: None,
+    fn max_bytes_degrades_and_truncates_answers() {
+        let mut view = rich_view();
+        view.messages[0].parts.push(MessagePart::Text {
+            text: "答".repeat(20_000),
         });
-        view.tools.push(ToolView {
-            id: "t1".into(),
-            name: "read".into(),
-            title: None,
-            kind: None,
-            input: Value::Null,
-            locations: vec![],
-            status: ToolViewStatus::Error,
-            output: vec![ContentBlock::text("permission denied")],
-            is_error: true,
-            started_at: timestamp!(),
-            completed_at: Some(timestamp!()),
-        });
-        let text = joined(&render_conversation_blocks(&view));
-        assert!(text.contains("[图片：screenshot]"), "{text}");
-        assert!(text.contains("失败"), "{text}");
-        assert!(text.contains("permission denied"), "{text}");
-        assert!(has_visible_sections(&view));
+        let options = CardRenderOptions {
+            max_bytes: 4_096,
+            ..CardRenderOptions::default()
+        };
+        let card = render_conversation_card(&view, &options);
+        let text = serde_json::to_string(card.as_value()).unwrap();
+        assert!(text.len() <= 4_096, "{} bytes", text.len());
+        assert!(text.contains("内容过长，卡片已截断"), "{text}");
+        assert!(text.contains("回答"), "{text}");
+    }
+
+    #[test]
+    fn markdown_card_is_single_masked_element_without_controls() {
+        let view = rich_view();
+        let card = render_markdown_card(&view);
+        let elements = card.as_value()["body"]["elements"].as_array().unwrap();
+        assert_eq!(elements.len(), 1, "{:?}", card.as_value());
+        assert_eq!(elements[0]["tag"], "markdown");
+        assert_eq!(elements[0]["element_id"], STREAMING_ELEMENT_ID);
+        let text = serde_json::to_string(card.as_value()).unwrap();
+        assert!(text.contains("final answer"), "{text}");
+        assert!(!text.contains("alice@example.com"), "{text}");
+        assert!(!text.contains("__bridge_cb"), "{text}");
+    }
+
+    #[test]
+    fn trailing_note_replaces_buttons() {
+        let view = rich_view();
+        let options = CardRenderOptions {
+            stop_value: Some(json!({"action": "stop"})),
+            trailing_note: Some("已暂停更新".into()),
+            ..CardRenderOptions::default()
+        };
+        let card = render_conversation_card(&view, &options);
+        let elements = card.as_value()["body"]["elements"].as_array().unwrap();
+        assert!(
+            elements.iter().all(|element| element["tag"] != "button"),
+            "{elements:?}"
+        );
+        assert!(
+            serde_json::to_string(card.as_value())
+                .unwrap()
+                .contains("已暂停更新")
+        );
+    }
+
+    #[test]
+    fn visible_sections_helper_detects_content() {
+        assert!(has_visible_sections(&rich_view()));
     }
 }

@@ -5,8 +5,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use larkline_core::domain::event::TerminationReason;
-use larkline_core::domain::presentation::RunView;
 use larkline_core::domain::prompt::PromptContext;
 use larkline_kernel::config::ProfileConfig;
 
@@ -630,17 +628,23 @@ pub fn comment_prompt_context(
 // Reply formatting
 // ---------------------------------------------------------------------------
 
-/// Turn the run view into the comment reply body (TypeScript parity:
-/// `stripMarkdown`, error prefix, empty fallback, 2000-char cap).
-pub fn comment_reply_text(view: &RunView, agent_label: &str) -> String {
-    // The TypeScript bridge answers a timeout with a retry hint instead of the
-    // raw "run timed out" error, which is more useful in the comment thread.
-    if view.termination == Some(TerminationReason::Timeout) {
+/// Outcome of one comment agent turn.
+#[derive(Debug, Clone, Default)]
+pub struct CommentAgentOutcome {
+    pub answer: String,
+    pub error: Option<String>,
+    pub timed_out: bool,
+}
+
+/// Turn a comment run outcome into the reply body (stripMarkdown, error
+/// prefix, empty fallback, 2000-char cap).
+pub fn comment_reply_text(outcome: &CommentAgentOutcome, agent_label: &str) -> String {
+    if outcome.timed_out {
         return "本次评论任务已超时，请重新 @ 我。".to_string();
     }
-    let mut text = match view.error.as_deref() {
+    let mut text = match outcome.error.as_deref() {
         Some(error) => format!("⚠️ {agent_label} 报错：{error}"),
-        None => strip_markdown(view.best_answer().trim()),
+        None => strip_markdown(outcome.answer.trim()),
     };
     if text.trim().is_empty() {
         text = "（无回复内容）".to_string();

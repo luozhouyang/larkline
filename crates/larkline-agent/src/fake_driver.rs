@@ -2143,6 +2143,7 @@ mod tests {
                 AgentEvent::DiffUpdated { .. } => "diff_updated",
                 AgentEvent::ConfigOptionsUpdated { .. } => "config_options_updated",
                 AgentEvent::UsageUpdated { .. } => "usage_updated",
+                AgentEvent::Notice { .. } => "notice",
                 AgentEvent::SubagentUpdated { .. } => "subagent_updated",
                 AgentEvent::Native => "native",
             })

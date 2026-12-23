@@ -7,12 +7,9 @@ use std::sync::Mutex as StdMutex;
 use async_trait::async_trait;
 use larkline_core::config::Access;
 use larkline_core::domain::settings::EffectiveSessionSettings;
-use larkline_core::ports::agent::{AgentError, AgentRun};
+use larkline_core::ports::agent::{AgentError, HeadlessAgentOutcome, HeadlessAgentRequest};
 use larkline_kernel::config::AgentKind;
-use larkline_kernel::domain::acp::AgentRunRequest;
-use larkline_kernel::domain::event::{
-    AgentEvent, PermissionResponse, QuestionAnswer, TerminationReason,
-};
+use larkline_kernel::domain::UsageInfo;
 use serde_json::json;
 
 use crate::domain::MeetingActivityItem;
@@ -119,46 +116,6 @@ impl MeetingGateway for FakeApi {
 
 type FakeReply = (String, Option<String>, Option<String>, String);
 
-struct ScriptedRun {
-    events: Vec<AgentEvent>,
-}
-
-#[async_trait]
-impl AgentRun for ScriptedRun {
-    async fn next_events(&mut self) -> Option<Vec<AgentEvent>> {
-        if self.events.is_empty() {
-            None
-        } else {
-            Some(std::mem::take(&mut self.events))
-        }
-    }
-
-    async fn respond_to_permission(
-        &mut self,
-        _request_id: &str,
-        _response: PermissionResponse,
-    ) -> Result<(), AgentError> {
-        Ok(())
-    }
-
-    async fn respond_to_question(
-        &mut self,
-        _request_id: &str,
-        _raw_input: &serde_json::Value,
-        _answers: &[QuestionAnswer],
-    ) -> Result<(), AgentError> {
-        Ok(())
-    }
-
-    async fn close_stdin(&mut self) {}
-
-    async fn finish(&mut self) -> Vec<AgentEvent> {
-        Vec::new()
-    }
-
-    async fn kill(&mut self) {}
-}
-
 #[derive(Default)]
 struct FakeHost {
     im: StdMutex<Vec<(String, String)>>,
@@ -190,6 +147,10 @@ impl FakeHost {
 
 #[async_trait]
 impl MeetingHost for FakeHost {
+    fn profile_name(&self) -> String {
+        "test".to_string()
+    }
+
     async fn headless_settings(&self, _scope: &str) -> EffectiveSessionSettings {
         EffectiveSessionSettings {
             project_name: None,
@@ -202,10 +163,10 @@ impl MeetingHost for FakeHost {
         }
     }
 
-    async fn start_headless_run(
+    async fn run_headless(
         &self,
-        _request: AgentRunRequest,
-    ) -> Result<Box<dyn AgentRun>, AgentError> {
+        _request: HeadlessAgentRequest,
+    ) -> Result<HeadlessAgentOutcome, AgentError> {
         let gate = lock(&self.gate).take();
         if let Some((started, release)) = gate {
             started.notify_one();
@@ -215,22 +176,17 @@ impl MeetingHost for FakeHost {
         let Some(response) = response else {
             return Err(AgentError::new("no scripted meeting agent"));
         };
-        Ok(Box::new(ScriptedRun {
-            events: vec![
-                AgentEvent::System {
-                    session_id: Some("sess-meeting".to_string()),
-                    thread_id: None,
-                    cwd: None,
-                    model: None,
-                },
-                AgentEvent::FinalText { content: response },
-                AgentEvent::Done {
-                    session_id: Some("sess-meeting".to_string()),
-                    thread_id: None,
-                    termination_reason: TerminationReason::Normal,
-                },
-            ],
-        }))
+        Ok(HeadlessAgentOutcome {
+            answer: response,
+            native_session_id: Some("sess-meeting".to_string()),
+            usage: UsageInfo {
+                input_tokens: None,
+                output_tokens: None,
+                cached_input_tokens: None,
+                reasoning_output_tokens: None,
+                cost_usd: None,
+            },
+        })
     }
 
     async fn resume_session(&self, _scope: &str, _agent: AgentKind, _cwd: &str) -> Option<String> {

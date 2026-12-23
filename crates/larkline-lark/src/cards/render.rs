@@ -1,464 +1,54 @@
-//! Run view and rich-card rendering.
+//! CardKit 2.0 builders for the unified interaction and `/new` cards.
 //!
-//! This is the Rust port of `src/card/run-state.ts` (the event fold),
-//! `src/card/run-renderer.ts` (the CardKit 2.0 content model) and
-//! `src/card/tool-render.ts` (the per-tool header/body markdown). Everything
-//! here is pure: a fold over agent events plus a JSON builder, so both are
-//! unit-testable without a network, an agent, or a clock.
-//!
-//! # Content model
-//!
-//! A folded [`RunView`] keeps an ordered [`Block`] list (streamed text and
-//! tool calls interleaved, exactly like the TypeScript `RunState.blocks`), the
-//! aggregated reasoning text and the per-tool [`ToolCall`] records. Rendering
-//! walks the blocks and emits, in order:
-//!
-//! 1. the reasoning panel (collapsible, open while the model is thinking);
-//! 2. text blocks as markdown and consecutive tool blocks as collapsible
-//!    panels (one per call, or a header-only "☕ N 个工具调用" summary);
-//! 3. the terminal notice (`⏹ 已被中断`, `⏱ N 分钟无响应`, `⚠️ agent 失败`, or
-//!    `（未返回内容）` for an empty clean finish);
-//! 4. while the run is live only: the footer status phrase
-//!    (`🧠 正在思考` / `🧰 正在调用工具` / `✍️ 正在输出`), the bridge's
-//!    metadata note (agent · status · elapsed/tokens) and, last, the signed
-//!    stop button (`⏹ 终止`).
-//!
-//! Terminal frames never carry the status phrase or the stop button.
-//!
-//! # Size policy
-//!
-//! Feishu rejects cards around 30KB, which is why the TypeScript renderer
-//! drops tool bodies when it collapses a group. [`render_card`] additionally
-//! measures the serialized card and degrades it until it fits
-//! [`CARD_MAX_BYTES`], in this order (lowest-value content first):
-//!
-//! 1. collapse every tool group to its header-only summary (drops bodies);
-//! 2. shorten the reasoning panel body to [`SHORT_REASONING_MAX_CHARS`];
-//! 3. drop the reasoning panel;
-//! 4. drop the tool groups entirely;
-//! 5. drop the bridge metadata note;
-//! 6. drop the running status phrase;
-//! 7. truncate the answer markdown, largest block first, with the
-//!    [`CARD_TRUNCATION_SUFFIX`].
-//!
-//! Terminal notices, the summary label and the stop button are never
-//! dropped: they are the smallest and most important elements. A terminal
-//! notice is only shrunk when it alone exceeds the cap (e.g. a pathological
-//! agent error message). Email masking runs before measuring, so a truncation
-//! can never expose a raw address.
+//! The run card renderer lives in [`crate::view_model`]; this module owns the
+//! remaining semantic cards required by the core `CardRenderer` port:
+//! unified permission/question prompts and the `/new` session wizard/result
+//! cards.
 
+use larkline_core::application::presentation::cards::{
+    CardRenderOptions, NewSessionCardButton, NewSessionErrorCardInput, NewSessionStep1CardInput,
+    NewSessionStep2CardInput, NewSessionSummaryCardInput, PermissionCardInput,
+    PermissionCardOption, QuestionCardInput,
+};
+use larkline_core::application::presentation::permission_option_label;
+use larkline_core::domain::view_model::ConversationView;
+use larkline_kernel::domain::card::RenderedCard;
+use larkline_kernel::domain::permission::PermissionOptionKind;
 use serde_json::{Value, json};
 
-use larkline_core::application::interactions::policy::redact_sensitive_text;
-#[cfg(test)]
-use larkline_core::application::presentation::card_status;
-use larkline_core::application::presentation::cards::*;
-use larkline_core::application::presentation::{
-    CARD_MAX_BYTES, MAX_CARD_TEXT_CHARS, acp_permission_option_label, card_summary,
-    footer_status_text,
-};
-use larkline_core::domain::presentation::*;
-#[cfg(test)]
-use larkline_kernel::domain::elicitation::ElicitationForm;
-use larkline_kernel::domain::elicitation::{FormField, FormFieldKind};
-use larkline_kernel::domain::permission::PermissionOptionKind;
+use crate::view_model::{into_rendered_card, mask_sensitive};
 
-/// Max characters kept from the aggregated reasoning panel (TS `REASONING_MAX`).
-pub const REASONING_MAX_CHARS: usize = 3_000;
-/// Reasoning body cap used by the second size-degradation step.
-pub const SHORT_REASONING_MAX_CHARS: usize = 600;
-/// Number of tool calls in one group that triggers the collapsed summary.
-pub const COLLAPSE_TOOL_THRESHOLD: usize = 3;
-/// Header summary cap (TS `HEADER_SUMMARY_MAX`).
-/// Per-field input cap in a tool body (TS `BODY_FIELD_MAX`).
-pub const TOOL_INPUT_FIELD_MAX_CHARS: usize = 600;
-/// Tool output cap (TS `OUTPUT_MAX`).
-pub const TOOL_OUTPUT_MAX_CHARS: usize = 1_200;
-/// Cumulative cap on a tool body (TS `BODY_TOTAL_MAX`).
-pub const TOOL_BODY_TOTAL_MAX_CHARS: usize = 2_500;
-/// Stored (in-memory) cap for one tool input string.
-///
-/// The TypeScript state keeps the raw JSON; the Rust view bounds it because a
-/// bridge run can last 30 minutes. 4k characters is far above every render
-/// cap, so truncation is decided by the renderer, not by this store bound.
-pub const TOOL_INPUT_STORE_MAX_CHARS: usize = 4_000;
-/// Stored (in-memory) cap for a tool output.
-pub const TOOL_OUTPUT_STORE_MAX_CHARS: usize = 4_000;
-/// Sanity cap for one rendered answer block (not a display limit).
-/// Feishu's per-card payload limit used by the degradation policy.
-///
-/// The documented failure mode is a 400 for cards around 30KB; measuring the
-/// serialized JSON (UTF-8 bytes) keeps a margin for the envelope the API adds.
-/// Suffix appended to an answer block that the 30KB policy had to truncate.
-pub const CARD_TRUNCATION_SUFFIX: &str = "\n\n…（内容过长，卡片已截断）";
-/// Suffix of the tool-body cumulative cap (TS text, kept verbatim).
-const TOOL_BODY_TRUNCATION_SUFFIX: &str = "…\n\n_（body 已截断,完整内容查 `/doctor` 或日志）_";
-/// Generic truncation suffix (TS `truncate` uses a bare ellipsis).
-const ELLIPSIS: char = '…';
+/// Maximum preview characters shown on a unified permission card.
+pub const PERMISSION_PREVIEW_MAX_CHARS: usize = 600;
 
-/// Render the rich card (schema 2.0) for `view`.
-///
-/// The returned card keeps `streaming_mode: false`; the live CardKit path
-/// turns streaming on through `larkline_lark::enable_streaming` so the same
-/// value stays valid for message-card updates. See the module docs for the
-/// 30KB degradation policy.
-pub fn render_card(view: &RunView, options: &CardRenderOptions) -> Value {
-    let cap = if options.max_bytes == 0 {
-        CARD_MAX_BYTES
+fn truncate_chars(value: &str, max: usize) -> String {
+    if value.chars().count() <= max {
+        value.to_string()
     } else {
-        options.max_bytes
-    };
-    let mut last = Value::Null;
-    let mut chosen = None;
-    for detail in CardDetail::ALL {
-        let mut card = card_value(view, options, detail);
-        // Mask before measuring: masking can grow the payload (`@` -> `[at]`),
-        // and a post-mask truncation must never cut a raw address back open.
-        mask_card_emails(&mut card);
-        if json_len(&card) <= cap {
-            chosen = Some(card);
-            break;
-        }
-        last = card;
+        let mut out: String = value.chars().take(max).collect();
+        out.push('…');
+        out
     }
-    let mut card = chosen.unwrap_or_else(|| trim_answer_text(last, cap));
-    if let Some(summary) = options.summary_override.as_deref()
-        && let Some(config) = card["config"].as_object_mut()
-    {
-        config.insert("summary".to_string(), json!({ "content": summary }));
-    }
-    if let Some(note) = options.trailing_note.as_deref()
-        && let Some(elements) = card["body"]["elements"].as_array_mut()
-    {
-        elements.retain(|element| element["tag"] != "button");
-        elements.push(json!({
-            "tag": "markdown",
-            "content": note,
-            "text_size": "notation"
-        }));
-    }
-    card
 }
 
-fn card_value(view: &RunView, options: &CardRenderOptions, detail: CardDetail) -> Value {
+fn truncate_with_flag(value: &str, max: usize) -> (String, bool) {
+    if value.chars().count() <= max {
+        (value.to_string(), false)
+    } else {
+        (truncate_chars(value, max), true)
+    }
+}
+
+fn card_value(summary: impl Into<String>, elements: Vec<Value>) -> Value {
     json!({
         "schema": "2.0",
         "config": {
             "update_multi": true,
             "streaming_mode": false,
-            "summary": { "content": card_summary(view) }
+            "summary": { "content": summary.into() }
         },
-        "body": { "elements": build_elements(view, options, detail) }
+        "body": { "elements": elements }
     })
-}
-
-/// How much of the card survives the size budget.
-///
-/// Variants are ordered from richest to leanest; [`render_card`] picks the
-/// first one that fits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CardDetail {
-    /// Every panel, full reasoning.
-    Full,
-    /// Tool bodies dropped (header-only summaries).
-    CollapsedTools,
-    /// Collapsed tools plus a short reasoning body.
-    ShortReasoning,
-    /// Collapsed tools, no reasoning panel.
-    NoReasoning,
-    /// No tool groups either.
-    NoTools,
-    /// Also drop the bridge metadata note.
-    NoMeta,
-    /// Also drop the running status phrase (text is still truncated if needed).
-    Minimal,
-}
-
-impl CardDetail {
-    const ALL: [Self; 7] = [
-        Self::Full,
-        Self::CollapsedTools,
-        Self::ShortReasoning,
-        Self::NoReasoning,
-        Self::NoTools,
-        Self::NoMeta,
-        Self::Minimal,
-    ];
-
-    fn reasoning_limit(self) -> Option<usize> {
-        match self {
-            Self::Full | Self::CollapsedTools => Some(REASONING_MAX_CHARS),
-            Self::ShortReasoning => Some(SHORT_REASONING_MAX_CHARS),
-            Self::NoReasoning | Self::NoTools | Self::NoMeta | Self::Minimal => None,
-        }
-    }
-
-    fn tools_mode(self) -> ToolsMode {
-        match self {
-            Self::Full => ToolsMode::Default,
-            Self::CollapsedTools | Self::ShortReasoning | Self::NoReasoning => ToolsMode::Collapsed,
-            Self::NoTools | Self::NoMeta | Self::Minimal => ToolsMode::Hidden,
-        }
-    }
-
-    fn shows_metadata(self) -> bool {
-        !matches!(self, Self::NoMeta | Self::Minimal)
-    }
-
-    fn shows_running_footer(self) -> bool {
-        !matches!(self, Self::Minimal)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ToolsMode {
-    /// Per-tool panels with the TS collapse rule.
-    Default,
-    /// One header-only summary per tool group.
-    Collapsed,
-    /// No tool content at all.
-    Hidden,
-}
-
-/// A text or consecutive-tool segment of the block list.
-enum Group<'a> {
-    Text(&'a str),
-    Tools(Vec<&'a ToolCall>),
-}
-
-fn build_elements(view: &RunView, options: &CardRenderOptions, detail: CardDetail) -> Vec<Value> {
-    let terminal = view.terminal();
-    let finalized = terminal != Terminal::Running;
-    let mut elements = Vec::new();
-
-    // A rolled-over progress card starts with a pointer to the card it
-    // continues; it is never part of the terminal frame.
-    if terminal == Terminal::Running
-        && let Some(note) = view
-            .continuation_note
-            .as_deref()
-            .filter(|note| !note.trim().is_empty())
-    {
-        elements.push(notation(note));
-    }
-
-    if terminal == Terminal::Running
-        && let Some(tool) = view
-            .pending_approval
-            .as_deref()
-            .filter(|tool| !tool.trim().is_empty())
-    {
-        elements.push(notation(format!("⏳ 等待授权：{tool}")));
-    }
-    if let Some(notice) = view
-        .notice
-        .as_deref()
-        .filter(|notice| !notice.trim().is_empty())
-    {
-        elements.push(notation(format!("⚠️ {}", mask_emails(notice))));
-    }
-
-    if options.reasoning
-        && let Some(limit) = detail.reasoning_limit()
-        && !view.reasoning.is_empty()
-    {
-        elements.push(reasoning_panel(
-            &view.reasoning,
-            view.reasoning_active,
-            limit,
-        ));
-    }
-
-    let mut answer_element_id = options.answer_element_id.as_deref();
-    for group in group_blocks(view) {
-        match group {
-            Group::Text(content) => {
-                if content.trim().is_empty() {
-                    continue;
-                }
-                let mut element = markdown(truncate(content, MAX_CARD_TEXT_CHARS));
-                if let Some(id) = answer_element_id.take() {
-                    element["element_id"] = Value::String(id.to_string());
-                }
-                elements.push(element);
-            }
-            Group::Tools(tools) => {
-                // `showToolCalls: false` only hides tool blocks; text stays.
-                if !options.tool_panels {
-                    continue;
-                }
-                match detail.tools_mode() {
-                    ToolsMode::Hidden => {}
-                    ToolsMode::Collapsed => {
-                        elements.push(collapsed_tool_summary(&tools, finalized));
-                    }
-                    ToolsMode::Default => {
-                        elements.extend(render_tool_group(&tools, finalized));
-                    }
-                }
-            }
-        }
-    }
-
-    // Legacy/manually-built views may only have the flat answer field.
-    if view.blocks.is_empty() && !view.answer.trim().is_empty() {
-        let mut element = markdown(truncate(&view.answer, MAX_CARD_TEXT_CHARS));
-        if let Some(id) = answer_element_id.take() {
-            element["element_id"] = Value::String(id.to_string());
-        }
-        elements.push(element);
-    }
-
-    let content_is_empty = elements.is_empty();
-    if let Some(notice) = terminal_notice(view) {
-        elements.push(notice);
-    } else if terminal == Terminal::Done && content_is_empty {
-        elements.push(notation("_（未返回内容）_"));
-    }
-
-    if terminal == Terminal::Running
-        && options.running_footer
-        && detail.shows_running_footer()
-        && let Some(status) = view.footer_status
-    {
-        elements.push(notation(footer_status_text(status)));
-    }
-
-    if detail.shows_metadata()
-        && let Some(note) = options
-            .metadata_note
-            .as_deref()
-            .filter(|note| !note.trim().is_empty())
-    {
-        elements.push(json!({
-            "tag": "note",
-            "elements": [{ "tag": "plain_text", "content": note }]
-        }));
-    }
-
-    // The stop button is last, after the footer, on live frames only.
-    if terminal == Terminal::Running
-        && let Some(value) = &options.stop_value
-    {
-        elements.push(stop_button(value.clone()));
-    }
-
-    elements
-}
-
-fn group_blocks(view: &RunView) -> Vec<Group<'_>> {
-    let mut groups = Vec::new();
-    let mut tools: Vec<&ToolCall> = Vec::new();
-    for block in &view.blocks {
-        match block {
-            Block::Tool(index) => {
-                if let Some(tool) = view.tool_calls.get(*index) {
-                    tools.push(tool);
-                }
-            }
-            Block::Text { content, .. } => {
-                if !tools.is_empty() {
-                    groups.push(Group::Tools(std::mem::take(&mut tools)));
-                }
-                groups.push(Group::Text(content));
-            }
-        }
-    }
-    if !tools.is_empty() {
-        groups.push(Group::Tools(tools));
-    }
-    groups
-}
-
-fn render_tool_group(tools: &[&ToolCall], finalized: bool) -> Vec<Value> {
-    if tools.is_empty() {
-        return Vec::new();
-    }
-    if tools.len() < COLLAPSE_TOOL_THRESHOLD {
-        return tools.iter().map(|tool| tool_panel(tool, false)).collect();
-    }
-    if finalized {
-        return vec![collapsed_tool_summary(tools, true)];
-    }
-    // Running: collapse prior tools, keep the latest visible.
-    let (latest, prior) = tools.split_last().expect("non-empty tool group");
-    let mut out = Vec::new();
-    if !prior.is_empty() {
-        out.push(collapsed_tool_summary(prior, false));
-    }
-    out.push(tool_panel(latest, true));
-    out
-}
-
-fn reasoning_panel(content: &str, active: bool, limit: usize) -> Value {
-    let title = if active {
-        "🧠 **思考中**"
-    } else {
-        "🧠 **思考完成，点击查看**"
-    };
-    collapsible_panel(title, active, "grey", &truncate(content, limit))
-}
-
-fn tool_panel(tool: &ToolCall, expanded: bool) -> Value {
-    let border = if tool.status == ToolStatus::Error {
-        "red"
-    } else {
-        "grey"
-    };
-    let body = tool_body_md(tool);
-    let body = if body.is_empty() {
-        "_无输出_".to_string()
-    } else {
-        body
-    };
-    collapsible_panel(&tool_header_text(tool), expanded, border, &body)
-}
-
-/// Render N tool calls as one collapsed, header-only panel.
-///
-/// Bodies are intentionally dropped: nested input/output panels can push the
-/// serialized card past Feishu's ~30KB limit and abort the whole stream. The
-/// latest running tool is rendered separately by [`render_tool_group`] so live
-/// observation is not sacrificed.
-fn collapsed_tool_summary(tools: &[&ToolCall], finalized: bool) -> Value {
-    let suffix = if finalized { "（已结束）" } else { "" };
-    let title = format!("☕ **{} 个工具调用{}**", tools.len(), suffix);
-    let headers = tools
-        .iter()
-        .map(|tool| format!("- {}", tool_header_text(tool)))
-        .collect::<Vec<_>>()
-        .join("\n");
-    collapsible_panel(&title, false, "blue", &headers)
-}
-
-fn collapsible_panel(title: &str, expanded: bool, border: &str, body: &str) -> Value {
-    json!({
-        "tag": "collapsible_panel",
-        "expanded": expanded,
-        "header": panel_header(title),
-        "border": { "color": border, "corner_radius": "5px" },
-        "vertical_spacing": "8px",
-        "padding": "8px 8px 8px 8px",
-        "elements": [{ "tag": "markdown", "content": body, "text_size": "notation" }]
-    })
-}
-
-fn panel_header(title: &str) -> Value {
-    json!({
-        "title": { "tag": "markdown", "content": title },
-        "vertical_align": "center",
-        "icon": {
-            "tag": "standard_icon",
-            "token": "down-small-ccm_outlined",
-            "size": "16px 16px"
-        },
-        "icon_position": "follow_text",
-        "icon_expanded_angle": -180
-    })
-}
-
-fn markdown(content: impl Into<String>) -> Value {
-    json!({ "tag": "markdown", "content": content.into() })
 }
 
 fn notation(content: impl Into<String>) -> Value {
@@ -469,305 +59,33 @@ fn notation(content: impl Into<String>) -> Value {
     })
 }
 
-fn stop_button(value: Value) -> Value {
-    json!({
-        "tag": "button",
-        "text": { "tag": "plain_text", "content": "⏹ 终止" },
-        "type": "danger",
-        "behaviors": [{ "type": "callback", "value": value }]
-    })
-}
+// ---------------------------------------------------------------------------
+// Unified permission cards
+// ---------------------------------------------------------------------------
 
-fn terminal_notice(view: &RunView) -> Option<Value> {
-    match view.terminal() {
-        Terminal::Interrupted => Some(notation("_⏹ 已被中断_")),
-        Terminal::IdleTimeout => {
-            let minutes = view.idle_timeout_minutes.unwrap_or(0);
-            Some(notation(format!("_⏱ {minutes} 分钟无响应,已自动终止_")))
-        }
-        Terminal::Error => view
-            .error
-            .as_deref()
-            .filter(|message| !message.trim().is_empty())
-            .map(|message| notation(format!("⚠️ agent 失败：{message}"))),
-        Terminal::Running | Terminal::Done => None,
-    }
-}
-
-/// Tool panel body (TS `toolBodyMd`).
-fn tool_body_md(tool: &ToolCall) -> String {
-    let mut parts = Vec::new();
-    let input = tool_input_md(tool);
-    if !input.is_empty() {
-        parts.push(input);
-    }
-
-    let output = tool.output.as_deref().filter(|output| !output.is_empty());
-    if let Some(output) = output {
-        let truncated = truncate(output, TOOL_OUTPUT_MAX_CHARS);
-        if tool.status == ToolStatus::Error {
-            parts.push(format!("**Error**\n```\n{truncated}\n```"));
-        } else if tool.name == "Bash" {
-            // Some agents wrap stdout/stderr in xml-like tags; keep it simple.
-            parts.push(format!("**Output**\n```\n{truncated}\n```"));
-        } else {
-            parts.push(format!("**Output**\n```\n{truncated}\n```"));
-        }
-    } else if tool.status == ToolStatus::Running {
-        parts.push("_运行中…_".to_string());
-    }
-
-    let body = parts.join("\n\n");
-    if body.chars().count() <= TOOL_BODY_TOTAL_MAX_CHARS {
-        return body;
-    }
-    format!(
-        "{}{}",
-        take_chars(&body, TOOL_BODY_TOTAL_MAX_CHARS),
-        TOOL_BODY_TRUNCATION_SUFFIX
-    )
-}
-
-fn tool_input_md(tool: &ToolCall) -> String {
-    let field = |key: &str| tool.input.get(key).unwrap_or_default();
-    match tool.name.as_str() {
-        "Bash" => {
-            let command = field("command");
-            if command.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "**Command**\n```bash\n{}\n```",
-                    truncate(command, TOOL_INPUT_FIELD_MAX_CHARS)
-                )
-            }
-        }
-        "Read" | "Edit" | "Write" | "NotebookEdit" => {
-            let file_path = field("file_path");
-            if file_path.is_empty() {
-                String::new()
-            } else {
-                format!("**File** `{file_path}`")
-            }
-        }
-        "Grep" => {
-            let mut lines = Vec::new();
-            if !field("pattern").is_empty() {
-                lines.push(format!("**Pattern** `{}`", field("pattern")));
-            }
-            if !field("path").is_empty() {
-                lines.push(format!("**Path** `{}`", field("path")));
-            }
-            lines.join("\n")
-        }
-        "WebFetch" => {
-            let url = field("url");
-            if url.is_empty() {
-                String::new()
-            } else {
-                format!("**URL** {url}")
-            }
-        }
-        "WebSearch" => {
-            let query = field("query");
-            if query.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "**Query** `{}`",
-                    truncate(query, TOOL_INPUT_FIELD_MAX_CHARS)
-                )
-            }
-        }
-        _ => String::new(),
-    }
-}
-
-/// Mask emails and conservatively redact embedded secrets before rendering.
-fn mask_emails(text: &str) -> String {
-    larkline_core::domain::text::mask_emails(&redact_sensitive_text(text))
-}
-
-/// Mask raw emails and embedded secrets across every string in the card
-/// (TS `deepMaskEmails` plus secret redaction).
-fn mask_card_emails(value: &mut Value) {
-    match value {
-        Value::String(text) => {
-            let masked = mask_emails(text);
-            if masked != *text {
-                *text = masked;
-            }
-        }
-        Value::Array(items) => items.iter_mut().for_each(mask_card_emails),
-        Value::Object(map) => map.values_mut().for_each(mask_card_emails),
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
-    }
-}
-
-fn json_len(value: &Value) -> usize {
-    serde_json::to_vec(value)
-        .map(|bytes| bytes.len())
-        .unwrap_or(usize::MAX)
-}
-
-/// Shrink the answer markdown until the serialized card fits `cap`.
-///
-/// Only plain markdown elements (answer blocks) are candidates: panel bodies
-/// and the notices/status lines carry `text_size: notation`, and the metadata
-/// note uses the `note` tag, so they are never truncated here.
-fn trim_answer_text(value: Value, cap: usize) -> Value {
-    let mut value = value;
-    for _ in 0..64 {
-        let len = json_len(&value);
-        if len <= cap {
-            return value;
-        }
-        let Some(elements) = value["body"]["elements"].as_array_mut() else {
-            return value;
-        };
-        let mut best: Option<usize> = None;
-        let mut best_chars = 0;
-        let mut fallback: Option<(usize, usize)> = None;
-        for (index, element) in elements.iter().enumerate() {
-            if element["tag"] != "markdown" {
-                continue;
-            }
-            let chars = element["content"]
-                .as_str()
-                .map(|content| content.chars().count())
-                .unwrap_or(0);
-            if chars == 0 {
-                continue;
-            }
-            if element.get("text_size").is_none() {
-                if chars > best_chars {
-                    best_chars = chars;
-                    best = Some(index);
-                }
-            } else if fallback.is_none_or(|(_, fallback_chars)| chars > fallback_chars) {
-                fallback = Some((index, chars));
-            }
-        }
-        // Prefer answer blocks; a terminal notice is only shrunk when it is
-        // the sole reason the card cannot fit.
-        let (index, best_chars) = match best {
-            Some(index) => (index, best_chars),
-            None => match fallback {
-                Some((index, chars)) => (index, chars),
-                None => return value,
-            },
-        };
-        if best_chars == 0 {
-            return value;
-        }
-        let overflow = len - cap;
-        let already_suffixed = elements[index]["content"]
-            .as_str()
-            .is_some_and(|content| content.ends_with(CARD_TRUNCATION_SUFFIX));
-        let reserve = if already_suffixed {
-            0
-        } else {
-            CARD_TRUNCATION_SUFFIX.len()
-        };
-        // Answer text is usually CJK (3 bytes per char); this over-shoots for
-        // ASCII (1 byte) but only makes the shrink loop take a few more passes.
-        let drop_chars = ((overflow + reserve) / 3).max(1) + 1;
-        let content = elements[index]["content"].as_str().unwrap_or_default();
-        let body = content
-            .strip_suffix(CARD_TRUNCATION_SUFFIX)
-            .unwrap_or(content);
-        let keep = body.chars().count().saturating_sub(drop_chars);
-        let mut next: String = body.chars().take(keep).collect();
-        next.push_str(CARD_TRUNCATION_SUFFIX);
-        elements[index]["content"] = Value::String(next);
-    }
-    value
-}
-
-fn truncate(value: &str, max: usize) -> String {
-    if value.chars().count() <= max {
-        value.to_string()
-    } else {
-        let mut out = take_chars(value, max);
-        out.push(ELLIPSIS);
-        out
-    }
-}
-
-fn take_chars(value: &str, max: usize) -> String {
-    value.chars().take(max).collect()
-}
-
-/// Maximum preview characters shown on an ACP permission card.
-pub const ACP_PERMISSION_PREVIEW_MAX_CHARS: usize = 600;
-
-fn acp_permission_button_type(kind: PermissionOptionKind) -> &'static str {
+fn permission_button_type(kind: PermissionOptionKind) -> &'static str {
     match kind {
         PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways => "primary",
         PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways => "danger",
-        _ => "default",
+        PermissionOptionKind::Other => "default",
     }
 }
 
-fn truncate_with_flag(value: &str, max: usize) -> (String, bool) {
-    if value.chars().count() <= max {
-        (value.to_string(), false)
-    } else {
-        (truncate(value, max), true)
-    }
-}
-
-/// An ACP `session/request_permission` prompt as an interactive card.
-///
-/// Buttons come exactly from the ACP request's option list; each carries the
-/// internal action marker, the server-side option index, signed fields and a
-/// process-local token. The option id itself never travels in the card.
-pub fn acp_permission_card(input: &AcpPermissionCardInput<'_>) -> Value {
-    let title = truncate(&mask_emails(input.tool_title.trim()), 200);
-    let mut elements = vec![json!({
-        "tag": "markdown",
-        "content": format!("🔐 **需要授权：{title}**"),
-    })];
-    if let Some(kind) = input.tool_kind.filter(|kind| !kind.trim().is_empty()) {
-        elements.push(json!({
-            "tag": "markdown",
-            "content": format!("工具类型：{kind}"),
-            "text_size": "notation",
-        }));
-    }
-    if let Some(context) = input.context.filter(|text| !text.trim().is_empty()) {
-        elements.push(json!({
-            "tag": "markdown",
-            "content": mask_emails(context),
-            "text_size": "notation",
-        }));
-    }
-    let masked_preview = mask_emails(input.preview.trim());
-    let (preview, preview_truncated) =
-        truncate_with_flag(&masked_preview, ACP_PERMISSION_PREVIEW_MAX_CHARS);
-    let preview = preview.replace("```", "``\u{200B}`");
-    if !preview.trim().is_empty() {
-        elements.push(json!({
-            "tag": "markdown",
-            "content": format!("```\n{preview}\n```"),
-        }));
-    }
-    if preview_truncated {
-        elements.push(json!({
-            "tag": "markdown",
-            "content": format!("预览超过 {} 字符，已截断显示。", ACP_PERMISSION_PREVIEW_MAX_CHARS),
-            "text_size": "notation",
-        }));
-    }
-    for option in input.options {
-        let Some(label) = acp_permission_option_label(option.kind, &option.name) else {
-            continue;
-        };
-        elements.push(json!({
-            "tag": "button",
-            "text": { "tag": "plain_text", "content": label },
-            "type": acp_permission_button_type(option.kind),
-            "behaviors": [{ "type": "callback", "value": {
+fn permission_option_button(
+    input: &PermissionCardInput<'_>,
+    option: &PermissionCardOption,
+) -> Option<Value> {
+    let label = permission_option_label(option.kind, &option.label)?;
+    Some(json!({
+        "tag": "button",
+        "text": {
+            "tag": "plain_text",
+            "content": mask_sensitive(&label),
+        },
+        "type": permission_button_type(option.kind),
+        "behaviors": [{
+            "type": "callback",
+            "value": {
                 "__bridge_cb": true,
                 "action": option.action,
                 "scope": input.scope,
@@ -776,936 +94,279 @@ pub fn acp_permission_card(input: &AcpPermissionCardInput<'_>) -> Value {
                 "request_id": input.request_id,
                 "option_index": option.option_index,
                 "token": option.token,
-            } }]
-        }));
-    }
-    elements.push(json!({
+            }
+        }]
+    }))
+}
+
+/// A unified permission request as an interactive card.
+pub fn permission_card(input: &PermissionCardInput<'_>) -> Value {
+    let title = truncate_chars(&mask_sensitive(input.tool_title.trim()), 200);
+    let mut elements = vec![json!({
         "tag": "markdown",
-        "content": format!(
-            "仅发起本次任务的人或管理员可以操作；{} 分钟内未处理将自动拒绝。",
-            input.timeout_minutes
-        ),
-        "text_size": "notation"
-    }));
-    json!({
-        "schema": "2.0",
-        "config": {
-            "update_multi": true,
-            "streaming_mode": false,
-            "summary": { "content": format!("等待授权：{title}") }
-        },
-        "body": { "elements": elements }
-    })
-}
-
-/// The ACP permission card after a decision: result, operator/time, no buttons.
-pub fn acp_permission_decided_card(tool_title: &str, status: &str) -> Value {
-    let title = truncate(&mask_emails(tool_title.trim()), 200);
-    json!({
-        "schema": "2.0",
-        "config": {
-            "update_multi": true,
-            "streaming_mode": false,
-            "summary": { "content": "授权已处理" }
-        },
-        "body": { "elements": [
-            { "tag": "markdown", "content": format!("🔐 **{title}**") },
-            { "tag": "markdown", "content": mask_emails(status) }
-        ] }
-    })
-}
-
-/// Maximum characters shown for an elicitation message or field label.
-pub const ACP_ELICITATION_TEXT_MAX_CHARS: usize = 600;
-
-fn acp_elicitation_callback_value(
-    action: &str,
-    token: &str,
-    action_type: &str,
-    scope: &str,
-    operator: &str,
-    run_id: u64,
-    request_id: &str,
-) -> Value {
-    json!({
-        "__bridge_cb": true,
-        "action": action,
-        "action_type": action_type,
-        "scope": scope,
-        "operator": operator,
-        "run_id": run_id,
-        "request_id": request_id,
-        "token": token,
-    })
-}
-
-fn elicitation_field_label(field: &FormField) -> String {
-    let raw = field
-        .title
-        .as_deref()
+        "content": format!("🔐 **需要授权：{title}**"),
+    })];
+    if let Some(kind) = input
+        .tool_kind
         .map(str::trim)
-        .filter(|title| !title.is_empty())
-        .unwrap_or(&field.key);
-    truncate(&mask_emails(raw), ACP_ELICITATION_TEXT_MAX_CHARS)
-}
-
-fn elicitation_default_string(value: Option<&Value>) -> Option<String> {
-    match value {
-        Some(Value::String(text)) => Some(text.clone()),
-        Some(Value::Bool(flag)) => Some(if *flag { "true" } else { "false" }.to_string()),
-        Some(Value::Number(number)) => Some(number.to_string()),
-        _ => None,
-    }
-}
-
-fn elicitation_select_element(
-    name: &str,
-    placeholder: &str,
-    required: bool,
-    options: Vec<Value>,
-    initial_option: Option<String>,
-) -> Value {
-    let mut element = json!({
-        "tag": "select_static",
-        "name": name,
-        "placeholder": { "tag": "plain_text", "content": placeholder },
-        "required": required,
-        "options": options,
-    });
-    if let Some(initial) = initial_option {
-        element["initial_option"] = json!(initial);
-    }
-    element
-}
-
-fn elicitation_input_element(
-    name: &str,
-    label: &str,
-    placeholder: &str,
-    max_length: usize,
-    required: bool,
-    default_value: Option<String>,
-) -> Value {
-    let mut element = json!({
-        "tag": "input",
-        "name": name,
-        "label": { "tag": "plain_text", "content": mask_emails(label) },
-        "placeholder": { "tag": "plain_text", "content": mask_emails(placeholder) },
-        "max_length": max_length,
-        "required": required,
-    });
-    if let Some(default_value) = default_value {
-        element["default_value"] = json!(mask_emails(&truncate(&default_value, 1_000)));
-    }
-    element
-}
-
-fn elicitation_option_element(option: &larkline_kernel::domain::elicitation::FormOption) -> Value {
-    let label = if let Some(description) = option
-        .description
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
+        .filter(|kind| !kind.is_empty())
     {
-        format!("{}（{}）", option.label.trim(), description)
-    } else {
-        option.label.trim().to_string()
-    };
-    json!({
-        "text": {
-            "tag": "plain_text",
-            "content": truncate(&mask_emails(&label), ACP_ELICITATION_TEXT_MAX_CHARS),
-        },
-        "value": option.value,
-    })
-}
-
-/// An ACP elicitation/create form prompt as an interactive CardKit card.
-///
-/// Supported flat fields map to select/input controls inside a form; the
-/// submit button carries the form callback contract and returns form_value.
-/// Decline and cancel are explicit signed buttons outside the form. The
-/// optional custom input is rendered only when the schema declares a
-/// companion field for that select.
-pub fn acp_elicitation_card(input: &AcpElicitationCardInput<'_>) -> Value {
-    let mut elements = vec![json!({
-        "tag": "markdown",
-        "content": "📝 **需要你的补充信息**",
-    })];
-    let message = truncate(
-        &mask_emails(input.message.trim()),
-        ACP_ELICITATION_TEXT_MAX_CHARS,
-    );
-    if !message.is_empty() {
-        elements.push(json!({
-            "tag": "markdown",
-            "content": message,
-        }));
+        elements.push(notation(format!("工具类型：{}", mask_sensitive(kind))));
     }
-    if let Some(context) = input.context.filter(|text| !text.trim().is_empty()) {
-        elements.push(json!({
-            "tag": "markdown",
-            "content": mask_emails(context),
-            "text_size": "notation",
-        }));
-    }
-    if let Some(error) = input.error.filter(|text| !text.trim().is_empty()) {
-        elements.push(json!({
-            "tag": "markdown",
-            "content": truncate(&format!("⚠️ 校验失败：{}", mask_emails(error.trim())), 1_000),
-        }));
+    if let Some(context) = input.context.map(str::trim).filter(|text| !text.is_empty()) {
+        elements.push(notation(mask_sensitive(context)));
     }
 
-    let mut form_elements = Vec::new();
-    for field in input.form.fields() {
-        let label = elicitation_field_label(field);
-        elements.push(json!({
-            "tag": "markdown",
-            "content": format!("**{label}**{}", if field.required { " · 必填" } else { "" }),
-        }));
-        if let Some(description) = field
-            .description
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-        {
-            elements.push(json!({
-                "tag": "markdown",
-                "content": truncate(&mask_emails(description), ACP_ELICITATION_TEXT_MAX_CHARS),
-                "text_size": "notation",
-            }));
-        }
-        match &field.kind {
-            FormFieldKind::StringEnum { options } | FormFieldKind::OneOf { options } => {
-                let default = elicitation_default_string(field.default.as_ref());
-                let initial = default
-                    .filter(|candidate| options.iter().any(|option| option.value == *candidate));
-                // A required select with a companion custom input must stay
-                // optional client-side so the valid custom-only submission
-                // path is not blocked; the server validator still enforces
-                // required-or-custom.
-                let select_required = field.required && field.custom.is_none();
-                form_elements.push(elicitation_select_element(
-                    &field.key,
-                    "请选择",
-                    select_required,
-                    options.iter().map(elicitation_option_element).collect(),
-                    initial,
-                ));
-                if let Some(custom) = field.custom.as_ref() {
-                    let custom_label = custom
-                        .title
-                        .clone()
-                        .filter(|text| !text.trim().is_empty())
-                        .unwrap_or_else(|| format!("{label}（自定义答案）"));
-                    let placeholder = custom
-                        .description
-                        .clone()
-                        .filter(|text| !text.trim().is_empty())
-                        .unwrap_or_else(|| "输入自定义答案（将替代所选选项）".to_string());
-                    form_elements.push(elicitation_input_element(
-                        &custom.key,
-                        &custom_label,
-                        &placeholder,
-                        custom.max_length.unwrap_or(1_000),
-                        false,
-                        custom.default.clone(),
-                    ));
-                }
-            }
-            FormFieldKind::String { max_length, .. } => {
-                let default = field.default.as_ref().and_then(|value| match value {
-                    Value::String(text) => Some(text.clone()),
-                    _ => None,
-                });
-                form_elements.push(elicitation_input_element(
-                    &field.key,
-                    &label,
-                    if field.required {
-                        "请输入"
-                    } else {
-                        "请输入（可选）"
-                    },
-                    max_length.unwrap_or(1_000).max(1),
-                    field.required,
-                    default,
-                ));
-            }
-            FormFieldKind::Boolean => {
-                let default = match field.default {
-                    Some(Value::Bool(flag)) => {
-                        Some(if flag { "true" } else { "false" }.to_string())
-                    }
-                    _ => None,
-                };
-                form_elements.push(elicitation_select_element(
-                    &field.key,
-                    "请选择",
-                    field.required,
-                    vec![
-                        json!({
-                            "text": { "tag": "plain_text", "content": "是" },
-                            "value": "true",
-                        }),
-                        json!({
-                            "text": { "tag": "plain_text", "content": "否" },
-                            "value": "false",
-                        }),
-                    ],
-                    default,
-                ));
-            }
-            FormFieldKind::Integer { .. } | FormFieldKind::Number { .. } => {
-                let is_integer = matches!(field.kind, FormFieldKind::Integer { .. });
-                let default = elicitation_default_string(field.default.as_ref());
-                form_elements.push(elicitation_input_element(
-                    &field.key,
-                    &label,
-                    if is_integer {
-                        if field.required {
-                            "请输入整数"
-                        } else {
-                            "请输入整数（可选）"
-                        }
-                    } else if field.required {
-                        "请输入数字"
-                    } else {
-                        "请输入数字（可选）"
-                    },
-                    32,
-                    field.required,
-                    default,
-                ));
-            }
-        }
-    }
-    form_elements.push(json!({
-        "tag": "button",
-        "name": "submit",
-        "text": { "tag": "plain_text", "content": "提交" },
-        "type": "primary",
-        "form_action_type": "submit",
-        "behaviors": [{ "type": "callback", "value": acp_elicitation_callback_value(
-            input.submit_action,
-            input.submit_token,
-            "submit",
-            input.scope,
-            input.operator,
-            input.run_id,
-            input.request_id,
-        ) }],
-    }));
-    elements.push(json!({
-        "tag": "form",
-        "name": "elicitation_form",
-        "elements": form_elements,
-    }));
-    elements.push(json!({
-        "tag": "button",
-        "text": { "tag": "plain_text", "content": "拒绝" },
-        "type": "danger",
-        "behaviors": [{ "type": "callback", "value": acp_elicitation_callback_value(
-            input.decline_action,
-            input.decline_token,
-            "decline",
-            input.scope,
-            input.operator,
-            input.run_id,
-            input.request_id,
-        ) }],
-    }));
-    elements.push(json!({
-        "tag": "button",
-        "text": { "tag": "plain_text", "content": "取消" },
-        "type": "default",
-        "behaviors": [{ "type": "callback", "value": acp_elicitation_callback_value(
-            input.cancel_action,
-            input.cancel_token,
-            "cancel",
-            input.scope,
-            input.operator,
-            input.run_id,
-            input.request_id,
-        ) }],
-    }));
-    elements.push(json!({
-        "tag": "markdown",
-        "content": format!(
-            "仅发起本次任务的人或管理员可以操作；{} 分钟内未处理将自动取消。拒绝或取消会让 Agent 继续执行而不使用本表单。",
-            input.timeout_minutes
-        ),
-        "text_size": "notation"
-    }));
-    let summary = truncate(&mask_emails(input.message.trim()), 80);
-    json!({
-        "schema": "2.0",
-        "config": {
-            "update_multi": true,
-            "streaming_mode": false,
-            "summary": { "content": if summary.is_empty() { "等待填写表单".to_string() } else { format!("等待填写：{summary}") } }
-        },
-        "body": { "elements": elements }
-    })
-}
-
-/// The elicitation card after submit/decline/cancel/expiry: only a status
-/// summary, operator and time. Submitted form values are never rendered.
-pub fn acp_elicitation_decided_card(message: &str, status: &str) -> Value {
-    let message = truncate(&mask_emails(message.trim()), ACP_ELICITATION_TEXT_MAX_CHARS);
-    json!({
-        "schema": "2.0",
-        "config": {
-            "update_multi": true,
-            "streaming_mode": false,
-            "summary": { "content": "表单已处理" }
-        },
-        "body": { "elements": [
-            { "tag": "markdown", "content": "📝 **信息收集已处理**" },
-            { "tag": "markdown", "content": if message.is_empty() { "(无说明)".to_string() } else { message } },
-            { "tag": "markdown", "content": truncate(&mask_emails(status.trim()), 1_000) }
-        ] }
-    })
-}
-
-/// A tool-permission prompt as a standalone interactive card.
-///
-/// Kept separate from the progress card: an approval can outlive the 8.5-minute
-/// streaming window, and a new message is what notifies the user that the agent
-/// is waiting. The button payload is signed by the bridge's process-local
-/// callback key and binds the requesting run's scope, the operator allowed to
-/// answer and the request id.
-pub fn approval_card(input: &ApprovalCardInput<'_>) -> Value {
-    let mut elements = vec![json!({
-        "tag": "markdown",
-        "content": format!("🔐 **需要授权：{}**", input.tool_name),
-    })];
-    if let Some(context) = input.context.filter(|text| !text.trim().is_empty()) {
-        elements.push(json!({
-            "tag": "markdown",
-            "content": mask_emails(context),
-            "text_size": "notation",
-        }));
-    }
-    if let Some(description) = input.description.filter(|text| !text.trim().is_empty()) {
-        elements.push(json!({
-            "tag": "markdown",
-            "content": mask_emails(description),
-            "text_size": "notation",
-        }));
-    }
-    let preview = mask_emails(input.input_preview.trim());
-    if !preview.is_empty() {
+    let masked_preview = mask_sensitive(input.preview.trim());
+    let (preview, preview_truncated) =
+        truncate_with_flag(&masked_preview, PERMISSION_PREVIEW_MAX_CHARS);
+    let preview = preview.replace("```", "``\u{200B}`");
+    if !preview.trim().is_empty() {
         elements.push(json!({
             "tag": "markdown",
             "content": format!("```\n{preview}\n```"),
         }));
     }
-    let body = mask_emails(input.input_json.trim());
-    if !body.is_empty() && body != preview {
-        elements.push(json!({
-            "tag": "collapsible_panel",
-            "expanded": false,
-            "header": {
-                "title": { "tag": "markdown", "content": "完整参数" },
-                "vertical_align": "center",
-                "icon": {
-                    "tag": "standard_icon",
-                    "token": "down-small-ccm_outlined",
-                    "size": "16px 16px"
-                },
-                "icon_position": "follow_text",
-                "icon_expanded_angle": -180
-            },
-            "border": { "color": "grey", "corner_radius": "5px" },
-            "vertical_spacing": "8px",
-            "padding": "8px 8px 8px 8px",
-            "elements": [{
-                "tag": "markdown",
-                "content": format!("```json\n{body}\n```"),
-                "text_size": "notation"
-            }]
-        }));
+    if preview_truncated {
+        elements.push(notation(format!(
+            "预览超过 {PERMISSION_PREVIEW_MAX_CHARS} 字符，已截断显示。"
+        )));
     }
-    elements.push(json!({
+
+    for option in input.options {
+        if let Some(button) = permission_option_button(input, option) {
+            elements.push(button);
+        }
+    }
+
+    elements.push(notation(format!(
+        "仅发起本次任务的人或管理员可以操作；{} 分钟内未处理将自动拒绝。",
+        input.timeout_minutes
+    )));
+    card_value(format!("等待授权：{title}"), elements)
+}
+
+/// The unified permission card after a decision: result and actor, no buttons.
+pub fn permission_decided_card(tool_title: &str, status: &str) -> Value {
+    let title = truncate_chars(&mask_sensitive(tool_title.trim()), 200);
+    card_value(
+        "授权已处理",
+        vec![
+            json!({
+                "tag": "markdown",
+                "content": format!("🔐 **{title}**"),
+            }),
+            json!({
+                "tag": "markdown",
+                "content": mask_sensitive(status),
+            }),
+        ],
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Unified question cards
+// ---------------------------------------------------------------------------
+
+fn question_submit_button(input: &QuestionCardInput<'_>, in_form: bool) -> Value {
+    let mut button = json!({
         "tag": "button",
-        "text": { "tag": "plain_text", "content": "✅ 允许" },
+        "text": { "tag": "plain_text", "content": "提交回答" },
         "type": "primary",
-        "behaviors": [{ "type": "callback", "value": {
-            "__bridge_cb": true,
-            "action": input.allow_action,
-            "scope": input.scope,
-            "operator": input.operator,
-            "run_id": input.run_id,
-            "request_id": input.request_id,
-            "decision": "allow",
-            "token": input.allow_token,
-        } }]
-    }));
-    if let (Some(action), Some(token)) = (input.session_action, input.session_token) {
-        elements.push(json!({
-            "tag": "button",
-            "text": { "tag": "plain_text", "content": "✅ 本次会话都允许" },
-            "type": "default",
-            "behaviors": [{ "type": "callback", "value": {
+        "behaviors": [{
+            "type": "callback",
+            "value": {
                 "__bridge_cb": true,
-                "action": action,
+                "action": input.submit_action,
                 "scope": input.scope,
                 "operator": input.operator,
                 "run_id": input.run_id,
                 "request_id": input.request_id,
-                "decision": "allow_session",
-                "token": token,
-            } }]
-        }));
+                "question_count": input.questions.len(),
+                "question_index": 0,
+                "option_index": 0,
+                "submit": true,
+                "token": input.submit_token,
+            }
+        }]
+    });
+    if in_form {
+        button["name"] = json!("submit");
+        button["form_action_type"] = json!("submit");
     }
-    elements.push(json!({
-        "tag": "button",
-        "text": { "tag": "plain_text", "content": "⛔ 拒绝" },
-        "type": "danger",
-        "behaviors": [{ "type": "callback", "value": {
-            "__bridge_cb": true,
-            "action": input.deny_action,
-            "scope": input.scope,
-            "operator": input.operator,
-            "run_id": input.run_id,
-            "request_id": input.request_id,
-            "decision": "deny",
-            "token": input.deny_token,
-        } }]
-    }));
-    let mut note = format!(
-        "仅发起本次任务的用户可以操作；{} 分钟内未处理将自动拒绝。",
-        input.timeout_minutes
-    );
-    if input.input_truncated {
-        note.push_str("\n参数超过飞书卡片上限，已截断显示。");
-    }
-    elements.push(json!({
-        "tag": "markdown",
-        "content": note,
-        "text_size": "notation"
-    }));
-    json!({
-        "schema": "2.0",
-        "config": {
-            "update_multi": true,
-            "streaming_mode": false,
-            "summary": { "content": format!("等待授权：{}", input.tool_name) }
-        },
-        "body": { "elements": elements }
-    })
+    button
 }
 
+/// A unified question card: option buttons plus free-text inputs.
+///
+/// Questions with options render option buttons and a submit action.
+/// Questions with no options, or with `is_other`, add form inputs named
+/// `q_{index}`; when any text input exists the submit button lives inside the
+/// form so CardKit returns the form values with the callback.
 pub fn question_card(input: &QuestionCardInput<'_>) -> Value {
+    let heading = if input.title.trim().is_empty() {
+        "需要你的选择或回答".to_string()
+    } else {
+        mask_sensitive(input.title.trim())
+    };
     let mut elements = vec![json!({
         "tag": "markdown",
-        "content": "🙋 **需要你的选择**",
+        "content": format!("🙋 **{heading}**"),
     })];
+    let mut form_elements = Vec::new();
+    let mut has_form_inputs = false;
+    let mut has_text_question = false;
+
     for (question_index, question) in input.questions.iter().enumerate() {
-        if !question.header.trim().is_empty() {
-            elements.push(json!({
-                "tag": "markdown",
-                "content": format!("**{}**", question.header),
-                "text_size": "notation",
-            }));
+        if let Some(header) = question
+            .header
+            .as_deref()
+            .map(str::trim)
+            .filter(|header| !header.is_empty())
+        {
+            elements.push(notation(format!("**{}**", mask_sensitive(header))));
         }
         elements.push(json!({
             "tag": "markdown",
-            "content": format!("{}. {}", question_index + 1, question.question),
+            "content": format!(
+                "{}. {}",
+                question_index + 1,
+                mask_sensitive(question.question.trim())
+            ),
         }));
-        if question.locked {
-            let labels = question
-                .selected
-                .iter()
-                .filter_map(|index| question.options.get(*index))
-                .map(|option| option.label.clone())
-                .collect::<Vec<_>>()
-                .join("、");
-            elements.push(json!({
-                "tag": "markdown",
-                "content": format!("✅ 已选择：{labels}"),
-                "text_size": "notation",
-            }));
-            continue;
-        }
+
+        let selected = input
+            .selected
+            .get(question_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let actions = input.option_actions.get(question_index);
         for (option_index, option) in question.options.iter().enumerate() {
-            let selected = question.selected.contains(&option_index);
-            let prefix = if selected {
-                "✅"
+            let is_selected = selected.contains(&option_index);
+            let (action, token) = actions
+                .and_then(|row| row.get(option_index))
+                .cloned()
+                .unwrap_or_default();
+            let prefix = if is_selected {
+                "✅ "
             } else if question.multi_select {
-                "◻️"
+                "◻️ "
             } else {
                 ""
             };
             elements.push(json!({
                 "tag": "button",
-                "text": { "tag": "plain_text", "content": format!("{prefix} {}", option.label) },
-                "type": if selected { "primary" } else { "default" },
-                "behaviors": [{ "type": "callback", "value": {
-                    "__bridge_cb": true,
-                    "action": option.action,
-                    "scope": input.scope,
-                    "operator": input.operator,
-                    "run_id": input.run_id,
-                    "request_id": input.request_id,
-                    "question_index": question_index,
-                    "option_index": option_index,
-                    "submit": false,
-                    "token": option.token,
-                } }]
-            }));
-            if !option.description.trim().is_empty() {
-                elements.push(json!({
-                    "tag": "markdown",
-                    "content": mask_emails(&option.description),
-                    "text_size": "notation",
-                }));
-            }
-        }
-    }
-    if let Some((action, token)) = input.submit_action {
-        elements.push(json!({
-            "tag": "button",
-            "text": { "tag": "plain_text", "content": "提交选择" },
-            "type": "primary",
-            "behaviors": [{ "type": "callback", "value": {
-                "__bridge_cb": true,
-                "action": action,
-                "scope": input.scope,
-                "operator": input.operator,
-                "run_id": input.run_id,
-                "request_id": input.request_id,
-                "question_index": 0,
-                "option_index": 0,
-                "submit": true,
-                "token": token,
-            } }]
-        }));
-    }
-    elements.push(json!({
-        "tag": "markdown",
-        "content": format!(
-            "仅发起本次任务的用户可以操作；{} 分钟内未回答将自动拒绝。",
-            input.timeout_minutes
-        ),
-        "text_size": "notation"
-    }));
-    json!({
-        "schema": "2.0",
-        "config": {
-            "update_multi": true,
-            "streaming_mode": false,
-            "summary": { "content": "等待你的选择" }
-        },
-        "body": { "elements": elements }
-    })
-}
-
-/// The question card after an answer/timeout: status plus a compact Q/A log.
-pub fn question_decided_card(status: &str, answers: &[(String, String)]) -> Value {
-    let mut elements = vec![json!({
-        "tag": "markdown",
-        "content": format!("🙋 **{status}**"),
-    })];
-    for (question, answer) in answers {
-        elements.push(json!({
-            "tag": "markdown",
-            "content": format!("**{}**\\n{}", mask_emails(question), mask_emails(answer)),
-            "text_size": "notation",
-        }));
-    }
-    json!({
-        "schema": "2.0",
-        "config": {
-            "update_multi": true,
-            "streaming_mode": false,
-            "summary": { "content": status }
-        },
-        "body": { "elements": elements }
-    })
-}
-
-pub fn question_hybrid_card(input: &QuestionHybridCardInput<'_>) -> Value {
-    let mut elements = vec![json!({
-        "tag": "markdown",
-        "content": "🙋 **需要你的选择或回答**",
-    })];
-    let mut form_elements = Vec::new();
-    for (index, question) in input.questions.iter().enumerate() {
-        if !question.header.trim().is_empty() {
-            elements.push(json!({
-                "tag": "markdown",
-                "content": format!("**{}**", mask_emails(&question.header)),
-                "text_size": "notation",
-            }));
-        }
-        elements.push(json!({
-            "tag": "markdown",
-            "content": format!("{}. {}", index + 1, mask_emails(&question.question)),
-        }));
-        if !question.options.is_empty() {
-            let actions = input.option_actions.get(index);
-            for (option_index, option) in question.options.iter().enumerate() {
-                let selected = input
-                    .selected
-                    .get(index)
-                    .is_some_and(|selected| selected.contains(&option_index));
-                let (action, token) = actions
-                    .and_then(|actions| actions.get(option_index))
-                    .cloned()
-                    .unwrap_or_default();
-                elements.push(json!({
-                    "tag": "button",
-                    "text": { "tag": "plain_text", "content": format!("{} {}", if selected { "✅" } else { "" }, option.label).trim().to_string() },
-                    "type": if selected { "primary" } else { "default" },
-                    "behaviors": [{ "type": "callback", "value": {
+                "text": {
+                    "tag": "plain_text",
+                    "content": format!("{prefix}{}", mask_sensitive(option.label.trim()))
+                },
+                "type": if is_selected { "primary" } else { "default" },
+                "behaviors": [{
+                    "type": "callback",
+                    "value": {
                         "__bridge_cb": true,
                         "action": action,
                         "scope": input.scope,
                         "operator": input.operator,
                         "run_id": input.run_id,
                         "request_id": input.request_id,
-                        "question_index": index,
+                        "question_index": question_index,
                         "option_index": option_index,
                         "submit": false,
                         "token": token,
-                    } }]
-                }));
-                if !option.description.trim().is_empty() {
-                    elements.push(json!({
-                        "tag": "markdown",
-                        "content": mask_emails(&option.description),
-                        "text_size": "notation",
-                    }));
-                }
+                    }
+                }]
+            }));
+            if let Some(description) = option
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|description| !description.is_empty())
+            {
+                elements.push(notation(mask_sensitive(description)));
             }
         }
+
         let needs_text = question.options.is_empty() || question.is_other;
         if needs_text {
+            has_form_inputs = true;
+            if question.options.is_empty() {
+                has_text_question = true;
+            }
+            let header = question
+                .header
+                .as_deref()
+                .map(str::trim)
+                .filter(|header| !header.is_empty())
+                .map(mask_sensitive);
             let label = if question.options.is_empty() {
-                if question.header.trim().is_empty() {
-                    format!("问题 {} 的回答", index + 1)
-                } else {
-                    mask_emails(&question.header)
-                }
+                header.unwrap_or_else(|| format!("问题 {} 的回答", question_index + 1))
             } else {
                 format!(
                     "{}（其他回答，可选）",
-                    if question.header.trim().is_empty() {
-                        format!("问题 {}", index + 1)
-                    } else {
-                        mask_emails(&question.header)
-                    }
+                    header.unwrap_or_else(|| format!("问题 {}", question_index + 1))
                 )
+            };
+            let placeholder = if question.options.is_empty() {
+                if question.is_secret {
+                    "输入你的回答（保密）"
+                } else {
+                    "输入你的回答"
+                }
+            } else {
+                "也可以输入其他回答"
             };
             form_elements.push(json!({
                 "tag": "input",
-                "name": format!("q_{index}"),
+                "name": format!("q_{question_index}"),
                 "label": { "tag": "plain_text", "content": label },
-                "placeholder": { "tag": "plain_text", "content": if question.options.is_empty() { "输入你的回答" } else { "也可以输入其他回答" } },
+                "placeholder": { "tag": "plain_text", "content": placeholder },
                 "max_length": 1_000,
                 "required": question.options.is_empty(),
             }));
         }
     }
-    form_elements.push(json!({
-        "tag": "button",
-        "name": "submit",
-        "text": { "tag": "plain_text", "content": "提交回答" },
-        "type": "primary",
-        "form_action_type": "submit",
-        "behaviors": [{ "type": "callback", "value": {
-            "__bridge_cb": true,
-            "action": input.submit_action,
-            "scope": input.scope,
-            "operator": input.operator,
-            "run_id": input.run_id,
-            "request_id": input.request_id,
-            "question_count": input.questions.len(),
-            "question_index": 0,
-            "option_index": 0,
-            "submit": true,
-            "token": input.submit_token,
-        } }]
-    }));
-    elements.push(json!({
-        "tag": "form",
-        "name": "question_form",
-        "elements": form_elements,
-    }));
-    elements.push(json!({
-        "tag": "markdown",
-        "content": format!(
-            "仅发起本次任务的用户可以操作；{} 分钟内未处理将自动拒绝。选择选项后点「提交回答」生效；其他回答可填在输入框。",
-            input.timeout_minutes
-        ),
-        "text_size": "notation"
-    }));
-    json!({
-        "schema": "2.0",
-        "config": {
-            "update_multi": true,
-            "streaming_mode": false,
-            "summary": { "content": "等待你的选择或回答" }
-        },
-        "body": { "elements": elements }
-    })
-}
 
-pub fn question_text_card(input: &QuestionTextCardInput<'_>) -> Value {
-    let mut intro = vec![json!({
-        "tag": "markdown",
-        "content": "🙋 **需要你的回答**",
-    })];
-    let mut form_elements = Vec::new();
-    for (index, question) in input.questions.iter().enumerate() {
-        if !question.header.trim().is_empty() {
-            intro.push(json!({
-                "tag": "markdown",
-                "content": format!("**{}**", mask_emails(&question.header)),
-                "text_size": "notation",
-            }));
-        }
-        intro.push(json!({
-            "tag": "markdown",
-            "content": format!("{}. {}", index + 1, mask_emails(&question.question)),
+    if has_form_inputs {
+        form_elements.push(question_submit_button(input, true));
+        elements.push(json!({
+            "tag": "form",
+            "name": "question_form",
+            "elements": form_elements,
         }));
-        let label = if question.header.trim().is_empty() {
-            format!("问题 {}", index + 1)
+    } else {
+        elements.push(question_submit_button(input, false));
+    }
+
+    elements.push(notation(format!(
+        "仅发起本次任务的用户可以操作；{} 分钟内未回答将自动拒绝。选择选项后点「提交回答」生效；其他回答可填在输入框。",
+        input.timeout_minutes
+    )));
+    card_value(
+        if has_text_question {
+            "等待你的回答"
         } else {
-            mask_emails(&question.header)
-        };
-        form_elements.push(json!({
-            "tag": "input",
-            "name": format!("q_{index}"),
-            "label": { "tag": "plain_text", "content": label },
-            "placeholder": { "tag": "plain_text", "content": "输入你的回答" },
-            "max_length": 1_000,
-            "required": true,
-        }));
-    }
-    form_elements.push(json!({
-        "tag": "button",
-        "name": "submit",
-        "text": { "tag": "plain_text", "content": "提交回答" },
-        "type": "primary",
-        "form_action_type": "submit",
-        "behaviors": [{ "type": "callback", "value": {
-            "__bridge_cb": true,
-            "action": input.submit_action,
-            "scope": input.scope,
-            "operator": input.operator,
-            "run_id": input.run_id,
-            "request_id": input.request_id,
-            "question_count": input.questions.len(),
-            "question_index": 0,
-            "option_index": 0,
-            "submit": true,
-            "token": input.submit_token,
-        } }]
-    }));
-    intro.push(json!({
-        "tag": "form",
-        "name": "question_form",
-        "elements": form_elements,
-    }));
-    intro.push(json!({
+            "等待你的选择"
+        },
+        elements,
+    )
+}
+
+/// The question card after an answer/timeout: status plus a compact Q/A log.
+pub fn question_decided_card(status: &str, answers: &[(String, String)]) -> Value {
+    let status = mask_sensitive(status.trim());
+    let mut elements = vec![json!({
         "tag": "markdown",
-        "content": format!(
-            "仅发起本次任务的用户可以操作；{} 分钟内未回答将自动拒绝。",
-            input.timeout_minutes
-        ),
-        "text_size": "notation"
-    }));
-    json!({
-        "schema": "2.0",
-        "config": {
-            "update_multi": true,
-            "streaming_mode": false,
-            "summary": { "content": "等待你的回答" }
-        },
-        "body": { "elements": intro }
-    })
-}
-
-/// The approval card after a decision: status line, no buttons.
-pub fn approval_decided_card(tool_name: &str, status: &str) -> Value {
-    json!({
-        "schema": "2.0",
-        "config": {
-            "update_multi": true,
-            "streaming_mode": false,
-            "summary": { "content": status }
-        },
-        "body": { "elements": [
-            { "tag": "markdown", "content": format!("🔐 **{tool_name}**") },
-            { "tag": "markdown", "content": status }
-        ] }
-    })
-}
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod redaction_tests {
-    use super::*;
-    use larkline_kernel::domain::permission::PermissionOptionKind;
-
-    #[test]
-    fn permission_and_approval_cards_redact_secrets_in_previews() {
-        let options = vec![AcpPermissionCardOption {
-            option_index: 0,
-            name: "Allow once".into(),
-            kind: PermissionOptionKind::AllowOnce,
-            action: "acp_permission:0:7:req-1:ou_1".into(),
-            token: "tok-0".into(),
-        }];
-        let card = acp_permission_card(&AcpPermissionCardInput {
-            scope: "oc_chat",
-            operator: "ou_1",
-            run_id: 7,
-            request_id: "req-1",
-            tool_title: "curl with Authorization: Bearer secret-title-token",
-            tool_kind: Some("execute"),
-            preview: "curl -H 'Authorization: Bearer super-secret-token' https://example.com\npassword=hunter2 user@example.com",
-            context: Some("OpenCode · /work/repo"),
-            options: &options,
-            timeout_minutes: 5,
-        });
-        let text = serde_json::to_string(&card).unwrap();
-        assert!(!text.contains("secret-title-token"), "{text}");
-        assert!(!text.contains("super-secret-token"), "{text}");
-        assert!(!text.contains("hunter2"), "{text}");
-        assert!(!text.contains("user@example.com"), "{text}");
-        assert!(text.contains("[REDACTED]"), "{text}");
-
-        let approval = approval_card(&ApprovalCardInput {
-            scope: "oc_chat",
-            operator: "ou_1",
-            run_id: 7,
-            request_id: "req-1",
-            tool_name: "Bash",
-            context: Some("OpenCode · /work/repo"),
-            description: Some("password=hunter2 for alice"),
-            input_preview: "$ curl -H 'X-Api-Key: sk-live-secret'",
-            input_json: "{\"api_key\":\"sk-json-secret\",\"user\":\"alice\"}",
-            input_truncated: false,
-            allow_action: "approval:allow:req-1:ou_1:7",
-            allow_token: "tok-allow",
-            session_action: None,
-            session_token: None,
-            deny_action: "approval:deny:req-1:ou_1:7",
-            deny_token: "tok-deny",
-            timeout_minutes: 5,
-        });
-        let text = serde_json::to_string(&approval).unwrap();
-        assert!(!text.contains("hunter2"), "{text}");
-        assert!(!text.contains("sk-live-secret"), "{text}");
-        assert!(!text.contains("sk-json-secret"), "{text}");
-        assert!(text.contains("alice"), "{text}");
-        assert!(text.contains("[REDACTED]"), "{text}");
+        "content": format!("🙋 **{status}**"),
+    })];
+    for (question, answer) in answers {
+        elements.push(notation(format!(
+            "**{}**\n{}",
+            mask_sensitive(question),
+            mask_sensitive(answer)
+        )));
     }
+    card_value(status, elements)
 }
 
 // ---------------------------------------------------------------------------
@@ -1736,9 +397,9 @@ fn new_session_button(
     request_id: &str,
 ) -> Value {
     let label = if button.selected {
-        format!("✅ {}", button.label)
+        format!("✅ {}", mask_sensitive(&button.label))
     } else {
-        button.label.clone()
+        mask_sensitive(&button.label)
     };
     let mut value = json!({
         "tag": "button",
@@ -1773,13 +434,10 @@ fn push_new_session_buttons(
         if let Some(note) = button
             .note
             .as_deref()
-            .filter(|note| !note.trim().is_empty())
+            .map(str::trim)
+            .filter(|note| !note.is_empty())
         {
-            elements.push(json!({
-                "tag": "markdown",
-                "content": mask_emails(note),
-                "text_size": "notation",
-            }));
+            elements.push(notation(mask_sensitive(note)));
         }
     }
 }
@@ -1802,32 +460,35 @@ pub fn new_session_step1_card(input: &NewSessionStep1CardInput<'_>) -> Value {
         "tag": "markdown",
         "content": "🆕 **新建会话 · 第 1 步：项目与 Agent**",
     })];
-    if let Some(error) = input.error.filter(|error| !error.trim().is_empty()) {
+    if let Some(error) = input.error.map(str::trim).filter(|error| !error.is_empty()) {
         elements.push(json!({
             "tag": "markdown",
-            "content": format!("⚠️ {}", mask_emails(error.trim())),
+            "content": format!("⚠️ {}", mask_sensitive(error)),
         }));
     }
     let mut current = String::from("当前选择：");
     match (
         input
             .selected_project
-            .filter(|value| !value.trim().is_empty()),
-        input.selected_cwd.filter(|value| !value.trim().is_empty()),
+            .map(str::trim)
+            .filter(|value| !value.is_empty()),
+        input
+            .selected_cwd
+            .map(str::trim)
+            .filter(|value| !value.is_empty()),
     ) {
         (Some(project), Some(cwd)) => {
-            current.push_str(&format!("项目 `{}`（`{}`）", project, cwd));
+            current.push_str(&format!("项目 `{project}`（`{cwd}`）"));
         }
         (Some(project), None) => current.push_str(&format!("项目 `{project}`")),
         (None, Some(cwd)) => current.push_str(&format!("工作目录 `{cwd}`")),
         (None, None) => current.push_str("尚未选择项目"),
     }
+    if !input.group_name.trim().is_empty() {
+        current.push_str(&format!("；当前群名 `{}`", input.group_name.trim()));
+    }
     current.push_str(&format!("；默认群名 `{}`。", input.group_name_placeholder));
-    elements.push(json!({
-        "tag": "markdown",
-        "content": mask_emails(&current),
-        "text_size": "notation",
-    }));
+    elements.push(notation(mask_sensitive(&current)));
     if !input.projects.is_empty() {
         elements.push(json!({
             "tag": "markdown",
@@ -1852,15 +513,19 @@ pub fn new_session_step1_card(input: &NewSessionStep1CardInput<'_>) -> Value {
         input.operator,
         input.request_id,
     );
+    let mut group_name_input = json!({
+        "tag": "input",
+        "name": "group_name",
+        "label": { "tag": "plain_text", "content": "群名（可选）" },
+        "placeholder": { "tag": "plain_text", "content": input.group_name_placeholder },
+        "max_length": 64,
+        "required": false,
+    });
+    if !input.group_name.trim().is_empty() {
+        group_name_input["default_value"] = json!(mask_sensitive(input.group_name.trim()));
+    }
     let form_elements = vec![
-        json!({
-            "tag": "input",
-            "name": "group_name",
-            "label": { "tag": "plain_text", "content": "群名（可选）" },
-            "placeholder": { "tag": "plain_text", "content": input.group_name_placeholder },
-            "max_length": 64,
-            "required": false,
-        }),
+        group_name_input,
         json!({
             "tag": "input",
             "name": "project",
@@ -1915,11 +580,9 @@ pub fn new_session_step1_card(input: &NewSessionStep1CardInput<'_>) -> Value {
             ),
         }],
     }));
-    elements.push(json!({
-        "tag": "markdown",
-        "content": "仅发起本次会话创建的用户可以操作；项目路径需为可访问的绝对路径或 `~/子路径`。",
-        "text_size": "notation",
-    }));
+    elements.push(notation(
+        "仅发起本次会话创建的用户可以操作；项目路径需为可访问的绝对路径或 `~/子路径`。",
+    ));
     new_session_card("新建会话 · 第 1 步", elements)
 }
 
@@ -1930,15 +593,15 @@ pub fn new_session_step2_card(input: &NewSessionStep2CardInput<'_>) -> Value {
         "tag": "markdown",
         "content": "🆕 **新建会话 · 第 2 步：模型与思考强度**",
     })];
-    if let Some(error) = input.error.filter(|error| !error.trim().is_empty()) {
+    if let Some(error) = input.error.map(str::trim).filter(|error| !error.is_empty()) {
         elements.push(json!({
             "tag": "markdown",
-            "content": format!("⚠️ {}", mask_emails(error.trim())),
+            "content": format!("⚠️ {}", mask_sensitive(error)),
         }));
     }
     elements.push(json!({
         "tag": "markdown",
-        "content": mask_emails(input.summary),
+        "content": mask_sensitive(input.summary),
     }));
     elements.push(json!({
         "tag": "markdown",
@@ -1956,11 +619,7 @@ pub fn new_session_step2_card(input: &NewSessionStep2CardInput<'_>) -> Value {
         "content": "**思考强度**",
     }));
     if input.efforts.is_empty() {
-        elements.push(json!({
-            "tag": "markdown",
-            "content": "该 Agent 暂无可选思考强度，使用默认。",
-            "text_size": "notation",
-        }));
+        elements.push(notation("该 Agent 暂无可选思考强度，使用默认。"));
     } else {
         push_new_session_buttons(
             &mut elements,
@@ -2015,11 +674,9 @@ pub fn new_session_step2_card(input: &NewSessionStep2CardInput<'_>) -> Value {
             ),
         }],
     }));
-    elements.push(json!({
-        "tag": "markdown",
-        "content": "仅发起本次会话创建的用户可以操作；确认后将在飞书创建新群并写入会话设置。",
-        "text_size": "notation",
-    }));
+    elements.push(notation(
+        "仅发起本次会话创建的用户可以操作；确认后将在飞书创建新群并写入会话设置。",
+    ));
     new_session_card("新建会话 · 第 2 步", elements)
 }
 
@@ -2033,7 +690,7 @@ pub fn new_session_error_card(input: &NewSessionErrorCardInput<'_>) -> Value {
         }),
         json!({
             "tag": "markdown",
-            "content": mask_emails(input.error.trim()),
+            "content": mask_sensitive(input.error.trim()),
         }),
         json!({
             "tag": "markdown",
@@ -2093,16 +750,8 @@ pub fn new_session_created_card(input: &NewSessionSummaryCardInput<'_>) -> Value
                 "tag": "markdown",
                 "content": format!("✅ **会话已创建：{}**", input.group_name),
             }),
-            json!({
-                "tag": "markdown",
-                "content": mask_emails(&new_session_summary_lines(input)),
-                "text_size": "notation",
-            }),
-            json!({
-                "tag": "markdown",
-                "content": "已写入会话的项目、Agent、模型与思考强度设置；请到新群继续对话。",
-                "text_size": "notation",
-            }),
+            notation(mask_sensitive(&new_session_summary_lines(input))),
+            notation("已写入会话的项目、Agent、模型与思考强度设置；请到新群继续对话。"),
         ],
     )
 }
@@ -2121,20 +770,14 @@ pub fn new_session_committed_error_card(
                 "tag": "markdown",
                 "content": format!("⚠️ **群聊已创建，但会话设置保存失败：{}**", input.group_name),
             }),
+            notation(mask_sensitive(&new_session_summary_lines(input))),
             json!({
                 "tag": "markdown",
-                "content": mask_emails(&new_session_summary_lines(input)),
-                "text_size": "notation",
+                "content": mask_sensitive(error.trim()),
             }),
-            json!({
-                "tag": "markdown",
-                "content": mask_emails(error.trim()),
-            }),
-            json!({
-                "tag": "markdown",
-                "content": "群聊已创建，不可重试创建。请在群聊内使用 `/session` 手动配置，或修复存储权限后重新配置。",
-                "text_size": "notation",
-            }),
+            notation(
+                "群聊已创建，不可重试创建。请在群聊内使用 `/session` 手动配置，或修复存储权限后重新配置。",
+            ),
         ],
     )
 }
@@ -2148,20 +791,14 @@ pub fn new_session_welcome_card(input: &NewSessionSummaryCardInput<'_>) -> Value
                 "tag": "markdown",
                 "content": format!("👋 **欢迎使用新会话「{}」**", input.group_name),
             }),
+            notation("直接在本群发送消息即可开始对话，已自动应用以下设置："),
             json!({
                 "tag": "markdown",
-                "content": "直接在本群发送消息即可开始对话，已自动应用以下设置：",
-                "text_size": "notation",
+                "content": mask_sensitive(&new_session_summary_lines(input)),
             }),
-            json!({
-                "tag": "markdown",
-                "content": mask_emails(&new_session_summary_lines(input)),
-            }),
-            json!({
-                "tag": "markdown",
-                "content": "常用命令：`/clear` 清空上下文 · `/session show` 查看当前设置 · `/help` 查看全部命令。",
-                "text_size": "notation",
-            }),
+            notation(
+                "常用命令：`/clear` 清空上下文 · `/session show` 查看当前设置 · `/help` 查看全部命令。",
+            ),
         ],
     )
 }
@@ -2175,701 +812,76 @@ pub fn new_session_cancelled_card(message: &str) -> Value {
                 "tag": "markdown",
                 "content": "已取消创建会话。",
             }),
-            json!({
-                "tag": "markdown",
-                "content": mask_emails(message.trim()),
-                "text_size": "notation",
-            }),
+            notation(mask_sensitive(message.trim())),
         ],
     )
-}
-
-#[cfg(test)]
-mod new_session_card_tests {
-    use super::*;
-
-    fn button(label: &str, action: &str, selected: bool, disabled: bool) -> NewSessionCardButton {
-        NewSessionCardButton::new(label, action, format!("tok-{action}"))
-            .selected(selected)
-            .disabled(disabled, disabled.then(|| "未安装".to_string()))
-    }
-
-    #[test]
-    fn step1_card_carries_signed_actions_forms_and_disabled_agents() {
-        let projects = vec![button(
-            "repo",
-            "new_session:select_project:ns1:repo",
-            true,
-            false,
-        )];
-        let agents = vec![
-            button(
-                "Claude Code",
-                "new_session:select_agent:ns1:claude",
-                true,
-                false,
-            ),
-            button(
-                "OpenCode",
-                "new_session:select_agent:ns1:opencode",
-                false,
-                true,
-            ),
-        ];
-        let card = new_session_step1_card(&NewSessionStep1CardInput {
-            scope: "oc_1",
-            operator: "ou_1",
-            request_id: "ns1",
-            group_name: "",
-            group_name_placeholder: "repo-claude",
-            selected_project: Some("repo"),
-            selected_cwd: Some("/work/repo"),
-            projects: &projects,
-            agents: &agents,
-            next_action: "new_session:next:ns1",
-            next_token: "tok-next",
-            cancel_action: "new_session:cancel:ns1",
-            cancel_token: "tok-cancel",
-            error: Some("请选择项目"),
-        });
-        assert_eq!(card["schema"], "2.0");
-        assert_eq!(card["config"]["update_multi"], true);
-        let text = serde_json::to_string(&card).unwrap();
-        assert!(text.contains("__bridge_cb"), "{text}");
-        assert!(text.contains("new_session:next:ns1"), "{text}");
-        assert!(text.contains("tok-next"), "{text}");
-        assert!(text.contains("tok-cancel"), "{text}");
-        assert!(text.contains("\"disabled\":true"), "{text}");
-        assert!(text.contains("未安装"), "{text}");
-        assert!(text.contains("请选择项目"), "{text}");
-        let elements = card["body"]["elements"].as_array().unwrap();
-        let form = elements
-            .iter()
-            .find(|element| element["tag"] == "form")
-            .unwrap();
-        let inputs: Vec<&str> = form["elements"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|element| element["tag"] == "input")
-            .filter_map(|element| element["name"].as_str())
-            .collect();
-        assert_eq!(inputs, ["group_name", "project", "project_name"]);
-        let callbacks: Vec<&Value> = elements
-            .iter()
-            .filter_map(|element| element.pointer("/behaviors/0/value"))
-            .collect();
-        assert!(callbacks.iter().all(|value| {
-            value["__bridge_cb"] == true
-                && value["scope"] == "oc_1"
-                && value["operator"] == "ou_1"
-                && value["request_id"] == "ns1"
-                && value["token"]
-                    .as_str()
-                    .is_some_and(|token| token.starts_with("tok-"))
-        }));
-    }
-
-    #[test]
-    fn step2_card_renders_model_effort_and_confirm_back_cancel() {
-        let models = vec![
-            button(
-                "跟随默认",
-                "new_session:select_model:ns1:__default__",
-                true,
-                false,
-            ),
-            button(
-                "Sonnet",
-                "new_session:select_model:ns1:claude-sonnet-5",
-                false,
-                false,
-            ),
-        ];
-        let efforts = vec![
-            button(
-                "跟随默认",
-                "new_session:select_effort:ns1:__default__",
-                true,
-                false,
-            ),
-            button("High", "new_session:select_effort:ns1:high", false, false),
-        ];
-        let card = new_session_step2_card(&NewSessionStep2CardInput {
-            scope: "oc_1",
-            operator: "ou_1",
-            request_id: "ns1",
-            summary: "**摘要**：repo · Claude Code",
-            models: &models,
-            efforts: &efforts,
-            confirm_action: "new_session:confirm:ns1",
-            confirm_token: "tok-confirm",
-            back_action: "new_session:back:ns1",
-            back_token: "tok-back",
-            cancel_action: "new_session:cancel:ns1",
-            cancel_token: "tok-cancel",
-            error: None,
-        });
-        let text = serde_json::to_string(&card).unwrap();
-        assert_eq!(card["schema"], "2.0");
-        assert!(text.contains("new_session:confirm:ns1"), "{text}");
-        assert!(text.contains("new_session:back:ns1"), "{text}");
-        assert!(text.contains("new_session:cancel:ns1"), "{text}");
-        assert!(text.contains("tok-confirm"), "{text}");
-        assert!(text.contains("tok-back"), "{text}");
-        assert!(text.contains("tok-cancel"), "{text}");
-        assert!(text.contains("claude-sonnet-5"), "{text}");
-        assert_eq!(
-            card["body"]["elements"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|element| element["tag"] == "button")
-                .count(),
-            7
-        );
-    }
-
-    #[test]
-    fn error_created_welcome_and_cancelled_cards_have_expected_fields() {
-        let error = new_session_error_card(&NewSessionErrorCardInput {
-            scope: "oc_1",
-            operator: "ou_1",
-            request_id: "ns1",
-            error: "缺少 im:chat 权限",
-            retry_action: "new_session:retry:ns1",
-            retry_token: "tok-retry",
-            back_action: "new_session:back:ns1",
-            back_token: "tok-back",
-            cancel_action: "new_session:cancel:ns1",
-            cancel_token: "tok-cancel",
-        });
-        let text = serde_json::to_string(&error).unwrap();
-        assert_eq!(error["schema"], "2.0");
-        assert!(text.contains("new_session:retry:ns1"), "{text}");
-        assert!(text.contains("缺少 im:chat 权限"), "{text}");
-        assert!(text.contains("__bridge_cb"), "{text}");
-
-        let summary = NewSessionSummaryCardInput {
-            group_name: "repo-claude",
-            chat_id: "oc_new",
-            project: "repo",
-            cwd: "/work/repo",
-            agent: "Claude Code",
-            model: "默认",
-            effort: "High",
-        };
-        let created = new_session_created_card(&summary);
-        let created_text = serde_json::to_string(&created).unwrap();
-        assert!(created_text.contains("oc_new"), "{created_text}");
-        assert!(created_text.contains("repo-claude"), "{created_text}");
-        let committed_error = new_session_committed_error_card(
-            &summary,
-            "群聊「repo-claude」已创建（群 ID：oc_new），但保存会话设置失败：写入工作目录失败。",
-        );
-        let committed_text = serde_json::to_string(&committed_error).unwrap();
-        assert_eq!(committed_error["schema"], "2.0");
-        assert!(committed_text.contains("群聊已创建"), "{committed_text}");
-        assert!(committed_text.contains("oc_new"), "{committed_text}");
-        assert!(committed_text.contains("保存失败"), "{committed_text}");
-        assert!(committed_text.contains("不可重试创建"), "{committed_text}");
-        assert!(!committed_text.contains("__bridge_cb"), "{committed_text}");
-        assert!(
-            !committed_text.contains("未写入任何会话设置"),
-            "{committed_text}"
-        );
-        let welcome = new_session_welcome_card(&summary);
-        let welcome_text = serde_json::to_string(&welcome).unwrap();
-        assert!(welcome_text.contains("欢迎使用新会话"), "{welcome_text}");
-        assert!(welcome_text.contains("/session show"), "{welcome_text}");
-        let cancelled = new_session_cancelled_card("向导已取消。");
-        assert_eq!(cancelled["schema"], "2.0");
-        assert!(
-            serde_json::to_string(&cancelled)
-                .unwrap()
-                .contains("已取消")
-        );
-    }
-
-    #[test]
-    fn acp_permission_card_maps_options_masks_preview_and_builds_signed_payloads() {
-        use larkline_kernel::domain::permission::PermissionOptionKind;
-
-        assert_eq!(
-            acp_permission_option_label(PermissionOptionKind::AllowOnce, "x").as_deref(),
-            Some("允许一次")
-        );
-        assert_eq!(
-            acp_permission_option_label(PermissionOptionKind::AllowAlways, "x").as_deref(),
-            Some("始终允许")
-        );
-        assert_eq!(
-            acp_permission_option_label(PermissionOptionKind::RejectOnce, "x").as_deref(),
-            Some("拒绝")
-        );
-        assert_eq!(
-            acp_permission_option_label(PermissionOptionKind::RejectAlways, "x").as_deref(),
-            Some("始终拒绝")
-        );
-
-        let options = vec![
-            AcpPermissionCardOption {
-                option_index: 0,
-                name: "Allow once".into(),
-                kind: PermissionOptionKind::AllowOnce,
-                action: "acp_permission:0:7:req-1:ou_1".into(),
-                token: "tok-0".into(),
-            },
-            AcpPermissionCardOption {
-                option_index: 3,
-                name: "Reject always".into(),
-                kind: PermissionOptionKind::RejectAlways,
-                action: "acp_permission:3:7:req-1:ou_1".into(),
-                token: "tok-3".into(),
-            },
-        ];
-        let long_preview = format!(
-            "echo {} secret@example.com",
-            "z".repeat(ACP_PERMISSION_PREVIEW_MAX_CHARS + 10)
-        );
-        let card = acp_permission_card(&AcpPermissionCardInput {
-            scope: "oc_chat",
-            operator: "ou_1",
-            run_id: 7,
-            request_id: "req-1",
-            tool_title: "Run command",
-            tool_kind: Some("execute"),
-            preview: &long_preview,
-            context: Some("OpenCode · /work/repo"),
-            options: &options,
-            timeout_minutes: 5,
-        });
-        assert_eq!(card["schema"], "2.0");
-        let text = serde_json::to_string(&card).unwrap();
-        assert!(text.contains("需要授权：Run command"), "{text}");
-        assert!(text.contains("工具类型：execute"), "{text}");
-        assert!(text.contains("OpenCode · /work/repo"), "{text}");
-        assert!(!text.contains("secret@example.com"), "{text}");
-        assert!(text.contains("已截断显示"), "{text}");
-        assert!(text.contains("5 分钟内未处理"), "{text}");
-
-        let buttons: Vec<&Value> = card["body"]["elements"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|element| element["tag"] == "button")
-            .collect();
-        assert_eq!(buttons.len(), 2);
-        assert_eq!(buttons[0]["text"]["content"], "允许一次");
-        assert_eq!(buttons[0]["type"], "primary");
-        assert_eq!(buttons[1]["text"]["content"], "始终拒绝");
-        assert_eq!(buttons[1]["type"], "danger");
-        let value = &buttons[0]["behaviors"][0]["value"];
-        assert_eq!(value["__bridge_cb"], true);
-        assert_eq!(value["action"], "acp_permission:0:7:req-1:ou_1");
-        assert_eq!(value["scope"], "oc_chat");
-        assert_eq!(value["operator"], "ou_1");
-        assert_eq!(value["run_id"], 7);
-        assert_eq!(value["request_id"], "req-1");
-        assert_eq!(value["option_index"], 0);
-        assert_eq!(value["token"], "tok-0");
-        assert!(value.get("option_id").is_none());
-        assert!(value.get("optionId").is_none());
-        assert_eq!(buttons[1]["behaviors"][0]["value"]["option_index"], 3);
-
-        let decided = acp_permission_decided_card(
-            "Run command",
-            "✅ 已允许：允许一次\n操作人：ou_1\n时间：2026-12-20 12:00:00",
-        );
-        assert_eq!(decided["schema"], "2.0");
-        let decided_text = serde_json::to_string(&decided).unwrap();
-        assert!(!decided_text.contains("__bridge_cb"), "{decided_text}");
-        assert!(!decided_text.contains("button"), "{decided_text}");
-        assert!(decided_text.contains("已允许"), "{decided_text}");
-        assert!(decided_text.contains("ou_1"), "{decided_text}");
-    }
-}
-
-#[cfg(test)]
-mod acp_elicitation_card_tests {
-    use super::*;
-
-    fn schema_form() -> ElicitationForm {
-        let schema = json!({
-            "type": "object",
-            "properties": {
-                "name": {
-                    "type": "string",
-                    "title": "Name",
-                    "description": "Your name at secret@example.com",
-                    "default": "Ada"
-                },
-                "pick": {
-                    "type": "string",
-                    "title": "Pick",
-                    "description": "Choose one",
-                    "enum": ["a", "b"],
-                    "default": "b"
-                },
-                "pick_custom": {
-                    "type": "string",
-                    "title": "Other pick",
-                    "description": "Write a custom value",
-                    "maxLength": 80
-                },
-                "option": {
-                    "type": "string",
-                    "title": "Option",
-                    "oneOf": [
-                        { "const": "one", "title": "Option One", "description": "first" },
-                        { "const": "two", "title": "Option Two" }
-                    ]
-                },
-                "plain_choice": {
-                    "type": "string",
-                    "title": "Plain choice",
-                    "enum": ["x", "y"]
-                },
-                "agree": {
-                    "type": "boolean",
-                    "title": "Agree",
-                    "default": true
-                },
-                "count": {
-                    "type": "integer",
-                    "title": "Count",
-                    "default": 2
-                },
-                "ratio": {
-                    "type": "number",
-                    "title": "Ratio"
-                }
-            },
-            "required": ["name", "pick"]
-        });
-        larkline_kernel::domain::elicitation::parse_elicitation_schema(&schema)
-            .expect("form schema")
-    }
-
-    fn find_named<'a>(value: &'a Value, tag: &str, name: &str) -> Option<&'a Value> {
-        match value {
-            Value::Object(map) => {
-                if map.get("tag").and_then(Value::as_str) == Some(tag)
-                    && map.get("name").and_then(Value::as_str) == Some(name)
-                {
-                    return Some(value);
-                }
-                map.values().find_map(|child| find_named(child, tag, name))
-            }
-            Value::Array(items) => items.iter().find_map(|child| find_named(child, tag, name)),
-            _ => None,
-        }
-    }
-
-    fn find_all_buttons(value: &Value, buttons: &mut Vec<Value>) {
-        match value {
-            Value::Object(map) => {
-                if map.get("tag").and_then(Value::as_str) == Some("button") {
-                    buttons.push(value.clone());
-                }
-                for child in map.values() {
-                    find_all_buttons(child, buttons);
-                }
-            }
-            Value::Array(items) => {
-                for child in items {
-                    find_all_buttons(child, buttons);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    #[test]
-    fn elicitation_card_maps_flat_fields_forms_and_signed_callbacks() {
-        let form = schema_form();
-        let card = acp_elicitation_card(&AcpElicitationCardInput {
-            scope: "oc_chat",
-            operator: "ou_1",
-            run_id: 7,
-            request_id: "req-form",
-            message: "Please fill this in for secret@example.com",
-            context: Some("OpenCode · /work/repo · 工具调用 call_1"),
-            form: &form,
-            submit_action: "acp_elicitation:submit:7:req-form:ou_1",
-            submit_token: "tok-submit",
-            decline_action: "acp_elicitation:decline:7:req-form:ou_1",
-            decline_token: "tok-decline",
-            cancel_action: "acp_elicitation:cancel:7:req-form:ou_1",
-            cancel_token: "tok-cancel",
-            timeout_minutes: 5,
-            error: None,
-        });
-        assert_eq!(card["schema"], "2.0");
-        let serialized = serde_json::to_string(&card).unwrap();
-        assert!(serialized.contains("需要你的补充信息"), "{serialized}");
-        assert!(
-            serialized.contains("Please fill this in for"),
-            "{serialized}"
-        );
-        assert!(!serialized.contains("secret@example.com"), "{serialized}");
-        assert!(serialized.contains("必填"), "{serialized}");
-        assert!(serialized.contains("Your name at"), "{serialized}");
-        assert!(serialized.contains("5 分钟内未处理"), "{serialized}");
-
-        // Plain string input with default and required marker.
-        let name = find_named(&card, "input", "name").expect("name input");
-        assert_eq!(name["required"], true);
-        assert_eq!(name["default_value"], "Ada");
-        assert_eq!(name["label"]["content"], "Name");
-
-        // String enum select with labelled options and initial default. A
-        // required select with a declared custom companion stays optional
-        // client-side so custom-only submissions pass CardKit validation;
-        // the server-side validator still enforces required-or-custom.
-        let pick = find_named(&card, "select_static", "pick").expect("pick select");
-        assert_eq!(pick["required"], false);
-        assert_eq!(pick["initial_option"], "b");
-        let options = pick["options"].as_array().unwrap();
-        assert_eq!(options.len(), 2);
-        assert_eq!(options[0]["value"], "a");
-        assert_eq!(options[0]["text"]["content"], "a");
-        assert_eq!(options[1]["value"], "b");
-
-        // Custom companion input exists only for fields whose schema declares it.
-        let custom = find_named(&card, "input", "pick_custom").expect("custom input");
-        assert_eq!(custom["required"], false);
-        assert_eq!(custom["max_length"], 80);
-        assert_eq!(custom["label"]["content"], "Other pick");
-        assert!(find_named(&card, "input", "plain_choice_custom").is_none());
-        assert!(find_named(&card, "select_static", "plain_choice").is_some());
-
-        // oneOf select maps option labels and descriptions.
-        let option = find_named(&card, "select_static", "option").expect("oneOf select");
-        let option_values = option["options"].as_array().unwrap();
-        assert_eq!(option_values[0]["value"], "one");
-        assert!(
-            option_values[0]["text"]["content"]
-                .as_str()
-                .unwrap()
-                .contains("Option One")
-        );
-        assert_eq!(option_values[1]["value"], "two");
-
-        // Boolean select, integer/number inputs.
-        let agree = find_named(&card, "select_static", "agree").expect("boolean select");
-        assert_eq!(agree["initial_option"], "true");
-        assert_eq!(agree["options"][0]["value"], "true");
-        assert_eq!(agree["options"][1]["value"], "false");
-        let count = find_named(&card, "input", "count").expect("count input");
-        assert_eq!(count["default_value"], "2");
-        let ratio = find_named(&card, "input", "ratio").expect("ratio input");
-        assert_eq!(ratio["required"], false);
-
-        // Submit button is inside the form; decline/cancel buttons are top-level.
-        let submit = find_named(&card, "button", "submit").expect("submit button");
-        assert_eq!(submit["form_action_type"], "submit");
-        assert_eq!(submit["type"], "primary");
-        let submit_value = &submit["behaviors"][0]["value"];
-        assert_eq!(submit_value["__bridge_cb"], true);
-        assert_eq!(submit_value["action_type"], "submit");
-        assert_eq!(
-            submit_value["action"],
-            "acp_elicitation:submit:7:req-form:ou_1"
-        );
-        assert_eq!(submit_value["scope"], "oc_chat");
-        assert_eq!(submit_value["operator"], "ou_1");
-        assert_eq!(submit_value["run_id"], 7);
-        assert_eq!(submit_value["request_id"], "req-form");
-        assert_eq!(submit_value["token"], "tok-submit");
-        let mut buttons = Vec::new();
-        find_all_buttons(&card, &mut buttons);
-        let decline = buttons
-            .iter()
-            .find(|button| button["behaviors"][0]["value"]["action_type"] == "decline")
-            .expect("decline button");
-        let cancel = buttons
-            .iter()
-            .find(|button| button["behaviors"][0]["value"]["action_type"] == "cancel")
-            .expect("cancel button");
-        assert_eq!(decline["text"]["content"], "拒绝");
-        assert_eq!(decline["type"], "danger");
-        assert_eq!(decline["behaviors"][0]["value"]["token"], "tok-decline");
-        assert_eq!(cancel["text"]["content"], "取消");
-        assert_eq!(cancel["behaviors"][0]["value"]["action_type"], "cancel");
-        assert_eq!(cancel["behaviors"][0]["value"]["token"], "tok-cancel");
-
-        // Validation feedback re-renders the same form with an error notice.
-        let with_error = acp_elicitation_card(&AcpElicitationCardInput {
-            scope: "oc_chat",
-            operator: "ou_1",
-            run_id: 7,
-            request_id: "req-form",
-            message: "Please fill this in",
-            context: None,
-            form: &form,
-            submit_action: "acp_elicitation:submit:7:req-form:ou_1",
-            submit_token: "tok-submit",
-            decline_action: "acp_elicitation:decline:7:req-form:ou_1",
-            decline_token: "tok-decline",
-            cancel_action: "acp_elicitation:cancel:7:req-form:ou_1",
-            cancel_token: "tok-cancel",
-            timeout_minutes: 5,
-            error: Some("Name：此项为必填"),
-        });
-        let error_text = serde_json::to_string(&with_error).unwrap();
-        assert!(error_text.contains("校验失败"), "{error_text}");
-        assert!(error_text.contains("此项为必填"), "{error_text}");
-        assert!(find_named(&with_error, "button", "submit").is_some());
-    }
-
-    #[test]
-    fn elicitation_result_card_masks_emails_and_has_no_buttons_or_submitted_values() {
-        let decided = acp_elicitation_decided_card(
-            "Please fill for secret@example.com",
-            "✅ 已提交
-操作人：ou_1
-时间：2026-12-20 12:00:00",
-        );
-        assert_eq!(decided["schema"], "2.0");
-        let text = serde_json::to_string(&decided).unwrap();
-        assert!(!text.contains("__bridge_cb"), "{text}");
-        assert!(!text.contains("button"), "{text}");
-        assert!(text.contains("已提交"), "{text}");
-        assert!(text.contains("ou_1"), "{text}");
-        assert!(!text.contains("secret@example.com"), "{text}");
-    }
 }
 
 /// CardKit JSON renderer adapter implementing the core `CardRenderer` port.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LarkCardRenderer;
 
-fn rendered(value: Value) -> larkline_kernel::domain::card::RenderedCard {
-    larkline_kernel::domain::card::RenderedCard::from_value(value)
-        .expect("card renderer must produce a valid schema 2.0 card")
-}
-
 impl larkline_core::ports::cards::CardRenderer for LarkCardRenderer {
-    fn render_run_card(
-        &self,
-        view: &RunView,
-        options: &CardRenderOptions,
-    ) -> larkline_kernel::domain::card::RenderedCard {
-        rendered(render_card(view, options))
-    }
     fn render_conversation_card(
         &self,
-        view: &larkline_core::domain::view_model::ConversationView,
-    ) -> larkline_kernel::domain::card::RenderedCard {
-        crate::view_model::render_conversation_card(view)
+        view: &ConversationView,
+        options: &CardRenderOptions,
+    ) -> RenderedCard {
+        crate::view_model::render_conversation_card(view, options)
     }
 
-    fn acp_permission_card(
-        &self,
-        input: &AcpPermissionCardInput<'_>,
-    ) -> larkline_kernel::domain::card::RenderedCard {
-        rendered(acp_permission_card(input))
+    fn render_markdown_card(&self, view: &ConversationView) -> RenderedCard {
+        crate::view_model::render_markdown_card(view)
     }
-    fn acp_permission_decided_card(
-        &self,
-        tool_title: &str,
-        status: &str,
-    ) -> larkline_kernel::domain::card::RenderedCard {
-        rendered(acp_permission_decided_card(tool_title, status))
+
+    fn permission_card(&self, input: &PermissionCardInput<'_>) -> RenderedCard {
+        into_rendered_card(permission_card(input))
     }
-    fn acp_elicitation_card(
-        &self,
-        input: &AcpElicitationCardInput<'_>,
-    ) -> larkline_kernel::domain::card::RenderedCard {
-        rendered(acp_elicitation_card(input))
+
+    fn permission_decided_card(&self, title: &str, status: &str) -> RenderedCard {
+        into_rendered_card(permission_decided_card(title, status))
     }
-    fn acp_elicitation_decided_card(
-        &self,
-        message: &str,
-        status: &str,
-    ) -> larkline_kernel::domain::card::RenderedCard {
-        rendered(acp_elicitation_decided_card(message, status))
+
+    fn question_card(&self, input: &QuestionCardInput<'_>) -> RenderedCard {
+        into_rendered_card(question_card(input))
     }
-    fn approval_card(
-        &self,
-        input: &ApprovalCardInput<'_>,
-    ) -> larkline_kernel::domain::card::RenderedCard {
-        rendered(approval_card(input))
+
+    fn question_decided_card(&self, status: &str, answers: &[(String, String)]) -> RenderedCard {
+        into_rendered_card(question_decided_card(status, answers))
     }
-    fn approval_decided_card(
-        &self,
-        tool_name: &str,
-        status: &str,
-    ) -> larkline_kernel::domain::card::RenderedCard {
-        rendered(approval_decided_card(tool_name, status))
+
+    fn new_session_step1_card(&self, input: &NewSessionStep1CardInput<'_>) -> RenderedCard {
+        into_rendered_card(new_session_step1_card(input))
     }
-    fn question_card(
-        &self,
-        input: &QuestionCardInput<'_>,
-    ) -> larkline_kernel::domain::card::RenderedCard {
-        rendered(question_card(input))
+
+    fn new_session_step2_card(&self, input: &NewSessionStep2CardInput<'_>) -> RenderedCard {
+        into_rendered_card(new_session_step2_card(input))
     }
-    fn question_hybrid_card(
-        &self,
-        input: &QuestionHybridCardInput<'_>,
-    ) -> larkline_kernel::domain::card::RenderedCard {
-        rendered(question_hybrid_card(input))
+
+    fn new_session_error_card(&self, input: &NewSessionErrorCardInput<'_>) -> RenderedCard {
+        into_rendered_card(new_session_error_card(input))
     }
-    fn question_text_card(
-        &self,
-        input: &QuestionTextCardInput<'_>,
-    ) -> larkline_kernel::domain::card::RenderedCard {
-        rendered(question_text_card(input))
+
+    fn new_session_created_card(&self, input: &NewSessionSummaryCardInput<'_>) -> RenderedCard {
+        into_rendered_card(new_session_created_card(input))
     }
-    fn question_decided_card(
-        &self,
-        status: &str,
-        answers: &[(String, String)],
-    ) -> larkline_kernel::domain::card::RenderedCard {
-        rendered(question_decided_card(status, answers))
-    }
-    fn new_session_step1_card(
-        &self,
-        input: &NewSessionStep1CardInput<'_>,
-    ) -> larkline_kernel::domain::card::RenderedCard {
-        rendered(new_session_step1_card(input))
-    }
-    fn new_session_step2_card(
-        &self,
-        input: &NewSessionStep2CardInput<'_>,
-    ) -> larkline_kernel::domain::card::RenderedCard {
-        rendered(new_session_step2_card(input))
-    }
-    fn new_session_error_card(
-        &self,
-        input: &NewSessionErrorCardInput<'_>,
-    ) -> larkline_kernel::domain::card::RenderedCard {
-        rendered(new_session_error_card(input))
-    }
-    fn new_session_created_card(
-        &self,
-        input: &NewSessionSummaryCardInput<'_>,
-    ) -> larkline_kernel::domain::card::RenderedCard {
-        rendered(new_session_created_card(input))
-    }
+
     fn new_session_committed_error_card(
         &self,
         input: &NewSessionSummaryCardInput<'_>,
         error: &str,
-    ) -> larkline_kernel::domain::card::RenderedCard {
-        rendered(new_session_committed_error_card(input, error))
+    ) -> RenderedCard {
+        into_rendered_card(new_session_committed_error_card(input, error))
     }
-    fn new_session_welcome_card(
-        &self,
-        input: &NewSessionSummaryCardInput<'_>,
-    ) -> larkline_kernel::domain::card::RenderedCard {
-        rendered(new_session_welcome_card(input))
+
+    fn new_session_welcome_card(&self, input: &NewSessionSummaryCardInput<'_>) -> RenderedCard {
+        into_rendered_card(new_session_welcome_card(input))
     }
-    fn new_session_cancelled_card(
-        &self,
-        message: &str,
-    ) -> larkline_kernel::domain::card::RenderedCard {
-        rendered(new_session_cancelled_card(message))
+
+    fn new_session_cancelled_card(&self, message: &str) -> RenderedCard {
+        into_rendered_card(new_session_cancelled_card(message))
     }
 }
+
+#[cfg(test)]
+mod tests;

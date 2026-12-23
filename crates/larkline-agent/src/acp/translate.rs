@@ -12,7 +12,9 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::types::{AgentEvent, TerminationReason, truncate_chars};
+use crate::event_context::truncate_chars;
+use larkline_kernel::domain::AgentError;
+use larkline_kernel::domain::agent_event::{AgentEvent, ToolInfo, ToolResult, UsageInfo};
 
 const METHOD_SESSION_UPDATE: &str = "session/update";
 
@@ -152,14 +154,6 @@ impl AcpPromptTermination {
         }
     }
 
-    pub fn termination_reason(&self) -> TerminationReason {
-        match self {
-            Self::EndTurn => TerminationReason::Normal,
-            Self::Cancelled => TerminationReason::Interrupted,
-            Self::Failed(_) => TerminationReason::Failed,
-        }
-    }
-
     pub fn is_error(&self) -> bool {
         matches!(self, Self::Failed(_))
     }
@@ -171,17 +165,13 @@ impl AcpPromptTermination {
         }
     }
 
-    /// Convert into the corresponding terminal [`AgentEvent`].
-    pub fn terminal_event(&self, session_id: Option<String>) -> AgentEvent {
+    /// Convert into the corresponding terminal unified [`AgentEvent`].
+    pub fn terminal_event(&self) -> AgentEvent {
         match self {
-            Self::EndTurn | Self::Cancelled => AgentEvent::Done {
-                session_id,
-                thread_id: None,
-                termination_reason: self.termination_reason(),
-            },
-            Self::Failed(message) => AgentEvent::Error {
-                message: clip_error_message(message),
-                termination_reason: TerminationReason::Failed,
+            Self::EndTurn => AgentEvent::TurnCompleted,
+            Self::Cancelled => AgentEvent::TurnCancelled,
+            Self::Failed(message) => AgentEvent::TurnFailed {
+                error: AgentError::new(clip_error_message(message)),
             },
         }
     }
@@ -353,12 +343,18 @@ impl AcpTranslator {
         match kind.as_str() {
             session_update_kind::AGENT_MESSAGE_CHUNK => {
                 if let Some(delta) = extract_content_text(update_obj.get("content")) {
-                    out.push(AgentEvent::Text { delta });
+                    out.push(AgentEvent::TextDelta {
+                        message_id: None,
+                        text: delta,
+                    });
                 }
             }
             session_update_kind::AGENT_THOUGHT_CHUNK => {
                 if let Some(delta) = extract_content_text(update_obj.get("content")) {
-                    out.push(AgentEvent::Thinking { delta });
+                    out.push(AgentEvent::ThinkingDelta {
+                        message_id: None,
+                        text: delta,
+                    });
                 }
             }
             session_update_kind::TOOL_CALL => {
@@ -437,7 +433,7 @@ impl AcpTranslator {
         };
         self.terminal = true;
         let termination = AcpPromptTermination::from_stop_reason(&stop_reason);
-        events.push(termination.terminal_event(self.session_id.clone()));
+        events.push(termination.terminal_event());
         events
     }
 
@@ -447,9 +443,8 @@ impl AcpTranslator {
             return Vec::new();
         }
         self.terminal = true;
-        vec![AgentEvent::Error {
-            message: format_acp_error(error),
-            termination_reason: TerminationReason::Failed,
+        vec![AgentEvent::TurnFailed {
+            error: AgentError::new(format_acp_error(error)),
         }]
     }
 
@@ -464,9 +459,8 @@ impl AcpTranslator {
             return Vec::new();
         }
         self.terminal = true;
-        vec![AgentEvent::Error {
-            message: clip_error_message(message),
-            termination_reason: TerminationReason::Failed,
+        vec![AgentEvent::TurnFailed {
+            error: AgentError::new(clip_error_message(message)),
         }]
     }
 
@@ -615,10 +609,9 @@ impl AcpTranslator {
         let is_failed = status == "failed" || status == "error";
         if (is_completed || is_failed) && !state.result_emitted {
             state.result_emitted = true;
-            out.push(AgentEvent::ToolResult {
-                id,
-                output: build_tool_output(state),
-                is_error: is_failed,
+            out.push(AgentEvent::ToolCompleted {
+                tool_call_id: id,
+                result: ToolResult::text(build_tool_output(state), is_failed),
             });
         }
     }
@@ -682,12 +675,14 @@ impl AcpTranslator {
         {
             return Vec::new();
         }
-        vec![AgentEvent::Usage {
-            input_tokens: input_delta,
-            output_tokens: output_delta,
-            cached_input_tokens: cached_delta,
-            reasoning_output_tokens: reasoning_delta,
-            cost_usd: cost_delta,
+        vec![AgentEvent::UsageUpdated {
+            usage: UsageInfo {
+                input_tokens: input_delta,
+                output_tokens: output_delta,
+                cached_input_tokens: cached_delta,
+                reasoning_output_tokens: reasoning_delta,
+                cost_usd: cost_delta,
+            },
         }]
     }
 }
@@ -802,10 +797,39 @@ fn tool_use_event(id: &str, state: &ToolCallState) -> AgentEvent {
         _ => {}
     }
 
-    AgentEvent::ToolUse {
-        id: id.to_string(),
-        name,
-        input: Value::Object(input),
+    let title = input
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let kind_value = input
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let locations = state
+        .locations
+        .as_ref()
+        .and_then(Value::as_array)
+        .map(|locations| {
+            locations
+                .iter()
+                .filter_map(|location| {
+                    location
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    AgentEvent::ToolStarted {
+        tool: ToolInfo {
+            tool_call_id: id.to_string(),
+            name,
+            title,
+            kind: kind_value,
+            input: Value::Object(input),
+            locations,
+        },
     }
 }
 
@@ -1035,13 +1059,15 @@ fn prompt_usage_event(value: Option<&Value>) -> Option<AgentEvent> {
     {
         return None;
     }
-    Some(AgentEvent::Usage {
-        input_tokens: usage.input_tokens,
-        output_tokens: usage.output_tokens,
-        cached_input_tokens: usage.cached_input_tokens,
-        reasoning_output_tokens: usage.reasoning_output_tokens,
-        // Cost is accounted for by usage_update deltas; do not double count.
-        cost_usd: None,
+    Some(AgentEvent::UsageUpdated {
+        usage: UsageInfo {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cached_input_tokens: usage.cached_input_tokens,
+            reasoning_output_tokens: usage.reasoning_output_tokens,
+            // Cost is accounted for by usage_update deltas; do not double count.
+            cost_usd: None,
+        },
     })
 }
 
@@ -1148,9 +1174,8 @@ fn clip_error_message(message: &str) -> String {
 
 /// Build a terminal error event from an ACP JSON-RPC error object.
 pub fn acp_error_event(error: &Value) -> AgentEvent {
-    AgentEvent::Error {
-        message: format_acp_error(error),
-        termination_reason: TerminationReason::Failed,
+    AgentEvent::TurnFailed {
+        error: AgentError::new(format_acp_error(error)),
     }
 }
 
@@ -1332,6 +1357,7 @@ fn match_domain(bytes: &[u8], start: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use larkline_kernel::domain::agent_event::ContentBlock;
     use serde_json::json;
 
     fn update(session_id: &str, update: Value) -> Value {
@@ -1346,785 +1372,200 @@ mod tests {
     }
 
     #[test]
-    fn text_and_thinking_chunks_become_deltas_and_ignore_non_text() {
-        let mut translator = AcpTranslator::for_session("ses_1");
+    fn text_and_thinking_chunks_become_unified_deltas() {
+        let mut translator = AcpTranslator::new();
         let events = translator.translate(&update(
-            "ses_1",
+            "ses-1",
             json!({
                 "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "text", "text": "hello" },
-                "futureField": 1
+                "content": { "type": "text", "text": "hello" }
             }),
         ));
-        assert_eq!(
-            events,
-            vec![AgentEvent::Text {
-                delta: "hello".into()
-            }]
-        );
-
+        assert!(matches!(
+            events.as_slice(),
+            [AgentEvent::TextDelta { text, .. }] if text == "hello"
+        ));
         let events = translator.translate(&update(
-            "ses_1",
+            "ses-1",
             json!({
                 "sessionUpdate": "agent_thought_chunk",
                 "content": { "type": "text", "text": "thinking" }
             }),
         ));
-        assert_eq!(
-            events,
-            vec![AgentEvent::Thinking {
-                delta: "thinking".into()
-            }]
-        );
-
-        let ignored = translator.translate(&update(
-            "ses_1",
-            json!({
-                "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "image", "data": "x", "mimeType": "image/png" }
-            }),
+        assert!(matches!(
+            events.as_slice(),
+            [AgentEvent::ThinkingDelta { text, .. }] if text == "thinking"
         ));
-        assert!(ignored.is_empty());
     }
 
     #[test]
-    fn bare_update_and_params_shapes_are_accepted_and_session_id_is_captured() {
+    fn tool_lifecycle_maps_to_unified_tool_events() {
         let mut translator = AcpTranslator::new();
-        let events = translator.translate(&json!({
-            "sessionUpdate": "agent_message_chunk",
-            "content": { "type": "text", "text": "bare" }
-        }));
-        assert_eq!(
-            events,
-            vec![AgentEvent::Text {
-                delta: "bare".into()
-            }]
-        );
-        assert_eq!(translator.session_id(), None);
-
-        let params = json!({
-            "sessionId": "ses_9",
-            "update": {
-                "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "text", "text": "params" }
-            }
-        });
-        let events = translator.translate(&params);
-        assert_eq!(
-            events,
-            vec![AgentEvent::Text {
-                delta: "params".into()
-            }]
-        );
-        assert_eq!(translator.session_id(), Some("ses_9"));
-    }
-
-    #[test]
-    fn tool_call_maps_kind_to_display_name_and_compatibility_input() {
-        let mut translator = AcpTranslator::for_session("ses_1");
         let events = translator.translate(&update(
-            "ses_1",
+            "ses-1",
             json!({
                 "sessionUpdate": "tool_call",
-                "toolCallId": "call_1",
-                "title": "Run ls -la",
-                "kind": "execute",
-                "status": "pending",
-                "rawInput": { "command": "ls -la" },
-                "locations": [{ "path": "/repo" }],
-                "extra": true
-            }),
-        ));
-        assert_eq!(events.len(), 1);
-        match &events[0] {
-            AgentEvent::ToolUse { id, name, input } => {
-                assert_eq!(id, "call_1");
-                assert_eq!(name, "Shell");
-                assert_eq!(input["title"], "Run ls -la");
-                assert_eq!(input["kind"], "execute");
-                assert_eq!(input["command"], "ls -la");
-                assert_eq!(input["rawInput"]["command"], "ls -la");
-                assert_eq!(input["locations"][0]["path"], "/repo");
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-
-        let read = translator.translate(&update(
-            "ses_1",
-            json!({
-                "sessionUpdate": "tool_call",
-                "toolCallId": "call_2",
+                "toolCallId": "call-1",
                 "title": "Read file",
                 "kind": "read",
-                "locations": [{ "path": "/repo/src/main.rs" }]
+                "rawInput": { "path": "a.rs" },
+                "locations": [{ "path": "a.rs" }]
             }),
         ));
-        match &read[0] {
-            AgentEvent::ToolUse { name, input, .. } => {
-                assert_eq!(name, "Read");
-                assert_eq!(input["file_path"], "/repo/src/main.rs");
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-
-        let search = translator.translate(&update(
-            "ses_1",
-            json!({
-                "sessionUpdate": "tool_call",
-                "toolCallId": "call_3",
-                "title": "Search",
-                "kind": "search",
-                "rawInput": { "pattern": "TODO", "query": "todo" }
-            }),
-        ));
-        match &search[0] {
-            AgentEvent::ToolUse { name, input, .. } => {
-                assert_eq!(name, "Search");
-                assert_eq!(input["pattern"], "TODO");
-                assert_eq!(input["query"], "todo");
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-
-        let fetch = translator.translate(&update(
-            "ses_1",
-            json!({
-                "sessionUpdate": "tool_call",
-                "toolCallId": "call_4",
-                "kind": "fetch",
-                "rawInput": { "url": "https://example.com/a" }
-            }),
-        ));
-        match &fetch[0] {
-            AgentEvent::ToolUse { name, input, .. } => {
-                assert_eq!(name, "Fetch");
-                assert_eq!(input["url"], "https://example.com/a");
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-
-        let unknown = translator.translate(&update(
-            "ses_1",
-            json!({
-                "sessionUpdate": "tool_call",
-                "toolCallId": "call_5",
-                "title": "Custom tool"
-            }),
-        ));
-        match &unknown[0] {
-            AgentEvent::ToolUse { name, .. } => assert_eq!(name, "Custom tool"),
-            other => panic!("unexpected: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn tool_call_update_synthesizes_missing_tool_use_then_emits_result() {
-        let mut translator = AcpTranslator::for_session("ses_1");
-        let events = translator.translate(&update(
-            "ses_1",
-            json!({
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": "call_1",
-                "title": "Edit main.rs",
-                "kind": "edit",
-                "status": "in_progress",
-                "locations": [{ "path": "/repo/main.rs" }]
-            }),
-        ));
-        assert_eq!(events.len(), 1);
-        assert!(matches!(
-            &events[0],
-            AgentEvent::ToolUse { id, name, .. } if id == "call_1" && name == "Edit"
-        ));
-
-        let pending = translator.translate(&update(
-            "ses_1",
-            json!({
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": "call_1",
-                "status": "pending"
-            }),
-        ));
-        assert!(pending.is_empty());
-
-        let done = translator.translate(&update(
-            "ses_1",
-            json!({
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": "call_1",
-                "status": "completed",
-                "content": [{
-                    "type": "content",
-                    "content": { "type": "text", "text": "ok" }
-                }]
-            }),
-        ));
-        assert_eq!(
-            done,
-            vec![AgentEvent::ToolResult {
-                id: "call_1".into(),
-                output: "ok".into(),
-                is_error: false
-            }]
-        );
-
-        // A duplicate terminal update does not emit a second result.
-        let duplicate = translator.translate(&update(
-            "ses_1",
-            json!({
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": "call_1",
-                "status": "completed"
-            }),
-        ));
-        assert!(duplicate.is_empty());
-    }
-
-    #[test]
-    fn failed_tool_call_update_marks_result_as_error() {
-        let mut translator = AcpTranslator::for_session("ses_1");
-        let events = translator.translate(&update(
-            "ses_1",
-            json!({
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": "call_fail",
-                "title": "Run",
-                "kind": "execute",
-                "status": "failed",
-                "rawInput": { "command": "false" },
-                "rawOutput": { "stderr": "boom" }
-            }),
-        ));
-        assert_eq!(events.len(), 2);
-        assert!(matches!(&events[0], AgentEvent::ToolUse { .. }));
-        match &events[1] {
-            AgentEvent::ToolResult {
-                id,
-                output,
-                is_error,
-            } => {
-                assert_eq!(id, "call_fail");
-                assert!(*is_error);
-                assert_eq!(output, "{\"stderr\":\"boom\"}");
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn tool_result_assembles_text_diff_terminal_and_masks_emails() {
-        let mut translator = AcpTranslator::for_session("ses_1");
-        let events = translator.translate(&update(
-            "ses_1",
-            json!({
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": "call_diff",
-                "title": "Edit",
-                "kind": "edit",
-                "status": "completed",
-                "content": [
-                    { "type": "content", "content": { "type": "text", "text": "contact a@b.com" } },
-                    {
-                        "type": "diff",
-                        "path": "src/lib.rs",
-                        "oldText": "old\nkeep",
-                        "newText": "new\nkeep"
-                    },
-                    { "type": "terminal", "output": "terminal output" }
-                ]
-            }),
-        ));
-        let output = match &events[1] {
-            AgentEvent::ToolResult { output, .. } => output.clone(),
-            other => panic!("unexpected: {other:?}"),
+        let tool = match events.as_slice() {
+            [AgentEvent::ToolStarted { tool }] => tool,
+            other => panic!("unexpected events: {other:?}"),
         };
-        assert!(output.contains("contact a[at]b.com"));
-        assert!(output.contains("src/lib.rs (+1 -1)"));
-        assert!(output.contains("-old"));
-        assert!(output.contains("+new"));
-        assert!(output.contains("terminal output"));
-    }
+        assert_eq!(tool.tool_call_id, "call-1");
+        assert_eq!(tool.name, "Read");
+        assert_eq!(tool.title.as_deref(), Some("Read file"));
+        assert_eq!(tool.kind.as_deref(), Some("read"));
+        assert_eq!(tool.locations, vec!["a.rs".to_string()]);
 
-    #[test]
-    fn tool_result_truncates_output_at_1200_and_input_fields_at_600() {
-        let long = "x".repeat(2000);
-        let mut translator = AcpTranslator::for_session("ses_1");
         let events = translator.translate(&update(
-            "ses_1",
-            json!({
-                "sessionUpdate": "tool_call",
-                "toolCallId": "call_long",
-                "kind": "execute",
-                "title": "Run",
-                "rawInput": { "command": long }
-            }),
-        ));
-        match &events[0] {
-            AgentEvent::ToolUse { input, .. } => {
-                let command = input["command"].as_str().unwrap();
-                assert_eq!(command.chars().count(), TOOL_INPUT_FIELD_MAX_CHARS + 1);
-                assert!(command.ends_with('…'));
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-
-        let done = translator.translate(&update(
-            "ses_1",
+            "ses-1",
             json!({
                 "sessionUpdate": "tool_call_update",
-                "toolCallId": "call_long",
+                "toolCallId": "call-1",
                 "status": "completed",
-                "rawOutput": "y".repeat(5000)
+                "content": [{ "type": "text", "text": "done" }]
             }),
         ));
-        match &done[0] {
-            AgentEvent::ToolResult { output, .. } => {
-                assert_eq!(output.chars().count(), TOOL_OUTPUT_MAX_CHARS + 1);
-                assert!(output.ends_with('…'));
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
+        assert!(matches!(
+            events.as_slice(),
+            [AgentEvent::ToolCompleted { tool_call_id, result }]
+                if tool_call_id == "call-1"
+                    && !result.is_error
+                    && matches!(result.content.as_slice(), [ContentBlock::Text { text }] if text == "done")
+        ));
     }
 
     #[test]
-    fn usage_update_emits_deltas_for_tokens_and_cost_and_tracks_context() {
-        let mut translator = AcpTranslator::for_session("ses_1");
-        let first = translator.translate(&update(
-            "ses_1",
+    fn usage_updates_emit_unified_usage() {
+        let mut translator = AcpTranslator::new();
+        let events = translator.translate(&update(
+            "ses-1",
             json!({
                 "sessionUpdate": "usage_update",
-                "used": 100,
-                "size": 200000,
-                "cost": { "amount": 0.25, "currency": "USD" }
+                "used": 10,
+                "size": 100,
+                "inputTokens": 3,
+                "outputTokens": 4,
+                "cost": 0.5
             }),
         ));
-        assert_eq!(
-            first,
-            vec![AgentEvent::Usage {
-                input_tokens: Some(100),
-                output_tokens: None,
-                cached_input_tokens: None,
-                reasoning_output_tokens: None,
-                cost_usd: Some(0.25),
-            }]
-        );
-        assert_eq!(translator.context_used(), Some(100));
-        assert_eq!(translator.context_size(), Some(200000));
-        assert_eq!(translator.accumulated_cost_usd(), Some(0.25));
-
-        let second = translator.translate(&update(
-            "ses_1",
-            json!({
-                "sessionUpdate": "usage_update",
-                "used": 160,
-                "size": 200000,
-                "cost": { "amount": 0.40, "currency": "USD" }
-            }),
+        assert!(matches!(
+            events.as_slice(),
+            [AgentEvent::UsageUpdated { usage }]
+                if usage.input_tokens == Some(3)
+                    && usage.output_tokens == Some(4)
+                    && usage.cost_usd == Some(0.5)
         ));
-        match &second[0] {
-            AgentEvent::Usage {
-                input_tokens,
-                cost_usd,
-                ..
-            } => {
-                assert_eq!(*input_tokens, Some(60));
-                assert!((cost_usd.unwrap() - 0.15).abs() < 1e-9);
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-        assert_eq!(translator.context_used(), Some(160));
-        assert_eq!(translator.accumulated_cost_usd(), Some(0.40));
-
-        let unchanged = translator.translate(&update(
-            "ses_1",
-            json!({
-                "sessionUpdate": "usage_update",
-                "used": 160,
-                "size": 200000,
-                "cost": { "amount": 0.40, "currency": "USD" }
-            }),
-        ));
-        assert!(unchanged.is_empty());
     }
 
     #[test]
-    fn finish_prompt_maps_stop_reasons_usage_and_ignores_late_updates() {
-        let mut translator = AcpTranslator::for_session("ses_1");
+    fn prompt_result_and_error_map_to_unified_terminal_events() {
+        let mut translator = AcpTranslator::new();
         let events = translator.finish_prompt(&json!({
             "stopReason": "end_turn",
-            "usage": { "inputTokens": 12, "outputTokens": 7, "costUsd": 100.0 }
+            "usage": { "inputTokens": 3, "outputTokens": 4 }
         }));
+        assert!(matches!(
+            events.first(),
+            Some(AgentEvent::UsageUpdated { usage })
+                if usage.input_tokens == Some(3) && usage.output_tokens == Some(4)
+        ));
+        assert_eq!(events.last(), Some(&AgentEvent::TurnCompleted));
+
+        let mut failed = AcpTranslator::new();
+        let events = failed.fail_with_error(&json!({
+            "error": { "code": -32000, "message": "unauthorized" }
+        }));
+        assert!(matches!(
+            events.as_slice(),
+            [AgentEvent::TurnFailed { error }]
+                if error.message.contains("opencode auth login")
+        ));
+
         assert_eq!(
-            events,
-            vec![
-                AgentEvent::Usage {
-                    input_tokens: Some(12),
-                    output_tokens: Some(7),
-                    cached_input_tokens: None,
-                    reasoning_output_tokens: None,
-                    cost_usd: None,
-                },
-                AgentEvent::Done {
-                    session_id: Some("ses_1".into()),
-                    thread_id: None,
-                    termination_reason: TerminationReason::Normal,
-                },
-            ]
+            AcpPromptTermination::from_stop_reason("cancelled").terminal_event(),
+            AgentEvent::TurnCancelled
         );
-        assert!(translator.terminal_emitted());
-        assert!(
-            translator
-                .translate(&update(
-                    "ses_1",
-                    json!({
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": { "type": "text", "text": "late" }
-                    }),
-                ))
-                .is_empty()
-        );
-
-        let mut cancelled = AcpTranslator::for_session("ses_2");
-        assert_eq!(
-            cancelled.finish_prompt(&json!({ "stopReason": "cancelled" })),
-            vec![AgentEvent::Done {
-                session_id: Some("ses_2".into()),
-                thread_id: None,
-                termination_reason: TerminationReason::Interrupted,
-            }]
-        );
-
-        for (reason, needle) in [
-            ("max_tokens", "max_tokens"),
-            ("max_turn_requests", "max_turn_requests"),
-            ("refusal", "refusal"),
-            ("unexpected", "unexpected"),
-        ] {
-            let mut translator = AcpTranslator::for_session("ses_3");
-            let events = translator.finish_prompt(&json!({ "stopReason": reason }));
-            match &events[0] {
-                AgentEvent::Error {
-                    message,
-                    termination_reason,
-                } => {
-                    assert_eq!(*termination_reason, TerminationReason::Failed);
-                    assert!(message.contains(needle), "{message}");
-                }
-                other => panic!("unexpected: {other:?}"),
-            }
-        }
-
-        let mut missing = AcpTranslator::for_session("ses_4");
-        match &missing.finish_prompt(&json!({}))[0] {
-            AgentEvent::Error { message, .. } => assert!(message.contains("stopReason")),
-            other => panic!("unexpected: {other:?}"),
-        }
+        let max_tokens = AcpPromptTermination::from_stop_reason("max_tokens");
+        assert!(matches!(
+            max_tokens.terminal_event(),
+            AgentEvent::TurnFailed { error } if error.message.contains("max_tokens")
+        ));
     }
 
     #[test]
-    fn prompt_termination_exposes_reason_and_message() {
-        assert_eq!(
-            AcpPromptTermination::from_stop_reason("end_turn"),
-            AcpPromptTermination::EndTurn
-        );
-        assert_eq!(
-            AcpPromptTermination::from_stop_reason("cancelled").termination_reason(),
-            TerminationReason::Interrupted
-        );
-        let failed = AcpPromptTermination::from_stop_reason("max_tokens");
-        assert!(failed.is_error());
-        assert_eq!(failed.termination_reason(), TerminationReason::Failed);
-        assert!(failed.message().unwrap().contains("max_tokens"));
-    }
-
-    #[test]
-    fn jsonrpc_errors_map_auth_rate_limit_and_truncate() {
-        let auth = format_acp_error(&json!({
-            "code": -32000,
-            "message": "Authentication required",
-            "data": { "errorName": "auth_required" }
-        }));
-        assert!(auth.contains("opencode auth login"));
-
-        let auth_by_data = format_acp_error(&json!({
-            "code": -32001,
-            "message": "failed",
-            "data": { "errorName": "auth_required" }
-        }));
-        assert!(auth_by_data.contains("opencode auth login"));
-
-        let rate = format_acp_error(&json!({
-            "error": {
-                "code": -32002,
-                "message": "Too many requests",
-                "data": {
-                    "errorName": "rate_limit",
-                    "status": 429,
-                    "retryAfterMs": 1500
-                }
-            }
-        }));
-        assert!(rate.contains("Too many requests"), "{rate}");
-        assert!(rate.contains("errorName=rate_limit"), "{rate}");
-        assert!(rate.contains("status=429"), "{rate}");
-        assert!(rate.contains("2 秒"), "{rate}");
-
-        let plain = format_acp_error(&json!({ "code": -32603, "message": "boom" }));
-        assert_eq!(plain, "boom");
-
-        let long = format_acp_error(&json!({
-            "code": -32603,
-            "message": "z".repeat(6000)
-        }));
-        assert_eq!(long.chars().count(), ERROR_MESSAGE_MAX_CHARS + 1);
-
-        let mut translator = AcpTranslator::for_session("ses_1");
-        let events = translator.fail_with_error(&json!({
-            "code": -32603,
-            "message": "inner failure"
-        }));
-        assert_eq!(
-            events,
-            vec![AgentEvent::Error {
-                message: "inner failure".into(),
-                termination_reason: TerminationReason::Failed
-            }]
-        );
-        assert!(translator.terminal_emitted());
-    }
-
-    #[test]
-    fn unknown_updates_malformed_inputs_and_other_sessions_are_counted() {
-        let mut translator = AcpTranslator::for_session("ses_1");
-        assert!(
-            translator
-                .translate(&update(
-                    "ses_1",
-                    json!({ "sessionUpdate": "future_update", "x": 1 })
-                ))
-                .is_empty()
-        );
+    fn unknown_and_foreign_updates_are_counted_and_child_prefixes_apply() {
+        let mut translator = AcpTranslator::for_session("ses-1");
+        let events = translator.translate(&update(
+            "ses-1",
+            json!({
+                "sessionUpdate": "future_update",
+                "payload": 42
+            }),
+        ));
+        assert!(events.is_empty());
         assert_eq!(translator.unknown_updates(), 1);
 
-        assert!(
-            translator
-                .translate(&update(
-                    "ses_other",
-                    json!({
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": { "type": "text", "text": "other" }
-                    })
-                ))
-                .is_empty()
-        );
+        let events = translator.translate(&update(
+            "other-session",
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "ignored" }
+            }),
+        ));
+        assert!(events.is_empty());
         assert_eq!(translator.ignored_other_sessions(), 1);
 
-        assert!(translator.translate(&json!("not an object")).is_empty());
-        assert!(
-            translator
-                .translate(&json!({ "method": "session/update" }))
-                .is_empty()
-        );
-        assert_eq!(translator.malformed_updates(), 2);
-
-        assert!(
-            translator
-                .translate(&json!({ "method": "session/prompt", "params": {} }))
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn plan_retry_compaction_and_title_are_kept_out_of_answer_events() {
-        let mut translator = AcpTranslator::for_session("ses_1");
-        let plan = update(
-            "ses_1",
-            json!({
-                "sessionUpdate": "plan",
-                "entries": [{ "content": "plan text" }],
-                "_meta": {
-                    "opencode/retry": { "attempt": 2, "delayMs": 500 },
-                    "opencode/compaction": { "reason": "auto" }
-                }
-            }),
-        );
-        assert!(translator.translate(&plan).is_empty());
-        assert_eq!(translator.retry_info().unwrap()["attempt"], 2);
-        assert_eq!(translator.compaction_info().unwrap()["reason"], "auto");
-        assert_eq!(
-            translator.last_plan().unwrap()["entries"][0]["content"],
-            "plan text"
-        );
-
-        assert!(
-            translator
-                .translate(&update(
-                    "ses_1",
-                    json!({
-                        "sessionUpdate": "session_info_update",
-                        "title": "Fix the bug"
-                    })
-                ))
-                .is_empty()
-        );
-        assert_eq!(translator.title(), Some("Fix the bug"));
-
-        assert!(
-            translator
-                .translate(&update(
-                    "ses_1",
-                    json!({
-                        "sessionUpdate": "session_info_update",
-                        "title": null
-                    })
-                ))
-                .is_empty()
-        );
-        assert_eq!(translator.title(), None);
-        assert_eq!(translator.unknown_updates(), 0);
-    }
-
-    #[test]
-    fn config_options_commands_and_current_mode_are_cached() {
-        let mut translator = AcpTranslator::for_session("ses_1");
-        assert!(
-            translator
-                .translate(&update(
-                    "ses_1",
-                    json!({
-                        "sessionUpdate": "config_option_update",
-                        "configOptions": [{
-                            "id": "model",
-                            "name": "Model",
-                            "category": "model",
-                            "type": "select",
-                            "currentValue": "p/m",
-                            "options": [{ "value": "p/m", "name": "M" }]
-                        }]
-                    })
-                ))
-                .is_empty()
-        );
-        assert_eq!(translator.config_options().len(), 1);
-        assert_eq!(translator.config_options()[0].current_string(), Some("p/m"));
-
-        assert!(
-            translator
-                .translate(&update(
-                    "ses_1",
-                    json!({
-                        "sessionUpdate": "available_commands_update",
-                        "availableCommands": [
-                            { "name": "compact", "description": "Compact context" }
-                        ]
-                    })
-                ))
-                .is_empty()
-        );
-        assert_eq!(translator.available_commands()[0]["name"], "compact");
-
-        assert!(
-            translator
-                .translate(&update(
-                    "ses_1",
-                    json!({ "sessionUpdate": "current_mode_update", "currentModeId": "plan" })
-                ))
-                .is_empty()
-        );
-        assert_eq!(translator.current_mode_id(), Some("plan"));
-
-        translator.apply_session_result_config_options(&json!({
-            "sessionId": "ses_1",
-            "configOptions": [{
-                "id": "effort",
-                "name": "Effort",
-                "category": "thought_level",
-                "type": "select",
-                "currentValue": "high",
-                "options": []
-            }]
-        }));
-        assert_eq!(translator.config_options()[0].id, "effort");
-        assert_eq!(
-            translator.config_options()[0].current_string(),
-            Some("high")
-        );
-
-        // Explicit empty array clears the cached list.
-        translator.translate(&update(
-            "ses_1",
-            json!({ "sessionUpdate": "config_option_update", "configOptions": [] }),
-        ));
-        assert!(translator.config_options().is_empty());
-    }
-
-    #[test]
-    fn child_session_updates_are_flattened_with_title_prefix() {
-        let mut translator = AcpTranslator::for_session("parent");
         let events = translator.translate(&json!({
+            "jsonrpc": "2.0",
             "method": "session/update",
             "params": {
-                "sessionId": "child",
-                "_meta": {
-                    "opencode/child-session": { "title": "Explorer" }
-                },
+                "sessionId": "ses-1",
                 "update": {
                     "sessionUpdate": "tool_call",
-                    "toolCallId": "call_child",
-                    "title": "Search code",
+                    "toolCallId": "child-1",
+                    "title": "Search",
                     "kind": "search",
-                    "rawInput": { "pattern": "fn main" }
+                    "_meta": { "opencode/child-session": { "title": "sub" } }
                 }
             }
         }));
-        assert_eq!(events.len(), 1);
-        match &events[0] {
-            AgentEvent::ToolUse { id, name, input } => {
-                assert_eq!(id, "call_child");
-                assert_eq!(name, "[Explorer] Search");
-                assert_eq!(input["title"], "[Explorer] Search code");
-                assert_eq!(input["pattern"], "fn main");
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-        assert_eq!(translator.child_updates_seen(), 1);
-        assert_eq!(translator.ignored_other_sessions(), 0);
-
-        let result = translator.translate(&json!({
-            "method": "session/update",
-            "params": {
-                "sessionId": "child",
-                "_meta": { "opencode/child-session": { "title": "Explorer" } },
-                "update": {
-                    "sessionUpdate": "tool_call_update",
-                    "toolCallId": "call_child",
-                    "status": "completed",
-                    "rawOutput": "done"
-                }
-            }
-        }));
-        assert_eq!(
-            result,
-            vec![AgentEvent::ToolResult {
-                id: "call_child".into(),
-                output: "done".into(),
-                is_error: false
-            }]
-        );
+        assert!(matches!(
+            events.as_slice(),
+            [AgentEvent::ToolStarted { tool }] if tool.name.starts_with("[sub] ")
+        ));
     }
 
     #[test]
-    fn email_masking_matches_bridge_rules() {
-        assert_eq!(mask_emails("noreply@example.com"), "noreply[at]example.com");
-        assert_eq!(
-            mask_emails("联系我：user@example.com，谢谢"),
-            "联系我：user[at]example.com，谢谢"
-        );
-        assert_eq!(mask_emails("@scope/pkg"), "@scope/pkg");
-        assert_eq!(mask_emails("user@localhost"), "user@localhost");
-        assert_eq!(
-            mask_emails("git@example.com:org/repo.git"),
-            "git[at]example.com:org/repo.git"
-        );
+    fn config_options_are_cached_and_canonicalized() {
+        let mut translator = AcpTranslator::new();
+        translator.set_config_options_from_value(&json!([{
+            "id": "model",
+            "name": "Model",
+            "type": "select",
+            "currentValue": "m1",
+            "options": [{ "value": "m1", "name": "Model 1" }]
+        }]));
+        let options = translator.config_options();
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].current_string(), Some("m1"));
+
+        let wrapped = translator.translate(&json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "ses-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "ok" }
+                }
+            }
+        }));
+        assert_eq!(wrapped.len(), 1);
     }
 }

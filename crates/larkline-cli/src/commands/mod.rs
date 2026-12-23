@@ -6,4 +6,5 @@ pub mod ps;
 pub mod run;
 pub mod secrets;
 pub mod service;
+pub mod task;
 pub mod upgrade;

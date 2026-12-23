@@ -6,9 +6,24 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::event::{AgentEvent, TerminationReason};
-use super::presentation::{ToolCall, ToolInput, ToolStatus, tool_header_text};
 use crate::config::{CotMessagesMode, ProfileConfig, ReasoningDisplay};
+use larkline_kernel::domain::agent_event::{AgentEvent, ContentBlock};
+
+/// User-visible termination classification for a COT bubble.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CotTermination {
+    Completed,
+    Interrupted,
+    TimedOut,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CotToolStatus {
+    Running,
+    Done,
+    Error,
+}
 
 /// One live COT bubble: the ids `create` returned.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -330,25 +345,43 @@ impl CotStream {
     /// agent events.
     pub fn observe(&mut self, event: &AgentEvent) -> Vec<CotEvent> {
         match event {
-            AgentEvent::System { .. }
-            | AgentEvent::Usage { .. }
-            | AgentEvent::InteractionPending { .. }
-            | AgentEvent::InteractionResolved { .. } => Vec::new(),
-            AgentEvent::Thinking { delta } => self.observe_thinking(delta),
+            AgentEvent::ThinkingDelta { text, .. } => self.observe_thinking(text),
             _ if self.mode == CotRunMode::ReasoningOnly => Vec::new(),
-            AgentEvent::ToolUse { id, name, input } => self.observe_tool_use(id, name, input),
-            AgentEvent::ToolResult {
-                id,
-                output,
-                is_error,
-            } => self.observe_tool_result(id, output, *is_error),
-            AgentEvent::Text { delta } => self.observe_text(delta),
-            AgentEvent::FinalText { .. } => Vec::new(),
-            AgentEvent::PermissionRequest { .. }
-            | AgentEvent::QuestionRequest { .. }
-            | AgentEvent::PermissionCancelled { .. }
-            | AgentEvent::Notice { .. } => Vec::new(),
-            AgentEvent::Done { .. } | AgentEvent::Error { .. } => Vec::new(),
+            AgentEvent::ToolStarted { tool } => {
+                self.observe_tool_use(&tool.tool_call_id, &tool.name, &tool.input)
+            }
+            AgentEvent::ToolCompleted {
+                tool_call_id,
+                result,
+            } => {
+                let output = result
+                    .content
+                    .iter()
+                    .filter_map(content_block_text)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.observe_tool_result(tool_call_id, &output, result.is_error)
+            }
+            AgentEvent::TextDelta { text, .. } => self.observe_text(text),
+            AgentEvent::MessageStarted { .. }
+            | AgentEvent::MessageCompleted { .. }
+            | AgentEvent::ToolOutput { .. }
+            | AgentEvent::PermissionRequested { .. }
+            | AgentEvent::QuestionRequested { .. }
+            | AgentEvent::PlanUpdated { .. }
+            | AgentEvent::DiffUpdated { .. }
+            | AgentEvent::ConfigOptionsUpdated { .. }
+            | AgentEvent::UsageUpdated { .. }
+            | AgentEvent::SubagentUpdated { .. }
+            | AgentEvent::Notice { .. }
+            | AgentEvent::SessionStarted
+            | AgentEvent::SessionResumed
+            | AgentEvent::SessionEnded
+            | AgentEvent::TurnStarted
+            | AgentEvent::TurnCompleted
+            | AgentEvent::TurnFailed { .. }
+            | AgentEvent::TurnCancelled
+            | AgentEvent::Native => Vec::new(),
         }
     }
 
@@ -359,7 +392,7 @@ impl CotStream {
     /// [`CotStream::complete_reason`].
     pub fn terminal(
         &mut self,
-        termination: TerminationReason,
+        termination: CotTermination,
         error_message: Option<&str>,
     ) -> Vec<CotEvent> {
         let mut events = Vec::new();
@@ -379,7 +412,7 @@ impl CotStream {
         // is not part of a reasoning bubble.
         if self.mode == CotRunMode::Process {
             match termination {
-                TerminationReason::Normal => events.push(CotEvent::now(
+                CotTermination::Completed => events.push(CotEvent::now(
                     CotEventType::RunFinished,
                     json!({
                         "threadId": self.scope,
@@ -387,7 +420,7 @@ impl CotStream {
                         "status": "done",
                     }),
                 )),
-                TerminationReason::Interrupted => events.push(CotEvent::now(
+                CotTermination::Interrupted => events.push(CotEvent::now(
                     CotEventType::RunFinished,
                     json!({
                         "threadId": self.scope,
@@ -395,7 +428,7 @@ impl CotStream {
                         "status": "interrupted",
                     }),
                 )),
-                TerminationReason::Timeout => events.push(CotEvent::now(
+                CotTermination::TimedOut => events.push(CotEvent::now(
                     CotEventType::RunFinished,
                     json!({
                         "threadId": self.scope,
@@ -403,7 +436,7 @@ impl CotStream {
                         "status": "timeout",
                     }),
                 )),
-                TerminationReason::Failed => events.push(CotEvent::now(
+                CotTermination::Failed => events.push(CotEvent::now(
                     CotEventType::RunError,
                     json!({
                         "message": error_message.unwrap_or("运行失败"),
@@ -419,12 +452,12 @@ impl CotStream {
     ///
     /// Only `done` and `error` exist on the wire; the TypeScript publisher
     /// uses exactly this rule (`finish(status === 'done' ? 'done' : 'error')`).
-    pub fn complete_reason(termination: TerminationReason) -> CotCompleteReason {
+    pub fn complete_reason(termination: CotTermination) -> CotCompleteReason {
         match termination {
-            TerminationReason::Normal => CotCompleteReason::Done,
-            TerminationReason::Failed
-            | TerminationReason::Interrupted
-            | TerminationReason::Timeout => CotCompleteReason::Error,
+            CotTermination::Completed => CotCompleteReason::Done,
+            CotTermination::Failed | CotTermination::Interrupted | CotTermination::TimedOut => {
+                CotCompleteReason::Error
+            }
         }
     }
 
@@ -469,7 +502,7 @@ impl CotStream {
         let detailed = self.detail == CotMessagesMode::Detailed;
         // TS `showSummary` is `brief || detailed`, i.e. always true, so the
         // title is always the legacy tool header.
-        let title = cot_brief_tool_title(name, input, ToolStatus::Running);
+        let title = cot_brief_tool_title(name, input, CotToolStatus::Running);
         self.tool_brief.insert(
             id.to_string(),
             ToolBrief {
@@ -507,9 +540,9 @@ impl CotStream {
             truncate_cot(output, COT_TOOL_OUTPUT_MAX_CHARS)
         } else if let Some(brief) = brief {
             let status = if is_error {
-                ToolStatus::Error
+                CotToolStatus::Error
             } else {
-                ToolStatus::Done
+                CotToolStatus::Done
             };
             cot_brief_tool_title(&brief.name, &brief.input, status)
         } else {
@@ -590,15 +623,29 @@ impl CotStream {
 /// Brief tool title: the legacy tool header without markdown bold markers.
 ///
 /// TS `cotBriefToolTitle` = `toolHeaderText(...).replace(/\*\*/g, '')`.
-pub fn cot_brief_tool_title(name: &str, input: &Value, status: ToolStatus) -> String {
-    let tool = ToolCall {
-        id: "cot-tool".to_string(),
-        name: name.to_string(),
-        input: ToolInput::from_value(input),
-        status,
-        output: None,
+pub fn cot_brief_tool_title(name: &str, input: &Value, status: CotToolStatus) -> String {
+    let summary = [
+        "command",
+        "file_path",
+        "path",
+        "pattern",
+        "query",
+        "url",
+        "description",
+    ]
+    .iter()
+    .find_map(|key| input.get(*key).and_then(Value::as_str))
+    .map(|value| crate::domain::redaction::redact_sensitive_text(value.trim()))
+    .filter(|value| !value.is_empty());
+    let icon = match status {
+        CotToolStatus::Running => "⏳",
+        CotToolStatus::Done => "✅",
+        CotToolStatus::Error => "❌",
     };
-    tool_header_text(&tool).replace("**", "")
+    match summary {
+        Some(summary) => format!("{icon} {name} · {summary}"),
+        None => format!("{icon} {name}"),
+    }
 }
 
 /// The icon name for a tool call (TS `cotToolIcon`).
@@ -631,5 +678,15 @@ fn truncate_cot(value: &str, max: usize) -> String {
         out
     } else {
         value.to_string()
+    }
+}
+
+fn content_block_text(block: &ContentBlock) -> Option<String> {
+    match block {
+        ContentBlock::Text { text } => Some(text.clone()),
+        ContentBlock::Json { value } => Some(value.to_string()),
+        ContentBlock::Resource { uri, .. } => Some(uri.clone()),
+        ContentBlock::File { path, name, .. } => Some(path.clone().unwrap_or_else(|| name.clone())),
+        ContentBlock::Image { alt, .. } => alt.clone(),
     }
 }

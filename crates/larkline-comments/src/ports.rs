@@ -7,9 +7,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use larkline_core::application::run::RunLimiter;
 use larkline_core::domain::settings::EffectiveSessionSettings;
-use larkline_core::ports::agent::{AgentError, AgentRun};
+use larkline_core::ports::agent::{AgentError, HeadlessAgentOutcome, HeadlessAgentRequest};
 use larkline_kernel::config::{AgentKind, ProfileConfig};
-use larkline_kernel::domain::acp::AgentRunRequest;
 
 use crate::domain::{Comment, CommentRef};
 
@@ -78,12 +77,16 @@ pub trait CommentGateway: Send + Sync {
 #[async_trait]
 pub trait CommentHost: Send + Sync {
     fn live_profile(&self) -> ProfileConfig;
+    fn profile_name(&self) -> String;
     fn bot_open_id(&self) -> Option<String>;
     fn bot_name(&self) -> Option<String>;
     async fn headless_settings(&self, scope: &str) -> EffectiveSessionSettings;
     async fn resume_session(&self, scope: &str, agent: AgentKind, cwd: &str) -> Option<String>;
     async fn save_session(&self, scope: &str, agent: AgentKind, session_key: &str, cwd: &str);
-    async fn start_run(&self, request: AgentRunRequest) -> Result<Box<dyn AgentRun>, AgentError>;
+    async fn run_headless(
+        &self,
+        request: HeadlessAgentRequest,
+    ) -> Result<HeadlessAgentOutcome, AgentError>;
     fn run_limiter(&self) -> Arc<RunLimiter>;
     fn spawn_tracked(
         &self,

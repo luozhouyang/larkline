@@ -1,15 +1,14 @@
 //! Native (stdio / JSONL) provider driver infrastructure.
 //!
-//! Claude Code and Codex speak line-oriented native protocols. The legacy
-//! `agent_runner` loop remains for the existing run pipeline; the unified
+//! Claude Code and Codex speak line-oriented native protocols. The unified
 //! [`AgentDriver`] port is implemented here on top of a small process
 //! supervisor that keeps stdout reading and stdin writing decoupled. That
 //! separation lets a permission/question response or a cancel request be
 //! delivered while the next line is still being read.
 //!
-//! Provider-specific CLI arguments, mode selection and event parsers live in
-//! `claude`, `codex` and `omp`; this module owns only process lifecycle,
-//! session state, turn tracking and unified event publishing.
+//! Provider-specific CLI arguments, mode selection and unified event parsers
+//! live in `claude`, `codex` and `omp`; this module owns only process
+//! lifecycle, session state, turn tracking and unified event publishing.
 
 pub mod claude;
 pub mod codex;
@@ -18,41 +17,37 @@ pub mod omp;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::Utc;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
-use larkline_core::AgentKind;
-use larkline_core::domain::AgentCapabilities;
-use larkline_core::domain::AgentError;
-use larkline_core::domain::agent_event::{
-    AgentEvent as UnifiedEvent, AgentEventEnvelope, ConfigOption, ConfigOptionChoice, ContentBlock,
-    ImageSource, NativeEventPayload,
-};
-use larkline_core::domain::error::AgentErrorKind;
-use larkline_core::domain::event::{
-    AgentEvent as LegacyEvent, PermissionResponse, QuestionAnswer, TerminationReason,
-};
-use larkline_core::domain::ids::{AgentSessionRecordId, EventId, ProviderId, SessionId, TurnId};
-use larkline_core::domain::permission::{
-    AccessMode, ClaudePermissionMode, RunPermissions, SandboxMode,
-};
-use larkline_core::domain::runtime::{AgentTransport, ProviderDescriptor};
 use larkline_core::ports::agent_driver::{
     AgentDriver, AgentEventSink, AgentSessionHandle, ConfigSnapshot, DriverContext,
     ResumeSessionRequest, SendMessageRequest, SetConfigRequest, StartSessionRequest, TurnHandle,
 };
+use larkline_kernel::config::AgentKind;
+use larkline_kernel::domain::agent_event::{
+    AgentEvent, AgentEventEnvelope, ConfigOption, ConfigOptionChoice, ContentBlock, ImageSource,
+    NativeEventPayload,
+};
+use larkline_kernel::domain::error::AgentErrorKind;
+use larkline_kernel::domain::ids::{AgentSessionRecordId, EventId, ProviderId, SessionId, TurnId};
 use larkline_kernel::domain::interaction::{PermissionDecision, QuestionResponse};
+use larkline_kernel::domain::permission::{
+    AccessMode, ClaudePermissionMode, RunPermissions, SandboxMode,
+};
+use larkline_kernel::domain::runtime::{AgentTransport, ProviderDescriptor};
+use larkline_kernel::domain::{AgentCapabilities, AgentError, AgentOption};
 
-use crate::claude::ClaudeStreamTranslator;
+use crate::claude::{ClaudeStreamTranslator, PendingClaudePermission};
 use crate::codex::{CodexFinishReason, CodexJsonlTranslator};
-use crate::event_map::{EventMapContext, EventMapper};
-use chrono::Utc;
+use crate::event_context::EventContext;
 
 // ---------------------------------------------------------------------------
 // Shared prompt / content rendering
@@ -379,7 +374,7 @@ impl Drop for TempFile {
 }
 
 // ---------------------------------------------------------------------------
-// Legacy event translators for line-oriented CLIs
+// Unified event translators for line-oriented CLIs
 // ---------------------------------------------------------------------------
 
 pub(crate) enum NativeTranslator {
@@ -399,17 +394,24 @@ impl NativeTranslator {
         }
     }
 
-    pub(crate) fn translate(&mut self, value: &Value) -> Vec<LegacyEvent> {
+    pub(crate) fn translate(&mut self, value: &Value, context: &EventContext) -> Vec<AgentEvent> {
         match self {
-            Self::Claude(translator) => translator.translate(value),
+            Self::Claude(translator) => translator.translate(value, context),
             Self::Codex(translator) => translator.translate(value),
         }
     }
 
-    pub(crate) fn finish(&mut self) -> Vec<LegacyEvent> {
+    pub(crate) fn finish(&mut self) -> Vec<AgentEvent> {
         match self {
             Self::Claude(_) => Vec::new(),
             Self::Codex(translator) => translator.finish(CodexFinishReason::Failed),
+        }
+    }
+
+    pub(crate) fn native_session_id(&self) -> Option<String> {
+        match self {
+            Self::Claude(translator) => translator.native_session_id().map(str::to_string),
+            Self::Codex(translator) => translator.thread_id().map(str::to_string),
         }
     }
 }
@@ -418,28 +420,29 @@ impl NativeTranslator {
 // Prepared per-turn native run abstraction
 // ---------------------------------------------------------------------------
 
-/// A prepared native turn that streams legacy events and accepts control
+/// A prepared native turn that streams unified events and accepts control
 /// responses. Implementations own their child process (or equivalent).
 #[async_trait]
 pub trait PreparedNativeRun: Send {
-    /// Next batch of translated legacy events, or `None` at end of stream.
-    async fn next_legacy_events(&mut self) -> Option<Vec<LegacyEvent>>;
+    /// Next batch of unified events, or `None` at end of stream.
+    async fn next_events(&mut self) -> Option<Vec<AgentEvent>>;
 
     async fn respond_permission(
         &mut self,
         request_id: &str,
-        response: PermissionResponse,
+        decision: PermissionDecision,
+        provider_option_id: Option<String>,
     ) -> Result<(), AgentError>;
 
-    async fn respond_question(
-        &mut self,
-        request_id: &str,
-        raw_input: &Value,
-        answers: &[QuestionAnswer],
-    ) -> Result<(), AgentError>;
+    async fn respond_question(&mut self, response: QuestionResponse) -> Result<(), AgentError>;
 
     /// Terminate the underlying process for this turn.
     async fn cancel(&mut self);
+
+    /// Provider-native session id learned from the stream, if any.
+    fn native_session_id(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Inputs used by a provider to prepare one native turn.
@@ -489,9 +492,10 @@ pub(crate) struct LineRun {
     process: SpawnedProcess,
     translator: NativeTranslator,
     _system_prompt: Option<TempFile>,
+    context: EventContext,
     terminal_seen: bool,
     eof_handled: bool,
-    finish_queue: VecDeque<LegacyEvent>,
+    finish_queue: VecDeque<AgentEvent>,
 }
 
 impl LineRun {
@@ -499,11 +503,13 @@ impl LineRun {
         process: SpawnedProcess,
         translator: NativeTranslator,
         system_prompt: Option<TempFile>,
+        context: EventContext,
     ) -> Self {
         Self {
             process,
             translator,
             _system_prompt: system_prompt,
+            context,
             terminal_seen: false,
             eof_handled: false,
             finish_queue: VecDeque::new(),
@@ -511,9 +517,16 @@ impl LineRun {
     }
 }
 
+fn is_terminal_event(event: &AgentEvent) -> bool {
+    matches!(
+        event,
+        AgentEvent::TurnCompleted | AgentEvent::TurnCancelled | AgentEvent::TurnFailed { .. }
+    )
+}
+
 #[async_trait]
 impl PreparedNativeRun for LineRun {
-    async fn next_legacy_events(&mut self) -> Option<Vec<LegacyEvent>> {
+    async fn next_events(&mut self) -> Option<Vec<AgentEvent>> {
         if let Some(event) = self.finish_queue.pop_front() {
             return Some(vec![event]);
         }
@@ -528,14 +541,12 @@ impl PreparedNativeRun for LineRun {
                         tracing::debug!(line = %trimmed, "non-json agent output");
                         continue;
                     };
-                    let events = self.translator.translate(&value);
+                    let events = self.translator.translate(&value, &self.context);
                     if events.is_empty() {
                         continue;
                     }
-                    for event in &events {
-                        if matches!(event, LegacyEvent::Done { .. } | LegacyEvent::Error { .. }) {
-                            self.terminal_seen = true;
-                        }
+                    if events.iter().any(is_terminal_event) {
+                        self.terminal_seen = true;
                     }
                     return Some(events);
                 }
@@ -547,11 +558,7 @@ impl PreparedNativeRun for LineRun {
                     self.process.wait_child().await;
                     let mut events = self.translator.finish();
                     if events.is_empty() && !self.terminal_seen {
-                        events.push(LegacyEvent::Done {
-                            session_id: None,
-                            thread_id: None,
-                            termination_reason: TerminationReason::Normal,
-                        });
+                        events.push(AgentEvent::TurnCompleted);
                     }
                     if events.is_empty() {
                         return None;
@@ -566,72 +573,137 @@ impl PreparedNativeRun for LineRun {
     async fn respond_permission(
         &mut self,
         request_id: &str,
-        response: PermissionResponse,
+        decision: PermissionDecision,
+        provider_option_id: Option<String>,
     ) -> Result<(), AgentError> {
-        let decision = match response {
-            PermissionResponse::Allow { updated_input } => {
-                serde_json::json!({ "behavior": "allow", "updatedInput": updated_input })
+        match &mut self.translator {
+            NativeTranslator::Claude(translator) => {
+                let pending = translator
+                    .take_pending_permission(request_id)
+                    .ok_or_else(|| {
+                        AgentError::with_kind(
+                            AgentErrorKind::InvalidState,
+                            format!("no pending claude permission request {request_id}"),
+                        )
+                    })?;
+                let frame = claude_permission_frame(
+                    request_id,
+                    &decision,
+                    provider_option_id.as_deref(),
+                    pending,
+                );
+                self.process.send_value(&frame)
             }
-            PermissionResponse::AllowForSession {
-                updated_input,
-                updated_permissions,
-            } => {
-                let mut value = serde_json::json!({
-                    "behavior": "allow",
-                    "updatedInput": updated_input,
-                });
-                if !updated_permissions.is_empty() {
-                    value["updatedPermissions"] = serde_json::json!(updated_permissions);
-                }
-                value
-            }
-            PermissionResponse::Deny { message } => {
-                serde_json::json!({ "behavior": "deny", "message": message })
-            }
-        };
-        let frame = serde_json::json!({
-            "type": "control_response",
-            "response": {
-                "subtype": "success",
-                "request_id": request_id,
-                "response": decision
-            }
-        });
-        self.process.send_value(&frame)
+            NativeTranslator::Codex(_) => Err(AgentError::unsupported(
+                "codex exec --json has no permission control channel",
+            )),
+        }
     }
 
-    async fn respond_question(
-        &mut self,
-        request_id: &str,
-        raw_input: &Value,
-        answers: &[QuestionAnswer],
-    ) -> Result<(), AgentError> {
-        let mut updated = raw_input.clone();
-        let map: serde_json::Map<String, Value> = answers
-            .iter()
-            .map(|answer| {
-                (
-                    answer.question_id.clone(),
-                    Value::String(answer.answers.join(", ")),
-                )
-            })
-            .collect();
-        updated["answers"] = Value::Object(map);
-        let frame = serde_json::json!({
-            "type": "control_response",
-            "response": {
-                "subtype": "success",
-                "request_id": request_id,
-                "response": { "behavior": "allow", "updatedInput": updated }
+    async fn respond_question(&mut self, response: QuestionResponse) -> Result<(), AgentError> {
+        let request_id = response.id.as_str().to_string();
+        match &mut self.translator {
+            NativeTranslator::Claude(translator) => {
+                let raw_input = translator
+                    .take_pending_question(&request_id)
+                    .ok_or_else(|| {
+                        AgentError::with_kind(
+                            AgentErrorKind::InvalidState,
+                            format!("no pending claude question request {request_id}"),
+                        )
+                    })?;
+                let frame = claude_question_frame(&request_id, raw_input, &response);
+                self.process.send_value(&frame)
             }
-        });
-        self.process.send_value(&frame)
+            NativeTranslator::Codex(_) => Err(AgentError::unsupported(
+                "codex exec --json has no user-input control channel",
+            )),
+        }
     }
 
     async fn cancel(&mut self) {
         self.process.close_stdin();
         self.process.kill().await;
     }
+
+    fn native_session_id(&self) -> Option<String> {
+        self.translator.native_session_id()
+    }
+}
+
+fn claude_permission_frame(
+    request_id: &str,
+    decision: &PermissionDecision,
+    provider_option_id: Option<&str>,
+    pending: PendingClaudePermission,
+) -> Value {
+    let option_id = match decision {
+        PermissionDecision::ProviderOption { option_id } => option_id.as_str(),
+        _ => provider_option_id.unwrap_or_default(),
+    };
+    let (allows, for_session) = match decision {
+        PermissionDecision::AllowOnce => (true, false),
+        PermissionDecision::AllowAlways => (true, true),
+        PermissionDecision::DenyOnce | PermissionDecision::DenyAlways => (false, false),
+        PermissionDecision::ProviderOption { .. } => {
+            let lower = option_id.to_ascii_lowercase();
+            let allows = lower.contains("allow")
+                || lower.contains("approve")
+                || lower.contains("accept")
+                || lower == "yes";
+            let for_session = lower.contains("session") || lower.contains("always");
+            (allows, for_session)
+        }
+    };
+    let response = if !allows {
+        serde_json::json!({ "behavior": "deny", "message": "用户拒绝了该操作" })
+    } else if for_session {
+        let mut value = serde_json::json!({
+            "behavior": "allow",
+            "updatedInput": pending.input,
+        });
+        if !pending.suggestions.is_empty() {
+            value["updatedPermissions"] = serde_json::json!(pending.suggestions);
+        }
+        value
+    } else {
+        serde_json::json!({ "behavior": "allow", "updatedInput": pending.input })
+    };
+    serde_json::json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": response
+        }
+    })
+}
+
+fn claude_question_frame(request_id: &str, raw_input: Value, response: &QuestionResponse) -> Value {
+    let mut updated = raw_input;
+    let map: serde_json::Map<String, Value> = response
+        .answers
+        .iter()
+        .map(|answer| {
+            (
+                answer.question_id.clone(),
+                Value::String(answer.answers.join(", ")),
+            )
+        })
+        .collect();
+    if let Some(obj) = updated.as_object_mut() {
+        obj.insert("answers".to_string(), Value::Object(map));
+    } else {
+        updated = serde_json::json!({ "answers": Value::Object(map) });
+    }
+    serde_json::json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": { "behavior": "allow", "updatedInput": updated }
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -680,14 +752,14 @@ enum TurnCommand {
 /// construction, mode selection and capability snapshots are delegated to `P`.
 pub struct NativeLineDriver<P: NativeProvider> {
     provider: P,
-    state: Arc<Mutex<DriverState>>,
+    state: Arc<StdMutex<DriverState>>,
 }
 
 impl<P: NativeProvider> NativeLineDriver<P> {
     pub fn new(provider: P) -> Self {
         Self {
             provider,
-            state: Arc::new(Mutex::new(DriverState {
+            state: Arc::new(StdMutex::new(DriverState {
                 sessions: HashMap::new(),
             })),
         }
@@ -696,6 +768,18 @@ impl<P: NativeProvider> NativeLineDriver<P> {
     pub fn provider(&self) -> &P {
         &self.provider
     }
+
+    fn lock_state(&self) -> MutexGuard<'_, DriverState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+fn lock_driver(state: &StdMutex<DriverState>) -> MutexGuard<'_, DriverState> {
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[async_trait]
@@ -714,10 +798,11 @@ impl<P: NativeProvider> AgentDriver for NativeLineDriver<P> {
     ) -> Result<AgentSessionHandle, AgentError> {
         let agent_session_id = request.agent_session_id.clone();
         let transport = self.provider.session_transport(&request.permissions);
+        let descriptor = self.provider.descriptor();
         let handle = AgentSessionHandle {
             session_id: request.context.session_id.clone(),
             agent_session_id: agent_session_id.clone(),
-            provider_id: self.provider.descriptor().id,
+            provider_id: descriptor.id,
             transport,
             native_session_id: None,
         };
@@ -726,6 +811,7 @@ impl<P: NativeProvider> AgentDriver for NativeLineDriver<P> {
         } else {
             request.cwd
         };
+        let event_sink = request.event_sink;
         let state = SessionState {
             handle: handle.clone(),
             context: request.context,
@@ -734,32 +820,51 @@ impl<P: NativeProvider> AgentDriver for NativeLineDriver<P> {
             effort: request.effort,
             permissions: request.permissions,
             options: BTreeMap::new(),
-            event_sink: request.event_sink,
+            event_sink: event_sink.clone(),
             native_session_id: None,
             sequence: 0,
             active: HashMap::new(),
         };
-        let mut guard = self.state.lock().await;
-        if guard.sessions.contains_key(&handle.session_id) {
-            return Err(AgentError::with_kind(
-                AgentErrorKind::InvalidState,
-                format!(
-                    "session {} is already registered with this driver",
-                    handle.session_id
-                ),
-            ));
-        }
-        if guard
-            .sessions
-            .values()
-            .any(|session| session.handle.agent_session_id == agent_session_id)
         {
-            return Err(AgentError::with_kind(
-                AgentErrorKind::InvalidState,
-                format!("agent session {agent_session_id} is already registered"),
-            ));
+            let mut guard = self.lock_state();
+            if guard.sessions.contains_key(&handle.session_id) {
+                return Err(AgentError::with_kind(
+                    AgentErrorKind::InvalidState,
+                    format!(
+                        "session {} is already registered with this driver",
+                        handle.session_id
+                    ),
+                ));
+            }
+            if guard
+                .sessions
+                .values()
+                .any(|session| session.handle.agent_session_id == agent_session_id)
+            {
+                return Err(AgentError::with_kind(
+                    AgentErrorKind::InvalidState,
+                    format!("agent session {agent_session_id} is already registered"),
+                ));
+            }
+            guard.sessions.insert(handle.session_id.clone(), state);
         }
-        guard.sessions.insert(handle.session_id.clone(), state);
+        let mut emitter = NativeEnvelopeEmitter::new(
+            handle.session_id.clone(),
+            handle.agent_session_id.clone(),
+            handle.provider_id.clone(),
+            0,
+        );
+        let envelope = emitter.emit(None, AgentEvent::SessionStarted, None);
+        if let Err(error) = event_sink.publish(envelope).await {
+            self.lock_state().sessions.remove(&handle.session_id);
+            return Err(error);
+        }
+        {
+            let mut guard = self.lock_state();
+            if let Some(session) = guard.sessions.get_mut(&handle.session_id) {
+                session.sequence = emitter.sequence();
+            }
+        }
         Ok(handle)
     }
 
@@ -769,11 +874,12 @@ impl<P: NativeProvider> AgentDriver for NativeLineDriver<P> {
     ) -> Result<AgentSessionHandle, AgentError> {
         let agent_session_id = request.agent_session_id.clone();
         let transport = self.provider.session_transport(&request.permissions);
+        let descriptor = self.provider.descriptor();
         let native_session_id = request.native_session_id;
         let handle = AgentSessionHandle {
             session_id: request.context.session_id.clone(),
             agent_session_id: agent_session_id.clone(),
-            provider_id: self.provider.descriptor().id,
+            provider_id: descriptor.id,
             transport,
             native_session_id: Some(native_session_id.clone()),
         };
@@ -782,6 +888,7 @@ impl<P: NativeProvider> AgentDriver for NativeLineDriver<P> {
         } else {
             request.cwd
         };
+        let event_sink = request.event_sink;
         let state = SessionState {
             handle: handle.clone(),
             context: request.context,
@@ -790,32 +897,51 @@ impl<P: NativeProvider> AgentDriver for NativeLineDriver<P> {
             effort: request.effort,
             permissions: request.permissions,
             options: BTreeMap::new(),
-            event_sink: request.event_sink,
+            event_sink: event_sink.clone(),
             native_session_id: Some(native_session_id),
             sequence: 0,
             active: HashMap::new(),
         };
-        let mut guard = self.state.lock().await;
-        if guard.sessions.contains_key(&handle.session_id) {
-            return Err(AgentError::with_kind(
-                AgentErrorKind::InvalidState,
-                format!(
-                    "session {} is already registered with this driver",
-                    handle.session_id
-                ),
-            ));
-        }
-        if guard
-            .sessions
-            .values()
-            .any(|session| session.handle.agent_session_id == agent_session_id)
         {
-            return Err(AgentError::with_kind(
-                AgentErrorKind::InvalidState,
-                format!("agent session {agent_session_id} is already registered"),
-            ));
+            let mut guard = self.lock_state();
+            if guard.sessions.contains_key(&handle.session_id) {
+                return Err(AgentError::with_kind(
+                    AgentErrorKind::InvalidState,
+                    format!(
+                        "session {} is already registered with this driver",
+                        handle.session_id
+                    ),
+                ));
+            }
+            if guard
+                .sessions
+                .values()
+                .any(|session| session.handle.agent_session_id == agent_session_id)
+            {
+                return Err(AgentError::with_kind(
+                    AgentErrorKind::InvalidState,
+                    format!("agent session {agent_session_id} is already registered"),
+                ));
+            }
+            guard.sessions.insert(handle.session_id.clone(), state);
         }
-        guard.sessions.insert(handle.session_id.clone(), state);
+        let mut emitter = NativeEnvelopeEmitter::new(
+            handle.session_id.clone(),
+            handle.agent_session_id.clone(),
+            handle.provider_id.clone(),
+            0,
+        );
+        let envelope = emitter.emit(None, AgentEvent::SessionResumed, None);
+        if let Err(error) = event_sink.publish(envelope).await {
+            self.lock_state().sessions.remove(&handle.session_id);
+            return Err(error);
+        }
+        {
+            let mut guard = self.lock_state();
+            if let Some(session) = guard.sessions.get_mut(&handle.session_id) {
+                session.sequence = emitter.sequence();
+            }
+        }
         Ok(handle)
     }
 
@@ -826,8 +952,8 @@ impl<P: NativeProvider> AgentDriver for NativeLineDriver<P> {
     ) -> Result<TurnHandle, AgentError> {
         let turn_id = request.turn_id.clone();
         let rendered = render_prompt(&request.content);
-        let (plan, event_sink) = {
-            let guard = self.state.lock().await;
+        let (plan, event_sink, sequence_start) = {
+            let guard = self.lock_state();
             let state = guard.sessions.get(&session.session_id).ok_or_else(|| {
                 AgentError::with_kind(
                     AgentErrorKind::InvalidState,
@@ -855,56 +981,52 @@ impl<P: NativeProvider> AgentDriver for NativeLineDriver<P> {
                 native_session_id: state.native_session_id.clone(),
                 config_options: state.options.clone(),
             };
-            (plan, state.event_sink.clone())
+            (plan, state.event_sink.clone(), state.sequence)
         };
 
         let run = self.provider.prepare_turn(&plan).await?;
         let (command_tx, command_rx) = mpsc::channel::<TurnCommand>(8);
-        let sequence_start = {
-            let mut guard = self.state.lock().await;
-            let Some(state) = guard.sessions.get_mut(&session.session_id) else {
-                drop(guard);
-                let mut run = run;
-                run.cancel().await;
-                return Err(AgentError::with_kind(
+        let register_error = {
+            let mut guard = self.lock_state();
+            match guard.sessions.get_mut(&session.session_id) {
+                None => Some(AgentError::with_kind(
                     AgentErrorKind::InvalidState,
                     "session disappeared while preparing turn",
-                ));
-            };
-            if !state.active.is_empty() {
-                drop(guard);
-                let mut run = run;
-                run.cancel().await;
-                return Err(AgentError::with_kind(
+                )),
+                Some(state) if !state.active.is_empty() => Some(AgentError::with_kind(
                     AgentErrorKind::InvalidState,
                     "a turn is already active for this session",
-                ));
+                )),
+                Some(state) => {
+                    state.active.insert(
+                        turn_id.clone(),
+                        ActiveTurn {
+                            commands: command_tx,
+                        },
+                    );
+                    None
+                }
             }
-            let sequence_start = state.sequence;
-            state.active.insert(
-                turn_id.clone(),
-                ActiveTurn {
-                    commands: command_tx,
-                },
-            );
-            sequence_start
         };
+        if let Some(error) = register_error {
+            let mut run = run;
+            run.cancel().await;
+            return Err(error);
+        }
 
-        let mapper = EventMapper::new(EventMapContext {
-            session_id: session.session_id.clone(),
-            agent_session_id: session.agent_session_id.clone(),
-            turn_id: turn_id.clone(),
-            provider_id: session.provider_id.clone(),
-        })
-        .with_sequence(sequence_start);
-
+        let emitter = NativeEnvelopeEmitter::new(
+            session.session_id.clone(),
+            session.agent_session_id.clone(),
+            session.provider_id.clone(),
+            sequence_start,
+        );
         let state = self.state.clone();
         let session_id = session.session_id.clone();
         let cleanup_turn_id = turn_id.clone();
         tokio::spawn(async move {
             run_turn(
                 run,
-                mapper,
+                emitter,
                 command_rx,
                 event_sink,
                 state,
@@ -927,7 +1049,7 @@ impl<P: NativeProvider> AgentDriver for NativeLineDriver<P> {
         turn: &TurnHandle,
     ) -> Result<(), AgentError> {
         let commands = {
-            let guard = self.state.lock().await;
+            let guard = self.lock_state();
             let Some(state) = guard.sessions.get(&session.session_id) else {
                 return Ok(());
             };
@@ -967,23 +1089,7 @@ impl<P: NativeProvider> AgentDriver for NativeLineDriver<P> {
         decision: PermissionDecision,
         provider_option_id: Option<String>,
     ) -> Result<(), AgentError> {
-        let commands = {
-            let guard = self.state.lock().await;
-            let state = guard.sessions.get(&session.session_id).ok_or_else(|| {
-                AgentError::with_kind(
-                    AgentErrorKind::InvalidState,
-                    format!("unknown session {}", session.session_id),
-                )
-            })?;
-            state
-                .active
-                .values()
-                .next()
-                .map(|active| active.commands.clone())
-                .ok_or_else(|| {
-                    AgentError::with_kind(AgentErrorKind::InvalidState, "no active turn")
-                })?
-        };
+        let commands = self.active_commands(session)?;
         let (reply_tx, reply_rx) = oneshot::channel();
         commands
             .send(TurnCommand::RespondPermission {
@@ -1012,23 +1118,7 @@ impl<P: NativeProvider> AgentDriver for NativeLineDriver<P> {
         session: &AgentSessionHandle,
         response: QuestionResponse,
     ) -> Result<(), AgentError> {
-        let commands = {
-            let guard = self.state.lock().await;
-            let state = guard.sessions.get(&session.session_id).ok_or_else(|| {
-                AgentError::with_kind(
-                    AgentErrorKind::InvalidState,
-                    format!("unknown session {}", session.session_id),
-                )
-            })?;
-            state
-                .active
-                .values()
-                .next()
-                .map(|active| active.commands.clone())
-                .ok_or_else(|| {
-                    AgentError::with_kind(AgentErrorKind::InvalidState, "no active turn")
-                })?
-        };
+        let commands = self.active_commands(session)?;
         let (reply_tx, reply_rx) = oneshot::channel();
         commands
             .send(TurnCommand::RespondQuestion {
@@ -1055,7 +1145,7 @@ impl<P: NativeProvider> AgentDriver for NativeLineDriver<P> {
         session: &AgentSessionHandle,
         request: SetConfigRequest,
     ) -> Result<ConfigSnapshot, AgentError> {
-        let mut guard = self.state.lock().await;
+        let mut guard = self.lock_state();
         let state = guard.sessions.get_mut(&session.session_id).ok_or_else(|| {
             AgentError::with_kind(
                 AgentErrorKind::InvalidState,
@@ -1081,9 +1171,17 @@ impl<P: NativeProvider> AgentDriver for NativeLineDriver<P> {
         ))
     }
 
+    fn session_native_id(&self, session: &AgentSessionHandle) -> Option<String> {
+        self.lock_state()
+            .sessions
+            .get(&session.session_id)
+            .and_then(|state| state.native_session_id.clone())
+            .or_else(|| session.native_session_id.clone())
+    }
+
     async fn shutdown(&self) -> Result<(), AgentError> {
         let commands: Vec<mpsc::Sender<TurnCommand>> = {
-            let mut guard = self.state.lock().await;
+            let mut guard = self.lock_state();
             let mut commands = Vec::new();
             for session in guard.sessions.values_mut() {
                 for (_, active) in session.active.drain() {
@@ -1106,24 +1204,75 @@ impl<P: NativeProvider> AgentDriver for NativeLineDriver<P> {
         for wait in waits {
             let _ = tokio::time::timeout(Duration::from_secs(5), wait).await;
         }
-        self.state.lock().await.sessions.clear();
+        let sessions: Vec<(
+            SessionId,
+            AgentSessionRecordId,
+            ProviderId,
+            u64,
+            Arc<dyn AgentEventSink>,
+        )> = {
+            let mut guard = self.lock_state();
+            guard
+                .sessions
+                .drain()
+                .map(|(session_id, state)| {
+                    (
+                        session_id,
+                        state.handle.agent_session_id,
+                        state.handle.provider_id,
+                        state.sequence,
+                        state.event_sink,
+                    )
+                })
+                .collect()
+        };
+        for (session_id, agent_session_id, provider_id, sequence, sink) in sessions {
+            let mut emitter =
+                NativeEnvelopeEmitter::new(session_id, agent_session_id, provider_id, sequence);
+            let envelope = emitter.emit(None, AgentEvent::SessionEnded, None);
+            let _ = sink.publish(envelope).await;
+        }
         Ok(())
+    }
+}
+
+impl<P: NativeProvider> NativeLineDriver<P> {
+    fn active_commands(
+        &self,
+        session: &AgentSessionHandle,
+    ) -> Result<mpsc::Sender<TurnCommand>, AgentError> {
+        let guard = self.lock_state();
+        let state = guard.sessions.get(&session.session_id).ok_or_else(|| {
+            AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                format!("unknown session {}", session.session_id),
+            )
+        })?;
+        state
+            .active
+            .values()
+            .next()
+            .map(|active| active.commands.clone())
+            .ok_or_else(|| AgentError::with_kind(AgentErrorKind::InvalidState, "no active turn"))
     }
 }
 
 async fn run_turn(
     mut run: Box<dyn PreparedNativeRun>,
-    mut mapper: EventMapper,
+    mut emitter: NativeEnvelopeEmitter,
     mut commands: mpsc::Receiver<TurnCommand>,
     sink: Arc<dyn AgentEventSink>,
-    state: Arc<Mutex<DriverState>>,
+    state: Arc<StdMutex<DriverState>>,
     session_id: SessionId,
     turn_id: TurnId,
 ) {
-    let mut pending_permissions: HashMap<String, (Value, Vec<Value>)> = HashMap::new();
-    let mut pending_questions: HashMap<String, Value> = HashMap::new();
     let mut terminal = false;
     let mut commands_open = true;
+
+    let started = emitter.emit(Some(turn_id.clone()), AgentEvent::TurnStarted, None);
+    if let Err(err) = sink.publish(started).await {
+        tracing::warn!(error = %err, "failed to publish turn start");
+    }
 
     loop {
         tokio::select! {
@@ -1131,44 +1280,24 @@ async fn run_turn(
             command = commands.recv(), if commands_open => {
                 match command {
                     Some(TurnCommand::RespondPermission { request_id, decision, provider_option_id, reply }) => {
-                        let (input, suggestions) = pending_permissions
-                            .remove(&request_id)
-                            .unwrap_or_else(|| (serde_json::json!({}), Vec::new()));
-                        let response = permission_response_from_decision(
-                            &decision,
-                            provider_option_id.as_deref(),
-                            input,
-                            suggestions,
-                        );
-                        let result = run.respond_permission(&request_id, response).await;
+                        let result = run
+                            .respond_permission(&request_id, decision, provider_option_id)
+                            .await;
                         let _ = reply.send(result);
                     }
                     Some(TurnCommand::RespondQuestion { response, reply }) => {
-                        let request_id = response.id.as_str().to_string();
-                        let raw_input = pending_questions
-                            .remove(&request_id)
-                            .unwrap_or_else(|| serde_json::json!({}));
-                        let answers: Vec<QuestionAnswer> = response
-                            .answers
-                            .into_iter()
-                            .map(|answer| QuestionAnswer {
-                                question_id: answer.question_id,
-                                answers: answer.answers,
-                            })
-                            .collect();
-                        let result = run.respond_question(&request_id, &raw_input, &answers).await;
+                        let result = run.respond_question(response).await;
                         let _ = reply.send(result);
                     }
                     Some(TurnCommand::Cancel { reply }) => {
                         run.cancel().await;
                         if !terminal {
-                            for envelope in mapper.map(LegacyEvent::Done {
-                                session_id: None,
-                                thread_id: None,
-                                termination_reason: TerminationReason::Interrupted,
-                            }) {
-                                let _ = sink.publish(envelope).await;
-                            }
+                            let envelope = emitter.emit(
+                                Some(turn_id.clone()),
+                                AgentEvent::TurnCancelled,
+                                None,
+                            );
+                            let _ = sink.publish(envelope).await;
                         }
                         let _ = reply.send(Ok(()));
                         break;
@@ -1178,39 +1307,30 @@ async fn run_turn(
                     }
                 }
             }
-            events = run.next_legacy_events() => {
+            events = run.next_events() => {
                 match events {
                     Some(batch) => {
-                        for legacy in batch {
-                            match &legacy {
-                                LegacyEvent::PermissionRequest { request_id, input, suggestions, .. } => {
-                                    pending_permissions.insert(
-                                        request_id.clone(),
-                                        (input.clone(), suggestions.clone()),
-                                    );
-                                }
-                                LegacyEvent::QuestionRequest { request_id, raw_input, .. } => {
-                                    pending_questions.insert(request_id.clone(), raw_input.clone());
-                                }
-                                LegacyEvent::System { session_id: native, thread_id, .. } => {
-                                    let native_id = thread_id.clone().or_else(|| native.clone());
-                                    if let Some(native_id) = native_id {
-                                        let mut guard = state.lock().await;
-                                        if let Some(session) = guard.sessions.get_mut(&session_id) {
-                                            session.native_session_id = Some(native_id);
-                                        }
-                                    }
-                                }
-                                _ => {}
+                        if let Some(native_id) = run.native_session_id() {
+                            let mut guard = lock_driver(&state);
+                            if let Some(session) = guard.sessions.get_mut(&session_id) {
+                                session.native_session_id = Some(native_id);
                             }
-                            let is_terminal = matches!(
-                                &legacy,
-                                LegacyEvent::Done { .. } | LegacyEvent::Error { .. }
-                            );
-                            for envelope in mapper.map(legacy) {
-                                if let Err(err) = sink.publish(envelope).await {
-                                    tracing::warn!(error = %err, "failed to publish agent event");
-                                }
+                        }
+                        for event in batch {
+                            let is_terminal = is_terminal_event(&event);
+                            let envelope_turn = if matches!(
+                                event,
+                                AgentEvent::SessionStarted
+                                    | AgentEvent::SessionResumed
+                                    | AgentEvent::SessionEnded
+                            ) {
+                                None
+                            } else {
+                                Some(turn_id.clone())
+                            };
+                            let envelope = emitter.emit(envelope_turn, event, None);
+                            if let Err(err) = sink.publish(envelope).await {
+                                tracing::warn!(error = %err, "failed to publish agent event");
                             }
                             if is_terminal {
                                 terminal = true;
@@ -1224,13 +1344,12 @@ async fn run_turn(
                     }
                     None => {
                         if !terminal {
-                            for envelope in mapper.map(LegacyEvent::Done {
-                                session_id: None,
-                                thread_id: None,
-                                termination_reason: TerminationReason::Normal,
-                            }) {
-                                let _ = sink.publish(envelope).await;
-                            }
+                            let envelope = emitter.emit(
+                                Some(turn_id.clone()),
+                                AgentEvent::TurnCompleted,
+                                None,
+                            );
+                            let _ = sink.publish(envelope).await;
                         }
                         break;
                     }
@@ -1239,52 +1358,11 @@ async fn run_turn(
         }
     }
 
-    let sequence = mapper.sequence();
-    let mut guard = state.lock().await;
+    let sequence = emitter.sequence();
+    let mut guard = lock_driver(&state);
     if let Some(session) = guard.sessions.get_mut(&session_id) {
         session.sequence = sequence;
         session.active.remove(&turn_id);
-    }
-}
-
-fn permission_response_from_decision(
-    decision: &PermissionDecision,
-    provider_option_id: Option<&str>,
-    input: Value,
-    suggestions: Vec<Value>,
-) -> PermissionResponse {
-    let option_id = match decision {
-        PermissionDecision::ProviderOption { option_id } => option_id.as_str(),
-        _ => provider_option_id.unwrap_or_default(),
-    };
-    let (allows, for_session) = match decision {
-        PermissionDecision::AllowOnce => (true, false),
-        PermissionDecision::AllowAlways => (true, true),
-        PermissionDecision::DenyOnce | PermissionDecision::DenyAlways => (false, false),
-        PermissionDecision::ProviderOption { .. } => {
-            let lower = option_id.to_ascii_lowercase();
-            let allows = lower.contains("allow")
-                || lower.contains("approve")
-                || lower.contains("accept")
-                || lower == "yes";
-            let for_session = lower.contains("session") || lower.contains("always");
-            (allows, for_session)
-        }
-    };
-    if !allows {
-        return PermissionResponse::Deny {
-            message: "用户拒绝了该操作".into(),
-        };
-    }
-    if for_session {
-        PermissionResponse::AllowForSession {
-            updated_input: input,
-            updated_permissions: suggestions,
-        }
-    } else {
-        PermissionResponse::Allow {
-            updated_input: input,
-        }
     }
 }
 
@@ -1319,7 +1397,7 @@ pub(crate) fn build_config_snapshot(
     effort: &Option<String>,
     options: &BTreeMap<String, String>,
 ) -> ConfigSnapshot {
-    let choices = |models: &[larkline_core::domain::AgentOption]| {
+    let choices = |models: &[AgentOption]| {
         models
             .iter()
             .map(|option| ConfigOptionChoice {
@@ -1358,7 +1436,7 @@ pub(crate) fn build_config_snapshot(
 }
 
 // ---------------------------------------------------------------------------
-// Unified envelope emitter (used by OMP direct event mapping)
+// Unified envelope emitter
 // ---------------------------------------------------------------------------
 
 pub(crate) struct NativeEnvelopeEmitter {
@@ -1390,7 +1468,7 @@ impl NativeEnvelopeEmitter {
     pub(crate) fn emit(
         &mut self,
         turn_id: Option<TurnId>,
-        event: UnifiedEvent,
+        event: AgentEvent,
         native: Option<NativeEventPayload>,
     ) -> AgentEventEnvelope {
         self.sequence += 1;

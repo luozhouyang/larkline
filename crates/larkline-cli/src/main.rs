@@ -40,6 +40,7 @@ async fn dispatch(cli: Cli) -> anyhow::Result<()> {
         Commands::Status => commands::service::status(&cli),
         Commands::Unregister => commands::service::unregister(&cli),
         Commands::Db(args) => commands::db::execute(&cli, &args.command),
+        Commands::Task(args) => commands::task::execute(&cli, args).await,
         Commands::Ps => commands::ps::list(&cli),
         Commands::Kill { target } => commands::ps::kill(&cli, target),
     }

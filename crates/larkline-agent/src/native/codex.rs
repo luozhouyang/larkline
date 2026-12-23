@@ -1,6 +1,6 @@
 //! Codex native provider driver (`exec --json` and `app-server`).
 //!
-//! The legacy bridge chooses `codex app-server` when approvals are required
+//! The bridge chooses `codex app-server` when approvals are required
 //! (read-only / workspace-write) and `codex exec --json` otherwise. This
 //! module models that choice explicitly with [`CodexNativeMode`], preserves
 //! the approval/sandbox/model/effort/resume behavior and exposes the driver
@@ -14,14 +14,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::Value;
 
-use larkline_core::AgentKind;
-use larkline_core::domain::AgentCapabilities;
-use larkline_core::domain::error::AgentErrorKind;
-use larkline_core::domain::event::{AgentEvent as LegacyEvent, PermissionResponse, QuestionAnswer};
-use larkline_core::domain::permission::RunPermissions;
-use larkline_core::domain::runtime::{AgentTransport, ProviderDescriptor};
-use larkline_core::domain::{AgentError, ProviderId};
 use larkline_core::ports::agent_driver::DriverContext;
+use larkline_kernel::config::AgentKind;
+use larkline_kernel::domain::agent_event::AgentEvent;
+use larkline_kernel::domain::error::AgentErrorKind;
+use larkline_kernel::domain::interaction::{PermissionDecision, QuestionAnswer, QuestionResponse};
+use larkline_kernel::domain::permission::RunPermissions;
+use larkline_kernel::domain::runtime::{AgentTransport, ProviderDescriptor};
+use larkline_kernel::domain::{AgentCapabilities, AgentError, ProviderId};
 
 use crate::codex::{CodexArgsInput, build_codex_args};
 use crate::codex_app_server::{
@@ -30,6 +30,7 @@ use crate::codex_app_server::{
     request_id_string, success_response, thread_resume_request, thread_start_request,
     turn_start_request,
 };
+use crate::event_context::EventContext;
 use crate::prompt::{build_bridge_system_prompt, prefix_bridge_system_prompt};
 
 use super::{
@@ -49,7 +50,6 @@ pub enum CodexNativeMode {
 }
 
 impl CodexNativeMode {
-    /// Unified transport label for this mode.
     pub fn transport(self) -> AgentTransport {
         match self {
             Self::ExecJson => AgentTransport::NativeStdio,
@@ -76,7 +76,7 @@ impl CodexNativeMode {
         }
     }
 
-    /// Resolve the legacy mode selection unless an explicit mode is configured.
+    /// Resolve the mode selection unless an explicit mode is configured.
     pub fn select(approvals: bool, permissions: RunPermissions, configured: Option<Self>) -> Self {
         if let Some(mode) = configured {
             return mode;
@@ -93,11 +93,9 @@ impl CodexNativeMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodexNativeConfig {
     pub binary: PathBuf,
-    /// Extra CLI arguments appended after the generated arguments.
     pub extra_args: Vec<String>,
-    /// Whether approval flow is allowed (still gated by sandbox permissions).
     pub approvals: bool,
-    /// Explicit mode; `None` keeps the legacy approval/sandbox selection.
+    /// Explicit mode; `None` keeps the approval/sandbox selection.
     pub mode: Option<CodexNativeMode>,
 }
 
@@ -143,13 +141,10 @@ impl CodexNativeConfig {
         self
     }
 
-    /// Mode for one session's resolved permissions.
     pub fn resolve_mode(&self, permissions: RunPermissions) -> CodexNativeMode {
         CodexNativeMode::select(self.approvals, permissions, self.mode)
     }
 
-    /// Transport reported by the provider descriptor. Explicit modes report
-    /// their transport; the default legacy path reports `native_stdio`.
     pub fn descriptor(&self) -> ProviderDescriptor {
         let transport = self
             .mode
@@ -171,7 +166,7 @@ impl CodexNativeConfig {
 
 /// Static capability snapshot for Codex with native protocol metadata.
 pub fn codex_capabilities() -> AgentCapabilities {
-    let mut caps = larkline_core::domain::capabilities::static_capabilities(AgentKind::Codex);
+    let mut caps = larkline_kernel::domain::static_capabilities(AgentKind::Codex);
     caps.native_extensions = vec![
         "codex.exec_json".into(),
         "codex.app_server".into(),
@@ -281,8 +276,14 @@ impl CodexNativeConfig {
         let prompt = prefix_bridge_system_prompt(&plan.prompt, None);
         process.write_raw(&prompt)?;
         process.close_stdin();
+        let context = EventContext {
+            session_id: plan.session_id.clone(),
+            agent_session_id: plan.agent_session_id.clone(),
+            turn_id: plan.turn_id.clone(),
+            provider_id: plan.provider_id.clone(),
+        };
         let translator = NativeTranslator::new(AgentKind::Codex)?;
-        Ok(Box::new(LineRun::new(process, translator, None)))
+        Ok(Box::new(LineRun::new(process, translator, None, context)))
     }
 
     async fn prepare_app_server(
@@ -388,20 +389,23 @@ impl CodexNativeConfig {
                 kind: err.kind.or(Some(AgentErrorKind::Protocol)),
             })?;
 
+        let context = EventContext {
+            session_id: plan.session_id.clone(),
+            agent_session_id: plan.agent_session_id.clone(),
+            turn_id: plan.turn_id.clone(),
+            provider_id: plan.provider_id.clone(),
+        };
+        let mut translator = CodexAppServerTranslator::new().with_context(context);
+        translator.set_thread_id(thread_id);
+
         let mut pending_events = VecDeque::new();
-        pending_events.push_back(LegacyEvent::System {
-            session_id: Some(thread_id.clone()),
-            thread_id: Some(thread_id),
-            cwd: Some(plan.cwd.to_string_lossy().into_owned()),
-            model: plan.model.clone(),
-        });
         if let Some(message) = resume_notice {
-            pending_events.push_back(LegacyEvent::Notice { message });
+            pending_events.push_back(AgentEvent::Notice { message });
         }
 
         Ok(Box::new(CodexAppServerRun {
             process,
-            translator: CodexAppServerTranslator::new(),
+            translator,
             pending: HashMap::new(),
             buffered,
             pending_events,
@@ -475,15 +479,40 @@ struct CodexAppServerRun {
     translator: CodexAppServerTranslator,
     pending: HashMap<String, PendingServerRequest>,
     buffered: VecDeque<Value>,
-    pending_events: VecDeque<LegacyEvent>,
+    pending_events: VecDeque<AgentEvent>,
     finished: bool,
+}
+
+fn codex_permission_decision(
+    decision: &PermissionDecision,
+    provider_option_id: Option<&str>,
+) -> (bool, bool) {
+    let option_id = match decision {
+        PermissionDecision::ProviderOption { option_id } => option_id.as_str(),
+        _ => provider_option_id.unwrap_or_default(),
+    };
+    match decision {
+        PermissionDecision::AllowOnce => (true, false),
+        PermissionDecision::AllowAlways => (true, true),
+        PermissionDecision::DenyOnce | PermissionDecision::DenyAlways => (false, false),
+        PermissionDecision::ProviderOption { .. } => {
+            let lower = option_id.to_ascii_lowercase();
+            let allow = lower.contains("allow")
+                || lower.contains("approve")
+                || lower.contains("accept")
+                || lower == "yes";
+            let session = allow && (lower.contains("session") || lower.contains("always"));
+            (allow, session)
+        }
+    }
 }
 
 impl CodexAppServerRun {
     fn handle_approval(
         &mut self,
         request_id: &str,
-        response: PermissionResponse,
+        decision: &PermissionDecision,
+        provider_option_id: Option<&str>,
     ) -> Result<(), AgentError> {
         let Some(pending) = self.pending.remove(request_id) else {
             return Err(AgentError::with_kind(
@@ -491,8 +520,7 @@ impl CodexAppServerRun {
                 format!("no pending codex approval request with id {request_id}"),
             ));
         };
-        let allow = !matches!(response, PermissionResponse::Deny { .. });
-        let session = matches!(response, PermissionResponse::AllowForSession { .. });
+        let (allow, session) = codex_permission_decision(decision, provider_option_id);
         let frame = match pending.method.as_str() {
             "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
                 if session {
@@ -554,7 +582,7 @@ impl CodexAppServerRun {
 
 #[async_trait]
 impl PreparedNativeRun for CodexAppServerRun {
-    async fn next_legacy_events(&mut self) -> Option<Vec<LegacyEvent>> {
+    async fn next_events(&mut self) -> Option<Vec<AgentEvent>> {
         if let Some(event) = self.pending_events.pop_front() {
             return Some(vec![event]);
         }
@@ -628,23 +656,23 @@ impl PreparedNativeRun for CodexAppServerRun {
     async fn respond_permission(
         &mut self,
         request_id: &str,
-        response: PermissionResponse,
+        decision: PermissionDecision,
+        provider_option_id: Option<String>,
     ) -> Result<(), AgentError> {
-        self.handle_approval(request_id, response)
+        self.handle_approval(request_id, &decision, provider_option_id.as_deref())
     }
 
-    async fn respond_question(
-        &mut self,
-        request_id: &str,
-        _raw_input: &Value,
-        answers: &[QuestionAnswer],
-    ) -> Result<(), AgentError> {
-        self.handle_question(request_id, answers)
+    async fn respond_question(&mut self, response: QuestionResponse) -> Result<(), AgentError> {
+        self.handle_question(response.id.as_str(), &response.answers)
     }
 
     async fn cancel(&mut self) {
         self.process.close_stdin();
         self.process.kill().await;
+    }
+
+    fn native_session_id(&self) -> Option<String> {
+        self.translator.thread_id().map(str::to_string)
     }
 }
 
@@ -652,7 +680,7 @@ impl PreparedNativeRun for CodexAppServerRun {
 mod tests {
     use super::*;
     use crate::native::build_config_snapshot;
-    use larkline_core::domain::permission::AccessMode;
+    use larkline_kernel::domain::permission::AccessMode;
 
     fn permissions(access: AccessMode) -> RunPermissions {
         RunPermissions {
@@ -669,7 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn mode_selection_preserves_legacy_and_allows_explicit_override() {
+    fn mode_selection_preserves_defaults_and_allows_explicit_override() {
         assert_eq!(
             CodexNativeMode::select(true, permissions(AccessMode::Full), None),
             CodexNativeMode::ExecJson

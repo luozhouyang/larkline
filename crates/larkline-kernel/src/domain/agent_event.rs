@@ -233,6 +233,10 @@ pub enum AgentEvent {
     UsageUpdated {
         usage: UsageInfo,
     },
+    /// Non-terminal user-visible warning/notice (retry, resume fallback).
+    Notice {
+        message: String,
+    },
 
     SubagentUpdated {
         subagent: SubagentInfo,

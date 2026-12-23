@@ -82,46 +82,37 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::future::Future;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::Notify;
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::application::cot::{COT_DEGRADED_NOTICE, CotPlan, CotRun, CotRunParams};
-use crate::application::durable_runtime::{DurableRun, DurableStart};
-use crate::application::interactions::{
-    ACP_INTERACTION_TIMEOUT, AcpAdminChecker, AcpInteractionHandler, AcpInteractions,
-    AcpRunContext, AcpRunInteraction, is_acp_elicitation_action, is_acp_permission_action,
-};
+use crate::application::durable_runtime::{BeginRun, DurableRun, DurableRuntime};
+use crate::application::outbox::{OutboxDispatcher, OutboxTransport};
 use crate::application::owner::OwnerGate;
+use crate::application::permissions::PermissionManager;
 use crate::application::policy;
 use crate::application::presentation::{
-    ApprovalCardInput, CardRenderOptions, MAX_CARD_TEXT_CHARS, QuestionCardInput,
-    QuestionHybridCardInput, QuestionTextCardInput, build_agent_prompt_with_attachments,
-    card_status, card_summary, question_card_questions,
+    CardRenderOptions, PermissionCardInput, QuestionCardInput, build_agent_prompt_with_attachments,
 };
 use crate::application::reply;
 use crate::domain::action::CardActionEvent;
 use crate::domain::card::RenderedCard;
-use crate::domain::event::UserQuestion;
-use crate::domain::event::{AgentEvent, PermissionResponse, QuestionAnswer, TerminationReason};
 use crate::domain::message::{ChatType, InboundMessage, MessageSenderInfo, MessageSenderType};
 use crate::domain::permission::RunPermissions;
-use crate::domain::presentation::{Block, RunView};
 use crate::domain::prompt::{PromptContext, PromptMention};
 use crate::domain::queue::{PendingQueue, QueueLimits};
 use crate::domain::settings::EffectiveSessionSettings;
-use crate::domain::text::{TextFormat, TextRenderOptions, render_text, render_text_without_footer};
-use crate::ports::agent::{AgentRunCommand as AgentRunRequest, AgentRuntime};
+use crate::domain::text::{TextFormat, TextRenderOptions, render_conversation_text};
+use crate::domain::view_model::ConversationView;
+use crate::ports::agent::AgentRuntime;
 use crate::ports::callback::{CallbackAuthPort, CallbackExpected, CallbackTokenPort};
-use crate::ports::cards::CardRenderer;
 use crate::ports::cot::CotTransportPort;
 use crate::ports::media::{
     MediaAttachmentKind as AttachmentKind, MediaDecision as AttachmentDecision, MediaResolverPort,
@@ -136,8 +127,8 @@ use larkline_kernel::config::{
     AgentKind, MessageReplyMode, Preferences, ProfileConfig, ProfileMode, ReasoningDisplay,
     TenantBrand,
 };
-use larkline_kernel::domain::{AgentError, PermissionDecision, TurnStatus};
-
+use larkline_kernel::domain::PermissionDecision;
+use larkline_kernel::domain::agent_event::AgentEvent as UnifiedEvent;
 pub(crate) const CARD_SAFE_AGE: Duration = Duration::from_secs(8 * 60 + 30);
 pub(crate) const STREAMING_ELEMENT_ID: &str = "stream_md";
 pub const TYPING: &str = "Typing";
@@ -179,11 +170,6 @@ const STOP_WATCHDOG: Duration = Duration::from_millis(50);
 /// run is still live (port of TS `STREAM_CARD_PAUSE_NOTE`). The answer is then
 /// delivered as a separate message/card when the run finishes.
 const STREAM_PAUSED_NOTE: &str = "⏳ 任务仍在运行，过程消息已停止更新；完成后会单独发送最终答案。";
-/// Final note on a progress card whose safe age elapsed while the run is
-/// still live: the next card continues the same run.
-const STREAM_ROLLOVER_NOTE: &str = "⏭ 过程已接续到下一张卡片。";
-/// First line of a continuation card.
-const STREAM_CONTINUATION_NOTE: &str = "↪ 接续上一张卡片。";
 /// Upper bound on messages queued per scope.
 ///
 /// The TypeScript queue is unbounded; this is a Rust-only memory guard for a
@@ -264,8 +250,10 @@ pub struct CoreRuntime {
     pub(crate) profile_name: String,
     pub(crate) default_workspace_dir: PathBuf,
     pub(crate) tokens: Arc<dyn crate::ports::callback::CallbackTokenPort>,
-    /// ACP permission/elicitation approval broker (cards, timeout, cleanup).
-    pub(crate) acp_interactions: Arc<crate::application::interactions::AcpInteractions>,
+    /// Unified permission/question manager backed by durable interactions.
+    pub(crate) permissions: Arc<PermissionManager>,
+    /// At-least-once platform effect dispatcher.
+    pub(crate) outbox_dispatcher: Arc<OutboxDispatcher>,
     /// Verifier for agent-rendered card callbacks.
     pub(crate) callback_auth: Option<Arc<dyn crate::ports::callback::CallbackAuthPort>>,
     /// Live profile used by the run flow.
@@ -304,8 +292,8 @@ pub struct CoreRuntime {
     pub(crate) idle_timeout_unit: Duration,
     /// How long one progress card stays updatable before rollover.
     pub(crate) card_safe_age: Duration,
-    /// Optional SQLite-backed durable event/turn/interaction pipeline.
-    pub(crate) durable: Option<crate::application::durable_runtime::DurableRuntime>,
+    /// SQLite-backed durable event/turn/interaction pipeline.
+    pub(crate) durable: DurableRuntime,
     /// Structured in-process runtime counters for diagnostics.
     pub(crate) metrics: Arc<crate::application::metrics::RuntimeMetrics>,
     /// Per-workspace concurrency policy applied to durable runtime runs.
@@ -321,22 +309,6 @@ pub struct CoreRuntime {
     pub(crate) scope_stop_hook: StdMutex<Option<Arc<dyn ScopeStopHook>>>,
 }
 
-/// Admin checker for ACP permission callbacks backed by the bridge's live
-/// admin gate (configured admins / legacy allowed users / runtime owner).
-struct CoreRuntimeAcpAdminChecker {
-    bridge: std::sync::Weak<CoreRuntime>,
-}
-
-#[async_trait]
-impl AcpAdminChecker for CoreRuntimeAcpAdminChecker {
-    async fn is_admin(&self, sender_id: &str) -> bool {
-        match self.bridge.upgrade() {
-            Some(bridge) => bridge.can_run_admin_command(sender_id).await,
-            None => false,
-        }
-    }
-}
-
 /// One live agent run, keyed by its run scope.
 ///
 /// IM batch runs (`start_due_batch`), comment runs (`comment:<hash>`) and
@@ -348,33 +320,20 @@ impl AcpAdminChecker for CoreRuntimeAcpAdminChecker {
 struct ActiveRun {
     id: u64,
     abort: AbortHandle,
-    /// Cooperative stop signal for runs driven by [`CoreRuntime::run_batch`].
-    ///
-    /// `None` for tracked runs (comment / meeting) that own their own loop and
-    /// cancellation semantics; those keep the historic immediate abort.
     interrupt: Option<Arc<RunInterrupt>>,
-    /// Pending card interactions (permission prompts and user questions) for
-    /// an IM run. `None` for comment/meeting runs, which have no card flow.
-    interactions: Option<Arc<InteractionBroker>>,
+    interactions: Option<Arc<RunInteractions>>,
 }
 
-/// One choice on a permission card.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PermissionChoice {
-    Allow,
-    AllowSession,
-    Deny,
-}
-
-/// A click delivered to the run task.
+/// Card click payload delivered from a platform callback to the live run.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum InteractionDecision {
-    Approval {
+pub(crate) enum InteractionDecision {
+    Permission {
         request_id: String,
-        choice: PermissionChoice,
+        decision: PermissionDecision,
+        provider_option_id: Option<String>,
         by: String,
     },
-    Answer {
+    Question {
         request_id: String,
         question_index: usize,
         option_index: usize,
@@ -384,57 +343,10 @@ enum InteractionDecision {
     },
 }
 
-/// The bridge side of one IM run's interaction queue.
-///
-/// The run loop owns the receiver; this broker is registered in
-/// [`CoreRuntime::active`] so [`CoreRuntime::handle_card_action`] can deliver a click
-/// without knowing the run task. Only one card interaction is active at a
-/// time; the enum keeps permission and question clicks on one channel.
-struct InteractionBroker {
-    run_id: u64,
-    operator: String,
-    tx: tokio::sync::mpsc::UnboundedSender<InteractionDecision>,
-}
-
-/// A permission request the run loop is waiting on.
-struct PendingApproval {
-    request_id: String,
-    tool_name: String,
-    input: Value,
-    description: Option<String>,
-    /// Claude `permission_suggestions`; enables the session button.
-    suggestions: Vec<Value>,
-}
-
-/// A user-question request the run loop is waiting on.
-struct PendingQuestion {
-    request_id: String,
-    questions: Vec<UserQuestion>,
-    raw_input: Value,
-    /// Selected option indices per question.
-    selected: Vec<Vec<usize>>,
-    /// Single-select questions already answered.
-    locked: Vec<bool>,
-    /// Free-text answers for form questions, in question order.
-    text_answers: Vec<String>,
-    card_message_id: Option<String>,
-}
-
-/// Result of waiting for one approval decision.
-enum ApprovalWait {
-    Answered {
-        choice: PermissionChoice,
-        by: String,
-    },
-    TimedOut,
-    Interrupted,
-}
-
-/// Result of waiting for one question card.
-enum QuestionOutcome {
-    Answered,
-    TimedOut,
-    Interrupted,
+/// Channel registered in `active` so card callbacks can reach the run loop.
+pub(crate) struct RunInteractions {
+    pub(crate) operator: String,
+    pub(crate) tx: tokio::sync::mpsc::UnboundedSender<InteractionDecision>,
 }
 
 /// Per-run cooperative stop signal.
@@ -485,12 +397,6 @@ enum CardFormat {
     Markdown,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct CardStyle {
-    format: CardFormat,
-    agent: AgentKind,
-}
-
 impl CardFormat {
     fn for_reply_mode(mode: MessageReplyMode) -> Option<Self> {
         match mode {
@@ -498,81 +404,6 @@ impl CardFormat {
             MessageReplyMode::Markdown => Some(Self::Markdown),
             MessageReplyMode::Text => None,
         }
-    }
-}
-
-/// One tick of the agent run loop.
-#[derive(Debug)]
-enum LoopTick {
-    /// A batch of translated agent events.
-    Events(Vec<AgentEvent>),
-    /// The agent closed stdout.
-    Eof,
-    /// The user asked to stop the run.
-    Interrupted,
-    /// The 8.5-minute progress-card safe age elapsed.
-    PauseElapsed,
-    /// The idle watchdog expired (no agent activity for the configured
-    /// timeout and no tool call in flight).
-    IdleTimeout,
-    /// [`RUN_TIMEOUT`] elapsed; only armed when the idle watchdog is disabled.
-    TimedOut,
-}
-
-/// Wait for the next event while honouring the interrupt, the run deadline,
-/// the progress-card pause deadline and the idle watchdog.
-///
-/// `pending` is the pinned `next_events()` future, created by the caller and
-/// kept across timer ticks. It must not be recreated when a timer wins:
-/// dropping a partially-read line would lose part of a JSON event at the
-/// 8.5-minute boundary (or on an idle re-arm).
-///
-/// `deadline` is `None` while the idle watchdog is enabled (the watchdog
-/// replaces the wall clock, like TS; see [`RUN_TIMEOUT`]). `pause_deadline` is
-/// `None` once the pause frame was written, so a paused run never writes a
-/// second frame. `idle_deadline` is `None` while a tool call is in flight or
-/// the watchdog is disabled. `biased` makes a pending stop win over a stream
-/// event that arrived in the same poll.
-async fn next_tick(
-    pending: &mut Pin<Box<dyn Future<Output = Option<Vec<AgentEvent>>> + Send + '_>>,
-    interrupt: &RunInterrupt,
-    deadline: Option<tokio::time::Instant>,
-    pause_deadline: Option<tokio::time::Instant>,
-    idle_deadline: Option<tokio::time::Instant>,
-) -> LoopTick {
-    if interrupt.is_requested() {
-        return LoopTick::Interrupted;
-    }
-    let events = async {
-        match deadline {
-            Some(deadline) => match tokio::time::timeout_at(deadline, &mut *pending).await {
-                Err(_) => LoopTick::TimedOut,
-                Ok(None) => LoopTick::Eof,
-                Ok(Some(events)) => LoopTick::Events(events),
-            },
-            None => match (&mut *pending).await {
-                None => LoopTick::Eof,
-                Some(events) => LoopTick::Events(events),
-            },
-        }
-    };
-    tokio::select! {
-        biased;
-        _ = interrupt.wait() => LoopTick::Interrupted,
-        _ = wait_until_optional(idle_deadline) => LoopTick::IdleTimeout,
-        _ = wait_until_optional(pause_deadline) => LoopTick::PauseElapsed,
-        tick = events => tick,
-    }
-}
-
-/// Resolve at `deadline`, or never when the timer is not armed.
-///
-/// `tokio::select!` has no optional branches; a pending future models an
-/// unarmed timer without a second select variant for every combination.
-async fn wait_until_optional(deadline: Option<tokio::time::Instant>) {
-    match deadline {
-        Some(at) => tokio::time::sleep_until(at).await,
-        None => std::future::pending().await,
     }
 }
 
@@ -670,22 +501,27 @@ impl IdleWatchdog {
     /// This is the exact TS order: the tool set is updated *before* the timer
     /// is re-armed, so a `tool_use` pauses the watchdog immediately and a
     /// `tool_result` that drains the set re-arms it.
-    fn observe(&mut self, event: &AgentEvent, now: tokio::time::Instant) {
+    fn observe(&mut self, event: &UnifiedEvent, now: tokio::time::Instant) {
         match event {
-            AgentEvent::ToolUse { id, .. } => {
-                self.in_flight_tools.insert(id.clone());
+            UnifiedEvent::ToolStarted { tool } => {
+                self.in_flight_tools.insert(tool.tool_call_id.clone());
             }
-            AgentEvent::ToolResult { id, .. } => {
-                self.in_flight_tools.remove(id);
+            UnifiedEvent::ToolCompleted { tool_call_id, .. } => {
+                self.in_flight_tools.remove(tool_call_id);
             }
-            AgentEvent::InteractionPending { request_id } => {
-                self.pending_interactions.insert(request_id.clone());
+            UnifiedEvent::PermissionRequested { request } => {
+                self.pending_interactions.insert(request.id.to_string());
             }
-            AgentEvent::InteractionResolved { request_id } => {
-                self.pending_interactions.remove(request_id);
+            UnifiedEvent::QuestionRequested { request } => {
+                self.pending_interactions.insert(request.id.to_string());
             }
             _ => {}
         }
+        self.rearm(now);
+    }
+
+    fn interaction_resolved(&mut self, request_id: &str, now: tokio::time::Instant) {
+        self.pending_interactions.remove(request_id);
         self.rearm(now);
     }
 
@@ -746,43 +582,6 @@ impl Drop for RunGuard {
     }
 }
 
-/// Cancels pending ACP permission cards if a run task is aborted before its
-/// normal end-of-run cleanup runs.
-struct AcpRunCancelGuard {
-    broker: Arc<AcpInteractions>,
-    ctx: AcpRunContext,
-    armed: bool,
-}
-
-impl AcpRunCancelGuard {
-    fn new(broker: Arc<AcpInteractions>, ctx: AcpRunContext) -> Self {
-        Self {
-            broker,
-            ctx,
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for AcpRunCancelGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let broker = Arc::clone(&self.broker);
-        let ctx = self.ctx.clone();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                broker.cancel_run(&ctx).await;
-            });
-        }
-    }
-}
-
 /// Removes a non-IM (comment / meeting) run from [`CoreRuntime::active`].
 ///
 /// Mirrors [`RunGuard`] for runs that acquire their global slot inside the
@@ -802,10 +601,9 @@ impl Drop for TrackedRunGuard {
 
 pub mod limit;
 pub use limit::{RunLimiter, RunPermit};
-mod events;
-mod executor;
 mod handlers;
 mod lifecycle;
+mod unified;
 pub use lifecycle::CoreRuntimeDeps;
 
 /// Join a batch's text into the `<user_input>` body.
@@ -1081,259 +879,30 @@ fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// degradation policy and every panel/collapse rule live in the renderer; the
 /// final/paused frames keep `streaming_mode: false`, and the live CardKit path
 /// re-enables streaming with `enable_streaming`.
-fn run_card_options(
-    profile: &ProfileConfig,
-    view: &RunView,
-    status: &str,
-    started: Instant,
-    stop: Option<(&str, &str)>,
-) -> CardRenderOptions {
-    CardRenderOptions {
-        reasoning: card_reasoning(profile),
-        tool_panels: profile.show_tool_calls(),
-        metadata_note: Some(format!(
-            "{} · {} · {}",
-            profile.agent_kind.display_name(),
-            status,
-            view.footer(started.elapsed())
-        )),
-        stop_value: stop.map(|(scope, token)| {
-            json!({
-                "__bridge_cb": true,
-                "action": "stop",
-                "scope": scope,
-                "token": token
-            })
-        }),
-        // Stable id so CardKit can also stream just the answer element later;
-        // the run flow currently uses whole-card updates.
-        answer_element_id: Some(STREAMING_ELEMENT_ID.to_string()),
-        ..CardRenderOptions::default()
-    }
-}
-
-fn build_card(
-    cards: &dyn CardRenderer,
-    profile: &ProfileConfig,
-    view: &RunView,
-    status: &str,
-    started: Instant,
-    stop: Option<(&str, &str)>,
-) -> RenderedCard {
-    let options = run_card_options(profile, view, status, started, stop);
-    cards.render_run_card(view, &options)
-}
-
-/// Lightweight markdown progress card (`MessageReplyMode::Markdown`).
-///
-/// A single markdown element rendered by [`render_text`]: no tool panel, no
-/// footer element and no stop button. `paused` renders the one-time 8.5-minute
-/// pause frame (footer removed, pause note appended) and finalizes streaming.
-fn build_markdown_card(profile: &ProfileConfig, view: &RunView, paused: bool) -> RenderedCard {
-    let options = markdown_render_options(profile);
-    let mut body = if paused {
-        render_text_without_footer(view, options)
-    } else {
-        render_text(view, options)
-    };
-    if let Some(note) = view
-        .continuation_note
-        .as_deref()
-        .filter(|note| !note.trim().is_empty())
-    {
-        body = if body.trim().is_empty() {
-            note.to_string()
-        } else {
-            format!("{note}\n\n{body}")
-        };
-    }
-    if let Some(tool) = view
-        .pending_approval
-        .as_deref()
-        .filter(|tool| !tool.trim().is_empty())
-    {
-        body = if body.trim().is_empty() {
-            format!("⏳ 等待授权：{tool}")
-        } else {
-            format!("⏳ 等待授权：{tool}\n\n{body}")
-        };
-    }
-    if let Some(notice) = view
-        .notice
-        .as_deref()
-        .filter(|notice| !notice.trim().is_empty())
-    {
-        body = if body.trim().is_empty() {
-            format!("⚠️ {notice}")
-        } else {
-            format!("⚠️ {notice}\n\n{body}")
-        };
-    }
-    if paused {
-        body = append_pause_note(body);
-    }
-    if body.trim().is_empty() {
-        body = "（没有输出）".to_string();
-    }
-    let summary = if paused {
-        "仍在运行".to_string()
-    } else {
-        card_summary(view).to_string()
-    };
-    markdown_card_from_body(body, &summary)
-}
-
-/// Final frame of a markdown progress card that is handing over to the next
-/// card: the running footer is dropped and a short pointer is appended.
-fn rollover_markdown_card(profile: &ProfileConfig, view: &RunView) -> RenderedCard {
-    let options = markdown_render_options(profile);
-    let body = render_text_without_footer(view, options);
-    let body = if body.trim().is_empty() {
-        STREAM_ROLLOVER_NOTE.to_string()
-    } else {
-        format!("{body}\n\n{STREAM_ROLLOVER_NOTE}")
-    };
-    markdown_card_from_body(body, "仍在运行")
-}
-
-fn markdown_card_from_body(body: String, summary: &str) -> RenderedCard {
-    let body = truncate_chars(&body, MAX_CARD_TEXT_CHARS);
-    let value = json!({
-        "schema": "2.0",
-        "config": {
-            "update_multi": true,
-            "streaming_mode": false,
-            "summary": { "content": summary }
-        },
-        "body": {
-            "elements": [{
-                "tag": "markdown",
-                "content": body,
-                "element_id": STREAMING_ELEMENT_ID,
-            }]
-        }
-    });
-    RenderedCard::from_value(value).expect("markdown run card is valid")
-}
-
-/// The one-time paused frame for the rich card.
-fn paused_rich_card(
-    cards: &dyn CardRenderer,
-    profile: &ProfileConfig,
-    view: &RunView,
-    started: Instant,
-) -> RenderedCard {
-    closed_rich_card(cards, profile, view, started, STREAM_PAUSED_NOTE)
-}
-
-/// A final progress frame written just before a new card takes over: footer
-/// removed, streaming off, no live button, and a short pointer to the card
-/// that continues the run.
-fn rollover_rich_card(
-    cards: &dyn CardRenderer,
-    profile: &ProfileConfig,
-    view: &RunView,
-    started: Instant,
-) -> RenderedCard {
-    closed_rich_card(cards, profile, view, started, STREAM_ROLLOVER_NOTE)
-}
-
-fn closed_rich_card(
-    cards: &dyn CardRenderer,
-    profile: &ProfileConfig,
-    view: &RunView,
-    started: Instant,
-    note: &str,
-) -> RenderedCard {
-    // The TS pause frame renders with `footer: null` so a paused card never
-    // claims the process is still updating: clone the view without the status
-    // phrase instead of teaching `build_card` about paused frames.
-    let mut paused_view = view.clone();
-    paused_view.footer_status = None;
-    paused_view.continuation_note = None;
-    let mut options = run_card_options(profile, &paused_view, card_status(view), started, None);
-    options.summary_override = Some("仍在运行".to_string());
-    options.trailing_note = Some(note.to_string());
-    cards.render_run_card(&paused_view, &options)
-}
-
-fn append_pause_note(body: String) -> String {
-    if body.trim().is_empty() {
-        STREAM_PAUSED_NOTE.to_string()
-    } else {
-        format!("{body}\n\n{STREAM_PAUSED_NOTE}")
-    }
-}
-
-/// Whether the rich card renders the reasoning panel.
-///
-/// Mirrors the TS `showCardReasoning = reasoningDisplay === 'auto' || 'inline'`:
-/// the default (`None`, i.e. auto) and `inline` show the panel, `off` and
-/// `bubble` (COT stream) do not.
 fn card_reasoning(profile: &ProfileConfig) -> bool {
-    matches!(
-        profile
-            .preferences
-            .as_ref()
-            .and_then(|prefs| prefs.reasoning_display),
-        None | Some(ReasoningDisplay::Auto) | Some(ReasoningDisplay::Inline)
-    )
+    profile.reasoning_display() != ReasoningDisplay::Off
 }
 
-/// Whether the profile shows inline reasoning outside the card panel.
-fn inline_reasoning(profile: &ProfileConfig) -> bool {
-    matches!(
-        profile
-            .preferences
-            .as_ref()
-            .and_then(|prefs| prefs.reasoning_display),
-        Some(ReasoningDisplay::Inline)
-    )
-}
-
-/// Map the profile's reply preferences onto text-renderer options.
-///
-/// Text replies are plain-text messages, so markdown markers added by the
-/// renderer would show up literally. Reasoning follows the TS text renderer:
-/// only `inline` is included; `auto` is card-only, `off` disables it, and
-/// `bubble` is streamed through the COT client instead.
 fn text_render_options(profile: &ProfileConfig) -> TextRenderOptions {
     TextRenderOptions {
         format: TextFormat::Plain,
         show_tool_calls: profile.show_tool_calls(),
-        reasoning: inline_reasoning(profile),
+        reasoning: profile.reasoning_display() == ReasoningDisplay::Inline,
         ..TextRenderOptions::default()
     }
 }
 
-/// Markdown options for `MessageReplyMode::Markdown` progress cards.
 fn markdown_render_options(profile: &ProfileConfig) -> TextRenderOptions {
     TextRenderOptions {
         format: TextFormat::Markdown,
         show_tool_calls: profile.show_tool_calls(),
-        reasoning: inline_reasoning(profile),
+        reasoning: profile.reasoning_display() == ReasoningDisplay::Inline,
         ..TextRenderOptions::default()
     }
 }
 
-/// Final body for `MessageReplyMode::Text`.
-fn text_final_body(profile: &ProfileConfig, view: &RunView) -> String {
-    // TS `renderText` reads `state.idleTimeoutMinutes` itself, so the notice
-    // reports the watchdog minutes rather than the options default.
-    let options = TextRenderOptions {
-        idle_timeout_minutes: view.idle_timeout_minutes.unwrap_or(0),
-        ..text_render_options(profile)
-    };
-    let body = render_text(view, options);
-    let body = if let Some(notice) = view
-        .notice
-        .as_deref()
-        .filter(|notice| !notice.trim().is_empty())
-    {
-        format!("⚠️ {notice}\n\n{body}")
-    } else {
-        body
-    };
+fn text_final_body(profile: &ProfileConfig, view: &ConversationView) -> String {
+    let body = render_conversation_text(view, &text_render_options(profile));
     if body.trim().is_empty() {
         "（没有输出）".to_string()
     } else {
@@ -1341,133 +910,12 @@ fn text_final_body(profile: &ProfileConfig, view: &RunView) -> String {
     }
 }
 
-/// The state a COT run's final reply is rendered from (TS
-/// `finalAnswerOnlyState`).
-///
-/// The COT bubble already streamed the reasoning and every tool call, so the
-/// final answer keeps only the text blocks: reasoning is cleared, tool panels
-/// are dropped and the running footer is removed (the run is terminal anyway).
-fn final_answer_only_view(view: &RunView) -> RunView {
-    let mut final_view = view.clone();
-    final_view.reasoning.clear();
-    final_view.reasoning_active = false;
-    final_view.footer_status = None;
-    final_view.continuation_note = None;
-    final_view.pending_approval = None;
-    final_view.tools.clear();
-    final_view.tool_calls.clear();
-    final_view.tool_errors = 0;
-    final_view
-        .blocks
-        .retain(|block| matches!(block, Block::Text { .. }));
-    final_view
-}
-
-/// Final body for `MessageReplyMode::Markdown`.
-fn markdown_final_body(profile: &ProfileConfig, view: &RunView) -> String {
-    let options = TextRenderOptions {
-        idle_timeout_minutes: view.idle_timeout_minutes.unwrap_or(0),
-        ..markdown_render_options(profile)
-    };
-    let body = render_text(view, options);
-    let body = if let Some(notice) = view
-        .notice
-        .as_deref()
-        .filter(|notice| !notice.trim().is_empty())
-    {
-        format!("⚠️ {notice}\n\n{body}")
-    } else {
-        body
-    };
+fn markdown_final_body(profile: &ProfileConfig, view: &ConversationView) -> String {
+    let body = render_conversation_text(view, &markdown_render_options(profile));
     if body.trim().is_empty() {
         "（没有输出）".to_string()
     } else {
         body
-    }
-}
-
-/// Action string signed into an approval button token.
-fn approval_action(decision: &str, request_id: &str, operator: &str, run_id: u64) -> String {
-    format!("approval:{decision}:{request_id}:{operator}:{run_id}")
-}
-
-/// Action string signed into a question option/submit button.
-fn answer_action(
-    request_id: &str,
-    question_index: usize,
-    option_index: usize,
-    submit: bool,
-    operator: &str,
-    run_id: u64,
-) -> String {
-    format!(
-        "answer:{request_id}:{question_index}:{option_index}:{}:{operator}:{run_id}",
-        if submit { "submit" } else { "option" }
-    )
-}
-
-/// Pretty-print the full tool input within Feishu's card budget.
-///
-/// The card itself has a ~30KB serialized limit; 16KB of raw JSON leaves room
-/// for escaping, buttons and notes. Inputs that fit are shown in full; larger
-/// ones are cut on a char boundary with an explicit notice.
-fn approval_input_json(input: &Value) -> (String, bool) {
-    const MAX_BYTES: usize = 12_000;
-    let pretty = serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string());
-    if pretty.len() <= MAX_BYTES {
-        return (pretty, false);
-    }
-    let mut out = String::with_capacity(MAX_BYTES);
-    let mut used = 0;
-    for ch in pretty.chars() {
-        if used + ch.len_utf8() > MAX_BYTES {
-            break;
-        }
-        out.push(ch);
-        used += ch.len_utf8();
-    }
-    out.push_str("\n…（完整参数超过飞书卡片上限，已截断）");
-    (out, true)
-}
-
-/// One-line preview of the tool input for the approval card.
-fn approval_input_preview(tool_name: &str, input: &Value) -> String {
-    let Some(object) = input.as_object() else {
-        return String::new();
-    };
-    let pick = |key: &str| object.get(key).and_then(Value::as_str).unwrap_or_default();
-    let preview = match tool_name {
-        "Bash" => pick("command").to_string(),
-        "Read" | "Edit" | "Write" | "NotebookEdit" => pick("file_path").to_string(),
-        "apply_patch" => input
-            .get("changes")
-            .and_then(Value::as_array)
-            .map(|changes| {
-                changes
-                    .iter()
-                    .filter_map(|change| change.get("path").and_then(Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_default(),
-        "WebFetch" => pick("url").to_string(),
-        "WebSearch" => pick("query").to_string(),
-        _ => String::new(),
-    };
-    if preview.trim().is_empty() {
-        truncate_chars(&serde_json::to_string(input).unwrap_or_default(), 400)
-    } else {
-        truncate_chars(&preview, 400)
-    }
-}
-
-fn truncate_chars(value: &str, max: usize) -> String {
-    if value.chars().count() <= max {
-        value.to_string()
-    } else {
-        let mut out: String = value.chars().take(max).collect();
-        out.push_str("\n\n…（内容过长已截断）");
-        out
     }
 }
 
@@ -1477,8 +925,6 @@ pub(crate) use crate::domain::settings::profile_default_workspace;
 
 pub(crate) use crate::domain::command::{CONFIG_USAGE, PreferenceEdit, parse_config_set};
 pub(crate) use crate::domain::path::validate_cd_target;
-#[cfg(test)]
-pub(crate) use crate::domain::path::{expand_tilde_with_home, validate_cd_target_with_home};
 
 fn tenant_label(tenant: TenantBrand) -> &'static str {
     match tenant {
@@ -1581,6 +1027,3 @@ pub(crate) fn message_sender_id(message: &InboundMessage) -> &str {
         message.sender.open_id.as_str()
     }
 }
-
-#[cfg(test)]
-mod tests;

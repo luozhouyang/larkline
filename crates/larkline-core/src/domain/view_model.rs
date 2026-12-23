@@ -336,6 +336,27 @@ impl ConversationView {
     }
 
     /// Whether the conversation has no renderable content yet.
+    /// Latest non-empty assistant answer text.
+    pub fn best_answer(&self) -> String {
+        self.messages
+            .iter()
+            .rev()
+            .filter(|message| message.role == MessageRole::Assistant)
+            .map(MessageView::text)
+            .find(|text| !text.trim().is_empty())
+            .unwrap_or_default()
+    }
+
+    /// Latest reasoning/thinking text across messages.
+    pub fn reasoning_text(&self) -> String {
+        self.messages
+            .iter()
+            .map(MessageView::thinking)
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
     pub fn is_empty(&self) -> bool {
         self.messages.iter().all(|message| message.parts.is_empty())
             && self.tools.is_empty()
@@ -534,6 +555,12 @@ impl ConversationView {
             AgentEvent::UsageUpdated { usage } => {
                 self.usage.apply(usage);
             }
+            AgentEvent::Notice { message } => {
+                let message = message.trim();
+                if !message.is_empty() {
+                    self.notices.push(message.to_string());
+                }
+            }
             AgentEvent::SubagentUpdated { subagent } => {
                 match self
                     .subagents
@@ -729,6 +756,16 @@ impl ConversationView {
         };
         if inserted && !self.status.is_terminal() {
             self.status = ConversationStatus::WaitingForInteraction;
+        }
+    }
+
+    /// Mark a unified interaction resolved in the local view and resume the
+    /// turn when no pending interaction remains.
+    pub fn push_notice(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        let message = message.trim();
+        if !message.is_empty() {
+            self.notices.push(message.to_string());
         }
     }
 

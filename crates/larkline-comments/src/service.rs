@@ -7,14 +7,14 @@ use std::time::Duration;
 use larkline_core::application::run::{
     RUN_SLOT_TIMEOUT_REPLY, RUN_SLOT_WAIT, RUN_TIMEOUT, ReactionState,
 };
-use larkline_core::domain::event::{AgentEvent, TerminationReason};
 use larkline_core::domain::permission::RunPermissions;
-use larkline_core::domain::presentation::RunView;
-use larkline_kernel::domain::acp::AgentRunRequest;
 use serde_json::Value;
 
 use crate::domain::*;
 use crate::ports::{CommentGateway, CommentHost};
+use larkline_core::domain::AgentErrorKind;
+use larkline_core::ports::agent::HeadlessAgentRequest;
+use larkline_kernel::domain::ProfileId;
 
 const TYPING: &str = "Typing";
 
@@ -111,10 +111,10 @@ impl CommentService {
             let reaction = CommentTypingReaction::start(Arc::clone(&service.gateway), &mention);
             let document_scope = comment_document_scope_id(&mention.file_token);
             let agent = service.host.headless_settings(&document_scope).await.agent;
-            let view = service
+            let outcome = service
                 .run_comment_agent(&event, &mention, &task_scope)
                 .await;
-            let text = comment_reply_text(&view, agent.display_name());
+            let text = comment_reply_text(&outcome, agent.display_name());
             service.post_comment_reply(&mention, &text).await;
             reaction.finish().await;
         };
@@ -162,7 +162,7 @@ impl CommentService {
         event: &RawCommentEvent,
         mention: &CommentMention,
         thread_scope: &str,
-    ) -> RunView {
+    ) -> CommentAgentOutcome {
         self.run_comment_agent_with_wait(event, mention, thread_scope, RUN_SLOT_WAIT)
             .await
     }
@@ -173,7 +173,7 @@ impl CommentService {
         mention: &CommentMention,
         thread_scope: &str,
         slot_wait: Duration,
-    ) -> RunView {
+    ) -> CommentAgentOutcome {
         let _permit = match self.host.run_limiter().acquire_within(slot_wait).await {
             Some(permit) => permit,
             None => {
@@ -182,12 +182,10 @@ impl CommentService {
                     timeout_ms = slot_wait.as_millis(),
                     "comment run timed out waiting for a global run slot"
                 );
-                let mut view = RunView::default();
-                view.apply(&AgentEvent::Error {
-                    message: RUN_SLOT_TIMEOUT_REPLY.to_string(),
-                    termination_reason: TerminationReason::Failed,
-                });
-                return view;
+                return CommentAgentOutcome {
+                    error: Some(RUN_SLOT_TIMEOUT_REPLY.to_string()),
+                    ..Default::default()
+                };
             }
         };
         let document_scope = comment_document_scope_id(&mention.file_token);
@@ -204,9 +202,7 @@ impl CommentService {
                 .host
                 .resume_session(&legacy_scope, agent, &cwd_str)
                 .await);
-
         let bot_open_id = self.host.bot_open_id();
-        let bot_name = self.host.bot_name();
         let context = comment_prompt_context(
             &event.operator_open_id,
             thread_scope,
@@ -215,20 +211,18 @@ impl CommentService {
         let section = CommentPromptSection::new(mention, thread_scope);
         let prompt = build_comment_agent_prompt(&context, &section, &build_comment_prompt(mention));
         let profile = self.host.live_profile();
-        let request = AgentRunRequest {
+        let request = HeadlessAgentRequest {
+            profile_id: ProfileId::new(self.host.profile_name()),
+            scope: document_scope.clone(),
+            idempotency_key: format!("comment:{}", mention.comment_id),
             kind: agent,
-            binary: None,
-            cwd,
+            cwd: cwd.clone(),
             prompt,
-            session_id: resume.clone(),
+            native_session_id: resume.clone(),
             model: effective.model.clone(),
             effort: effective.effort.clone(),
             permissions: RunPermissions::from_profile(&profile),
-            approvals: false,
             images: Vec::new(),
-            bot_open_id,
-            bot_name,
-            acp_interaction: None,
         };
         tracing::info!(
             thread = %thread_scope,
@@ -240,55 +234,29 @@ impl CommentService {
             cwd = %cwd_str,
             "starting comment run"
         );
-
-        let mut view = RunView::default();
-        let mut process = match self.host.start_run(request).await {
-            Ok(process) => process,
-            Err(error) => {
-                tracing::warn!(error = %error, "cannot start agent for comment run");
-                view.apply(&AgentEvent::Error {
-                    message: error.to_string(),
-                    termination_reason: TerminationReason::Failed,
-                });
-                return view;
-            }
-        };
-
-        let deadline = tokio::time::Instant::now() + RUN_TIMEOUT;
-        loop {
-            match tokio::time::timeout_at(deadline, process.next_events()).await {
-                Err(_) => {
-                    process.kill().await;
-                    view.apply(&AgentEvent::Error {
-                        message: "运行超时（30 分钟），已终止。".to_string(),
-                        termination_reason: TerminationReason::Timeout,
-                    });
-                    break;
+        match tokio::time::timeout(RUN_TIMEOUT, self.host.run_headless(request)).await {
+            Err(_) => CommentAgentOutcome {
+                error: Some("运行超时（30 分钟），已终止。".to_string()),
+                timed_out: true,
+                ..Default::default()
+            },
+            Ok(Err(error)) => CommentAgentOutcome {
+                error: Some(error.message.clone()),
+                timed_out: error.kind == Some(AgentErrorKind::Timeout),
+                ..Default::default()
+            },
+            Ok(Ok(outcome)) => {
+                if let Some(native) = outcome.native_session_id.as_deref() {
+                    self.host
+                        .save_session(&document_scope, agent, native, &cwd_str)
+                        .await;
                 }
-                Ok(None) => {
-                    for event in process.finish().await {
-                        view.apply(&event);
-                    }
-                    break;
-                }
-                Ok(Some(events)) => {
-                    for event in &events {
-                        view.apply(event);
-                    }
-                    if view.finished {
-                        break;
-                    }
+                CommentAgentOutcome {
+                    answer: outcome.answer,
+                    ..Default::default()
                 }
             }
         }
-
-        if let Some(key) = view.session_key() {
-            let key = key.to_string();
-            self.host
-                .save_session(&document_scope, agent, &key, &cwd_str)
-                .await;
-        }
-        view
     }
 
     async fn post_comment_reply(&self, mention: &CommentMention, text: &str) {

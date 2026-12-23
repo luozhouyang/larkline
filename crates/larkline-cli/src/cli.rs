@@ -58,10 +58,31 @@ pub enum Commands {
     Unregister,
     /// Maintain the durable SQLite runtime database.
     Db(DbArgs),
+    /// Plan and run subagent tasks through the unified driver runtime.
+    Task(TaskArgs),
     /// List running bridge processes on this machine.
     Ps,
     /// Kill a running bridge process by short id or list index.
     Kill { target: String },
+}
+
+#[derive(Debug, Args)]
+pub struct TaskArgs {
+    /// Goal or bullet-list plan for the subagent(s).
+    #[arg(long)]
+    pub prompt: String,
+    /// Provider override (defaults to the profile default).
+    #[arg(long, value_enum)]
+    pub agent: Option<AgentArg>,
+    /// Workspace directory (defaults to the profile default workspace).
+    #[arg(long)]
+    pub cwd: Option<PathBuf>,
+    /// Isolate each task in a dedicated Git worktree.
+    #[arg(long)]
+    pub worktree: bool,
+    /// Maximum number of planned tasks.
+    #[arg(long, default_value_t = 8)]
+    pub max_tasks: usize,
 }
 
 #[derive(Debug, Args)]

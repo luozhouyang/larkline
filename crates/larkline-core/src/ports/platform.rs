@@ -2,9 +2,8 @@
 
 use async_trait::async_trait;
 
-use crate::domain::card::{CardSpec, RenderedCard};
+use crate::domain::card::RenderedCard;
 use crate::domain::ids::MessageId;
-use crate::domain::message::DeliveryTarget;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PlatformError {
@@ -119,30 +118,6 @@ pub trait PlatformPort: Send + Sync {
         card: RenderedCard,
         element_id: &str,
     ) -> Result<Box<dyn PlatformStream>, PlatformError>;
-
-    // Structured-card convenience methods used by code that deals in `CardSpec`.
-    async fn send_structured_text(
-        &self,
-        target: &DeliveryTarget,
-        text: &str,
-    ) -> Result<MessageId, PlatformError> {
-        let chat_id = target
-            .chat_id
-            .as_ref()
-            .map(|id| id.0.as_str())
-            .ok_or_else(|| PlatformError::Other("missing chat id".to_string()))?;
-        self.send_text(chat_id, text.to_string()).await
-    }
-
-    async fn send_structured_card(
-        &self,
-        _target: &DeliveryTarget,
-        _card: &CardSpec,
-    ) -> Result<MessageId, PlatformError> {
-        Err(PlatformError::Other(
-            "structured card send is not implemented by this adapter".to_string(),
-        ))
-    }
 }
 
 /// Reaction operations performed while a run is live.

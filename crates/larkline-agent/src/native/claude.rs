@@ -18,6 +18,7 @@ use larkline_core::domain::{AgentError, ProviderId};
 use larkline_core::ports::agent_driver::DriverContext;
 
 use crate::claude::{ClaudeArgsInput, build_claude_args, user_message_json};
+use crate::event_context::EventContext;
 use crate::prompt::build_bridge_system_prompt;
 
 use super::{
@@ -214,11 +215,18 @@ impl NativeProvider for ClaudeNativeConfig {
             process.write_raw(&prompt)?;
             process.close_stdin();
         }
+        let context = EventContext {
+            session_id: plan.session_id.clone(),
+            agent_session_id: plan.agent_session_id.clone(),
+            turn_id: plan.turn_id.clone(),
+            provider_id: plan.provider_id.clone(),
+        };
         let translator = NativeTranslator::new(AgentKind::Claude)?;
         Ok(Box::new(LineRun::new(
             process,
             translator,
             Some(system_prompt_file),
+            context,
         )))
     }
 }

@@ -25,21 +25,22 @@ pub struct CoreRuntimeDeps {
     pub chat_provisioner: Arc<dyn crate::ports::chat::ChatProvisioner>,
     pub media: Arc<dyn MediaResolverPort>,
     pub pending_store: Arc<dyn PendingRepository<InboundMessage>>,
-    pub acp_interaction_timeout: Option<Duration>,
-    /// Optional SQLite-backed durable runtime pipeline. When present, live
-    /// turns/events/pending interactions are persisted alongside the legacy
-    /// file-backed session/pending stores.
-    pub durable: Option<crate::application::durable_runtime::DurableRuntime>,
+    /// SQLite-backed durable runtime repositories.
+    pub durable: DurableRuntime,
+    /// Transport used by the at-least-once outbox dispatcher.
+    pub outbox_transport: Arc<dyn OutboxTransport>,
 }
 
 impl CoreRuntime {
     pub fn new(deps: CoreRuntimeDeps) -> Self {
-        let acp_interactions = Arc::new(AcpInteractions::new(
-            Arc::clone(&deps.transport),
-            Arc::clone(&deps.cards),
-            Arc::clone(&deps.tokens),
-            deps.acp_interaction_timeout
-                .unwrap_or(ACP_INTERACTION_TIMEOUT),
+        let permissions = Arc::new(
+            PermissionManager::new(deps.durable.interactions.clone())
+                .with_default_timeout_secs(DEFAULT_APPROVAL_TIMEOUT.as_secs() as i64),
+        );
+        let outbox_dispatcher = Arc::new(OutboxDispatcher::with_system_clock(
+            deps.durable.outbox.clone(),
+            deps.outbox_transport,
+            crate::application::outbox::OutboxDispatcherConfig::default(),
         ));
         let loaded_pending = deps
             .pending_store
@@ -95,7 +96,8 @@ impl CoreRuntime {
             profile_name: deps.profile_name,
             default_workspace_dir: deps.default_workspace_dir,
             tokens: deps.tokens,
-            acp_interactions,
+            permissions,
+            outbox_dispatcher,
             callback_auth: deps.callback_auth,
             live_profile: StdMutex::new(live_profile),
             run_limit: deps.run_limit,
@@ -147,6 +149,10 @@ impl CoreRuntime {
     #[doc(hidden)]
     pub fn with_approval_timeout(mut self, timeout: Duration) -> Self {
         self.approval_timeout = timeout;
+        self.permissions = Arc::new(
+            PermissionManager::new(self.durable.interactions.clone())
+                .with_default_timeout_secs(timeout.as_secs().max(1) as i64),
+        );
         self
     }
 
@@ -163,10 +169,6 @@ impl CoreRuntime {
     /// Whether an inbound message passes the live access policy.
     pub fn message_allowed(&self, message: &InboundMessage) -> bool {
         policy::allowed(&self.live_profile(), message, self.bot_open_id.as_deref())
-    }
-
-    pub fn acp_interactions(&self) -> Arc<AcpInteractions> {
-        Arc::clone(&self.acp_interactions)
     }
 
     pub(crate) fn callback_tokens(&self) -> &dyn CallbackTokenPort {
@@ -204,7 +206,7 @@ impl CoreRuntime {
     /// Close every instantiated agent adapter. Called by the CLI on shutdown
     /// after the meeting manager has stopped.
     pub async fn shutdown_agents(&self) {
-        self.acp_interactions.cancel_all().await;
+        let _ = self.permissions.cancel_all("bridge shutdown").await;
         self.agent_registry.close_all().await;
     }
 
@@ -247,6 +249,10 @@ impl CoreRuntime {
 
     /// Current profile snapshot: the startup profile, replaced by
     /// [`CoreRuntime::save_preference`] after `/config set` writes `config.json`.
+    pub fn profile_name(&self) -> &str {
+        &self.profile_name
+    }
+
     pub fn live_profile(&self) -> ProfileConfig {
         lock(&self.live_profile).clone()
     }
@@ -459,24 +465,23 @@ impl CoreRuntime {
         // Resolve once for command side effects; `scope_key` is pure, so the
         // command handlers can resolve the same scope from the same message.
         let scope = scope_key(&message);
-        if let Some(durable) = self.durable.as_ref() {
-            match durable
-                .mark_inbound_seen(&message.message_id.0, &scope)
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    self.metrics.duplicate_inbound();
-                    tracing::info!(
-                        message_id = %message.message_id.0,
-                        scope = %scope,
-                        "duplicate inbound message event ignored"
-                    );
-                    return;
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "cannot record inbound message idempotency key");
-                }
+        match self
+            .durable
+            .mark_inbound_seen(&message.message_id.0, &scope)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                self.metrics.duplicate_inbound();
+                tracing::info!(
+                    message_id = %message.message_id.0,
+                    scope = %scope,
+                    "duplicate inbound message event ignored"
+                );
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "cannot record inbound message idempotency key");
             }
         }
 
@@ -751,8 +756,7 @@ impl CoreRuntime {
             .unwrap_or_default()
             .to_string();
         let (interaction_tx, interaction_rx) = tokio::sync::mpsc::unbounded_channel();
-        let interactions = Arc::new(InteractionBroker {
-            run_id: id,
+        let interactions = Arc::new(RunInteractions {
             operator: operator.clone(),
             tx: interaction_tx,
         });

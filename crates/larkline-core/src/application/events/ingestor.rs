@@ -45,6 +45,7 @@ pub fn is_critical_event(event: &AgentEvent) -> bool {
             | AgentEvent::QuestionRequested { .. }
             | AgentEvent::PlanUpdated { .. }
             | AgentEvent::DiffUpdated { .. }
+            | AgentEvent::Notice { .. }
     )
 }
 

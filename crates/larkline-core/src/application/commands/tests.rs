@@ -2530,10 +2530,9 @@ use async_trait::async_trait;
 use crate::domain::capabilities::{
     AgentAvailability, AgentCapabilities, default_option, option, static_capabilities,
 };
-use crate::ports::agent::{
-    AgentConfigOptionView, AgentError, AgentRuntimeSnapshot, AgentSessionSummary,
-};
+use crate::ports::agent::{AgentError, AgentRuntimeSnapshot, AgentSessionSummary};
 use crate::test_support::TestAgentAdapter;
+use larkline_kernel::domain::ConfigOption;
 
 struct FakeOpenCodeAdapter {
     sessions: Vec<AgentSessionSummary>,
@@ -2586,18 +2585,21 @@ fn fake_runtime_snapshot(running: bool) -> AgentRuntimeSnapshot {
     AgentRuntimeSnapshot {
         runtime_started: Some(running),
         version: Some("opencode test 1.2.3".into()),
+        transport: Some(larkline_kernel::domain::AgentTransport::AcpStdio),
         current_model: Some("p/m2".into()),
         current_effort: Some("high".into()),
         config_options: vec![
-            AgentConfigOptionView {
+            ConfigOption {
                 id: "model".into(),
                 name: "Model".into(),
                 current: Some("p/m2".into()),
+                choices: Vec::new(),
             },
-            AgentConfigOptionView {
+            ConfigOption {
                 id: "effort".into(),
                 name: "Effort".into(),
                 current: Some("high".into()),
+                choices: Vec::new(),
             },
         ],
     }

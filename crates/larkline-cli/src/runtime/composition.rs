@@ -7,21 +7,22 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::Context as _;
 use async_trait::async_trait;
-use larkline_agent::{AgentRegistry, AgentRuntimeManager, DriverRegistry, default_driver_registry};
+use larkline_agent::{
+    AgentRuntimeManager, DriverAgentRuntime, DriverRegistry, default_driver_registry,
+};
 use larkline_comments::CommentService;
 use larkline_comments::ports::{CommentGateway, CommentHost};
-use larkline_core::application::outbox::{OutboxDispatcher, OutboxDispatcherConfig};
+use larkline_core::application::outbox::OutboxTransport;
 use larkline_core::application::owner::OwnerGate;
 use larkline_core::application::run::{CoreRuntime, CoreRuntimeDeps, RunLimiter, ScopeStopHook};
 use larkline_core::domain::message::InboundMessage;
 use larkline_core::domain::permission::RunPermissions;
 use larkline_core::domain::settings::EffectiveSessionSettings;
-use larkline_core::ports::agent::{AgentError, AgentRun, AgentRuntime};
+use larkline_core::ports::agent::{AgentError, AgentRuntime};
 use larkline_core::ports::callback::{CallbackAuthPort, CallbackTokenPort};
 use larkline_core::ports::cards::CardRenderer;
 use larkline_core::ports::chat::ChatProvisioner;
 use larkline_core::ports::cot::CotTransportPort;
-use larkline_core::ports::durable::OutboxRepository;
 use larkline_core::ports::media::MediaResolverPort;
 use larkline_core::ports::owner::OwnerDirectory;
 use larkline_core::ports::platform::{PlatformPort, ReactionPort};
@@ -30,7 +31,6 @@ use larkline_core::ports::repositories::{
     SessionRepository, WorkspaceRepository,
 };
 use larkline_kernel::config::{AgentKind, ProfileConfig};
-use larkline_kernel::domain::acp::AgentRunRequest;
 use larkline_lark::RestClient;
 use larkline_lark::callback::{CallbackAuth, CallbackTokens};
 use larkline_lark::chat_provisioner::RestChatProvisioner;
@@ -55,16 +55,12 @@ pub struct Runtime {
     pub comments: Arc<CommentService>,
     pub meeting: Arc<MeetingService>,
     pub meeting_enabled: bool,
-    /// Durable runtime store (turns/events/interactions/outbox). Opened and
-    /// migrated at startup; file-backed stores remain the compatibility source
-    /// of truth until the dual-write migration is completed.
-    pub durable: Option<Arc<SqliteStore>>,
+    /// Durable runtime store (turns/events/interactions/outbox).
+    pub durable: Arc<SqliteStore>,
     /// Provider/transport factory registry for the unified AgentDriver path.
     pub drivers: Arc<DriverRegistry>,
     /// Runtime process/session manager shared by new driver integrations.
     pub runtime_manager: AgentRuntimeManager,
-    /// Durable outbox dispatcher when SQLite is available.
-    outbox_dispatcher: Option<Arc<OutboxDispatcher>>,
     outbox_handle: StdMutex<Option<tokio::task::AbortHandle>>,
     meeting_handle: StdMutex<Option<MeetingHandle>>,
 }
@@ -117,13 +113,8 @@ impl Runtime {
         }
     }
 
-    /// Start the durable outbox drain loop (idempotent). Due entries are
-    /// delivered with exponential backoff even when Feishu was temporarily
-    /// unavailable during the agent run.
+    /// Start the durable outbox drain loop (idempotent).
     pub fn start_outbox_dispatcher(&self) -> bool {
-        let Some(dispatcher) = self.outbox_dispatcher.clone() else {
-            return false;
-        };
         let mut slot = self
             .outbox_handle
             .lock()
@@ -134,22 +125,21 @@ impl Runtime {
         if tokio::runtime::Handle::try_current().is_err() {
             return false;
         }
+        let core = Arc::clone(&self.core);
         let handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
-                match dispatcher.dispatch_due().await {
-                    Ok(report) if report.due > 0 => {
-                        tracing::info!(
-                            due = report.due,
-                            sent = report.sent,
-                            retried = report.retried,
-                            dead_lettered = report.dead_lettered,
-                            skipped = report.skipped,
-                            "durable outbox dispatch pass"
-                        );
-                    }
+                match core.dispatch_outbox_due().await {
+                    Ok(report) if report.due > 0 => tracing::info!(
+                        due = report.due,
+                        sent = report.sent,
+                        retried = report.retried,
+                        dead_lettered = report.dead_lettered,
+                        skipped = report.skipped,
+                        "durable outbox dispatch pass"
+                    ),
                     Ok(_) => {}
                     Err(error) => tracing::warn!(%error, "durable outbox dispatch failed"),
                 }
@@ -179,7 +169,7 @@ impl Runtime {
         use larkline_core::ports::durable::{
             AgentSessionRepository, InteractionRepository, OutboxRepository, TurnRepository,
         };
-        let store = self.durable.clone()?;
+        let store = self.durable.clone();
         let turns: Arc<dyn TurnRepository> = store.clone();
         let interactions: Arc<dyn InteractionRepository> = store.clone();
         let outbox: Arc<dyn OutboxRepository> = store.clone();
@@ -253,11 +243,15 @@ impl MeetingHost for CoreMeetingHost {
         self.runtime.resolve_headless_settings(scope).await
     }
 
-    async fn start_headless_run(
+    fn profile_name(&self) -> String {
+        self.runtime.profile_name().to_string()
+    }
+
+    async fn run_headless(
         &self,
-        request: AgentRunRequest,
-    ) -> Result<Box<dyn AgentRun>, AgentError> {
-        self.runtime.agent_registry().start_run(request).await
+        request: larkline_core::ports::agent::HeadlessAgentRequest,
+    ) -> Result<larkline_core::ports::agent::HeadlessAgentOutcome, AgentError> {
+        self.runtime.run_headless(request).await
     }
 
     async fn resume_session(&self, scope: &str, agent: AgentKind, cwd: &str) -> Option<String> {
@@ -310,6 +304,10 @@ impl CommentHost for CoreCommentHost {
         self.runtime.live_profile()
     }
 
+    fn profile_name(&self) -> String {
+        self.runtime.profile_name().to_string()
+    }
+
     fn bot_open_id(&self) -> Option<String> {
         self.bot_open_id.clone()
     }
@@ -334,8 +332,11 @@ impl CommentHost for CoreCommentHost {
             .await;
     }
 
-    async fn start_run(&self, request: AgentRunRequest) -> Result<Box<dyn AgentRun>, AgentError> {
-        self.runtime.agent_registry().start_run(request).await
+    async fn run_headless(
+        &self,
+        request: larkline_core::ports::agent::HeadlessAgentRequest,
+    ) -> Result<larkline_core::ports::agent::HeadlessAgentOutcome, AgentError> {
+        self.runtime.run_headless(request).await
     }
 
     fn run_limiter(&self) -> Arc<RunLimiter> {
@@ -459,71 +460,69 @@ pub fn build_runtime(
     let drivers = Arc::new(default_driver_registry());
     let runtime_manager = AgentRuntimeManager::new();
 
-    let durable = match SqliteStore::open(&ctx.paths.runtime_db_file) {
-        Ok(store) => {
-            match store.schema_version() {
-                Ok(version) => {
-                    tracing::info!(
-                        path = %ctx.paths.runtime_db_file.display(),
-                        schema_version = version,
-                        "durable runtime sqlite store ready"
-                    );
-                }
-                Err(error) => tracing::warn!(
-                    path = %ctx.paths.runtime_db_file.display(),
-                    error = %error,
-                    "durable runtime sqlite schema version query failed"
-                ),
-            }
-            Some(Arc::new(store))
-        }
-        Err(error) => {
-            tracing::warn!(
-                path = %ctx.paths.runtime_db_file.display(),
-                error = %error,
-                "failed to open durable runtime sqlite store; continuing with file-backed state"
-            );
-            None
-        }
-    };
+    let durable_store = Arc::new(SqliteStore::open(&ctx.paths.runtime_db_file).with_context(
+        || {
+            format!(
+                "open durable runtime DB {}",
+                ctx.paths.runtime_db_file.display()
+            )
+        },
+    )?);
+    durable_store
+        .require_valid_schema()
+        .context("validate durable runtime schema")?;
+    tracing::info!(
+        path = %ctx.paths.runtime_db_file.display(),
+        schema_version = durable_store.schema_version()?,
+        "durable runtime sqlite store ready"
+    );
+    let outbox_transport: Arc<dyn OutboxTransport> = Arc::new(
+        crate::runtime::outbox::PlatformOutboxTransport::new(Arc::clone(&transport)),
+    );
 
-    let registry = AgentRegistry::new();
-    registry.set_enabled_agents(profile.enabled_agents());
-    if let Some(agents) = profile.agents.as_ref()
-        && let Some(binaries) = agents.binaries.as_ref()
-    {
-        registry.set_binary_overrides(
+    let default_agent = profile.default_agent();
+    let mut binary_overrides: std::collections::BTreeMap<AgentKind, PathBuf> = profile
+        .agents
+        .as_ref()
+        .and_then(|agents| agents.binaries.as_ref())
+        .map(|binaries| {
             binaries
                 .iter()
-                .map(|(kind, path)| (*kind, PathBuf::from(path))),
-        );
+                .map(|(kind, path)| (*kind, PathBuf::from(path)))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !binary_overrides.contains_key(&default_agent) && !agent_binary.as_os_str().is_empty() {
+        binary_overrides.insert(default_agent, agent_binary.clone());
     }
-    if let Some(agents) = profile.agents.as_ref()
-        && let Some(providers) = agents.providers.as_ref()
-    {
-        registry.set_provider_configs(
-            providers
-                .iter()
-                .map(|(kind, config)| (*kind, config.clone())),
-        );
-    }
-    let default_agent = profile.default_agent();
-    if registry.binary_override(default_agent).is_none() && !agent_binary.as_os_str().is_empty() {
-        registry.set_binary_override(default_agent, agent_binary.clone());
-    }
-    let agent_registry: Arc<dyn AgentRuntime> = Arc::new(registry);
+    let agent_runtime = Arc::new(DriverAgentRuntime::new(
+        profile.clone(),
+        binary_overrides,
+        Arc::clone(&drivers),
+    ));
+    let agent_registry: Arc<dyn AgentRuntime> = agent_runtime;
 
-    let outbox_dispatcher = durable.as_ref().map(|store| {
-        let repository: Arc<dyn OutboxRepository> = store.clone();
-        let transport = Arc::new(crate::runtime::outbox::PlatformOutboxTransport::new(
-            Arc::clone(&transport),
-        ));
-        Arc::new(OutboxDispatcher::with_system_clock(
-            repository,
-            transport,
-            OutboxDispatcherConfig::default(),
-        ))
-    });
+    let durable = {
+        use larkline_core::ports::durable::{
+            AgentSessionRepository, EventRepository, InboundMessageRepository,
+            InteractionRepository, OutboxRepository, TurnRepository,
+        };
+        let store = durable_store.clone();
+        let turns: Arc<dyn TurnRepository> = store.clone();
+        let events: Arc<dyn EventRepository> = store.clone();
+        let interactions: Arc<dyn InteractionRepository> = store.clone();
+        let outbox: Arc<dyn OutboxRepository> = store.clone();
+        let agent_sessions: Arc<dyn AgentSessionRepository> = store.clone();
+        let inbound: Arc<dyn InboundMessageRepository> = store;
+        larkline_core::application::durable_runtime::DurableRuntime::new(
+            turns,
+            events,
+            interactions,
+            outbox,
+            agent_sessions,
+            inbound,
+        )
+    };
 
     let run_limit = Arc::new(RunLimiter::new(profile.max_concurrent_runs()));
     tracing::info!(cap = run_limit.cap(), "global agent run concurrency cap");
@@ -552,28 +551,8 @@ pub fn build_runtime(
         chat_provisioner,
         media,
         pending_store,
-        acp_interaction_timeout: None,
-        durable: durable.as_ref().map(|store| {
-            use larkline_core::ports::durable::{
-                AgentSessionRepository, EventRepository, InboundMessageRepository,
-                InteractionRepository, OutboxRepository, TurnRepository,
-            };
-            let store = store.clone();
-            let turns: Arc<dyn TurnRepository> = store.clone();
-            let events: Arc<dyn EventRepository> = store.clone();
-            let interactions: Arc<dyn InteractionRepository> = store.clone();
-            let outbox: Arc<dyn OutboxRepository> = store.clone();
-            let agent_sessions: Arc<dyn AgentSessionRepository> = store.clone();
-            let inbound: Arc<dyn InboundMessageRepository> = store;
-            larkline_core::application::durable_runtime::DurableRuntime::new(
-                turns,
-                events,
-                interactions,
-                outbox,
-                agent_sessions,
-                inbound,
-            )
-        }),
+        durable,
+        outbox_transport,
     }));
 
     let comment_host: Arc<dyn CommentHost> = Arc::new(CoreCommentHost {
@@ -611,10 +590,9 @@ pub fn build_runtime(
         comments,
         meeting,
         meeting_enabled,
-        durable,
+        durable: durable_store,
         drivers,
         runtime_manager,
-        outbox_dispatcher,
         outbox_handle: StdMutex::new(None),
         meeting_handle: StdMutex::new(None),
     })

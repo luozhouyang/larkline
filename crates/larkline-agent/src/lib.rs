@@ -1,61 +1,39 @@
-//! Agent adapters.
+//! Agent adapters for the unified driver runtime.
 //!
-//! The bridge never embeds an agent. It spawns the locally installed CLI
-//! (`claude`, `codex`, or `opencode acp`), feeds the prompt on stdin, and
-//! translates the child's line-delimited JSON into a small, runtime-agnostic
-//! event stream. Nothing in this crate depends on Node.
+//! The bridge never embeds an agent. It spawns locally installed provider
+//! CLIs, translates their native or ACP wire protocols directly into unified
+//! [`larkline_kernel::domain::agent_event::AgentEvent`] values, and exposes
+//! them through the provider-neutral [`larkline_core::ports::agent_driver::AgentDriver`]
+//! and [`larkline_core::ports::agent::AgentRuntime`] ports.
 
 pub use agent_client_protocol as acp_sdk;
 
 pub mod acp;
 pub mod acp_client;
-pub mod acp_interaction;
-pub mod agent_registry;
-pub mod agent_runner;
-pub mod agent_settings;
 pub mod claude;
 pub mod codex;
 pub mod codex_app_server;
 pub mod detect;
 pub mod driver;
-pub mod driver_run;
-pub mod event_map;
+pub mod event_context;
 pub mod fake_driver;
 pub mod native;
-pub mod opencode;
 pub mod process;
 pub mod prompt;
 pub mod provider;
-pub mod provider_adapter;
 pub mod provider_factory;
+pub mod runtime;
 pub mod runtime_manager;
-pub mod types;
 
 /// Serializes fake-agent script creation/spawning in unit tests.
 #[cfg(test)]
 pub(crate) static TEST_FAKE_AGENT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub use acp::{
-    AcpPromptTermination, AcpTranslator, ContentBlock, CustomInput, ElicitationForm,
-    ElicitationResponse, ElicitationSchema, FieldError, FieldErrorKind, FormField, FormFieldKind,
-    FormOption, InitializeResult, SessionUpdate, UnsupportedSchema, acp_error_event,
-    format_acp_error, parse_elicitation_form, parse_elicitation_schema, validate_elicitation,
-};
-pub use acp_interaction::{
-    AcpInteractionHandler, AcpRunContext, AcpRunInteraction, ElicitationOutcome,
-    ElicitationRequest, ElicitationRequestRejection, PermissionOutcome, PermissionPolicyDecision,
-    PermissionRequest, ToolCategory, auto_reject_outcome, classify_tool_call, permission_preview,
-    policy_outcome, select_permission_decision, tool_call_title, tool_kind_label,
-};
-pub use agent_registry::{
-    AgentAdapter, AgentAvailability, AgentConfigOptionView, AgentRegistry, AgentRunRequest,
-    AgentRuntimeSnapshot, AgentSessionSummary,
-};
-pub use agent_settings::{
-    AgentCapabilities, AgentOption, AgentSelectionValidation, FallbackSelection, SelectionError,
-    ValidatedSelection, claude_efforts, claude_models, codex_efforts, codex_models, default_option,
-    format_options, normalize_selection_value, resolve_selection_with_fallback,
-    static_capabilities, static_efforts, static_models, validate_selection,
+    AcpPromptTermination, AcpTranslator, CustomInput, ElicitationForm, ElicitationSchema,
+    FieldError, FieldErrorKind, FormField, FormFieldKind, FormOption, UnsupportedSchema,
+    acp_error_event, format_acp_error, parse_elicitation_form, parse_elicitation_schema,
+    validate_elicitation,
 };
 pub use claude::{ClaudeArgsInput, ClaudeStreamTranslator, build_claude_args, user_message_json};
 pub use codex::{CodexArgsInput, CodexFinishReason, CodexJsonlTranslator, build_codex_args};
@@ -65,21 +43,30 @@ pub use codex_app_server::{
     request_id_string, success_response, thread_resume_request, thread_start_request,
     turn_interrupt_request, turn_start_request,
 };
-pub use detect::{ResolvedBinary, resolve_executable};
+pub use detect::{DetectError, ResolvedBinary, needs_cmd_shim, resolve_executable};
 pub use driver::{
     DriverBuildRequest, DriverRegistry, FnProviderFactory, ProviderFactory, ProviderSelection,
+    configured_transport, is_provider_enabled, launch_fingerprint, provider_config,
+    resolve_provider_selection, resolve_provider_selection_with, resolve_runtime_key,
+    select_provider_binary, select_provider_transport,
 };
-pub use fake_driver::{FakeAgentConfig, FakeAgentDriver, FakeTurnScript, RecordingEventSink};
+pub use event_context::EventContext;
+pub use fake_driver::{
+    FakeAgentConfig, FakeAgentDriver, FakePermissionResponse, FakeQuestionResponse, FakeStep,
+    FakeToolScript, FakeTurnScript, RecordingEventSink, fake_permission_request,
+    fake_question_request, fake_user_question,
+};
+pub use native::NativeLineDriver;
+pub use native::claude::ClaudeNativeConfig;
+pub use native::codex::{CodexNativeConfig, CodexNativeMode};
+pub use native::omp::{OmpNativeConfig, OmpNativeDriver};
 pub use process::supervisor::{ProcessSupervisor, SupervisorConfig};
 pub use prompt::{
     BridgePromptContext, PromptAttachment, PromptContext, PromptMention, build_agent_prompt,
     build_agent_prompt_with_attachments, build_bridge_system_prompt, prefix_bridge_system_prompt,
 };
 pub use provider_factory::{
-    builtin_provider_factories, default_driver_registry, register_default_providers,
+    builtin_provider_factories, default_driver_registry, provider_id, register_default_providers,
 };
+pub use runtime::DriverAgentRuntime;
 pub use runtime_manager::{AgentRuntimeManager, RuntimeLimits};
-pub use types::{
-    AgentEvent, PermissionResponse, QuestionAnswer, SandboxMode, TerminationReason, UserQuestion,
-    UserQuestionOption, usage_total_tokens,
-};

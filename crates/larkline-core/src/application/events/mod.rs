@@ -13,7 +13,6 @@
 pub mod aggregator;
 pub mod dispatcher;
 pub mod ingestor;
-pub mod legacy;
 pub mod ownership;
 
 pub use aggregator::{AggregateResult, EventAggregator};

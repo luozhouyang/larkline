@@ -63,11 +63,14 @@ pub(super) async fn handle_doctor(
         .agent_registry()
         .capabilities(effective.agent, Some(effective.cwd.as_path()))
         .await;
-    let snapshot = bridge.agent_registry().runtime_snapshot(
-        effective.agent,
-        Some(effective.cwd.as_path()),
-        stored_session_id.as_deref(),
-    );
+    let snapshot = bridge
+        .agent_registry()
+        .runtime_snapshot(
+            effective.agent,
+            Some(effective.cwd.as_path()),
+            stored_session_id.as_deref(),
+        )
+        .await;
 
     let workspace = format!(
         "workspace: {} ({})",
@@ -671,10 +674,7 @@ pub(super) async fn list_resume(
 
 pub(super) fn sanitize_session_title(title: &str) -> String {
     let collapsed = title.split_whitespace().collect::<Vec<_>>().join(" ");
-    larkline_kernel::domain::event::truncate_chars(
-        &crate::domain::text::mask_emails(&collapsed),
-        80,
-    )
+    crate::domain::text::truncate_chars(&crate::domain::text::mask_emails(&collapsed), 80)
 }
 
 pub(super) fn format_session_time(millis: i64) -> String {

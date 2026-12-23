@@ -60,7 +60,7 @@ pub struct CodexLaunchSpec {
     /// Extra CLI arguments appended after the generated arguments.
     pub args: Vec<String>,
     pub approvals: bool,
-    /// Explicit native mode; `None` keeps the legacy approval/sandbox selection.
+    /// Explicit native mode; `None` keeps the default approval/sandbox selection.
     pub mode: Option<CodexNativeMode>,
     pub transport: AgentTransport,
 }

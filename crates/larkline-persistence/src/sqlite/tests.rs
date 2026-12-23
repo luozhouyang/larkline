@@ -1437,15 +1437,15 @@ fn profile_config_scrub_redacts_extended_denylist_and_trims_secret_refs() {
 }
 
 #[tokio::test]
-async fn durable_runtime_bridge_writes_live_turn_events_and_interaction() {
-    use larkline_core::application::durable_runtime::DurableRuntime;
-    use larkline_core::domain::event::{AgentEvent as LegacyEvent, TerminationReason};
+async fn durable_runtime_bridge_writes_live_turn_and_unified_events() {
+    use larkline_core::application::durable_runtime::{BeginRun, DurableRuntime};
     use larkline_core::ports::durable::{
         AgentSessionRepository, EventRepository, InboundMessageRepository, InteractionRepository,
         OutboxRepository, TurnRepository,
     };
     use larkline_kernel::config::AgentKind;
-    use larkline_kernel::domain::interaction::{InteractionStatus, PermissionDecision};
+    use larkline_kernel::domain::agent_event::{AgentEvent, AgentEventEnvelope};
+    use larkline_kernel::domain::{AgentTransport, EventId};
 
     let store = SqliteStore::open_in_memory().unwrap();
     let turns: Arc<dyn TurnRepository> = Arc::new(store.clone());
@@ -1455,36 +1455,47 @@ async fn durable_runtime_bridge_writes_live_turn_events_and_interaction() {
     let agent_sessions: Arc<dyn AgentSessionRepository> = Arc::new(store.clone());
     let inbound: Arc<dyn InboundMessageRepository> = Arc::new(store.clone());
     let durable = DurableRuntime::new(turns, events, interactions, outbox, agent_sessions, inbound);
-    let mut run = durable
-        .start_run(
+    let BeginRun::Active(mut run) = durable
+        .begin_run(
             "oc_live",
             AgentKind::Claude,
+            AgentTransport::NativeStdio,
             std::path::PathBuf::from("/workspace"),
             "message:om_live",
             std::time::Duration::from_secs(60),
         )
         .await
-        .unwrap();
-    run.start().await.unwrap();
-    run.record_legacy(&[
-        LegacyEvent::Text {
-            delta: "hello".into(),
-        },
-        LegacyEvent::PermissionRequest {
-            request_id: "req-1".into(),
-            tool_name: "Bash".into(),
-            display_name: None,
-            input: serde_json::json!({"command": "pwd"}),
-            description: Some("run command".into()),
-            suggestions: Vec::new(),
-            tool_use_id: None,
-        },
-    ])
+        .unwrap()
+    else {
+        panic!("first run must be active");
+    };
+    let sequence = std::sync::atomic::AtomicU64::new(1);
+    let session_id = run.session_id().clone();
+    let agent_session_id = run.agent_session_id().clone();
+    let turn_id = run.turn_id().clone();
+    let provider_id = run.provider_id().clone();
+    let envelope = |event| AgentEventEnvelope {
+        event_id: EventId::new(format!(
+            "evt-{}",
+            sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        )),
+        session_id: session_id.clone(),
+        agent_session_id: agent_session_id.clone(),
+        turn_id: Some(turn_id.clone()),
+        provider_id: provider_id.clone(),
+        sequence: 0,
+        occurred_at: chrono::Utc::now(),
+        event,
+        native: None,
+    };
+    run.record(envelope(AgentEvent::TurnStarted)).await.unwrap();
+    run.record(envelope(AgentEvent::TextDelta {
+        message_id: None,
+        text: "hello".into(),
+    }))
     .await
     .unwrap();
 
-    let session_id = run.session_id().clone();
-    let turn_id = run.turn_id().clone();
     assert_eq!(
         TurnRepository::get(&store, &turn_id)
             .await
@@ -1496,15 +1507,11 @@ async fn durable_runtime_bridge_writes_live_turn_events_and_interaction() {
     let stored_events = EventRepository::list_by_turn(&store, &turn_id)
         .await
         .unwrap();
-    assert!(stored_events.iter().any(|event| matches!(
-        event.envelope.event,
-        larkline_kernel::domain::agent_event::AgentEvent::TextDelta { .. }
-    )));
-    let interaction = InteractionRepository::get(&store, &InteractionId::new("req-1"))
-        .await
-        .unwrap()
-        .expect("permission interaction persisted");
-    assert_eq!(interaction.status, InteractionStatus::Pending);
+    assert!(
+        stored_events
+            .iter()
+            .any(|event| matches!(event.envelope.event, AgentEvent::TextDelta { .. }))
+    );
     assert_eq!(
         AgentSessionRepository::get(&store, run.agent_session_id())
             .await
@@ -1515,24 +1522,9 @@ async fn durable_runtime_bridge_writes_live_turn_events_and_interaction() {
         "claude"
     );
 
-    run.resolve_permission("req-1", PermissionDecision::DenyOnce, Some("ou_user"))
+    run.record(envelope(AgentEvent::TurnCompleted))
         .await
         .unwrap();
-    assert_eq!(
-        InteractionRepository::get(&store, &InteractionId::new("req-1"))
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        InteractionStatus::Responded
-    );
-    run.record_legacy(&[LegacyEvent::Done {
-        session_id: None,
-        thread_id: None,
-        termination_reason: TerminationReason::Normal,
-    }])
-    .await
-    .unwrap();
     run.finish(TurnStatus::Completed, None).await;
     assert_eq!(
         TurnRepository::get(&store, &turn_id)
@@ -1545,12 +1537,20 @@ async fn durable_runtime_bridge_writes_live_turn_events_and_interaction() {
 
     // Duplicate idempotency key must return the existing turn instead of
     // creating a second turn.
-    assert!(
-        TurnRepository::find_by_idempotency_key(&store, "message:om_live")
+    assert!(matches!(
+        durable
+            .begin_run(
+                "oc_live",
+                AgentKind::Claude,
+                AgentTransport::NativeStdio,
+                std::path::PathBuf::from("/workspace"),
+                "message:om_live",
+                std::time::Duration::from_secs(60),
+            )
             .await
-            .unwrap()
-            .is_some()
-    );
+            .unwrap(),
+        BeginRun::Duplicate(_)
+    ));
     assert_eq!(
         TurnRepository::list_by_session(&store, &session_id)
             .await

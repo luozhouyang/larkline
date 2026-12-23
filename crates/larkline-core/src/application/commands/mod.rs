@@ -453,7 +453,7 @@ pub(crate) fn runtime_config_label(snapshot: &crate::ports::agent::AgentRuntimeS
 }
 
 pub(crate) fn short_path_label(path: &Path, max_chars: usize) -> String {
-    larkline_kernel::domain::event::truncate_chars(&path.to_string_lossy(), max_chars)
+    crate::domain::text::truncate_chars(&path.to_string_lossy(), max_chars)
 }
 
 async fn context_status(bridge: &CoreRuntime, scope: &str, agent: AgentKind, cwd: &str) -> String {

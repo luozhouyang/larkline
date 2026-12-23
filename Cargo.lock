@@ -1457,7 +1457,6 @@ dependencies = [
 name = "larkline-kernel"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "chrono",
  "serde",
  "serde_json",
@@ -1500,6 +1499,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

@@ -11,9 +11,7 @@ use larkline_kernel::domain::{
 use larkline_core::domain::durable::OutboxStatus;
 use larkline_core::ports::repositories::RepositoryError;
 
-pub use larkline_core::application::interactions::policy::{
-    is_sensitive_key, redact_sensitive_text,
-};
+pub use larkline_core::domain::redaction::{is_sensitive_key, redact_sensitive_text};
 
 /// Placeholder written in place of redacted secret values.
 pub const REDACTED: &str = "[REDACTED]";
@@ -226,6 +224,7 @@ pub fn event_type(event: &AgentEvent) -> &'static str {
         AgentEvent::DiffUpdated { .. } => "diff_updated",
         AgentEvent::ConfigOptionsUpdated { .. } => "config_options_updated",
         AgentEvent::UsageUpdated { .. } => "usage_updated",
+        AgentEvent::Notice { .. } => "notice",
         AgentEvent::SubagentUpdated { .. } => "subagent_updated",
         AgentEvent::Native => "native",
     }

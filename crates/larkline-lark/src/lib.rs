@@ -41,6 +41,5 @@ pub use streaming::{
     CARD_SAFE_AGE, FinishPlan, STREAMING_ELEMENT_ID, SkipReason, StreamingCard, StreamingState,
     UpdatePlan, enable_streaming, enable_streaming_with_config,
 };
-pub mod permission_adapter;
 pub mod scheduler;
 pub mod view_model;

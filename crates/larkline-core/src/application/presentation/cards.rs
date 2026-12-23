@@ -3,49 +3,41 @@
 
 use serde_json::Value;
 
-use larkline_kernel::domain::elicitation::ElicitationForm;
-use larkline_kernel::domain::event::UserQuestion;
 use larkline_kernel::domain::permission::PermissionOptionKind;
 
 use crate::application::presentation::CARD_MAX_BYTES;
 
-/// Options for [`render_card`].
+/// Options for rendering a unified [`ConversationView`](crate::domain::view_model::ConversationView) card.
 #[derive(Debug, Clone)]
 pub struct CardRenderOptions {
-    /// Render the aggregated reasoning panel (profile `reasoningDisplay` is
-    /// `auto` or `inline`). Defaults to `true`, like the TS `reasoning !== false`.
-    pub reasoning: bool,
-    /// Render tool panels (profile `showToolCalls`).
-    pub tool_panels: bool,
-    /// Render the live footer status phrase. Paused frames turn this off.
-    pub running_footer: bool,
-    /// Bridge-only metadata note (`Claude Code · 运行中 · 1.2s · 1 tool call(s)`).
+    pub show_reasoning: bool,
+    pub show_tools: bool,
     pub metadata_note: Option<String>,
     /// Signed stop-button callback value, rendered last on live frames.
     pub stop_value: Option<Value>,
-    /// `element_id` for CardKit to stream into (the first answer block only).
+    /// `element_id` for CardKit streaming updates.
     pub answer_element_id: Option<String>,
     /// Serialized-card byte cap. `0` means [`CARD_MAX_BYTES`].
     pub max_bytes: usize,
-    /// Override the card header summary (used for paused/rollover frames).
     pub summary_override: Option<String>,
-    /// Optional trailing notation note appended after size degradation.
     pub trailing_note: Option<String>,
 }
-/// One ACP permission option turned into a signed button.
+
+/// One unified permission option turned into a signed button.
 #[derive(Debug, Clone)]
-pub struct AcpPermissionCardOption {
-    /// Index in the original server-side ACP option list.
+pub struct PermissionCardOption {
+    /// Index in the unified request option list.
     pub option_index: usize,
-    pub name: String,
+    pub label: String,
     pub kind: PermissionOptionKind,
     /// Signed callback action string (binds run/request/option/operator).
     pub action: String,
     /// Callback token for the action.
     pub token: String,
 }
-/// Everything needed to render one ACP permission approval card.
-pub struct AcpPermissionCardInput<'a> {
+
+/// Everything needed to render one unified permission approval card.
+pub struct PermissionCardInput<'a> {
     pub scope: &'a str,
     pub operator: &'a str,
     pub run_id: u64,
@@ -54,123 +46,23 @@ pub struct AcpPermissionCardInput<'a> {
     pub tool_kind: Option<&'a str>,
     /// Command/path/diff preview (masked and truncated by the renderer).
     pub preview: &'a str,
-    /// Short run context (`OpenCode · /work/repo`).
     pub context: Option<&'a str>,
-    pub options: &'a [AcpPermissionCardOption],
+    pub options: &'a [PermissionCardOption],
     pub timeout_minutes: u64,
 }
-/// Everything needed to render one ACP elicitation form card.
-pub struct AcpElicitationCardInput<'a> {
-    pub scope: &'a str,
-    pub operator: &'a str,
-    pub run_id: u64,
-    pub request_id: &'a str,
-    /// Agent-provided prompt shown above the form.
-    pub message: &'a str,
-    /// Short source context (agent · cwd · tool call).
-    pub context: Option<&'a str>,
-    /// Parsed flat elicitation schema fields.
-    pub form: &'a ElicitationForm,
-    pub submit_action: &'a str,
-    pub submit_token: &'a str,
-    pub decline_action: &'a str,
-    pub decline_token: &'a str,
-    pub cancel_action: &'a str,
-    pub cancel_token: &'a str,
-    pub timeout_minutes: u64,
-    /// Validation feedback from a rejected submission, if any.
-    pub error: Option<&'a str>,
-}
-/// Everything needed to render one permission-approval card.
-pub struct ApprovalCardInput<'a> {
-    pub scope: &'a str,
-    pub operator: &'a str,
-    /// Unique id of the run that raised this request. Binding it into the
-    /// signed action prevents an old card from being replayed against a later
-    /// run that happens to reuse the same request id.
-    pub run_id: u64,
-    pub request_id: &'a str,
-    pub tool_name: &'a str,
-    /// Short run context (`Claude Code · /work/repo`).
-    pub context: Option<&'a str>,
-    pub description: Option<&'a str>,
-    /// One-line command/path preview shown above the full input.
-    pub input_preview: &'a str,
-    /// Pretty-printed tool input, already bounded by the caller.
-    pub input_json: &'a str,
-    /// True when the caller had to cut the input for Feishu's card limit.
-    pub input_truncated: bool,
-    /// Signed action string for the allow button (also what the token binds).
-    pub allow_action: &'a str,
-    /// Signed callback token for the allow button.
-    pub allow_token: &'a str,
-    /// Signed action string for the deny button.
-    pub deny_action: &'a str,
-    /// Signed callback token for the deny button.
-    pub deny_token: &'a str,
-    /// Optional "allow for this session" button. Only offered when the
-    /// provider gave a usable session suggestion (Claude) or supports
-    /// `acceptForSession` (Codex).
-    pub session_action: Option<&'a str>,
-    pub session_token: Option<&'a str>,
-    pub timeout_minutes: u64,
-}
-/// One option button on a user-question card.
-#[derive(Debug, Clone)]
-pub struct QuestionOptionButton {
-    pub label: String,
-    pub description: String,
-    /// Signed action string; the bridge rebuilds and verifies it on click.
-    pub action: String,
-    pub token: String,
-}
-/// One question rendered on a user-question card.
-#[derive(Debug, Clone)]
-pub struct QuestionCardQuestion {
-    pub header: String,
-    pub question: String,
-    pub options: Vec<QuestionOptionButton>,
-    /// Indices of options currently selected.
-    pub selected: Vec<usize>,
-    pub multi_select: bool,
-    /// True once a single-select question has been answered (hide its buttons).
-    pub locked: bool,
-}
-/// A card that collects answers to one or more `AskUserQuestion` /
-/// `request_user_input` questions.
+
+/// A unified question card: option buttons plus free-text inputs.
+///
+/// Works for choice questions, text-only questions and mixed "other" input.
 pub struct QuestionCardInput<'a> {
     pub scope: &'a str,
     pub operator: &'a str,
     pub run_id: u64,
     pub request_id: &'a str,
-    pub questions: &'a [QuestionCardQuestion],
-    /// Submit button for multi-select questions, when every question has at
-    /// least one selection. The action/token are signed by the caller.
-    pub submit_action: Option<(&'a str, &'a str)>,
-    pub timeout_minutes: u64,
-}
-/// A hybrid card: option buttons plus text inputs, used when a question set
-/// mixes choices and free text (including `isOther`).
-pub struct QuestionHybridCardInput<'a> {
-    pub scope: &'a str,
-    pub operator: &'a str,
-    pub run_id: u64,
-    pub request_id: &'a str,
-    pub questions: &'a [UserQuestion],
+    pub title: &'a str,
+    pub questions: &'a [larkline_kernel::domain::interaction::UserQuestion],
     pub selected: &'a [Vec<usize>],
     pub option_actions: &'a [Vec<(String, String)>],
-    pub submit_action: &'a str,
-    pub submit_token: &'a str,
-    pub timeout_minutes: u64,
-}
-/// A form card for questions that need free-text answers (Codex
-/// `request_user_input` without options, or any question with no options).
-pub struct QuestionTextCardInput<'a> {
-    pub scope: &'a str,
-    pub operator: &'a str,
-    pub run_id: u64,
-    pub request_id: &'a str,
-    pub questions: &'a [UserQuestion],
     pub submit_action: &'a str,
     pub submit_token: &'a str,
     pub timeout_minutes: u64,
@@ -251,9 +143,8 @@ pub struct NewSessionSummaryCardInput<'a> {
 impl Default for CardRenderOptions {
     fn default() -> Self {
         Self {
-            reasoning: true,
-            tool_panels: true,
-            running_footer: true,
+            show_reasoning: true,
+            show_tools: true,
             metadata_note: None,
             stop_value: None,
             answer_element_id: None,

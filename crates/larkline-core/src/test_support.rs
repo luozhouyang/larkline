@@ -1,6 +1,6 @@
 //! Test-only in-memory fakes and a lightweight runtime harness for core tests.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -9,27 +9,32 @@ use async_trait::async_trait;
 use serde_json::json;
 
 use larkline_kernel::config::{AgentKind, ProfileConfig, RootConfig};
-use larkline_kernel::domain::acp::AgentRunRequest;
+use larkline_kernel::domain::agent_event::AgentEventEnvelope;
 use larkline_kernel::domain::capabilities::{AgentAvailability, AgentCapabilities};
 use larkline_kernel::domain::message::InboundMessage;
 
+use crate::application::durable_runtime::DurableRuntime;
+use crate::application::outbox::{OutboxTransport, OutboxTransportError};
 use crate::application::owner::OwnerGate;
 use crate::application::presentation::cards::*;
 use crate::application::run::{CoreRuntime, CoreRuntimeDeps, RunLimiter};
-use crate::domain::card::CardSpec;
 use crate::domain::cot::{CotCompleteReason, CotEvent, CotRef};
+use crate::domain::durable::{OutboxEntry, OutboxStatus, RecoverableTurn, StoredEvent};
 use crate::domain::ids::MessageId;
-use crate::domain::message::DeliveryTarget;
 use crate::domain::pending::LoadedPending;
-use crate::domain::presentation::RunView;
 use crate::domain::project::ProjectEntry;
 use crate::domain::scope_session::SessionEntry;
 use crate::domain::scope_settings::ScopeSettings;
 use crate::ports::agent::{AgentError, AgentRuntime, AgentRuntimeSnapshot, AgentSessionSummary};
+use crate::ports::agent_driver::AgentDriver;
 use crate::ports::callback::{CallbackAuthPort, CallbackTokenPort};
 use crate::ports::cards::CardRenderer;
 use crate::ports::chat::{ChatInfo, ChatProvisionError, ChatProvisioner};
 use crate::ports::cot::{CotPortError, CotTransportPort};
+use crate::ports::durable::{
+    AgentSessionRepository, EventRepository, InboundMessageRepository, InteractionRepository,
+    OutboxRepository, TurnRepository,
+};
 use crate::ports::media::{MediaResolverPort, NormalizedAttachment};
 use crate::ports::owner::{OwnerDirectory, OwnerInfo};
 use crate::ports::platform::{
@@ -40,6 +45,11 @@ use crate::ports::repositories::{
     ScopeSettingsRepository, SessionRepository, WorkspaceRepository,
 };
 use larkline_kernel::domain::card::RenderedCard as CoreRenderedCard;
+use larkline_kernel::domain::{
+    AgentError as KernelAgentError, AgentSession, AgentSessionRecordId, EventId, InteractionId,
+    InteractionResponse, InteractionStatus, PendingInteraction, ProviderId, SessionId, Turn,
+    TurnId, TurnStatus,
+};
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -1018,27 +1028,6 @@ impl PlatformPort for TestPlatform {
             "test transport has no stream".to_string(),
         ))
     }
-
-    async fn send_structured_text(
-        &self,
-        target: &DeliveryTarget,
-        text: &str,
-    ) -> Result<MessageId, PlatformError> {
-        let chat_id = target
-            .chat_id
-            .as_ref()
-            .map(|id| id.0.as_str())
-            .ok_or_else(|| PlatformError::Other("missing chat id".to_string()))?;
-        self.send_text(chat_id, text.to_string()).await
-    }
-
-    async fn send_structured_card(
-        &self,
-        _target: &DeliveryTarget,
-        _card: &CardSpec,
-    ) -> Result<MessageId, PlatformError> {
-        Ok(MessageId("om_struct_card".to_string()))
-    }
 }
 
 struct TestReaction;
@@ -1103,163 +1092,26 @@ fn empty_card() -> CoreRenderedCard {
 }
 
 impl CardRenderer for TestCards {
-    fn render_run_card(&self, _view: &RunView, _options: &CardRenderOptions) -> CoreRenderedCard {
+    fn render_conversation_card(
+        &self,
+        _view: &crate::domain::view_model::ConversationView,
+        _options: &CardRenderOptions,
+    ) -> CoreRenderedCard {
         empty_card()
     }
-
-    fn render_conversation_card(
+    fn render_markdown_card(
         &self,
         _view: &crate::domain::view_model::ConversationView,
     ) -> CoreRenderedCard {
         empty_card()
     }
-
-    fn acp_permission_card(&self, _input: &AcpPermissionCardInput<'_>) -> CoreRenderedCard {
+    fn permission_card(&self, _input: &PermissionCardInput<'_>) -> CoreRenderedCard {
         empty_card()
     }
-
-    fn acp_permission_decided_card(&self, _tool_title: &str, _status: &str) -> CoreRenderedCard {
-        empty_card()
-    }
-
-    fn acp_elicitation_card(&self, _input: &AcpElicitationCardInput<'_>) -> CoreRenderedCard {
-        empty_card()
-    }
-
-    fn acp_elicitation_decided_card(&self, _message: &str, _status: &str) -> CoreRenderedCard {
-        empty_card()
-    }
-
-    fn approval_card(&self, _input: &ApprovalCardInput<'_>) -> CoreRenderedCard {
-        empty_card()
-    }
-
-    fn approval_decided_card(&self, _tool_name: &str, _status: &str) -> CoreRenderedCard {
-        empty_card()
-    }
-
-    fn question_card(&self, _input: &QuestionCardInput<'_>) -> CoreRenderedCard {
-        empty_card()
-    }
-
-    fn question_hybrid_card(&self, _input: &QuestionHybridCardInput<'_>) -> CoreRenderedCard {
-        empty_card()
-    }
-
-    fn question_text_card(&self, _input: &QuestionTextCardInput<'_>) -> CoreRenderedCard {
-        empty_card()
-    }
-
-    fn question_decided_card(
-        &self,
-        _status: &str,
-        _answers: &[(String, String)],
-    ) -> CoreRenderedCard {
-        empty_card()
-    }
-
-    fn new_session_step1_card(&self, _input: &NewSessionStep1CardInput<'_>) -> CoreRenderedCard {
-        empty_card()
-    }
-
-    fn new_session_step2_card(&self, _input: &NewSessionStep2CardInput<'_>) -> CoreRenderedCard {
-        empty_card()
-    }
-
-    fn new_session_error_card(&self, _input: &NewSessionErrorCardInput<'_>) -> CoreRenderedCard {
-        empty_card()
-    }
-
-    fn new_session_created_card(
-        &self,
-        _input: &NewSessionSummaryCardInput<'_>,
-    ) -> CoreRenderedCard {
-        empty_card()
-    }
-
-    fn new_session_committed_error_card(
-        &self,
-        _input: &NewSessionSummaryCardInput<'_>,
-        _error: &str,
-    ) -> CoreRenderedCard {
-        empty_card()
-    }
-
-    fn new_session_welcome_card(
-        &self,
-        _input: &NewSessionSummaryCardInput<'_>,
-    ) -> CoreRenderedCard {
-        empty_card()
-    }
-
-    fn new_session_cancelled_card(&self, _message: &str) -> CoreRenderedCard {
-        empty_card()
-    }
-}
-
-/// Renderer fake that records the semantic view/options passed by core.
-pub struct RecordingCards {
-    calls: std::sync::Mutex<Vec<(RunView, CardRenderOptions)>>,
-}
-
-impl RecordingCards {
-    pub fn new() -> Self {
-        Self {
-            calls: std::sync::Mutex::new(Vec::new()),
-        }
-    }
-
-    pub fn last(&self) -> (RunView, CardRenderOptions) {
-        self.calls
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .last()
-            .cloned()
-            .expect("renderer call recorded")
-    }
-}
-
-impl CardRenderer for RecordingCards {
-    fn render_run_card(&self, view: &RunView, options: &CardRenderOptions) -> CoreRenderedCard {
-        self.calls
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push((view.clone(), options.clone()));
-        empty_card()
-    }
-
-    fn render_conversation_card(
-        &self,
-        _view: &crate::domain::view_model::ConversationView,
-    ) -> CoreRenderedCard {
-        empty_card()
-    }
-
-    fn acp_permission_card(&self, _input: &AcpPermissionCardInput<'_>) -> CoreRenderedCard {
-        empty_card()
-    }
-    fn acp_permission_decided_card(&self, _tool_title: &str, _status: &str) -> CoreRenderedCard {
-        empty_card()
-    }
-    fn acp_elicitation_card(&self, _input: &AcpElicitationCardInput<'_>) -> CoreRenderedCard {
-        empty_card()
-    }
-    fn acp_elicitation_decided_card(&self, _message: &str, _status: &str) -> CoreRenderedCard {
-        empty_card()
-    }
-    fn approval_card(&self, _input: &ApprovalCardInput<'_>) -> CoreRenderedCard {
-        empty_card()
-    }
-    fn approval_decided_card(&self, _tool_name: &str, _status: &str) -> CoreRenderedCard {
+    fn permission_decided_card(&self, _title: &str, _status: &str) -> CoreRenderedCard {
         empty_card()
     }
     fn question_card(&self, _input: &QuestionCardInput<'_>) -> CoreRenderedCard {
-        empty_card()
-    }
-    fn question_hybrid_card(&self, _input: &QuestionHybridCardInput<'_>) -> CoreRenderedCard {
-        empty_card()
-    }
-    fn question_text_card(&self, _input: &QuestionTextCardInput<'_>) -> CoreRenderedCard {
         empty_card()
     }
     fn question_decided_card(
@@ -1352,16 +1204,15 @@ pub trait TestAgentAdapter: Send + Sync {
     fn kind(&self) -> AgentKind;
     async fn availability(&self) -> AgentAvailability;
     async fn capabilities(&self, project: Option<&Path>) -> AgentCapabilities;
-    async fn start_run(&self, request: AgentRunRequest) -> Result<(), AgentError> {
-        let _ = request;
-        Err(AgentError::new("test adapter cannot start runs"))
-    }
     async fn list_sessions(&self, cwd: &Path) -> Result<Vec<AgentSessionSummary>, AgentError>;
     fn runtime_snapshot(
         &self,
         project: Option<&Path>,
         session_id: Option<&str>,
     ) -> AgentRuntimeSnapshot;
+    fn driver(&self) -> Option<Arc<dyn AgentDriver>> {
+        None
+    }
     async fn close(&self) -> Result<(), AgentError> {
         Ok(())
     }
@@ -1440,7 +1291,7 @@ impl AgentRuntime for FakeAgentRuntime {
         AgentCapabilities::from_availability(kind, &availability)
     }
 
-    fn runtime_snapshot(
+    async fn runtime_snapshot(
         &self,
         kind: AgentKind,
         project: Option<&Path>,
@@ -1476,14 +1327,19 @@ impl AgentRuntime for FakeAgentRuntime {
         Ok(())
     }
 
-    async fn start_run(
+    async fn driver(
         &self,
-        request: AgentRunRequest,
-    ) -> Result<Box<dyn crate::ports::agent::AgentRun>, AgentError> {
-        if let Some(adapter) = self.override_for(request.kind) {
-            adapter.start_run(request).await?;
+        kind: AgentKind,
+        _project: Option<&Path>,
+    ) -> Result<Arc<dyn AgentDriver>, AgentError> {
+        if let Some(adapter) = self.override_for(kind)
+            && let Some(driver) = adapter.driver()
+        {
+            return Ok(driver);
         }
-        Err(AgentError::new("test agent runtime cannot start runs"))
+        Err(AgentError::new(
+            "test agent adapter has no driver registered",
+        ))
     }
 
     async fn close_all(&self) {
@@ -1494,6 +1350,488 @@ impl AgentRuntime for FakeAgentRuntime {
     }
 }
 
+#[derive(Default)]
+struct TestDurableData {
+    turns: Vec<Turn>,
+    events: Vec<StoredEvent>,
+    interactions: HashMap<InteractionId, PendingInteraction>,
+    outbox: Vec<OutboxEntry>,
+    agent_sessions: HashMap<AgentSessionRecordId, AgentSession>,
+    inbound: HashSet<String>,
+}
+
+#[derive(Default)]
+pub struct TestDurableStore {
+    data: StdMutex<TestDurableData>,
+}
+
+impl TestDurableStore {
+    fn lock(&self) -> std::sync::MutexGuard<'_, TestDurableData> {
+        self.data.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub fn turn_count(&self) -> usize {
+        self.lock().turns.len()
+    }
+
+    pub fn event_count(&self) -> usize {
+        self.lock().events.len()
+    }
+
+    pub fn turn_statuses(&self) -> Vec<TurnStatus> {
+        self.lock().turns.iter().map(|turn| turn.status).collect()
+    }
+
+    pub fn agent_session(&self, id: &AgentSessionRecordId) -> Option<AgentSession> {
+        self.lock().agent_sessions.get(id).cloned()
+    }
+}
+
+#[async_trait]
+impl TurnRepository for TestDurableStore {
+    async fn insert(&self, turn: &Turn) -> Result<(), RepositoryError> {
+        let mut data = self.lock();
+        if data.turns.iter().any(|existing| {
+            existing.id == turn.id || existing.idempotency_key == turn.idempotency_key
+        }) {
+            return Err(RepositoryError::new("duplicate turn"));
+        }
+        data.turns.push(turn.clone());
+        Ok(())
+    }
+    async fn get(&self, id: &TurnId) -> Result<Option<Turn>, RepositoryError> {
+        Ok(self
+            .lock()
+            .turns
+            .iter()
+            .find(|turn| &turn.id == id)
+            .cloned())
+    }
+    async fn find_by_idempotency_key(&self, key: &str) -> Result<Option<Turn>, RepositoryError> {
+        Ok(self
+            .lock()
+            .turns
+            .iter()
+            .find(|turn| turn.idempotency_key == key)
+            .cloned())
+    }
+    async fn update_status(
+        &self,
+        id: &TurnId,
+        expected: TurnStatus,
+        next: TurnStatus,
+        error: Option<&KernelAgentError>,
+    ) -> Result<bool, RepositoryError> {
+        let mut data = self.lock();
+        let Some(turn) = data.turns.iter_mut().find(|turn| &turn.id == id) else {
+            return Ok(false);
+        };
+        if turn.status != expected {
+            return Ok(false);
+        }
+        turn.status = next;
+        turn.error = error.cloned();
+        if next.is_terminal() {
+            turn.completed_at = Some(chrono::Utc::now());
+        }
+        Ok(true)
+    }
+    async fn list_by_session(&self, session_id: &SessionId) -> Result<Vec<Turn>, RepositoryError> {
+        Ok(self
+            .lock()
+            .turns
+            .iter()
+            .filter(|turn| &turn.session_id == session_id)
+            .cloned()
+            .collect())
+    }
+    async fn next_sequence(&self, session_id: &SessionId) -> Result<u64, RepositoryError> {
+        Ok(self
+            .lock()
+            .turns
+            .iter()
+            .filter(|turn| &turn.session_id == session_id)
+            .map(|turn| turn.sequence)
+            .max()
+            .unwrap_or(0)
+            + 1)
+    }
+    async fn list_recoverable(&self) -> Result<Vec<RecoverableTurn>, RepositoryError> {
+        let data = self.lock();
+        Ok(data
+            .turns
+            .iter()
+            .filter(|turn| !turn.status.is_terminal())
+            .map(|turn| RecoverableTurn {
+                turn: turn.clone(),
+                provider_id: data
+                    .agent_sessions
+                    .get(&turn.agent_session_id)
+                    .map(|session| session.provider_id.clone())
+                    .unwrap_or_else(|| ProviderId::new("unknown")),
+                native_session_id: data
+                    .agent_sessions
+                    .get(&turn.agent_session_id)
+                    .and_then(|session| session.native_session_id.clone()),
+                runtime_id: None,
+            })
+            .collect())
+    }
+}
+
+#[async_trait]
+impl EventRepository for TestDurableStore {
+    async fn append(
+        &self,
+        event: &AgentEventEnvelope,
+        persisted_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, RepositoryError> {
+        let mut data = self.lock();
+        if data
+            .events
+            .iter()
+            .any(|existing| existing.envelope.event_id == event.event_id)
+        {
+            return Ok(false);
+        }
+        if data.events.iter().any(|existing| {
+            existing.envelope.agent_session_id == event.agent_session_id
+                && existing.envelope.sequence == event.sequence
+        }) {
+            return Err(RepositoryError::new("event sequence conflict"));
+        }
+        data.events.push(StoredEvent {
+            envelope: event.clone(),
+            persisted_at,
+        });
+        Ok(true)
+    }
+    async fn list_by_session(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Vec<StoredEvent>, RepositoryError> {
+        let mut events: Vec<_> = self
+            .lock()
+            .events
+            .iter()
+            .filter(|event| &event.envelope.session_id == session_id)
+            .cloned()
+            .collect();
+        events.sort_by_key(|event| event.envelope.sequence);
+        Ok(events)
+    }
+    async fn list_by_turn(&self, turn_id: &TurnId) -> Result<Vec<StoredEvent>, RepositoryError> {
+        let mut events: Vec<_> = self
+            .lock()
+            .events
+            .iter()
+            .filter(|event| event.envelope.turn_id.as_ref() == Some(turn_id))
+            .cloned()
+            .collect();
+        events.sort_by_key(|event| event.envelope.sequence);
+        Ok(events)
+    }
+    async fn get(&self, event_id: &EventId) -> Result<Option<StoredEvent>, RepositoryError> {
+        Ok(self
+            .lock()
+            .events
+            .iter()
+            .find(|event| &event.envelope.event_id == event_id)
+            .cloned())
+    }
+    async fn latest_sequence(
+        &self,
+        agent_session_id: &AgentSessionRecordId,
+    ) -> Result<Option<u64>, RepositoryError> {
+        Ok(self
+            .lock()
+            .events
+            .iter()
+            .filter(|event| &event.envelope.agent_session_id == agent_session_id)
+            .map(|event| event.envelope.sequence)
+            .max())
+    }
+    async fn prune_before(
+        &self,
+        cutoff: chrono::DateTime<chrono::Utc>,
+        retain_critical: bool,
+    ) -> Result<usize, RepositoryError> {
+        let mut data = self.lock();
+        let before = data.events.len();
+        data.events.retain(|event| {
+            event.persisted_at >= cutoff
+                || (retain_critical
+                    && crate::application::events::ingestor::is_critical_event(
+                        &event.envelope.event,
+                    ))
+        });
+        Ok(before - data.events.len())
+    }
+}
+
+#[async_trait]
+impl InteractionRepository for TestDurableStore {
+    async fn insert(&self, interaction: &PendingInteraction) -> Result<(), RepositoryError> {
+        let mut data = self.lock();
+        if data.interactions.contains_key(&interaction.id) {
+            return Err(RepositoryError::new("interaction already exists"));
+        }
+        data.interactions
+            .insert(interaction.id.clone(), interaction.clone());
+        Ok(())
+    }
+    async fn get(&self, id: &InteractionId) -> Result<Option<PendingInteraction>, RepositoryError> {
+        Ok(self.lock().interactions.get(id).cloned())
+    }
+    async fn list_pending(&self) -> Result<Vec<PendingInteraction>, RepositoryError> {
+        Ok(self
+            .lock()
+            .interactions
+            .values()
+            .filter(|interaction| !interaction.status.is_terminal())
+            .cloned()
+            .collect())
+    }
+    async fn list_by_turn(
+        &self,
+        turn_id: &TurnId,
+    ) -> Result<Vec<PendingInteraction>, RepositoryError> {
+        Ok(self
+            .lock()
+            .interactions
+            .values()
+            .filter(|interaction| &interaction.turn_id == turn_id)
+            .cloned()
+            .collect())
+    }
+    async fn resolve(
+        &self,
+        id: &InteractionId,
+        status: InteractionStatus,
+        responder_user_id: Option<&str>,
+        response: Option<&InteractionResponse>,
+        responded_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, RepositoryError> {
+        let mut data = self.lock();
+        let Some(interaction) = data.interactions.get_mut(id) else {
+            return Ok(false);
+        };
+        if interaction.status.is_terminal() {
+            return Ok(false);
+        }
+        interaction.status = status;
+        interaction.responder_user_id = responder_user_id.map(str::to_string);
+        interaction.response = response.cloned();
+        interaction.responded_at = Some(responded_at);
+        Ok(true)
+    }
+    async fn cancel_for_turn(
+        &self,
+        turn_id: &TurnId,
+        reason: &str,
+    ) -> Result<usize, RepositoryError> {
+        let mut data = self.lock();
+        let now = chrono::Utc::now();
+        let mut count = 0;
+        for interaction in data.interactions.values_mut() {
+            if &interaction.turn_id == turn_id && !interaction.status.is_terminal() {
+                interaction.status = InteractionStatus::Cancelled;
+                interaction.response = Some(InteractionResponse::Cancelled {
+                    reason: reason.to_string(),
+                });
+                interaction.responded_at = Some(now);
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+    async fn expire_due(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<usize, RepositoryError> {
+        let mut data = self.lock();
+        let mut count = 0;
+        for interaction in data.interactions.values_mut() {
+            if !interaction.status.is_terminal()
+                && interaction.expires_at.is_some_and(|expires| expires <= now)
+            {
+                interaction.status = InteractionStatus::Expired;
+                interaction.responded_at = Some(now);
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+}
+
+#[async_trait]
+impl OutboxRepository for TestDurableStore {
+    async fn enqueue(&self, entry: &OutboxEntry) -> Result<bool, RepositoryError> {
+        let mut data = self.lock();
+        if data.outbox.iter().any(|existing| {
+            existing.destination == entry.destination
+                && existing.aggregate_id == entry.aggregate_id
+                && existing.aggregate_version == entry.aggregate_version
+        }) {
+            return Ok(false);
+        }
+        data.outbox.push(entry.clone());
+        Ok(true)
+    }
+    async fn get(&self, id: &str) -> Result<Option<OutboxEntry>, RepositoryError> {
+        Ok(self
+            .lock()
+            .outbox
+            .iter()
+            .find(|entry| entry.id == id)
+            .cloned())
+    }
+    async fn due(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        limit: usize,
+    ) -> Result<Vec<OutboxEntry>, RepositoryError> {
+        Ok(self
+            .lock()
+            .outbox
+            .iter()
+            .filter(|entry| entry.is_due(now))
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+    async fn claim(
+        &self,
+        id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<OutboxEntry>, RepositoryError> {
+        let mut data = self.lock();
+        let Some(entry) = data.outbox.iter_mut().find(|entry| entry.id == id) else {
+            return Ok(None);
+        };
+        if !entry.is_due(now) {
+            return Ok(None);
+        }
+        entry.status = OutboxStatus::Sending;
+        entry.next_attempt_at = Some(now);
+        Ok(Some(entry.clone()))
+    }
+    async fn mark_sent(
+        &self,
+        id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), RepositoryError> {
+        if let Some(entry) = self.lock().outbox.iter_mut().find(|entry| entry.id == id) {
+            entry.status = OutboxStatus::Sent;
+            entry.sent_at = Some(now);
+        }
+        Ok(())
+    }
+    async fn mark_retry(
+        &self,
+        id: &str,
+        attempts: u32,
+        next: chrono::DateTime<chrono::Utc>,
+        error: &str,
+    ) -> Result<(), RepositoryError> {
+        if let Some(entry) = self.lock().outbox.iter_mut().find(|entry| entry.id == id) {
+            entry.status = OutboxStatus::Retry;
+            entry.attempts = attempts;
+            entry.next_attempt_at = Some(next);
+            entry.last_error = Some(error.to_string());
+        }
+        Ok(())
+    }
+    async fn mark_dead_letter(&self, id: &str, error: &str) -> Result<(), RepositoryError> {
+        if let Some(entry) = self.lock().outbox.iter_mut().find(|entry| entry.id == id) {
+            entry.status = OutboxStatus::DeadLetter;
+            entry.last_error = Some(error.to_string());
+        }
+        Ok(())
+    }
+    async fn pending_count(&self) -> Result<usize, RepositoryError> {
+        Ok(self
+            .lock()
+            .outbox
+            .iter()
+            .filter(|entry| !matches!(entry.status, OutboxStatus::Sent | OutboxStatus::DeadLetter))
+            .count())
+    }
+}
+
+#[async_trait]
+impl AgentSessionRepository for TestDurableStore {
+    async fn upsert(&self, session: &AgentSession) -> Result<(), RepositoryError> {
+        self.lock()
+            .agent_sessions
+            .insert(session.id.clone(), session.clone());
+        Ok(())
+    }
+    async fn get(
+        &self,
+        id: &AgentSessionRecordId,
+    ) -> Result<Option<AgentSession>, RepositoryError> {
+        Ok(self.lock().agent_sessions.get(id).cloned())
+    }
+    async fn list_by_session(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Vec<AgentSession>, RepositoryError> {
+        Ok(self
+            .lock()
+            .agent_sessions
+            .values()
+            .filter(|session| &session.session_id == session_id)
+            .cloned()
+            .collect())
+    }
+    async fn find_resumable(
+        &self,
+        session_id: &SessionId,
+        provider_id: &ProviderId,
+    ) -> Result<Option<AgentSession>, RepositoryError> {
+        Ok(self
+            .lock()
+            .agent_sessions
+            .values()
+            .filter(|session| {
+                &session.session_id == session_id
+                    && &session.provider_id == provider_id
+                    && session.native_session_id.is_some()
+            })
+            .max_by_key(|session| session.id.0.clone())
+            .cloned())
+    }
+}
+
+#[async_trait]
+impl InboundMessageRepository for TestDurableStore {
+    async fn mark_seen(
+        &self,
+        message_id: &str,
+        _scope: &str,
+        _received_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, RepositoryError> {
+        Ok(self.lock().inbound.insert(message_id.to_string()))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct TestOutboxTransport {
+    deliveries: StdMutex<Vec<OutboxEntry>>,
+}
+
+#[async_trait]
+impl OutboxTransport for TestOutboxTransport {
+    async fn deliver(&self, entry: &OutboxEntry, _key: &str) -> Result<(), OutboxTransportError> {
+        self.deliveries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(entry.clone());
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Bridge-shaped harness used by commands/run unit tests.
 // ---------------------------------------------------------------------------
@@ -1501,6 +1839,8 @@ impl AgentRuntime for FakeAgentRuntime {
 pub struct TestBridge {
     pub core: Arc<CoreRuntime>,
     pub agent: Arc<FakeAgentRuntime>,
+    pub durable: Arc<TestDurableStore>,
+    pub outbox_transport: Arc<TestOutboxTransport>,
     pub sessions: TestSessionHandle,
     pub workspaces: TestWorkspaceHandle,
     pub projects: TestProjectHandle,
@@ -1557,42 +1897,6 @@ impl TestBridge {
         )
     }
 
-    pub fn with_callback_auth(
-        root: &Path,
-        profile: ProfileConfig,
-        owner_source: Arc<dyn OwnerDirectory>,
-        agent_binary: PathBuf,
-        callback_auth: Arc<dyn CallbackAuthPort>,
-    ) -> Arc<Self> {
-        Self::build(
-            root,
-            profile,
-            owner_source,
-            agent_binary,
-            Arc::new(TestTokens),
-            Some(callback_auth),
-            Arc::new(TestMedia),
-            Arc::new(TestPlatform::new()),
-        )
-    }
-
-    pub fn with_media(
-        root: &Path,
-        profile: ProfileConfig,
-        media: Arc<dyn MediaResolverPort>,
-    ) -> Arc<Self> {
-        Self::build(
-            root,
-            profile,
-            Arc::new(FailingOwnerDirectory::failure("offline test")),
-            root.join("nonexistent-agent"),
-            Arc::new(TestTokens),
-            None,
-            media,
-            Arc::new(TestPlatform::new()),
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn build(
         root: &Path,
@@ -1619,6 +1923,16 @@ impl TestBridge {
         register_profile_state(root, profile_repo.state.clone(), "test");
         let agent = Arc::new(FakeAgentRuntime::new(profile.clone(), agent_binary.clone()));
         let run_limit = Arc::new(RunLimiter::new(profile.max_concurrent_runs()));
+        let durable_store = Arc::new(TestDurableStore::default());
+        let outbox_transport = Arc::new(TestOutboxTransport::default());
+        let durable = DurableRuntime::new(
+            durable_store.clone(),
+            durable_store.clone(),
+            durable_store.clone(),
+            durable_store.clone(),
+            durable_store.clone(),
+            durable_store.clone(),
+        );
 
         let core = Arc::new(CoreRuntime::new(CoreRuntimeDeps {
             transport: platform.clone(),
@@ -1644,12 +1958,14 @@ impl TestBridge {
             chat_provisioner: Arc::new(TestChatProvisioner),
             media,
             pending_store: Arc::new(TestPendingStore::new(paths.pending_file.clone())),
-            acp_interaction_timeout: None,
-            durable: None,
+            durable,
+            outbox_transport: outbox_transport.clone(),
         }));
         Arc::new(Self {
             core,
             agent,
+            durable: durable_store,
+            outbox_transport,
             sessions,
             workspaces,
             projects,
@@ -1671,5 +1987,13 @@ impl TestBridge {
 
     pub fn agent_registry(&self) -> &Arc<FakeAgentRuntime> {
         &self.agent
+    }
+
+    pub fn delivered_outbox(&self) -> Vec<OutboxEntry> {
+        self.outbox_transport
+            .deliveries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 }

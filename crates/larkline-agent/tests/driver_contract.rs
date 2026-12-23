@@ -1,0 +1,438 @@
+//! Focused contract tests for the unified-driver runtime and direct unified
+//! event translation. No real provider binaries are required.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use larkline_agent::native::claude::ClaudeNativeConfig;
+use larkline_agent::native::omp::{OmpNativeConfig, OmpNativeDriver};
+use larkline_agent::{
+    DriverAgentRuntime, DriverBuildRequest, DriverRegistry, FakeAgentDriver, FnProviderFactory,
+    NativeLineDriver, RecordingEventSink,
+};
+use larkline_core::ports::agent::AgentRuntime;
+use larkline_core::ports::agent_driver::{
+    AgentDriver, DriverContext, SendMessageRequest, StartSessionRequest,
+};
+use larkline_kernel::config::{AgentKind, AgentsConfig, ProfileConfig, ProviderConfig};
+use larkline_kernel::domain::agent_event::{AgentEvent, AgentEventEnvelope, ContentBlock};
+use larkline_kernel::domain::interaction::{PermissionDecision, QuestionAnswer, QuestionResponse};
+use larkline_kernel::domain::permission::{AccessMode, RunPermissions};
+use larkline_kernel::domain::{
+    AgentSessionRecordId, ConversationScopeId, ProfileId, ProviderId, SessionId, TurnId,
+    WorkspaceId,
+};
+
+fn dummy_binary(dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, "#!/bin/sh\nexit 0\n").expect("write dummy binary");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path
+}
+
+fn script_binary(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, body).expect("write script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path
+}
+
+fn context(_kind: AgentKind, session: &str) -> DriverContext {
+    DriverContext {
+        profile_id: ProfileId::from("profile"),
+        conversation_id: ConversationScopeId::from("conversation"),
+        session_id: SessionId::from(session),
+        workspace_id: WorkspaceId::from("workspace"),
+        cwd: std::env::temp_dir(),
+    }
+}
+
+fn start_request(
+    kind: AgentKind,
+    session: &str,
+    sink: Arc<RecordingEventSink>,
+) -> StartSessionRequest {
+    let ctx = context(kind, session);
+    let cwd = ctx.cwd.clone();
+    StartSessionRequest {
+        context: ctx,
+        agent_session_id: AgentSessionRecordId::new(format!("agent-{session}")),
+        cwd,
+        model: None,
+        effort: None,
+        permissions: RunPermissions::default(),
+        event_sink: sink,
+    }
+}
+
+fn send_request(turn: &str, text: &str) -> SendMessageRequest {
+    SendMessageRequest {
+        turn_id: TurnId::from(turn),
+        message_id: None,
+        idempotency_key: format!("key-{turn}"),
+        content: vec![ContentBlock::text(text)],
+    }
+}
+
+async fn wait_for_event(
+    sink: &RecordingEventSink,
+    predicate: impl Fn(&AgentEvent) -> bool,
+) -> AgentEventEnvelope {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(envelope) = sink
+            .events()
+            .into_iter()
+            .find(|event| predicate(&event.event))
+        {
+            return envelope;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("event not received; got {:?}", sink.events());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn runtime_constructs_all_five_providers_with_fake_drivers() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut overrides = BTreeMap::new();
+    for kind in AgentKind::ALL {
+        overrides.insert(
+            kind,
+            dummy_binary(temp.path(), &format!("fake-{}", kind.binary_name())),
+        );
+    }
+    let profile = ProfileConfig {
+        agents: Some(AgentsConfig {
+            enabled: Some(AgentKind::ALL.to_vec()),
+            ..AgentsConfig::default()
+        }),
+        ..ProfileConfig::default()
+    };
+    let runtime = DriverAgentRuntime::new(profile, overrides, Arc::new(DriverRegistry::new()));
+
+    let mut fakes = Vec::new();
+    for kind in AgentKind::ALL {
+        let fake = FakeAgentDriver::with_kind(kind);
+        runtime.register_driver(kind, Arc::new(fake.clone()));
+        fakes.push((kind, fake));
+    }
+
+    let mut drivers: Vec<Arc<dyn AgentDriver>> = Vec::new();
+    for (kind, _) in &fakes {
+        assert!(runtime.is_enabled(*kind));
+        let available = runtime.availability(*kind).await;
+        assert!(available.available, "{kind:?} should be available");
+        assert!(available.binary.is_some());
+        let capabilities = runtime.capabilities(*kind, None).await;
+        assert_eq!(capabilities.agent, *kind);
+        assert!(capabilities.available);
+
+        let driver = runtime
+            .driver(*kind, Some(temp.path()))
+            .await
+            .expect("driver should build");
+        let descriptor = driver.describe().await.unwrap();
+        assert_eq!(descriptor.id, ProviderId::from_agent_kind(*kind));
+        drivers.push(driver);
+
+        let snapshot = runtime
+            .runtime_snapshot(*kind, Some(temp.path()), None)
+            .await;
+        assert_eq!(snapshot.transport, Some(kind.default_transport()));
+        assert_eq!(snapshot.runtime_started, Some(true));
+    }
+
+    runtime.close_all().await;
+    for (_, fake) in &fakes {
+        assert!(fake.is_shutdown());
+    }
+    drop(drivers);
+}
+
+#[tokio::test]
+async fn runtime_honors_profile_transport_args_and_binary_override() {
+    let temp = tempfile::tempdir().unwrap();
+    let override_path = dummy_binary(temp.path(), "codex-override");
+    let profile_binary = temp.path().join("must-not-win");
+    let mut profile = ProfileConfig::default();
+    let mut providers = BTreeMap::new();
+    providers.insert(
+        AgentKind::Codex,
+        ProviderConfig {
+            transport: Some("native_json_rpc".into()),
+            mode: Some("app_server".into()),
+            args: Some(vec!["--color".into(), "never".into()]),
+            ..ProviderConfig::default()
+        },
+    );
+    profile.agents = Some(AgentsConfig {
+        enabled: Some(vec![AgentKind::Codex]),
+        binaries: Some(BTreeMap::from([(
+            AgentKind::Codex,
+            profile_binary.to_string_lossy().into_owned(),
+        )])),
+        providers: Some(providers),
+        ..AgentsConfig::default()
+    });
+
+    let captured: Arc<Mutex<Option<DriverBuildRequest>>> = Arc::new(Mutex::new(None));
+    let captured_for_factory = captured.clone();
+    let registry = DriverRegistry::new();
+    registry.register_factory(Arc::new(FnProviderFactory::new(
+        ProviderId::CODEX,
+        larkline_kernel::domain::AgentTransport::NativeJsonRpc,
+        move |request: DriverBuildRequest| {
+            let transport = request.transport;
+            *captured_for_factory.lock().unwrap() = Some(request);
+            Ok(Arc::new(
+                FakeAgentDriver::with_kind(AgentKind::Codex).with_transport(transport),
+            ))
+        },
+    )));
+    let runtime = DriverAgentRuntime::new(
+        profile,
+        BTreeMap::from([(AgentKind::Codex, override_path.clone())]),
+        Arc::new(registry),
+    );
+
+    let driver = runtime
+        .driver(AgentKind::Codex, Some(temp.path()))
+        .await
+        .expect("driver built through factory");
+    let descriptor = driver.describe().await.unwrap();
+    assert_eq!(
+        descriptor.transport,
+        larkline_kernel::domain::AgentTransport::NativeJsonRpc
+    );
+    let request = captured.lock().unwrap().clone().expect("factory request");
+    assert_eq!(
+        request.transport,
+        larkline_kernel::domain::AgentTransport::NativeJsonRpc
+    );
+    assert_eq!(request.binary, override_path);
+    assert_eq!(
+        request.launch_args,
+        vec!["--color".to_string(), "never".to_string()]
+    );
+    assert!(request.enabled);
+    assert_eq!(request.cwd, temp.path());
+    assert_eq!(
+        request
+            .provider_config
+            .as_ref()
+            .and_then(|config| config.mode.as_deref()),
+        Some("app_server")
+    );
+}
+
+#[tokio::test]
+async fn runtime_reports_disabled_providers_and_cached_session_config() {
+    let temp = tempfile::tempdir().unwrap();
+    let claude_bin = dummy_binary(temp.path(), "claude");
+    let profile = ProfileConfig {
+        agents: Some(AgentsConfig {
+            enabled: Some(vec![AgentKind::Claude]),
+            ..AgentsConfig::default()
+        }),
+        ..ProfileConfig::default()
+    };
+    let runtime = DriverAgentRuntime::with_default_registry(
+        profile,
+        BTreeMap::from([(AgentKind::Claude, claude_bin)]),
+    );
+
+    assert!(runtime.is_enabled(AgentKind::Claude));
+    assert!(!runtime.is_enabled(AgentKind::Codex));
+    let disabled = runtime.availability(AgentKind::Codex).await;
+    assert!(!disabled.available);
+    let caps = runtime.capabilities(AgentKind::Codex, None).await;
+    assert!(!caps.available);
+    assert!(runtime.driver(AgentKind::Codex, None).await.is_err());
+
+    runtime
+        .apply_session_config(
+            AgentKind::Claude,
+            "sess-1",
+            temp.path(),
+            Some("claude-sonnet-5"),
+            Some("high"),
+        )
+        .await
+        .unwrap();
+    let snapshot = runtime
+        .runtime_snapshot(AgentKind::Claude, Some(temp.path()), Some("sess-1"))
+        .await;
+    assert_eq!(snapshot.current_model.as_deref(), Some("claude-sonnet-5"));
+    assert_eq!(snapshot.current_effort.as_deref(), Some("high"));
+    assert_eq!(snapshot.config_options.len(), 2);
+    assert_eq!(
+        snapshot.transport,
+        Some(larkline_kernel::domain::AgentTransport::NativeStdio)
+    );
+    assert!(snapshot.runtime_started.is_none());
+
+    let error = runtime
+        .list_sessions(AgentKind::Claude, temp.path())
+        .await
+        .expect_err("session listing is unsupported");
+    assert!(error.message.contains("does not support session listing"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_line_driver_emits_unified_envelopes_and_answers_interactions() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = r#"#!/bin/sh
+IFS= read -r user
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess-native-1","cwd":"/work","model":"fake"}'
+printf '%s\n' '{"type":"control_request","request_id":"perm-1","request":{"subtype":"can_use_tool","tool_name":"Bash","display_name":"Run shell","input":{"command":"echo hi"},"permission_suggestions":[]}}'
+IFS= read -r perm_response
+printf '%s\n' '{"type":"control_request","request_id":"q-1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","requires_user_interaction":true,"input":{"questions":[{"question":"Pick","header":"H","options":[{"label":"A"}]}]}}}'
+IFS= read -r question_response
+printf '%s\n' '{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"done"}]}}'
+printf '%s\n' '{"type":"result","session_id":"sess-native-1","usage":{"input_tokens":1,"output_tokens":2}}'
+"#;
+    let binary = script_binary(temp.path(), "fake-claude", script);
+    let driver = NativeLineDriver::new(ClaudeNativeConfig::default().with_binary(binary));
+    let sink = Arc::new(RecordingEventSink::default());
+    let ctx = context(AgentKind::Claude, "session-1");
+    let mut request = start_request(AgentKind::Claude, "session-1", sink.clone());
+    request.context = ctx;
+    request.permissions = RunPermissions {
+        default_access: AccessMode::Workspace,
+        max_access: AccessMode::Workspace,
+        claude_permission_mode: None,
+    };
+    let handle = driver.start_session(request).await.unwrap();
+
+    assert_eq!(
+        sink.events().first().map(|event| &event.event),
+        Some(&AgentEvent::SessionStarted)
+    );
+    driver
+        .send_message(&handle, send_request("turn-1", "hello"))
+        .await
+        .unwrap();
+
+    let permission = wait_for_event(&sink, |event| {
+        matches!(event, AgentEvent::PermissionRequested { .. })
+    })
+    .await;
+    let AgentEvent::PermissionRequested { request } = permission.event else {
+        unreachable!();
+    };
+    assert_eq!(request.id.as_str(), "perm-1");
+    assert_eq!(request.command.as_deref(), Some("echo hi"));
+    assert!(!request.options.is_empty());
+    driver
+        .respond_permission(&handle, "perm-1", PermissionDecision::AllowOnce, None)
+        .await
+        .unwrap();
+
+    let question = wait_for_event(&sink, |event| {
+        matches!(event, AgentEvent::QuestionRequested { .. })
+    })
+    .await;
+    let AgentEvent::QuestionRequested {
+        request: question_request,
+    } = question.event
+    else {
+        unreachable!();
+    };
+    assert_eq!(question_request.questions[0].id, "Pick");
+    driver
+        .respond_question(
+            &handle,
+            QuestionResponse {
+                id: question_request.id.clone(),
+                answers: vec![QuestionAnswer {
+                    question_id: "Pick".to_string(),
+                    answers: vec!["A".to_string()],
+                }],
+            },
+        )
+        .await
+        .unwrap();
+
+    wait_for_event(&sink, |event| matches!(event, AgentEvent::TurnCompleted)).await;
+    let events = sink.events();
+    let kinds: Vec<&'static str> = events
+        .iter()
+        .map(|event| match &event.event {
+            AgentEvent::SessionStarted => "session_started",
+            AgentEvent::TurnStarted => "turn_started",
+            AgentEvent::Native => "native",
+            AgentEvent::PermissionRequested { .. } => "permission_requested",
+            AgentEvent::QuestionRequested { .. } => "question_requested",
+            AgentEvent::TextDelta { .. } => "text_delta",
+            AgentEvent::UsageUpdated { .. } => "usage_updated",
+            AgentEvent::TurnCompleted => "turn_completed",
+            _ => "other",
+        })
+        .collect();
+    assert!(kinds.contains(&"turn_started"));
+    assert!(kinds.contains(&"permission_requested"));
+    assert!(kinds.contains(&"question_requested"));
+    assert!(kinds.contains(&"text_delta"));
+    assert!(kinds.contains(&"turn_completed"));
+    assert!(
+        events
+            .windows(2)
+            .all(|pair| pair[0].sequence < pair[1].sequence)
+    );
+    assert_eq!(
+        driver.session_native_id(&handle).as_deref(),
+        Some("sess-native-1")
+    );
+
+    driver.shutdown().await.unwrap();
+    assert!(
+        sink.events()
+            .iter()
+            .any(|event| matches!(event.event, AgentEvent::SessionEnded))
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn omp_driver_learns_native_session_id_from_metadata() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = r#"#!/bin/sh
+printf '%s\n' '{"type":"session_metadata","session_id":"omp-sess-1","model":"m"}'
+printf '%s\n' '{"id":1,"result":{"ok":true}}'
+"#;
+    let binary = script_binary(temp.path(), "fake-omp", script);
+    let driver = OmpNativeDriver::new(OmpNativeConfig::default().with_binary(binary));
+    let sink = Arc::new(RecordingEventSink::default());
+    let handle = driver
+        .start_session(start_request(AgentKind::Omp, "omp-session", sink.clone()))
+        .await
+        .unwrap();
+    driver
+        .send_message(&handle, send_request("omp-turn", "hello"))
+        .await
+        .unwrap();
+    wait_for_event(&sink, |event| matches!(event, AgentEvent::TurnCompleted)).await;
+    assert_eq!(
+        driver.session_native_id(&handle).as_deref(),
+        Some("omp-sess-1")
+    );
+    assert!(
+        sink.events()
+            .iter()
+            .any(|event| matches!(event.event, AgentEvent::Native))
+    );
+}

@@ -181,11 +181,14 @@ pub(super) async fn handle_session_show(bridge: &Arc<CoreRuntime>, scope: &str) 
         .agent_registry()
         .capabilities(effective.agent, Some(effective.cwd.as_path()))
         .await;
-    let snapshot = bridge.agent_registry().runtime_snapshot(
-        effective.agent,
-        Some(effective.cwd.as_path()),
-        session_id.as_deref(),
-    );
+    let snapshot = bridge
+        .agent_registry()
+        .runtime_snapshot(
+            effective.agent,
+            Some(effective.cwd.as_path()),
+            session_id.as_deref(),
+        )
+        .await;
     let mut lines = vec![
         "📋 当前会话设置".to_string(),
         format!(

@@ -84,11 +84,11 @@ use std::time::Duration;
 use larkline_core::application::run::{
     RUN_SLOT_TIMEOUT_REPLY, RUN_SLOT_WAIT, RUN_TIMEOUT, RunLimiter,
 };
-use larkline_core::domain::event::{AgentEvent, TerminationReason};
+use larkline_core::domain::AgentErrorKind;
 use larkline_core::domain::permission::RunPermissions;
-use larkline_core::domain::presentation::RunView;
+use larkline_core::ports::agent::HeadlessAgentRequest;
 use larkline_kernel::config::ProfileConfig;
-use larkline_kernel::domain::acp::AgentRunRequest;
+use larkline_kernel::domain::ProfileId;
 use serde_json::Value;
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -860,20 +860,18 @@ impl MeetingService {
         let cwd = effective.cwd.clone();
         let cwd_str = cwd.to_string_lossy().into_owned();
         let resume = self.host.resume_session(scope, agent, &cwd_str).await;
-        let request = AgentRunRequest {
+        let request = HeadlessAgentRequest {
+            profile_id: ProfileId::new(self.host.profile_name()),
+            scope: scope.to_string(),
+            idempotency_key: format!("meeting:{scope}:{}", uuid::Uuid::new_v4()),
             kind: agent,
-            binary: None,
             cwd,
             prompt,
-            session_id: resume.clone(),
+            native_session_id: resume.clone(),
             model: effective.model.clone(),
             effort: effective.effort.clone(),
             permissions: self.agent.permissions,
-            approvals: false,
             images: Vec::new(),
-            bot_open_id: self.agent.bot_open_id.clone(),
-            bot_name: self.agent.bot_name.clone(),
-            acp_interaction: None,
         };
         tracing::info!(
             scope,
@@ -884,48 +882,23 @@ impl MeetingService {
             cwd = %cwd_str,
             "starting meeting run"
         );
-
-        let mut view = RunView::default();
-        let mut process = match self.host.start_headless_run(request).await {
-            Ok(process) => process,
-            Err(err) => {
-                tracing::warn!(scope, error = %err, "cannot start agent for meeting run");
-                return format!("无法启动 agent：{err}");
-            }
-        };
-
-        let deadline = tokio::time::Instant::now() + RUN_TIMEOUT;
-        loop {
-            match tokio::time::timeout_at(deadline, process.next_events()).await {
-                Err(_) => {
-                    process.kill().await;
-                    view.apply(&AgentEvent::Error {
-                        message: "运行超时（30 分钟），已终止。".to_string(),
-                        termination_reason: TerminationReason::Timeout,
-                    });
-                    break;
-                }
-                Ok(None) => {
-                    for event in process.finish().await {
-                        view.apply(&event);
-                    }
-                    break;
-                }
-                Ok(Some(events)) => {
-                    for event in &events {
-                        view.apply(event);
-                    }
-                    if view.finished {
-                        break;
-                    }
+        match tokio::time::timeout(RUN_TIMEOUT, self.host.run_headless(request)).await {
+            Err(_) => "运行超时（30 分钟），已终止。".to_string(),
+            Ok(Err(error)) => {
+                tracing::warn!(scope, error = %error, "meeting agent run failed");
+                if error.kind == Some(AgentErrorKind::Timeout) {
+                    "运行超时（30 分钟），已终止。".to_string()
+                } else {
+                    format!("无法启动 agent：{}", error.message)
                 }
             }
+            Ok(Ok(outcome)) => {
+                if let Some(native) = outcome.native_session_id.as_deref() {
+                    self.host.save_session(scope, agent, native, &cwd_str).await;
+                }
+                outcome.answer.trim().to_string()
+            }
         }
-
-        if let Some(key) = view.session_key().map(str::to_string) {
-            self.host.save_session(scope, agent, &key, &cwd_str).await;
-        }
-        view.best_answer().trim().to_string()
     }
 
     async fn send_meeting_text(&self, meeting_id: &str, text: &str) {

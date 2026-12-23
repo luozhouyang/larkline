@@ -3,27 +3,21 @@
 //!
 //! Translation reuses the pure [`AcpTranslator`] for ACP-specific parsing
 //! (tool-call lifecycle, usage deltas, child sessions, unknown-update
-//! counters), then converts the legacy event stream into unified events while
-//! retaining the original ACP payload as [`NativeEventPayload`]. Unknown or
-//! informational session updates are preserved as native events instead of
-//! being dropped.
+//! counters), wrapping its unified [`AgentEvent`]s in envelopes with monotonic
+//! per-session sequences while retaining the original ACP payload as
+//! [`NativeEventPayload`]. Unknown or informational session updates are
+//! preserved as native events instead of being dropped.
 
 use chrono::Utc;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use larkline_kernel::domain::agent_event::{
-    AgentEvent, AgentEventEnvelope, ConfigOption, ConfigOptionChoice, ContentBlock,
-    NativeEventPayload, ToolInfo, ToolResult,
+    AgentEvent, AgentEventEnvelope, ConfigOption, ConfigOptionChoice, NativeEventPayload,
 };
-use larkline_kernel::domain::interaction::{
-    PermissionKind, PermissionOption, PermissionRequest, QuestionOption, QuestionRequest,
-    UserQuestion,
-};
-use larkline_kernel::domain::{AgentError, EventId, InteractionId, PermissionOptionKind, TurnId};
+use larkline_kernel::domain::{EventId, TurnId};
 
 use crate::acp::translate::{AcpTranslator, ConfigOption as AcpConfigOption};
-use crate::event_map::EventMapContext;
-use crate::types::{AgentEvent as LegacyEvent, TerminationReason};
+use crate::event_context::EventContext;
 
 /// ACP protocol name stored in `NativeEventPayload::protocol`.
 pub const ACP_NATIVE_PROTOCOL: &str = "acp";
@@ -34,7 +28,7 @@ pub const ACP_NATIVE_PROTOCOL: &str = "acp";
 /// per-session [`AcpTranslator`] so tool state and usage baselines persist
 /// across turns.
 pub struct AcpEventMapper {
-    context: EventMapContext,
+    context: EventContext,
     translator: AcpTranslator,
     sequence: u64,
 }
@@ -50,14 +44,10 @@ impl std::fmt::Debug for AcpEventMapper {
 }
 
 impl AcpEventMapper {
-    pub fn new(context: EventMapContext) -> Self {
-        // The logical Larkline session id differs from the provider's native
-        // ACP session id. Leave the translator unbound; it binds on the first
-        // native session notification and ignores unrelated sessions after.
-        let translator = AcpTranslator::new();
+    pub fn new(context: EventContext) -> Self {
         Self {
             context,
-            translator,
+            translator: AcpTranslator::new(),
             sequence: 0,
         }
     }
@@ -67,7 +57,7 @@ impl AcpEventMapper {
         self
     }
 
-    pub fn context(&self) -> &EventMapContext {
+    pub fn context(&self) -> &EventContext {
         &self.context
     }
 
@@ -87,7 +77,9 @@ impl AcpEventMapper {
     }
 
     fn active_turn_id(&self) -> Option<TurnId> {
-        (!self.context.turn_id.as_str().is_empty()).then(|| self.context.turn_id.clone())
+        self.context
+            .has_turn()
+            .then(|| self.context.turn_id.clone())
     }
 
     pub fn translator(&self) -> &AcpTranslator {
@@ -141,17 +133,11 @@ impl AcpEventMapper {
     pub fn translate_notification(&mut self, raw: &Value) -> Vec<AgentEventEnvelope> {
         let native = native_payload_for_update(raw);
         let ignored_before = self.translator.ignored_other_sessions();
-        let legacy_events = self.translator.translate(raw);
+        let events = self.translator.translate(raw);
         if self.translator.ignored_other_sessions() != ignored_before {
-            // The runtime broadcasts updates from every session sharing the
-            // ACP process. Never translate, allocate sequence, or emit a
-            // fallback Native/ConfigOptions event for a foreign session.
             return Vec::new();
         }
-        if legacy_events.is_empty() {
-            // Translator emitted no legacy events: config updates and other
-            // informational/unknown updates are still surfaced as unified
-            // events so no provider signal is silently lost.
+        if events.is_empty() {
             if let Some(event_type) = update_kind(raw) {
                 if event_type == "config_option_update" {
                     let options = self.config_options();
@@ -173,9 +159,9 @@ impl AcpEventMapper {
             }
             return Vec::new();
         }
-        let mut out = Vec::with_capacity(legacy_events.len());
-        for legacy in legacy_events {
-            out.extend(self.map_legacy(legacy, native.clone()));
+        let mut out = Vec::with_capacity(events.len());
+        for event in events {
+            out.push(self.emit(event, native.clone()));
         }
         out
     }
@@ -187,10 +173,10 @@ impl AcpEventMapper {
             event_type: "prompt_result".to_string(),
             payload: result.clone(),
         });
-        let legacy_events = self.translator.finish_prompt(result);
-        let mut out = Vec::new();
-        for legacy in legacy_events {
-            out.extend(self.map_legacy(legacy, native.clone()));
+        let events = self.translator.finish_prompt(result);
+        let mut out = Vec::with_capacity(events.len());
+        for event in events {
+            out.push(self.emit(event, native.clone()));
         }
         out
     }
@@ -202,308 +188,12 @@ impl AcpEventMapper {
             event_type: "prompt_error".to_string(),
             payload: error.clone(),
         });
-        let legacy_events = self.translator.fail_with_error(error);
-        let mut out = Vec::new();
-        for legacy in legacy_events {
-            out.extend(self.map_legacy(legacy, native.clone()));
+        let events = self.translator.fail_with_error(error);
+        let mut out = Vec::with_capacity(events.len());
+        for event in events {
+            out.push(self.emit(event, native.clone()));
         }
         out
-    }
-
-    /// Map one legacy event into unified envelopes, attaching the given
-    /// native payload to each produced envelope.
-    pub fn map_legacy(
-        &mut self,
-        legacy: LegacyEvent,
-        native: Option<NativeEventPayload>,
-    ) -> Vec<AgentEventEnvelope> {
-        let envelope_payload = native.clone();
-        let event = match legacy {
-            LegacyEvent::System {
-                session_id,
-                thread_id,
-                cwd,
-                model,
-            } => {
-                let payload = json!({
-                    "session_id": session_id,
-                    "thread_id": thread_id,
-                    "cwd": cwd,
-                    "model": model,
-                });
-                let native = Some(NativeEventPayload {
-                    protocol: ACP_NATIVE_PROTOCOL.to_string(),
-                    event_type: "system".to_string(),
-                    payload,
-                });
-                return vec![self.emit(AgentEvent::Native, native)];
-            }
-            LegacyEvent::Text { delta } => AgentEvent::TextDelta {
-                message_id: None,
-                text: delta,
-            },
-            LegacyEvent::Thinking { delta } => AgentEvent::ThinkingDelta {
-                message_id: None,
-                text: delta,
-            },
-            LegacyEvent::ToolUse { id, name, input } => {
-                let title = input
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let kind = input
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let locations = input
-                    .get("locations")
-                    .and_then(Value::as_array)
-                    .map(|locations| {
-                        locations
-                            .iter()
-                            .filter_map(|location| {
-                                location
-                                    .get("path")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_string)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                AgentEvent::ToolStarted {
-                    tool: ToolInfo {
-                        tool_call_id: id,
-                        name,
-                        title,
-                        kind,
-                        input,
-                        locations,
-                    },
-                }
-            }
-            LegacyEvent::ToolResult {
-                id,
-                output,
-                is_error,
-            } => AgentEvent::ToolCompleted {
-                tool_call_id: id,
-                result: ToolResult {
-                    content: vec![ContentBlock::text(output)],
-                    is_error,
-                },
-            },
-            LegacyEvent::PermissionRequest {
-                request_id,
-                tool_name,
-                display_name,
-                input,
-                description,
-                suggestions,
-                tool_use_id: _,
-            } => {
-                let mut options = vec![
-                    PermissionOption {
-                        id: "allow_once".into(),
-                        label: "允许一次".into(),
-                        kind: PermissionOptionKind::AllowOnce,
-                        provider_option_id: Some("allow_once".into()),
-                        description: None,
-                    },
-                    PermissionOption {
-                        id: "deny_once".into(),
-                        label: "拒绝".into(),
-                        kind: PermissionOptionKind::RejectOnce,
-                        provider_option_id: Some("deny_once".into()),
-                        description: None,
-                    },
-                ];
-                if !suggestions.is_empty() {
-                    options.insert(
-                        1,
-                        PermissionOption {
-                            id: "allow_always".into(),
-                            label: "本会话始终允许".into(),
-                            kind: PermissionOptionKind::AllowAlways,
-                            provider_option_id: Some("allow_always".into()),
-                            description: None,
-                        },
-                    );
-                }
-                let resource = input
-                    .get("file_path")
-                    .or_else(|| input.get("path"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let command = input
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let request = PermissionRequest {
-                    id: InteractionId::new(request_id),
-                    session_id: self.context.session_id.clone(),
-                    agent_session_id: self.context.agent_session_id.clone(),
-                    turn_id: self.context.turn_id.clone(),
-                    provider_id: self.context.provider_id.clone(),
-                    kind: if command.is_some() {
-                        PermissionKind::Command
-                    } else {
-                        PermissionKind::Tool
-                    },
-                    title: display_name.unwrap_or_else(|| tool_name.clone()),
-                    description,
-                    resource,
-                    command,
-                    options,
-                    expires_at: None,
-                };
-                AgentEvent::PermissionRequested { request }
-            }
-            LegacyEvent::QuestionRequest {
-                request_id,
-                tool_name,
-                questions,
-                raw_input,
-            } => {
-                let questions = questions
-                    .into_iter()
-                    .map(|question| UserQuestion {
-                        id: question.id,
-                        header: Some(question.header),
-                        question: question.question,
-                        options: question
-                            .options
-                            .into_iter()
-                            .map(|option| QuestionOption {
-                                label: option.label,
-                                description: Some(option.description),
-                            })
-                            .collect(),
-                        multi_select: question.multi_select,
-                        is_other: question.is_other,
-                        is_secret: question.is_secret,
-                    })
-                    .collect();
-                let request = QuestionRequest {
-                    id: InteractionId::new(request_id),
-                    session_id: self.context.session_id.clone(),
-                    agent_session_id: self.context.agent_session_id.clone(),
-                    turn_id: self.context.turn_id.clone(),
-                    provider_id: self.context.provider_id.clone(),
-                    title: tool_name,
-                    questions,
-                    expires_at: None,
-                };
-                let _ = raw_input;
-                AgentEvent::QuestionRequested { request }
-            }
-            LegacyEvent::Notice { message } => {
-                let native = Some(NativeEventPayload {
-                    protocol: ACP_NATIVE_PROTOCOL.to_string(),
-                    event_type: "notice".to_string(),
-                    payload: json!({ "message": message }),
-                });
-                return vec![self.emit(AgentEvent::Native, native)];
-            }
-            LegacyEvent::PermissionCancelled { request_id } => {
-                let native = Some(NativeEventPayload {
-                    protocol: ACP_NATIVE_PROTOCOL.to_string(),
-                    event_type: "permission_cancelled".to_string(),
-                    payload: json!({ "request_id": request_id }),
-                });
-                return vec![self.emit(AgentEvent::Native, native)];
-            }
-            LegacyEvent::InteractionPending { request_id } => {
-                let native = Some(NativeEventPayload {
-                    protocol: ACP_NATIVE_PROTOCOL.to_string(),
-                    event_type: "interaction_pending".to_string(),
-                    payload: json!({ "request_id": request_id }),
-                });
-                return vec![self.emit(AgentEvent::Native, native)];
-            }
-            LegacyEvent::InteractionResolved { request_id } => {
-                let native = Some(NativeEventPayload {
-                    protocol: ACP_NATIVE_PROTOCOL.to_string(),
-                    event_type: "interaction_resolved".to_string(),
-                    payload: json!({ "request_id": request_id }),
-                });
-                return vec![self.emit(AgentEvent::Native, native)];
-            }
-            LegacyEvent::FinalText { content } => AgentEvent::TextDelta {
-                message_id: None,
-                text: content,
-            },
-            LegacyEvent::Usage {
-                input_tokens,
-                output_tokens,
-                cached_input_tokens,
-                reasoning_output_tokens,
-                cost_usd,
-            } => AgentEvent::UsageUpdated {
-                usage: larkline_kernel::domain::agent_event::UsageInfo {
-                    input_tokens,
-                    output_tokens,
-                    cached_input_tokens,
-                    reasoning_output_tokens,
-                    cost_usd,
-                },
-            },
-            LegacyEvent::Done {
-                session_id,
-                thread_id,
-                termination_reason,
-            } => {
-                let event = match termination_reason {
-                    TerminationReason::Normal => AgentEvent::TurnCompleted,
-                    TerminationReason::Interrupted | TerminationReason::Timeout => {
-                        AgentEvent::TurnCancelled
-                    }
-                    TerminationReason::Failed => AgentEvent::TurnFailed {
-                        error: AgentError::new("agent reported failure"),
-                    },
-                };
-                let native = native.or_else(|| {
-                    Some(NativeEventPayload {
-                        protocol: ACP_NATIVE_PROTOCOL.to_string(),
-                        event_type: "done".to_string(),
-                        payload: json!({
-                            "session_id": session_id,
-                            "thread_id": thread_id,
-                            "termination_reason": format!("{termination_reason:?}"),
-                        }),
-                    })
-                });
-                let mut envelope = self.emit(event, native);
-                envelope.turn_id = self.active_turn_id();
-                return vec![envelope];
-            }
-            LegacyEvent::Error {
-                message,
-                termination_reason,
-            } => {
-                let event = match termination_reason {
-                    TerminationReason::Interrupted | TerminationReason::Timeout => {
-                        AgentEvent::TurnCancelled
-                    }
-                    _ => AgentEvent::TurnFailed {
-                        error: AgentError::new(message.clone()),
-                    },
-                };
-                let native = native.or_else(|| {
-                    Some(NativeEventPayload {
-                        protocol: ACP_NATIVE_PROTOCOL.to_string(),
-                        event_type: "error".to_string(),
-                        payload: json!({
-                            "message": message,
-                            "termination_reason": format!("{termination_reason:?}"),
-                        }),
-                    })
-                });
-                let mut envelope = self.emit(event, native);
-                envelope.turn_id = self.active_turn_id();
-                return vec![envelope];
-            }
-        };
-        vec![self.emit(event, envelope_payload)]
     }
 }
 
@@ -561,7 +251,7 @@ fn native_payload_for_update(raw: &Value) -> Option<NativeEventPayload> {
 }
 
 /// Convenience for callers that only need one notification translated.
-pub fn map_acp_notification(context: EventMapContext, raws: &[Value]) -> Vec<AgentEventEnvelope> {
+pub fn map_acp_notification(context: EventContext, raws: &[Value]) -> Vec<AgentEventEnvelope> {
     let mut mapper = AcpEventMapper::new(context);
     let mut out = Vec::new();
     for raw in raws {
@@ -570,14 +260,19 @@ pub fn map_acp_notification(context: EventMapContext, raws: &[Value]) -> Vec<Age
     out
 }
 
-/// Convenience for tests: construct an [`EventMapContext`].
+/// Convenience for tests: construct an [`EventContext`].
 pub fn acp_event_context(
     session_id: impl Into<String>,
     agent_session_id: impl Into<String>,
     turn_id: impl Into<String>,
     provider_id: impl Into<String>,
-) -> EventMapContext {
-    EventMapContext::new(session_id, agent_session_id, turn_id, provider_id)
+) -> EventContext {
+    EventContext::new(
+        larkline_kernel::domain::SessionId::new(session_id),
+        larkline_kernel::domain::AgentSessionRecordId::new(agent_session_id),
+        larkline_kernel::domain::TurnId::new(turn_id),
+        larkline_kernel::domain::ProviderId::new(provider_id),
+    )
 }
 
 #[cfg(test)]
@@ -586,8 +281,8 @@ mod tests {
     use larkline_kernel::domain::ProviderId;
     use serde_json::json;
 
-    fn context() -> EventMapContext {
-        EventMapContext::new("ses-1", "agent-ses-1", "turn-1", ProviderId::PI)
+    fn context() -> EventContext {
+        EventContext::new("ses-1", "agent-ses-1", "turn-1", ProviderId::PI)
     }
 
     #[test]

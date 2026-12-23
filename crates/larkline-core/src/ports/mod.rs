@@ -16,8 +16,8 @@ pub mod task;
 pub mod workspace;
 
 pub use agent::{
-    AgentConfigOptionView, AgentError, AgentRun, AgentRunCommand, AgentRuntime,
-    AgentRuntimeSnapshot, AgentSessionSummary,
+    AgentRuntime, AgentRuntimeSnapshot, AgentSessionSummary, HeadlessAgentOutcome,
+    HeadlessAgentRequest,
 };
 pub use agent_driver::{
     AgentDriver, AgentEventSink, AgentSessionHandle, ConfigSnapshot, DriverContext,
@@ -47,6 +47,7 @@ pub use repositories::{
     ScopeSettingsRepository, SessionRepository, WorkspaceRepository,
 };
 pub use task::{
-    AgentTaskError, AgentTaskRunner, AgentTaskSpec, AgentTaskState, AgentTaskStatus, TaskId,
+    AgentTaskError, AgentTaskRunner, AgentTaskSpec, AgentTaskState, AgentTaskStatus,
+    SharedTaskPlanner, TaskId, TaskPlanRequest, TaskPlanner,
 };
 pub use workspace::{WorktreeError, WorktreeManager};

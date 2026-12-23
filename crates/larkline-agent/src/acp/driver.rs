@@ -35,17 +35,27 @@ use larkline_kernel::domain::{
 
 use crate::acp::event_mapper::{ACP_NATIVE_PROTOCOL, AcpEventMapper};
 use crate::acp::protocol::{
-    ContentBlock as AcpContentBlock, CreateElicitationRequest, ElicitationAction, ElicitationMode,
+    ContentBlock as AcpContentBlock, CreateElicitationRequest, ElicitationAcceptAction,
+    ElicitationAction, ElicitationContentValue as SdkElicitationContentValue, ElicitationMode,
     ElicitationScope, ImageContent, InitializeResponse, InitializeResponseExt, NewSessionRequest,
     PermissionOptionKind as SdkPermissionOptionKind, RequestPermissionOutcome,
     RequestPermissionRequest, SelectedPermissionOutcome, TextContent, ToolKind as SdkToolKind,
 };
+/// Kernel-independent elicitation value authenticated by the ACP form schema.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ElicitationContentValue {
+    String(String),
+    Integer(i64),
+    Number(String),
+    Boolean(bool),
+    StringArray(Vec<String>),
+}
 use crate::acp::runtime::{
     AcpLaunchSpec, AcpRuntimeConnector, AcpRuntimeHandle, StdioAcpConnector,
     acp_error_to_agent_error, map_initialize_capabilities,
 };
 use crate::acp_client::AcpServerRequestHandler;
-use crate::event_map::EventMapContext;
+use crate::event_context::EventContext;
 
 /// Reusable ACP driver backed by the shared transport.
 pub struct AcpDriver {
@@ -177,7 +187,7 @@ struct PermissionReply {
 }
 
 enum ElicitationReply {
-    Accept(BTreeMap<String, crate::acp_interaction::ElicitationContentValue>),
+    Accept(BTreeMap<String, ElicitationContentValue>),
     Decline,
 }
 
@@ -266,7 +276,7 @@ impl AcpDriver {
         event_sink: Arc<dyn AgentEventSink>,
         resumed: bool,
     ) -> Result<AgentSessionHandle, AgentError> {
-        let mut mapper = AcpEventMapper::new(EventMapContext::new(
+        let mut mapper = AcpEventMapper::new(EventContext::new(
             context.session_id.as_str(),
             agent_session_id.as_str(),
             "",
@@ -1345,8 +1355,7 @@ fn questions_from_schema(schema: &Value, message: &str) -> Vec<UserQuestion> {
 fn answers_to_elicitation_content(
     schema: &Value,
     answers: &[larkline_kernel::domain::interaction::QuestionAnswer],
-) -> BTreeMap<String, crate::acp_interaction::ElicitationContentValue> {
-    use crate::acp_interaction::ElicitationContentValue;
+) -> BTreeMap<String, ElicitationContentValue> {
     let mut content = BTreeMap::new();
     for answer in answers {
         let prop = schema
@@ -1536,14 +1545,33 @@ impl AcpServerRequestHandler for DriverRequestHandler {
             return ElicitationAction::Cancel;
         }
         match receiver.await {
-            Ok(ElicitationReply::Accept(content)) => {
-                crate::acp_interaction::sdk_elicitation_outcome(
-                    crate::acp_interaction::ElicitationOutcome::Accept { content },
-                )
-            }
+            Ok(ElicitationReply::Accept(content)) => sdk_elicitation_accept(content),
             Ok(ElicitationReply::Decline) | Err(_) => ElicitationAction::Cancel,
         }
     }
+}
+
+fn sdk_elicitation_accept(content: BTreeMap<String, ElicitationContentValue>) -> ElicitationAction {
+    let content = content
+        .into_iter()
+        .map(|(key, value)| {
+            let value = match value {
+                ElicitationContentValue::String(text) => SdkElicitationContentValue::String(text),
+                ElicitationContentValue::Integer(number) => {
+                    SdkElicitationContentValue::Integer(number)
+                }
+                ElicitationContentValue::Number(text) => {
+                    SdkElicitationContentValue::Number(text.parse().unwrap_or(0.0))
+                }
+                ElicitationContentValue::Boolean(flag) => SdkElicitationContentValue::Boolean(flag),
+                ElicitationContentValue::StringArray(items) => {
+                    SdkElicitationContentValue::StringArray(items)
+                }
+            };
+            (key, value)
+        })
+        .collect::<BTreeMap<_, _>>();
+    ElicitationAction::Accept(ElicitationAcceptAction::new().content(content))
 }
 
 #[cfg(test)]

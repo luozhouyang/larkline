@@ -6,9 +6,8 @@ use std::pin::Pin;
 use async_trait::async_trait;
 use larkline_core::application::run::RunLimiter;
 use larkline_core::domain::settings::EffectiveSessionSettings;
-use larkline_core::ports::agent::{AgentError, AgentRun};
+use larkline_core::ports::agent::{AgentError, HeadlessAgentOutcome, HeadlessAgentRequest};
 use larkline_kernel::config::AgentKind;
-use larkline_kernel::domain::acp::AgentRunRequest;
 
 use crate::domain::{MeetingActivityItem, MeetingConfig};
 
@@ -95,10 +94,11 @@ pub struct ImReplyTarget<'a> {
 #[async_trait]
 pub trait MeetingHost: Send + Sync {
     async fn headless_settings(&self, scope: &str) -> EffectiveSessionSettings;
-    async fn start_headless_run(
+    fn profile_name(&self) -> String;
+    async fn run_headless(
         &self,
-        request: AgentRunRequest,
-    ) -> Result<Box<dyn AgentRun>, AgentError>;
+        request: HeadlessAgentRequest,
+    ) -> Result<HeadlessAgentOutcome, AgentError>;
     async fn resume_session(&self, scope: &str, agent: AgentKind, cwd: &str) -> Option<String>;
     async fn save_session(&self, scope: &str, agent: AgentKind, session_key: &str, cwd: &str);
     async fn send_im_text(&self, to: &str, text: &str);

@@ -2,21 +2,20 @@
 
 pub mod action;
 pub use larkline_kernel::domain::*;
-pub use larkline_kernel::domain::{capabilities, card, event, ids, message, permission};
+pub use larkline_kernel::domain::{capabilities, card, ids, message, permission};
 pub mod chat;
 pub mod command;
 pub mod cot;
 pub mod durable;
-pub mod interaction;
 pub mod keepalive;
 pub mod new_session;
 pub mod path;
 pub mod pending;
 pub mod policy;
-pub mod presentation;
 pub mod project;
 pub mod prompt;
 pub mod queue;
+pub mod redaction;
 pub mod run_limit;
 pub mod scope_session;
 pub mod scope_settings;
@@ -35,10 +34,6 @@ pub use command::{
 pub use durable::{
     OutboxEntry, OutboxStatus, RecoverableTurn, RecoveryReport, SessionBundle, StoredEvent,
 };
-pub use interaction::{
-    ElicitationDecision, InteractionDecision, InteractionRequest, InteractionState,
-    PermissionDecision as LegacyPermissionDecision, ToolCategory,
-};
 pub use new_session::{
     BrokerRejection, MAX_GROUP_NAME_CHARS, NEW_SESSION_ACTION_PREFIX, NEW_SESSION_USAGE,
     NewSessionArgs, NewSessionBroker, NewSessionContext, NewSessionCreated, NewSessionOpened,
@@ -51,9 +46,9 @@ pub use path::{
 };
 pub use pending::{LoadedPending, PendingLoadStats};
 pub use policy::{PolicyMention, PolicyMessage, allowed as message_allowed, require_mention};
-pub use presentation::{Block, FooterStatus, RunView, Terminal, ToolCall, ToolInput, ToolStatus};
 pub use project::ProjectEntry;
 pub use queue::{PendingQueue, PushOutcome, QueueLimits};
+pub use redaction::redact_sensitive_text;
 pub use run_limit::{MAX_CONCURRENT_RUNS, RunQuota};
 pub use scope_session::{ScopeSession, SessionEntry};
 pub use scope_settings::ScopeSettings;
@@ -63,7 +58,7 @@ pub use settings::{
 };
 pub use text::{
     DEFAULT_REASONING_MAX_CHARS, DEFAULT_TEXT_MAX_CHARS, TextFormat, TextRenderOptions,
-    mask_emails, render_text,
+    mask_emails, render_conversation_text, render_text,
 };
 pub use workspace_policy::{
     WorkspaceAccess, WorkspaceConcurrencyPolicy, WorkspaceLease, WorkspaceLeaseManager,

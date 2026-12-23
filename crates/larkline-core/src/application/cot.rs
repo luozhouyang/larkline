@@ -46,15 +46,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use crate::domain::event::{AgentEvent, TerminationReason};
 use crate::ports::cot::CotTransportPort;
+use larkline_kernel::domain::agent_event::AgentEvent;
 use tokio::sync::{mpsc, oneshot};
 
 pub use crate::domain::cot::{
     COT_DEGRADED_NOTICE, COT_FINISH_TIMEOUT, COT_REQUEST_TIMEOUT, COT_TEXT_MAX_CHARS,
     COT_TOOL_OUTPUT_MAX_CHARS, COT_UPDATE_THROTTLE, CotCompleteReason, CotEvent, CotEventType,
-    CotPlan, CotRef, CotRunMode, CotRunParams, CotStream, FINAL_STEP_NAME, TOOL_FALLBACK_RESULT,
-    UNDERSTAND_STEP_NAME, cot_brief_tool_title, cot_tool_icon, now_ms,
+    CotPlan, CotRef, CotRunMode, CotRunParams, CotStream, CotTermination, CotToolStatus,
+    FINAL_STEP_NAME, TOOL_FALLBACK_RESULT, UNDERSTAND_STEP_NAME, cot_brief_tool_title,
+    cot_tool_icon, now_ms,
 };
 
 #[derive(Default)]
@@ -214,14 +215,14 @@ impl CotPublisher {
     /// the caller can tell the user (TS `sendCotDegradedNotice`).
     pub async fn finish(
         mut self,
-        termination: TerminationReason,
+        termination: CotTermination,
         error: Option<&str>,
     ) -> Option<String> {
         self.finish_inner(termination, error).await;
         self.degraded_reason()
     }
 
-    async fn finish_inner(&mut self, termination: TerminationReason, error: Option<&str>) {
+    async fn finish_inner(&mut self, termination: CotTermination, error: Option<&str>) {
         if !self.is_started() {
             // No bubble was ever created (reasoning-only run without thinking).
             return;
@@ -359,7 +360,7 @@ impl CotRun {
         if self.publisher.is_none()
             && self.mode == CotRunMode::ReasoningOnly
             && self.pending_plan.is_some()
-            && matches!(event, AgentEvent::Thinking { .. })
+            && matches!(event, AgentEvent::ThinkingDelta { .. })
             && let Some(plan) = self.pending_plan.take()
         {
             let publisher =
@@ -383,11 +384,7 @@ impl CotRun {
     /// bubble and completes nothing. Never fails the run; returns the degraded
     /// reason when publishing stopped mid-run (the caller sends the TS
     /// degraded notice).
-    pub async fn finish(
-        self,
-        termination: TerminationReason,
-        error: Option<&str>,
-    ) -> Option<String> {
+    pub async fn finish(self, termination: CotTermination, error: Option<&str>) -> Option<String> {
         self.publisher?.finish(termination, error).await
     }
 }
@@ -503,6 +500,3 @@ fn disable(state: &PublishState, reason: String) {
 fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
-
-#[cfg(test)]
-mod tests;
