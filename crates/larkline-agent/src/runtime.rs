@@ -62,10 +62,22 @@ impl AgentEventSink for ManagedEventSink {
             _ => None,
         };
         let session_ended = matches!(event.event, AgentEvent::SessionEnded);
+        let process_exit = match &event.event {
+            AgentEvent::TurnFailed { error }
+                if error.kind == Some(AgentErrorKind::ProcessExited) =>
+            {
+                Some(error.clone())
+            }
+            _ => None,
+        };
         // Update manager accounting before forwarding: consumers may react to
         // a terminal event immediately and end the session, which must not
         // observe the turn as still active or park it as Unknown.
-        if let (Some(status), Some(turn_id)) = (terminal, event.turn_id.as_ref()) {
+        if let Some(error) = process_exit {
+            let _ = self
+                .manager
+                .notify_process_exit(&self.runtime_id, Some(error));
+        } else if let (Some(status), Some(turn_id)) = (terminal, event.turn_id.as_ref()) {
             let _ = self
                 .manager
                 .complete_turn(&self.runtime_id, turn_id, status);
@@ -170,6 +182,11 @@ impl AgentDriver for ManagedDriver {
             }
             Err(error) => {
                 let _ = self.cleanup_failed_start(&session_id);
+                if error.kind == Some(AgentErrorKind::ProcessExited) {
+                    let _ = self
+                        .manager
+                        .notify_process_exit(&self.runtime_id, Some(error.clone()));
+                }
                 Err(error)
             }
         }
@@ -219,6 +236,11 @@ impl AgentDriver for ManagedDriver {
             }
             Err(error) => {
                 let _ = self.cleanup_failed_start(&session_id);
+                if error.kind == Some(AgentErrorKind::ProcessExited) {
+                    let _ = self
+                        .manager
+                        .notify_process_exit(&self.runtime_id, Some(error.clone()));
+                }
                 Err(error)
             }
         }
@@ -243,9 +265,15 @@ impl AgentDriver for ManagedDriver {
         match self.inner.send_message(session, request).await {
             Ok(handle) => Ok(handle),
             Err(error) => {
-                let _ = self
-                    .manager
-                    .complete_turn(&self.runtime_id, &turn_id, TurnStatus::Failed);
+                if error.kind == Some(AgentErrorKind::ProcessExited) {
+                    let _ = self
+                        .manager
+                        .notify_process_exit(&self.runtime_id, Some(error.clone()));
+                } else {
+                    let _ =
+                        self.manager
+                            .complete_turn(&self.runtime_id, &turn_id, TurnStatus::Failed);
+                }
                 Err(error)
             }
         }

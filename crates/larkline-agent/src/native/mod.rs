@@ -563,20 +563,39 @@ impl PreparedNativeRun for LineRun {
                     self.eof_handled = true;
                     let exit_status = self.process.wait_child().await;
                     let mut events = self.translator.finish();
-                    if events.is_empty() && !self.terminal_seen {
-                        if let Some(status) = exit_status
-                            && !status.success()
-                        {
-                            events.push(AgentEvent::TurnFailed {
-                                error: AgentError::with_kind(
-                                    AgentErrorKind::ProcessExited,
-                                    format!(
-                                        "agent process exited before a terminal event ({status})"
-                                    ),
-                                ),
-                            });
-                        } else {
-                            events.push(AgentEvent::TurnCompleted);
+                    if !self.terminal_seen {
+                        match exit_status.filter(|status| !status.success()) {
+                            Some(status) => {
+                                if let Some(error) = events.iter_mut().find_map(|event| match event
+                                {
+                                    AgentEvent::TurnFailed { error } => Some(error),
+                                    _ => None,
+                                }) {
+                                    if error.kind != Some(AgentErrorKind::ProcessExited) {
+                                        error.kind = Some(AgentErrorKind::ProcessExited);
+                                        if !error.message.contains("exited") {
+                                            error.message = format!(
+                                                "{} (agent process exited: {status})",
+                                                error.message
+                                            );
+                                        }
+                                    }
+                                } else if events.is_empty() {
+                                    events.push(AgentEvent::TurnFailed {
+                                        error: AgentError::with_kind(
+                                            AgentErrorKind::ProcessExited,
+                                            format!(
+                                                "agent process exited before a terminal event ({status})"
+                                            ),
+                                        ),
+                                    });
+                                }
+                            }
+                            None => {
+                                if events.is_empty() {
+                                    events.push(AgentEvent::TurnCompleted);
+                                }
+                            }
                         }
                     }
                     if events.is_empty() {

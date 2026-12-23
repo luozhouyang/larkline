@@ -409,6 +409,20 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":3,"output_tokens
         "{}",
         error.message
     );
+    assert!(
+        crash_runtime
+            .runtime_manager()
+            .runtime_infos()
+            .iter()
+            .all(|info| !info.alive),
+        "process exit must mark the runtime dead"
+    );
+    assert!(
+        crash_runtime
+            .runtime_manager()
+            .is_unknown_turn(&TurnId::from("turn-crash")),
+        "crashed turn must be parked unknown for replay protection"
+    );
 }
 
 #[tokio::test]

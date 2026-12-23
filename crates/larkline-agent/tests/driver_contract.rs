@@ -681,3 +681,88 @@ async fn runtime_manager_enforces_session_turn_limits_with_lifecycle_release() {
     );
     driver.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn process_exit_notification_marks_runtime_dead_and_rebuilds_next_driver() {
+    use larkline_agent::RuntimeLimits;
+    use larkline_agent::fake_driver::FakeTurnScript;
+    use larkline_agent::runtime_manager::RuntimeNotification;
+
+    let temp = tempfile::tempdir().unwrap();
+    let binary = dummy_binary(temp.path(), "claude-crash");
+    let profile = ProfileConfig {
+        agents: Some(AgentsConfig {
+            enabled: Some(vec![AgentKind::Claude]),
+            ..AgentsConfig::default()
+        }),
+        ..ProfileConfig::default()
+    };
+    let runtime = DriverAgentRuntime::new(
+        profile,
+        BTreeMap::from([(AgentKind::Claude, binary)]),
+        Arc::new(DriverRegistry::new()),
+    )
+    .with_runtime_limits(RuntimeLimits::new(4, 4));
+    let fake = Arc::new(FakeAgentDriver::with_kind(AgentKind::Claude));
+    runtime.register_driver(AgentKind::Claude, fake.clone() as Arc<dyn AgentDriver>);
+    let mut notifications = runtime.runtime_manager().subscribe();
+
+    let driver = runtime
+        .driver(AgentKind::Claude, Some(temp.path()))
+        .await
+        .unwrap();
+    let first_runtime = runtime.runtime_manager().runtime_ids()[0].clone();
+    let sink = Arc::new(RecordingEventSink::default());
+    let session = driver
+        .start_session(start_request(
+            AgentKind::Claude,
+            "session-crash",
+            Arc::clone(&sink),
+        ))
+        .await
+        .unwrap();
+    fake.push_script(FakeTurnScript::new().crash("segfault"));
+    let turn = driver
+        .send_message(&session, send_request("turn-crash", "hello"))
+        .await
+        .unwrap();
+    wait_for_event(&sink, |event| {
+        matches!(
+            event,
+            AgentEvent::TurnFailed { error }
+                if error.kind == Some(larkline_kernel::domain::error::AgentErrorKind::ProcessExited)
+        )
+    })
+    .await;
+    let notification = tokio::time::timeout(Duration::from_secs(2), notifications.recv())
+        .await
+        .expect("process-exit notification")
+        .unwrap();
+    let RuntimeNotification::ProcessExited(exit) = notification else {
+        panic!("expected process-exit notification");
+    };
+    assert_eq!(exit.runtime_id, first_runtime);
+    assert!(exit.error.is_some());
+    assert!(
+        exit.interrupted_turns
+            .iter()
+            .any(|interrupted| interrupted.turn_id == turn.turn_id),
+        "crashed runtime must report its interrupted turn"
+    );
+    assert!(runtime.runtime_manager().is_unknown_turn(&turn.turn_id));
+    assert!(!runtime.runtime_manager().is_runtime_alive(&first_runtime));
+
+    let replacement = runtime
+        .driver(AgentKind::Claude, Some(temp.path()))
+        .await
+        .unwrap();
+    assert!(!Arc::ptr_eq(&driver, &replacement));
+    let ids = runtime.runtime_manager().runtime_ids();
+    assert_eq!(ids.len(), 2);
+    let second_runtime = ids
+        .into_iter()
+        .find(|runtime_id| runtime_id != &first_runtime)
+        .expect("replacement runtime");
+    assert!(runtime.runtime_manager().is_runtime_alive(&second_runtime));
+    runtime.close_all().await;
+}

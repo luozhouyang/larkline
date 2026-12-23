@@ -1961,7 +1961,8 @@ async fn run_omp_turn(
                             let envelope = emitter.emit(
                                 Some(turn_id.clone()),
                                 UnifiedEvent::TurnFailed {
-                                    error: AgentError::new(
+                                    error: AgentError::with_kind(
+                                        AgentErrorKind::ProcessExited,
                                         "omp process exited before a terminal event",
                                     ),
                                 },
