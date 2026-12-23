@@ -15,7 +15,8 @@ use larkline_kernel::config::AgentKind;
 use larkline_kernel::domain::agent_event::{AgentEvent, AgentEventEnvelope};
 use larkline_kernel::domain::{
     AgentError, AgentErrorKind, AgentSession, AgentSessionRecordId, AgentSessionStatus,
-    AgentTransport, ProfileId, ProviderId, Resumability, SessionId, Turn, TurnId, TurnStatus,
+    AgentTransport, EventId, ProfileId, ProviderId, Resumability, SessionId, Turn, TurnId,
+    TurnStatus,
 };
 
 use crate::application::events::{
@@ -53,6 +54,7 @@ pub struct DurableRuntime {
     pub ownership: EventOwnership,
     pub ingestor: Arc<EventIngestor>,
     pub dispatcher: Arc<EventDispatcher>,
+    transactions: Option<Arc<dyn DurableTransactionPort>>,
 }
 
 /// Result of beginning one durable run.
@@ -64,12 +66,16 @@ pub enum BeginRun {
 }
 
 /// Read-only durable counts surfaced by in-chat `/doctor`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DurableDiagnostics {
     pub outbox_pending: usize,
     pub outbox_dead_letters: usize,
     pub interactions_pending: usize,
     pub turns_unknown: usize,
+    pub oldest_outbox_age_secs: Option<i64>,
+    pub oldest_interaction_age_secs: Option<i64>,
+    pub unknown_turn_ids: Vec<String>,
+    pub dead_letter_recent: Vec<String>,
 }
 
 impl DurableRuntime {
@@ -138,7 +144,12 @@ impl DurableRuntime {
             ownership,
             ingestor: Arc::new(ingestor),
             dispatcher: Arc::new(EventDispatcher::new()),
+            transactions,
         }
+    }
+
+    pub fn transactions(&self) -> Option<Arc<dyn DurableTransactionPort>> {
+        self.transactions.clone()
     }
 
     pub fn backpressure_status(&self) -> BackpressureStatus {
@@ -147,15 +158,51 @@ impl DurableRuntime {
 
     /// Aggregate pending outbox/interactions and unknown turns for diagnostics.
     pub async fn diagnostics(&self) -> Result<DurableDiagnostics, RepositoryError> {
+        let now = Utc::now();
         let outbox_pending = self.outbox.pending_count().await?;
         let outbox_dead_letters = self.outbox.dead_letter_count().await?;
-        let interactions_pending = self.interactions.list_pending().await?.len();
+        let pending_interactions = self.interactions.list_pending().await?;
+        let interactions_pending = pending_interactions.len();
+        let oldest_interaction_age_secs = pending_interactions
+            .iter()
+            .map(|interaction| interaction.requested_at)
+            .min()
+            .map(|requested_at| (now - requested_at).num_seconds().max(0));
+        let oldest_outbox_age_secs = self
+            .outbox
+            .oldest_active_created_at()
+            .await?
+            .map(|created_at| (now - created_at).num_seconds().max(0));
         let turns_unknown = self.turns.count_unknown().await?;
+        let unknown_turn_ids = self
+            .turns
+            .unknown_ids(5)
+            .await?
+            .into_iter()
+            .map(|id| id.as_str().to_string())
+            .collect();
+        let dead_letter_recent = self
+            .outbox
+            .dead_letters(5)
+            .await?
+            .into_iter()
+            .map(|entry| {
+                format!(
+                    "{}: {}",
+                    entry.id,
+                    entry.last_error.as_deref().unwrap_or("-")
+                )
+            })
+            .collect();
         Ok(DurableDiagnostics {
             outbox_pending,
             outbox_dead_letters,
             interactions_pending,
             turns_unknown,
+            oldest_outbox_age_secs,
+            oldest_interaction_age_secs,
+            unknown_turn_ids,
+            dead_letter_recent,
         })
     }
 
@@ -193,6 +240,34 @@ impl DurableRuntime {
             sent_at: None,
         };
         self.outbox.enqueue(&entry).await
+    }
+
+    /// Build the deterministic final-reply outbox entry for a turn. The
+    /// aggregate key and id are derived from the turn id so retries cannot
+    /// enqueue a second final reply.
+    pub fn final_platform_effect_entry(
+        &self,
+        profile_id: &str,
+        turn_id: &str,
+        destination: &str,
+        payload: serde_json::Value,
+    ) -> OutboxEntry {
+        let now = Utc::now();
+        OutboxEntry {
+            id: format!("outbox-final-{turn_id}"),
+            profile_id: ProfileId::new(profile_id),
+            conversation_id: None,
+            aggregate_id: format!("{turn_id}:final"),
+            aggregate_version: 1,
+            destination: destination.to_string(),
+            payload,
+            status: crate::domain::durable::OutboxStatus::Pending,
+            attempts: 0,
+            next_attempt_at: None,
+            last_error: None,
+            created_at: now,
+            sent_at: None,
+        }
     }
 
     /// Allocate run identifiers and durably create the session/turn records.
@@ -268,6 +343,13 @@ impl DurableRuntime {
     }
 }
 
+/// Result of persisting a terminal turn and its final reply outbox entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TurnFinalization {
+    pub turn_updated: bool,
+    pub outbox_enqueued: bool,
+}
+
 pub struct DurableRun {
     runtime: DurableRuntime,
     session_id: SessionId,
@@ -297,6 +379,17 @@ impl DurableRun {
 
     pub fn interaction_timeout(&self) -> Duration {
         self.interaction_timeout
+    }
+
+    /// Synchronize the in-memory turn status after a transaction port updated
+    /// the durable row (for example waiting-for-permission transitions).
+    pub(crate) fn set_tracked_status(&mut self, next: TurnStatus) {
+        if self.status.is_terminal() {
+            return;
+        }
+        if self.status == next || self.status.can_transition_to(next) {
+            self.status = next;
+        }
     }
 
     pub fn conversation_view(&self) -> Option<Arc<ConversationView>> {
@@ -340,6 +433,98 @@ impl DurableRun {
             }
         }
         Ok(())
+    }
+
+    /// Append a terminal event without changing the durable turn status yet.
+    /// The caller must finalize the turn with [`Self::finalize_with_outbox`]
+    /// (or [`Self::finish`]) so the terminal status and final reply outbox
+    /// entry can commit atomically.
+    pub async fn record_deferred_terminal(
+        &mut self,
+        mut envelope: AgentEventEnvelope,
+    ) -> Result<(), EventPipelineError> {
+        let (outcome, _) = self
+            .runtime
+            .ingestor
+            .ingest_with_turn_transition(envelope.clone(), None)
+            .await?;
+        envelope.sequence = outcome.sequence();
+        let _ = self.runtime.dispatcher.dispatch(&envelope).await;
+        Ok(())
+    }
+
+    /// Build and append a deferred terminal event produced by Core itself.
+    pub async fn record_deferred_terminal_event(
+        &mut self,
+        event: AgentEvent,
+        native: Option<larkline_kernel::domain::NativeEventPayload>,
+    ) -> Result<(), EventPipelineError> {
+        let envelope = AgentEventEnvelope {
+            event_id: EventId::new(format!("evt-{}", uuid::Uuid::new_v4())),
+            session_id: self.session_id.clone(),
+            agent_session_id: self.agent_session_id.clone(),
+            turn_id: Some(self.turn_id.clone()),
+            provider_id: self.provider_id.clone(),
+            sequence: 0,
+            occurred_at: Utc::now(),
+            event,
+            native,
+        };
+        self.record_deferred_terminal(envelope).await
+    }
+
+    /// Atomically transition the turn to its terminal state and enqueue the
+    /// deterministic final-reply outbox entry. Without a transaction port this
+    /// falls back to separate turn and outbox writes.
+    pub async fn finalize_with_outbox(
+        &mut self,
+        profile_id: &str,
+        destination: &str,
+        payload: serde_json::Value,
+        status: TurnStatus,
+        error: Option<&AgentError>,
+    ) -> Result<TurnFinalization, RepositoryError> {
+        if !status.is_terminal() {
+            return Err(RepositoryError::new(
+                "finalize_with_outbox requires a terminal status",
+            ));
+        }
+        let entry = self.runtime.final_platform_effect_entry(
+            profile_id,
+            self.turn_id.as_str(),
+            destination,
+            payload,
+        );
+        let transition = TurnTransition {
+            turn_id: self.turn_id.clone(),
+            expected: self.status,
+            next: status,
+            error: error.cloned(),
+        };
+        if let Some(transactions) = self.runtime.transactions() {
+            let result = transactions
+                .finalize_turn_with_outbox(&transition, &entry)
+                .await?;
+            if result.turn_updated {
+                self.status = status;
+                self.runtime.ownership.remove_turn(&self.turn_id);
+            }
+            Ok(TurnFinalization {
+                turn_updated: result.turn_updated,
+                outbox_enqueued: result.outbox_enqueued,
+            })
+        } else {
+            self.transition_turn(status, error).await;
+            let turn_updated = self.status == status;
+            let outbox_enqueued = self.runtime.outbox.enqueue(&entry).await?;
+            if turn_updated {
+                self.runtime.ownership.remove_turn(&self.turn_id);
+            }
+            Ok(TurnFinalization {
+                turn_updated,
+                outbox_enqueued,
+            })
+        }
     }
 
     /// Record an event produced by Core itself (timeout/cancel/failure).
@@ -566,15 +751,13 @@ mod diagnostics_tests {
         .unwrap();
 
         let diagnostics = durable.diagnostics().await.unwrap();
-        assert_eq!(
-            diagnostics,
-            DurableDiagnostics {
-                outbox_pending: 1,
-                outbox_dead_letters: 1,
-                interactions_pending: 1,
-                turns_unknown: 1,
-            }
-        );
+        assert_eq!(diagnostics.outbox_pending, 1);
+        assert_eq!(diagnostics.outbox_dead_letters, 1);
+        assert_eq!(diagnostics.interactions_pending, 1);
+        assert_eq!(diagnostics.turns_unknown, 1);
+        assert_eq!(diagnostics.unknown_turn_ids, vec!["turn-unknown"]);
+        assert!(diagnostics.oldest_outbox_age_secs.is_some());
+        assert!(diagnostics.oldest_interaction_age_secs.is_some());
     }
     #[tokio::test]
     async fn process_exit_maps_to_unknown_and_final_failed_does_not_overwrite() {

@@ -32,10 +32,12 @@ use larkline_kernel::domain::interaction::{
     QuestionResponse, UserQuestion,
 };
 use larkline_kernel::domain::permission::PermissionOptionKind;
-use larkline_kernel::domain::{AgentSessionRecordId, InteractionId, ProviderId, SessionId, TurnId};
+use larkline_kernel::domain::{
+    AgentSessionRecordId, InteractionId, ProviderId, SessionId, TurnId, TurnStatus,
+};
 use larkline_kernel::ports::{Clock, SystemClock};
 
-use crate::ports::durable::InteractionRepository;
+use crate::ports::durable::{DurableTransactionPort, InteractionRepository, TurnTransition};
 use crate::ports::owner::AdminPolicy;
 use crate::ports::repositories::RepositoryError;
 
@@ -436,6 +438,13 @@ pub fn allow_always_scope(request: &PermissionRequest) -> String {
     )
 }
 
+fn waiting_status_for_payload(payload: &InteractionPayload) -> TurnStatus {
+    match payload {
+        InteractionPayload::Permission(_) => TurnStatus::WaitingForPermission,
+        InteractionPayload::Question(_) => TurnStatus::WaitingForUserInput,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct StoredContext {
     context: InteractionContext,
@@ -454,6 +463,7 @@ struct ResolvedChoice {
 #[derive(Clone)]
 pub struct PermissionManager {
     repository: Arc<dyn InteractionRepository>,
+    transactions: Option<Arc<dyn DurableTransactionPort>>,
     clock: Arc<dyn Clock>,
     admin_policy: Option<Arc<dyn AdminPolicy>>,
     dm_policy: Option<Arc<dyn DmApprovalPolicy>>,
@@ -479,6 +489,7 @@ impl PermissionManager {
     pub fn new(repository: Arc<dyn InteractionRepository>) -> Self {
         Self {
             repository,
+            transactions: None,
             clock: Arc::new(SystemClock),
             admin_policy: None,
             dm_policy: None,
@@ -487,6 +498,11 @@ impl PermissionManager {
             contexts: Arc::new(Mutex::new(HashMap::new())),
             default_timeout: Duration::seconds(DEFAULT_INTERACTION_TIMEOUT_SECS),
         }
+    }
+
+    pub fn with_transactions(mut self, transactions: Arc<dyn DurableTransactionPort>) -> Self {
+        self.transactions = Some(transactions);
+        self
     }
 
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
@@ -844,8 +860,13 @@ impl PermissionManager {
                 provider_option_id: deny_option.clone(),
             };
             let applied = self
-                .repository
-                .resolve(id, InteractionStatus::Expired, None, Some(&response), now)
+                .resolve_repository(
+                    &interaction,
+                    InteractionStatus::Expired,
+                    None,
+                    Some(&response),
+                    now,
+                )
                 .await?;
             self.audit_from_interaction_with_context(
                 &interaction,
@@ -960,9 +981,8 @@ impl PermissionManager {
             provider_option_id: choice.provider_option_id.clone(),
         };
         let applied = self
-            .repository
-            .resolve(
-                id,
+            .resolve_repository(
+                &interaction,
                 InteractionStatus::Responded,
                 Some(responder_user_id),
                 Some(&response),
@@ -1135,8 +1155,13 @@ impl PermissionManager {
                 reason: "expired".to_string(),
             };
             let applied = self
-                .repository
-                .resolve(id, InteractionStatus::Expired, None, Some(&expired), now)
+                .resolve_repository(
+                    &interaction,
+                    InteractionStatus::Expired,
+                    None,
+                    Some(&expired),
+                    now,
+                )
                 .await?;
             self.audit_from_interaction_with_context(
                 &interaction,
@@ -1241,9 +1266,8 @@ impl PermissionManager {
 
         let repo_response = InteractionResponse::Question(response.clone());
         let applied = self
-            .repository
-            .resolve(
-                id,
+            .resolve_repository(
+                &interaction,
                 InteractionStatus::Responded,
                 Some(responder_user_id),
                 Some(&repo_response),
@@ -1332,8 +1356,13 @@ impl PermissionManager {
             reason: reason.to_string(),
         };
         let cancelled = self
-            .repository
-            .resolve(id, InteractionStatus::Cancelled, None, Some(&response), now)
+            .resolve_repository(
+                &interaction,
+                InteractionStatus::Cancelled,
+                None,
+                Some(&response),
+                now,
+            )
             .await?;
         let stored = self.context_for(id);
         if cancelled {
@@ -1458,9 +1487,8 @@ impl PermissionManager {
                 InteractionPayload::Question(_) => (None, None, None),
             };
             let applied = self
-                .repository
-                .resolve(
-                    &interaction.id,
+                .resolve_repository(
+                    &interaction,
                     InteractionStatus::Expired,
                     None,
                     Some(&response),
@@ -1510,9 +1538,8 @@ impl PermissionManager {
                 reason: reason.to_string(),
             };
             let cancelled = self
-                .repository
-                .resolve(
-                    &interaction.id,
+                .resolve_repository(
+                    &interaction,
                     InteractionStatus::Cancelled,
                     None,
                     Some(&response),
@@ -1555,7 +1582,19 @@ impl PermissionManager {
         if self.repository.get(&pending.id).await?.is_some() {
             return Err(PermissionError::InteractionExists(pending.id));
         }
-        self.repository.insert(&pending).await?;
+        if let Some(transactions) = &self.transactions {
+            let transition = TurnTransition {
+                turn_id: pending.turn_id.clone(),
+                expected: TurnStatus::Running,
+                next: waiting_status_for_payload(&pending.payload),
+                error: None,
+            };
+            transactions
+                .insert_interaction_with_turn_transition(&pending, Some(&transition))
+                .await?;
+        } else {
+            self.repository.insert(&pending).await?;
+        }
         self.contexts
             .lock()
             .map(|mut contexts| {
@@ -1569,6 +1608,46 @@ impl PermissionManager {
             })
             .ok();
         Ok(())
+    }
+
+    async fn resolve_repository(
+        &self,
+        interaction: &PendingInteraction,
+        status: InteractionStatus,
+        responder_user_id: Option<&str>,
+        response: Option<&InteractionResponse>,
+        responded_at: DateTime<Utc>,
+    ) -> Result<bool, PermissionError> {
+        if let Some(transactions) = &self.transactions {
+            let transition = TurnTransition {
+                turn_id: interaction.turn_id.clone(),
+                expected: waiting_status_for_payload(&interaction.payload),
+                next: TurnStatus::Running,
+                error: None,
+            };
+            let result = transactions
+                .resolve_interaction_with_turn_transition(
+                    &interaction.id,
+                    status,
+                    responder_user_id,
+                    response,
+                    responded_at,
+                    Some(&transition),
+                )
+                .await?;
+            Ok(result.changed)
+        } else {
+            Ok(self
+                .repository
+                .resolve(
+                    &interaction.id,
+                    status,
+                    responder_user_id,
+                    response,
+                    responded_at,
+                )
+                .await?)
+        }
     }
 
     fn now(&self) -> DateTime<Utc> {
@@ -2946,6 +3025,96 @@ mod tests {
         assert_eq!(
             repo.get_row(&request.id).unwrap().status,
             InteractionStatus::Pending
+        );
+    }
+
+    #[tokio::test]
+    async fn transactional_permission_and_question_track_waiting_turn_states() {
+        use crate::ports::durable::{
+            DurableTransactionPort, InteractionRepository, TurnRepository,
+        };
+        use crate::test_support::TestDurableStore;
+        use larkline_kernel::domain::Turn;
+
+        let store = Arc::new(TestDurableStore::default());
+        let turn = Turn {
+            id: TurnId::new("turn-wait"),
+            session_id: SessionId::new("session-1"),
+            agent_session_id: AgentSessionRecordId::new("agent-session-1"),
+            sequence: 1,
+            status: TurnStatus::Running,
+            idempotency_key: "key-wait".to_string(),
+            started_at: None,
+            completed_at: None,
+            error: None,
+        };
+        TurnRepository::insert(store.as_ref(), &turn).await.unwrap();
+        let transactions: Arc<dyn DurableTransactionPort> = store.clone();
+        let manager = PermissionManager::new(store.clone() as Arc<dyn InteractionRepository>)
+            .with_transactions(transactions)
+            .with_clock(Arc::new(TestClock::new(BASE_MS)));
+
+        let request = permission_request("p-wait", "turn-wait", PermissionKind::Command, None);
+        manager
+            .create_permission(request.clone(), "initiator")
+            .await
+            .unwrap();
+        assert_eq!(
+            TurnRepository::get(store.as_ref(), &turn.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TurnStatus::WaitingForPermission
+        );
+        let resolution = manager
+            .resolve_permission(
+                &request.id,
+                "initiator",
+                PermissionDecision::AllowOnce,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(resolution.applied);
+        assert_eq!(
+            TurnRepository::get(store.as_ref(), &turn.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TurnStatus::Running
+        );
+
+        let question = question_request("q-wait", "turn-wait");
+        manager
+            .create_question(question.clone(), "initiator")
+            .await
+            .unwrap();
+        assert_eq!(
+            TurnRepository::get(store.as_ref(), &turn.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TurnStatus::WaitingForUserInput
+        );
+        let cancelled = manager
+            .cancel(
+                &question.id,
+                "test cancellation",
+                InteractionSource::Cancellation,
+            )
+            .await
+            .unwrap();
+        assert!(cancelled.cancelled);
+        assert_eq!(
+            TurnRepository::get(store.as_ref(), &turn.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TurnStatus::Running
         );
     }
 }

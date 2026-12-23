@@ -571,6 +571,11 @@ impl AgentRuntime for DriverAgentRuntime {
             .unwrap_or_else(|| larkline_kernel::domain::static_capabilities(kind))
     }
 
+    fn snapshot_cache_age_secs(&self, kind: AgentKind) -> Option<i64> {
+        self.manager
+            .latest_snapshot_age_secs(&ProviderId::from_agent_kind(kind))
+    }
+
     async fn runtime_snapshot(
         &self,
         kind: AgentKind,

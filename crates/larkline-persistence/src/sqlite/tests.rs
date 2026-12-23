@@ -1592,6 +1592,16 @@ fn diagnostics_reports_schema_counts_without_async() {
         )
         .await
         .unwrap();
+        let mut dead = outbox_entry(
+            "o-dead-diag",
+            "feishu:card",
+            "t-dead",
+            1,
+            OutboxStatus::DeadLetter,
+            None,
+        );
+        dead.last_error = Some("boom".to_string());
+        OutboxRepository::enqueue(&store, &dead).await.unwrap();
         OutboxRepository::enqueue(
             &store,
             &outbox_entry(
@@ -1661,6 +1671,19 @@ fn diagnostics_reports_schema_counts_without_async() {
     assert_eq!(diagnostics.outbox_sending, 1);
     assert_eq!(diagnostics.interactions_pending, 1);
     assert_eq!(diagnostics.turns_unknown, 1);
+    assert_eq!(diagnostics.outbox_dead_letter, 1);
+    assert!(
+        diagnostics
+            .oldest_outbox_age_secs
+            .is_some_and(|age| age > 0)
+    );
+    assert!(
+        diagnostics
+            .oldest_interaction_age_secs
+            .is_some_and(|age| age > 0)
+    );
+    assert_eq!(diagnostics.unknown_turn_ids, vec!["turn-unknown-diag"]);
+    assert_eq!(diagnostics.dead_letter_recent, vec!["o-dead-diag: boom"]);
 }
 
 #[tokio::test]
@@ -1936,5 +1959,525 @@ async fn event_and_turn_transition_are_atomic_across_failure_and_restart() {
             .unwrap()
             .status,
         TurnStatus::Completed
+    );
+}
+
+#[tokio::test]
+async fn interaction_and_turn_waiting_transition_are_atomic_across_failure_and_restart() {
+    use larkline_core::ports::durable::{
+        DurableTransactionPort, InteractionRepository, TurnRepository, TurnTransition,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("runtime.db");
+    let store = SqliteStore::open(&db_path).unwrap();
+    TurnRepository::insert(
+        &store,
+        &turn("turn-1", "key-int-tx", 1, TurnStatus::Running),
+    )
+    .await
+    .unwrap();
+    let pending = interaction("int-1", "turn-1", None);
+    let wait = TurnTransition {
+        turn_id: TurnId::new("turn-1"),
+        expected: TurnStatus::Running,
+        next: TurnStatus::WaitingForUserInput,
+        error: None,
+    };
+    let resume = TurnTransition {
+        turn_id: TurnId::new("turn-1"),
+        expected: TurnStatus::WaitingForUserInput,
+        next: TurnStatus::Running,
+        error: None,
+    };
+    store
+        .lock_conn()
+        .execute_batch(
+            "CREATE TRIGGER fail_wait_update BEFORE UPDATE ON turns \
+             BEGIN SELECT RAISE(ABORT, 'injected waiting transition failure'); END;",
+        )
+        .unwrap();
+    let failed = store
+        .insert_interaction_with_turn_transition(&pending, Some(&wait))
+        .await;
+    assert!(failed.is_err());
+    assert!(
+        InteractionRepository::get(&store, &pending.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "interaction insert must roll back when the turn transition fails"
+    );
+    assert_eq!(
+        TurnRepository::get(&store, &TurnId::new("turn-1"))
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Running
+    );
+
+    store
+        .lock_conn()
+        .execute_batch("DROP TRIGGER fail_wait_update;")
+        .unwrap();
+    let inserted = store
+        .insert_interaction_with_turn_transition(&pending, Some(&wait))
+        .await
+        .unwrap();
+    assert!(inserted.changed);
+    assert!(inserted.turn_updated);
+    assert_eq!(
+        TurnRepository::get(&store, &TurnId::new("turn-1"))
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::WaitingForUserInput
+    );
+
+    store
+        .lock_conn()
+        .execute_batch(
+            "CREATE TRIGGER fail_resume_update BEFORE UPDATE ON turns \
+             BEGIN SELECT RAISE(ABORT, 'injected resume transition failure'); END;",
+        )
+        .unwrap();
+    let response = InteractionResponse::Cancelled {
+        reason: "interrupted".to_string(),
+    };
+    let failed = store
+        .resolve_interaction_with_turn_transition(
+            &pending.id,
+            InteractionStatus::Cancelled,
+            None,
+            Some(&response),
+            ts(3),
+            Some(&resume),
+        )
+        .await;
+    assert!(failed.is_err());
+    assert_eq!(
+        InteractionRepository::get(&store, &pending.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        InteractionStatus::Pending
+    );
+    assert_eq!(
+        TurnRepository::get(&store, &TurnId::new("turn-1"))
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::WaitingForUserInput
+    );
+
+    store
+        .lock_conn()
+        .execute_batch("DROP TRIGGER fail_resume_update;")
+        .unwrap();
+    let resolved = store
+        .resolve_interaction_with_turn_transition(
+            &pending.id,
+            InteractionStatus::Cancelled,
+            None,
+            Some(&response),
+            ts(4),
+            Some(&resume),
+        )
+        .await
+        .unwrap();
+    assert!(resolved.changed);
+    assert!(resolved.turn_updated);
+    drop(store);
+
+    let reopened = SqliteStore::open(&db_path).unwrap();
+    assert_eq!(
+        InteractionRepository::get(&reopened, &pending.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        InteractionStatus::Cancelled
+    );
+    assert_eq!(
+        TurnRepository::get(&reopened, &TurnId::new("turn-1"))
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Running
+    );
+}
+
+#[tokio::test]
+async fn final_turn_and_reply_outbox_commit_atomically_across_failure_and_restart() {
+    use larkline_core::ports::durable::{
+        DurableTransactionPort, OutboxRepository, TurnRepository, TurnTransition,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("runtime.db");
+    let store = SqliteStore::open(&db_path).unwrap();
+    TurnRepository::insert(
+        &store,
+        &turn("turn-final", "key-final-tx", 1, TurnStatus::Running),
+    )
+    .await
+    .unwrap();
+    let transition = TurnTransition {
+        turn_id: TurnId::new("turn-final"),
+        expected: TurnStatus::Running,
+        next: TurnStatus::Completed,
+        error: None,
+    };
+    let entry = outbox_entry(
+        "outbox-final-turn-final",
+        "chat-1",
+        "turn-final:final",
+        1,
+        OutboxStatus::Pending,
+        None,
+    );
+
+    // Failing turn update must roll back the outbox insert.
+    store
+        .lock_conn()
+        .execute_batch(
+            "CREATE TRIGGER fail_final_turn BEFORE UPDATE ON turns \
+             BEGIN SELECT RAISE(ABORT, 'injected final turn failure'); END;",
+        )
+        .unwrap();
+    let failed = store.finalize_turn_with_outbox(&transition, &entry).await;
+    assert!(failed.is_err());
+    assert!(
+        OutboxRepository::get(&store, &entry.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        TurnRepository::get(&store, &TurnId::new("turn-final"))
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Running
+    );
+    store
+        .lock_conn()
+        .execute_batch("DROP TRIGGER fail_final_turn;")
+        .unwrap();
+
+    // Failing outbox insert must roll back the turn completion.
+    store
+        .lock_conn()
+        .execute_batch(
+            "CREATE TRIGGER fail_final_outbox BEFORE INSERT ON outbox \
+             BEGIN SELECT RAISE(ABORT, 'injected final outbox failure'); END;",
+        )
+        .unwrap();
+    let failed = store.finalize_turn_with_outbox(&transition, &entry).await;
+    assert!(failed.is_err());
+    assert!(
+        OutboxRepository::get(&store, &entry.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        TurnRepository::get(&store, &TurnId::new("turn-final"))
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Running
+    );
+    store
+        .lock_conn()
+        .execute_batch("DROP TRIGGER fail_final_outbox;")
+        .unwrap();
+
+    let committed = store
+        .finalize_turn_with_outbox(&transition, &entry)
+        .await
+        .unwrap();
+    assert!(committed.turn_updated);
+    assert!(committed.outbox_enqueued);
+    drop(store);
+
+    let reopened = SqliteStore::open(&db_path).unwrap();
+    assert_eq!(
+        TurnRepository::get(&reopened, &TurnId::new("turn-final"))
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Completed
+    );
+    assert!(
+        OutboxRepository::get(&reopened, &entry.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn cleanup_prunes_expired_sessions_and_settled_outbox_with_audit_choice() {
+    use larkline_core::ports::durable::{
+        AgentSessionRepository, DurableMaintenancePort, EventRepository, InteractionRepository,
+        OutboxRepository, TurnRepository,
+    };
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    // Expired terminal session with turn/event/interaction audit rows.
+    AgentSessionRepository::upsert(
+        &store,
+        &agent_session("agent-old", AgentSessionStatus::Closed),
+    )
+    .await
+    .unwrap();
+    let mut old_turn = turn("turn-old", "key-old", 1, TurnStatus::Completed);
+    old_turn.agent_session_id = AgentSessionRecordId::new("agent-old");
+    TurnRepository::insert(&store, &old_turn).await.unwrap();
+    let mut old_event = event_envelope("evt-old", 1, "old");
+    old_event.agent_session_id = AgentSessionRecordId::new("agent-old");
+    EventRepository::append(&store, &old_event, ts(0))
+        .await
+        .unwrap();
+    let mut old_interaction = interaction("int-old", "turn-old", None);
+    old_interaction.agent_session_id = AgentSessionRecordId::new("agent-old");
+    InteractionRepository::insert(&store, &old_interaction)
+        .await
+        .unwrap();
+
+    // Expired-looking session whose turn is still active must never be pruned.
+    AgentSessionRepository::upsert(
+        &store,
+        &agent_session("agent-active", AgentSessionStatus::Active),
+    )
+    .await
+    .unwrap();
+    let mut active_turn = turn("turn-active", "key-active", 2, TurnStatus::Running);
+    active_turn.agent_session_id = AgentSessionRecordId::new("agent-active");
+    TurnRepository::insert(&store, &active_turn).await.unwrap();
+
+    // Recent terminal session is also retained.
+    AgentSessionRepository::upsert(
+        &store,
+        &agent_session("agent-recent", AgentSessionStatus::Closed),
+    )
+    .await
+    .unwrap();
+    let mut recent_turn = turn("turn-recent", "key-recent", 3, TurnStatus::Completed);
+    recent_turn.agent_session_id = AgentSessionRecordId::new("agent-recent");
+    TurnRepository::insert(&store, &recent_turn).await.unwrap();
+    let mut recent_event = event_envelope("evt-recent", 2, "recent");
+    recent_event.agent_session_id = AgentSessionRecordId::new("agent-recent");
+    EventRepository::append(&store, &recent_event, ts(2000))
+        .await
+        .unwrap();
+
+    store
+        .lock_conn()
+        .execute(
+            "UPDATE agent_sessions SET updated_at = '2000-01-01T00:00:00.000Z' \
+             WHERE id IN ('agent-old', 'agent-active')",
+            [],
+        )
+        .unwrap();
+
+    let old_sent = outbox_entry(
+        "outbox-sent-old",
+        "chat-1",
+        "agg-sent-old",
+        1,
+        OutboxStatus::Sent,
+        None,
+    );
+    let old_dead = outbox_entry(
+        "outbox-dead-old",
+        "chat-1",
+        "agg-dead-old",
+        1,
+        OutboxStatus::DeadLetter,
+        None,
+    );
+    let old_pending = outbox_entry(
+        "outbox-pending-old",
+        "chat-1",
+        "agg-pending-old",
+        1,
+        OutboxStatus::Pending,
+        None,
+    );
+    let mut recent_sent = outbox_entry(
+        "outbox-sent-recent",
+        "chat-1",
+        "agg-sent-recent",
+        1,
+        OutboxStatus::Sent,
+        None,
+    );
+    recent_sent.created_at = Utc::now();
+    for entry in [&old_sent, &old_dead, &old_pending, &recent_sent] {
+        OutboxRepository::enqueue(&store, entry).await.unwrap();
+    }
+
+    let cutoff = ts(1000);
+    let preview = store
+        .cleanup_before(Some(cutoff), Some(cutoff), true, true)
+        .await
+        .unwrap();
+    assert!(preview.dry_run);
+    assert_eq!(preview.sessions, 1);
+    assert_eq!(preview.turns, 1);
+    assert_eq!(preview.events, 1);
+    assert_eq!(preview.interactions, 1);
+    assert_eq!(preview.outbox, 2);
+    assert!(
+        AgentSessionRepository::get(&store, &AgentSessionRecordId::new("agent-old"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let retained = store
+        .cleanup_before(Some(cutoff), Some(cutoff), false, false)
+        .await
+        .unwrap();
+    assert!(!retained.audit_deleted);
+    assert_eq!(retained.sessions, 1);
+    assert_eq!(retained.turns, 0);
+    assert_eq!(retained.events, 0);
+    assert_eq!(retained.interactions, 0);
+    assert_eq!(retained.outbox, 2);
+    assert!(
+        AgentSessionRepository::get(&store, &AgentSessionRecordId::new("agent-old"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        TurnRepository::get(&store, &TurnId::new("turn-old"))
+            .await
+            .unwrap()
+            .is_some(),
+        "turn audit row must be retained when audit deletion is not requested"
+    );
+    assert!(
+        EventRepository::get(&store, &EventId::new("evt-old"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        InteractionRepository::get(&store, &InteractionId::new("int-old"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        AgentSessionRepository::get(&store, &AgentSessionRecordId::new("agent-active"))
+            .await
+            .unwrap()
+            .is_some(),
+        "session with a non-terminal turn must survive"
+    );
+    assert!(
+        AgentSessionRepository::get(&store, &AgentSessionRecordId::new("agent-recent"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        OutboxRepository::get(&store, &old_pending.id)
+            .await
+            .unwrap()
+            .is_some(),
+        "unsent outbox rows must never be pruned"
+    );
+    assert!(
+        OutboxRepository::get(&store, &recent_sent.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        OutboxRepository::get(&store, &old_sent.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        OutboxRepository::get(&store, &old_dead.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Explicit audit deletion removes the associated audit rows.
+    AgentSessionRepository::upsert(
+        &store,
+        &agent_session("agent-audit", AgentSessionStatus::Closed),
+    )
+    .await
+    .unwrap();
+    let mut audit_turn = turn("turn-audit", "key-audit", 4, TurnStatus::Completed);
+    audit_turn.agent_session_id = AgentSessionRecordId::new("agent-audit");
+    TurnRepository::insert(&store, &audit_turn).await.unwrap();
+    let mut audit_event = event_envelope("evt-audit", 3, "audit");
+    audit_event.agent_session_id = AgentSessionRecordId::new("agent-audit");
+    EventRepository::append(&store, &audit_event, ts(0))
+        .await
+        .unwrap();
+    let mut audit_interaction = interaction("int-audit", "turn-audit", None);
+    audit_interaction.agent_session_id = AgentSessionRecordId::new("agent-audit");
+    InteractionRepository::insert(&store, &audit_interaction)
+        .await
+        .unwrap();
+    store
+        .lock_conn()
+        .execute(
+            "UPDATE agent_sessions SET updated_at = '2000-01-01T00:00:00.000Z' \
+             WHERE id = 'agent-audit'",
+            [],
+        )
+        .unwrap();
+    let deleted = store
+        .cleanup_before(Some(cutoff), None, true, false)
+        .await
+        .unwrap();
+    assert!(deleted.audit_deleted);
+    assert_eq!(deleted.sessions, 1);
+    assert_eq!(deleted.turns, 1);
+    assert_eq!(deleted.events, 1);
+    assert_eq!(deleted.interactions, 1);
+    assert!(
+        AgentSessionRepository::get(&store, &AgentSessionRecordId::new("agent-audit"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        TurnRepository::get(&store, &TurnId::new("turn-audit"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        EventRepository::get(&store, &EventId::new("evt-audit"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        InteractionRepository::get(&store, &InteractionId::new("int-audit"))
+            .await
+            .unwrap()
+            .is_none()
     );
 }

@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use chrono::{DateTime, Utc};
 use tokio::sync::broadcast;
 
 use larkline_core::ports::agent_driver::{AgentDriver, DriverContext};
@@ -195,6 +196,8 @@ struct ManagerState {
     snapshots: BTreeMap<RuntimeId, ProviderSnapshot>,
     /// Most recent cached snapshot per provider id.
     snapshot_latest: BTreeMap<ProviderId, RuntimeId>,
+    /// When each cached runtime snapshot was produced.
+    snapshot_cached_at: BTreeMap<RuntimeId, DateTime<Utc>>,
     shutting_down: bool,
 }
 
@@ -737,6 +740,7 @@ impl AgentRuntimeManager {
         // A dead runtime's cached capabilities belong to that process and must
         // not be handed out again.
         state.snapshots.remove(runtime_id);
+        state.snapshot_cached_at.remove(runtime_id);
         if state.snapshot_latest.get(&key.provider_id) == Some(runtime_id) {
             let replacement = state
                 .snapshots
@@ -909,6 +913,9 @@ impl AgentRuntimeManager {
         state
             .snapshot_latest
             .insert(snapshot.descriptor.id.clone(), runtime_id.clone());
+        state
+            .snapshot_cached_at
+            .insert(runtime_id.clone(), Utc::now());
         state.snapshots.insert(runtime_id.clone(), snapshot.clone());
         Ok(snapshot)
     }
@@ -929,6 +936,9 @@ impl AgentRuntimeManager {
         state
             .snapshot_latest
             .insert(snapshot.descriptor.id.clone(), runtime_id.clone());
+        state
+            .snapshot_cached_at
+            .insert(runtime_id.clone(), Utc::now());
         state.snapshots.insert(runtime_id.clone(), snapshot);
         Ok(())
     }
@@ -941,6 +951,14 @@ impl AgentRuntimeManager {
         let state = self.lock_state();
         let runtime_id = state.snapshot_latest.get(provider_id)?;
         state.snapshots.get(runtime_id).cloned()
+    }
+
+    /// Age in seconds of the most recent cached provider snapshot.
+    pub fn latest_snapshot_age_secs(&self, provider_id: &ProviderId) -> Option<i64> {
+        let state = self.lock_state();
+        let runtime_id = state.snapshot_latest.get(provider_id)?;
+        let cached_at = state.snapshot_cached_at.get(runtime_id)?;
+        Some((Utc::now() - *cached_at).num_seconds().max(0))
     }
 
     pub fn provider_capabilities(&self, runtime_id: &RuntimeId) -> Option<AgentCapabilities> {
@@ -959,6 +977,7 @@ impl AgentRuntimeManager {
         let Some(removed) = state.snapshots.remove(runtime_id) else {
             return false;
         };
+        state.snapshot_cached_at.remove(runtime_id);
         if state.snapshot_latest.get(&removed.descriptor.id) == Some(runtime_id) {
             let replacement = state
                 .snapshots
@@ -988,6 +1007,7 @@ impl AgentRuntimeManager {
             .collect();
         for runtime_id in &runtime_ids {
             state.snapshots.remove(runtime_id);
+            state.snapshot_cached_at.remove(runtime_id);
         }
         if state
             .snapshot_latest
@@ -1017,6 +1037,7 @@ impl AgentRuntimeManager {
             .collect();
         for runtime_id in &runtime_ids {
             state.snapshots.remove(runtime_id);
+            state.snapshot_cached_at.remove(runtime_id);
         }
         if state
             .snapshot_latest
@@ -1330,6 +1351,11 @@ mod tests {
         assert_eq!(
             manager.latest_provider_snapshot(&snapshot.descriptor.id),
             Some(snapshot.clone())
+        );
+        assert!(
+            manager
+                .latest_snapshot_age_secs(&snapshot.descriptor.id)
+                .is_some()
         );
         assert_eq!(
             manager.provider_capabilities_for(&snapshot.descriptor.id),

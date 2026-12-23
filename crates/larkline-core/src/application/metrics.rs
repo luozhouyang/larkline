@@ -19,6 +19,9 @@ pub struct RuntimeMetrics {
     interactions_resolved: AtomicU64,
     outbox_enqueued: AtomicU64,
     outbox_dispatch_failures: AtomicU64,
+    outbox_dead_letters: AtomicU64,
+    retention_pruned_events: AtomicU64,
+    transaction_failures: AtomicU64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +35,9 @@ pub struct RuntimeMetricsSnapshot {
     pub interactions_resolved: u64,
     pub outbox_enqueued: u64,
     pub outbox_dispatch_failures: u64,
+    pub outbox_dead_letters: u64,
+    pub retention_pruned_events: u64,
+    pub transaction_failures: u64,
 }
 
 impl RuntimeMetrics {
@@ -73,6 +79,18 @@ impl RuntimeMetrics {
         Self::add(&self.outbox_dispatch_failures, 1);
     }
 
+    pub fn outbox_dead_letter(&self) {
+        Self::add(&self.outbox_dead_letters, 1);
+    }
+
+    pub fn retention_pruned(&self, count: usize) {
+        Self::add(&self.retention_pruned_events, count as u64);
+    }
+
+    pub fn transaction_failure(&self) {
+        Self::add(&self.transaction_failures, 1);
+    }
+
     pub fn snapshot(&self) -> RuntimeMetricsSnapshot {
         RuntimeMetricsSnapshot {
             runs_started: self.runs_started.load(Ordering::Relaxed),
@@ -84,13 +102,16 @@ impl RuntimeMetrics {
             interactions_resolved: self.interactions_resolved.load(Ordering::Relaxed),
             outbox_enqueued: self.outbox_enqueued.load(Ordering::Relaxed),
             outbox_dispatch_failures: self.outbox_dispatch_failures.load(Ordering::Relaxed),
+            outbox_dead_letters: self.outbox_dead_letters.load(Ordering::Relaxed),
+            retention_pruned_events: self.retention_pruned_events.load(Ordering::Relaxed),
+            transaction_failures: self.transaction_failures.load(Ordering::Relaxed),
         }
     }
 
     pub fn format_line(&self) -> String {
         let snapshot = self.snapshot();
         format!(
-            "metrics: runs={} (ok={} failed={} cancelled={}) duplicate_inbound={} durable_errors={} interactions_resolved={} outbox={} (dispatch_errors={})",
+            "metrics: runs={} (ok={} failed={} cancelled={}) duplicate_inbound={} durable_errors={} interactions_resolved={} outbox={} (dispatch_errors={} dead_letters={}) retention_pruned={} transaction_failures={}",
             snapshot.runs_started,
             snapshot.runs_completed,
             snapshot.runs_failed,
@@ -100,6 +121,9 @@ impl RuntimeMetrics {
             snapshot.interactions_resolved,
             snapshot.outbox_enqueued,
             snapshot.outbox_dispatch_failures,
+            snapshot.outbox_dead_letters,
+            snapshot.retention_pruned_events,
+            snapshot.transaction_failures,
         )
     }
 }
@@ -118,12 +142,22 @@ mod tests {
         metrics.interaction_resolved();
         metrics.outbox_enqueued();
         metrics.outbox_dispatch_failure();
+        metrics.outbox_dead_letter();
+        metrics.retention_pruned(3);
+        metrics.transaction_failure();
         let snapshot = metrics.snapshot();
         assert_eq!(snapshot.runs_started, 1);
         assert_eq!(snapshot.runs_completed, 1);
         assert_eq!(snapshot.runs_failed, 1);
         assert_eq!(snapshot.duplicate_inbound, 1);
         assert_eq!(snapshot.interactions_resolved, 1);
-        assert!(metrics.format_line().contains("runs=1"));
+        assert_eq!(snapshot.outbox_dead_letters, 1);
+        assert_eq!(snapshot.retention_pruned_events, 3);
+        assert_eq!(snapshot.transaction_failures, 1);
+        let line = metrics.format_line();
+        assert!(line.contains("runs=1"));
+        assert!(line.contains("dead_letters=1"));
+        assert!(line.contains("retention_pruned=3"));
+        assert!(line.contains("transaction_failures=1"));
     }
 }

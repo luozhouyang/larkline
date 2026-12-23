@@ -2,7 +2,8 @@
 
 use anyhow::Context as _;
 
-use larkline_core::ports::durable::OutboxRepository;
+use larkline_core::application::retention::DurableCleanupPolicy;
+use larkline_core::ports::durable::{DurableMaintenancePort, OutboxRepository};
 use larkline_persistence::sqlite::{SqliteStore, import_legacy_state};
 
 use crate::cli::{Cli, DbCommand, OutboxCommand};
@@ -88,6 +89,40 @@ pub async fn execute(cli: &Cli, command: &DbCommand) -> anyhow::Result<()> {
                     println!("purged {purged} dead-letter outbox entry(ies)");
                 }
             }
+            Ok(())
+        }
+        DbCommand::Cleanup {
+            dry_run,
+            delete_audit,
+        } => {
+            let ctx = AppContext::load(cli)?;
+            let policy = ctx
+                .profile()
+                .map(DurableCleanupPolicy::from_profile)
+                .unwrap_or_default();
+            let (session_cutoff, outbox_cutoff) = policy.cutoffs(chrono::Utc::now());
+            if session_cutoff.is_none() && outbox_cutoff.is_none() {
+                println!(
+                    "cleanup disabled: set preferences.sessionRetentionDays or preferences.outboxAuditRetentionDays"
+                );
+                return Ok(());
+            }
+            let store = SqliteStore::open(&ctx.paths.runtime_db_file)
+                .with_context(|| format!("open {}", ctx.paths.runtime_db_file.display()))?;
+            let report = store
+                .cleanup_before(session_cutoff, outbox_cutoff, *delete_audit, *dry_run)
+                .await
+                .context("durable cleanup")?;
+            let prefix = if report.dry_run { "dry-run" } else { "cleaned" };
+            println!(
+                "{prefix}: sessions={} turns={} events={} interactions={} outbox={} audit_deleted={}",
+                report.sessions,
+                report.turns,
+                report.events,
+                report.interactions,
+                report.outbox,
+                report.audit_deleted
+            );
             Ok(())
         }
         DbCommand::Rollback => {

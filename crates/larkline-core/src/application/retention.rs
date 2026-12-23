@@ -59,6 +59,34 @@ impl RetentionPolicy for EventRetentionPolicy {
     }
 }
 
+/// Resolved cleanup policy for terminal sessions and settled outbox rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DurableCleanupPolicy {
+    pub session_days: u64,
+    pub outbox_days: u64,
+}
+
+impl DurableCleanupPolicy {
+    pub fn from_profile(profile: &ProfileConfig) -> Self {
+        let preferences = profile.preferences.as_ref();
+        Self {
+            session_days: preferences
+                .and_then(|preferences| preferences.session_retention_days)
+                .unwrap_or(0),
+            outbox_days: preferences
+                .and_then(|preferences| preferences.outbox_audit_retention_days)
+                .unwrap_or(0),
+        }
+    }
+
+    pub fn cutoffs(&self, now: DateTime<Utc>) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
+        let cutoff = |days: u64| {
+            (days > 0).then(|| now - chrono::Duration::days(days.min(i64::MAX as u64) as i64))
+        };
+        (cutoff(self.session_days), cutoff(self.outbox_days))
+    }
+}
+
 /// Result of one retention/pruning pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RetentionReport {

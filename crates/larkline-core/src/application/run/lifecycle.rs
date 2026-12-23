@@ -33,15 +33,22 @@ pub struct CoreRuntimeDeps {
 
 impl CoreRuntime {
     pub fn new(deps: CoreRuntimeDeps) -> Self {
+        let mut permissions = PermissionManager::new(deps.durable.interactions.clone());
+        if let Some(transactions) = deps.durable.transactions() {
+            permissions = permissions.with_transactions(transactions);
+        }
         let permissions = Arc::new(
-            PermissionManager::new(deps.durable.interactions.clone())
-                .with_default_timeout_secs(DEFAULT_APPROVAL_TIMEOUT.as_secs() as i64),
+            permissions.with_default_timeout_secs(DEFAULT_APPROVAL_TIMEOUT.as_secs() as i64),
         );
-        let outbox_dispatcher = Arc::new(OutboxDispatcher::with_system_clock(
-            deps.durable.outbox.clone(),
-            deps.outbox_transport,
-            crate::application::outbox::OutboxDispatcherConfig::default(),
-        ));
+        let metrics = Arc::new(crate::application::metrics::RuntimeMetrics::default());
+        let outbox_dispatcher = Arc::new(
+            OutboxDispatcher::with_system_clock(
+                deps.durable.outbox.clone(),
+                deps.outbox_transport,
+                crate::application::outbox::OutboxDispatcherConfig::default(),
+            )
+            .with_metrics(Arc::clone(&metrics)),
+        );
         let loaded_pending = deps
             .pending_store
             .load(chrono::Utc::now().timestamp_millis());
@@ -123,7 +130,7 @@ impl CoreRuntime {
             card_safe_age: CARD_SAFE_AGE,
             pending_store: deps.pending_store,
             durable: deps.durable,
-            metrics: Arc::new(crate::application::metrics::RuntimeMetrics::default()),
+            metrics,
             workspace_leases: crate::domain::workspace_policy::WorkspaceLeaseManager::default(),
             restored_pending: AtomicUsize::new(restored_pending),
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
@@ -153,10 +160,12 @@ impl CoreRuntime {
     #[doc(hidden)]
     pub fn with_approval_timeout(mut self, timeout: Duration) -> Self {
         self.approval_timeout = timeout;
-        self.permissions = Arc::new(
-            PermissionManager::new(self.durable.interactions.clone())
-                .with_default_timeout_secs(timeout.as_secs().max(1) as i64),
-        );
+        let mut permissions = PermissionManager::new(self.durable.interactions.clone());
+        if let Some(transactions) = self.durable.transactions() {
+            permissions = permissions.with_transactions(transactions);
+        }
+        self.permissions =
+            Arc::new(permissions.with_default_timeout_secs(timeout.as_secs().max(1) as i64));
         self
     }
 
@@ -267,6 +276,7 @@ impl CoreRuntime {
             Ok(report) => {
                 status.last_pruned_events = Some(report.pruned_events);
                 status.last_error = None;
+                self.metrics.retention_pruned(report.pruned_events);
             }
             Err(error) => {
                 status.last_error = Some(error.to_string());

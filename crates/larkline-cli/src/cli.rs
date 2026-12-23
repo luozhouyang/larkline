@@ -106,6 +106,15 @@ pub enum DbCommand {
         #[command(subcommand)]
         command: OutboxCommand,
     },
+    /// Prune expired terminal sessions and settled outbox audit rows.
+    Cleanup {
+        /// Print projected counts without deleting rows.
+        #[arg(long)]
+        dry_run: bool,
+        /// Also delete turn/event/interaction audit rows for pruned sessions.
+        #[arg(long)]
+        delete_audit: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

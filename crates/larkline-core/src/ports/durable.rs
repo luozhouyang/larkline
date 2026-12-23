@@ -7,8 +7,8 @@ use async_trait::async_trait;
 
 use larkline_kernel::domain::{
     AgentEventEnvelope, AgentSession, AgentSessionRecordId, Conversation, ConversationScopeId,
-    EventId, InteractionResponse, InteractionStatus, PendingInteraction, ProfileId, ProviderId,
-    SessionId, Turn, TurnId, TurnStatus, Workspace, WorkspaceId,
+    EventId, InteractionId, InteractionResponse, InteractionStatus, PendingInteraction, ProfileId,
+    ProviderId, SessionId, Turn, TurnId, TurnStatus, Workspace, WorkspaceId,
 };
 
 use crate::domain::durable::{OutboxEntry, RecoverableTurn, StoredEvent};
@@ -33,6 +33,12 @@ pub trait TurnRepository: Send + Sync {
     /// Count turns explicitly parked in `Unknown` for diagnostics.
     async fn count_unknown(&self) -> Result<usize, RepositoryError> {
         Ok(0)
+    }
+
+    /// Most recent unknown turn identifiers (oldest first) for diagnostics.
+    async fn unknown_ids(&self, limit: usize) -> Result<Vec<TurnId>, RepositoryError> {
+        let _ = limit;
+        Ok(Vec::new())
     }
 }
 
@@ -149,6 +155,13 @@ pub trait OutboxRepository: Send + Sync {
         let _ = id;
         Ok(0)
     }
+
+    /// Oldest not-yet-settled outbox row creation time for age diagnostics.
+    async fn oldest_active_created_at(
+        &self,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, RepositoryError> {
+        Ok(None)
+    }
 }
 
 #[async_trait]
@@ -221,6 +234,20 @@ pub struct EventWriteResult {
     pub turn_updated: bool,
 }
 
+/// Outcome of an atomic interaction write + optional turn transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InteractionWriteResult {
+    pub changed: bool,
+    pub turn_updated: bool,
+}
+
+/// Outcome of an atomic terminal turn update + final reply outbox enqueue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TurnFinalizeResult {
+    pub turn_updated: bool,
+    pub outbox_enqueued: bool,
+}
+
 /// Transactional subset of durable repositories for composite writes.
 ///
 /// Implementations must execute both writes in one database transaction. When
@@ -234,4 +261,53 @@ pub trait DurableTransactionPort: Send + Sync {
         persisted_at: chrono::DateTime<chrono::Utc>,
         transition: Option<&TurnTransition>,
     ) -> Result<EventWriteResult, RepositoryError>;
+
+    async fn insert_interaction_with_turn_transition(
+        &self,
+        interaction: &PendingInteraction,
+        transition: Option<&TurnTransition>,
+    ) -> Result<InteractionWriteResult, RepositoryError>;
+
+    async fn resolve_interaction_with_turn_transition(
+        &self,
+        id: &InteractionId,
+        status: InteractionStatus,
+        responder_user_id: Option<&str>,
+        response: Option<&InteractionResponse>,
+        responded_at: chrono::DateTime<chrono::Utc>,
+        transition: Option<&TurnTransition>,
+    ) -> Result<InteractionWriteResult, RepositoryError>;
+
+    async fn finalize_turn_with_outbox(
+        &self,
+        transition: &TurnTransition,
+        outbox: &OutboxEntry,
+    ) -> Result<TurnFinalizeResult, RepositoryError>;
+}
+
+/// Result of a durable audit/session cleanup pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CleanupReport {
+    pub dry_run: bool,
+    pub audit_deleted: bool,
+    pub sessions: usize,
+    pub turns: usize,
+    pub events: usize,
+    pub interactions: usize,
+    pub outbox: usize,
+}
+
+#[async_trait]
+pub trait DurableMaintenancePort: Send + Sync {
+    /// Delete terminal agent sessions older than `session_cutoff` and settled
+    /// outbox rows older than `outbox_cutoff`. When `delete_audit` is false,
+    /// session rows are removed while turn/event/interaction audit rows stay.
+    /// `dry_run` only computes the projected counts.
+    async fn cleanup_before(
+        &self,
+        session_cutoff: Option<chrono::DateTime<chrono::Utc>>,
+        outbox_cutoff: Option<chrono::DateTime<chrono::Utc>>,
+        delete_audit: bool,
+        dry_run: bool,
+    ) -> Result<CleanupReport, RepositoryError>;
 }

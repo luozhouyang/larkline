@@ -375,3 +375,57 @@ async fn db_outbox_commands_list_retry_and_purge_dead_letters() {
         0
     );
 }
+
+#[test]
+fn db_cleanup_command_reports_dry_run_and_cleanup_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let config = serde_json::json!({
+        "schemaVersion": 2,
+        "activeProfile": "test",
+        "profiles": {
+            "test": {
+                "schemaVersion": 2,
+                "agentKind": "claude",
+                "preferences": {
+                    "sessionRetentionDays": 1,
+                    "outboxAuditRetentionDays": 1
+                }
+            }
+        }
+    });
+    fs::write(
+        home.join("config.json"),
+        serde_json::to_vec_pretty(&config).unwrap(),
+    )
+    .unwrap();
+
+    let preview = run_cli(&home, &["db", "cleanup", "--dry-run"]);
+    let stdout = String::from_utf8_lossy(&preview.stdout);
+    let stderr = String::from_utf8_lossy(&preview.stderr);
+    assert!(
+        preview.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains(
+            "dry-run: sessions=0 turns=0 events=0 interactions=0 outbox=0 audit_deleted=false"
+        ),
+        "stdout:\n{stdout}"
+    );
+
+    let cleanup = run_cli(&home, &["db", "cleanup", "--delete-audit"]);
+    let stdout = String::from_utf8_lossy(&cleanup.stdout);
+    let stderr = String::from_utf8_lossy(&cleanup.stderr);
+    assert!(
+        cleanup.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains(
+            "cleaned: sessions=0 turns=0 events=0 interactions=0 outbox=0 audit_deleted=true"
+        ),
+        "stdout:\n{stdout}"
+    );
+}

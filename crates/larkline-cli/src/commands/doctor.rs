@@ -444,8 +444,35 @@ fn check_runtime_store(ctx: &AppContext) -> Check {
     } else {
         "disabled".to_string()
     };
+    let cleanup_policy = ctx
+        .profile()
+        .map(larkline_core::application::retention::DurableCleanupPolicy::from_profile)
+        .unwrap_or_default();
+    let (session_cutoff, outbox_cutoff) = cleanup_policy.cutoffs(chrono::Utc::now());
+    let cleanup_label = if session_cutoff.is_none() && outbox_cutoff.is_none() {
+        "disabled".to_string()
+    } else {
+        match store.cleanup_preview(session_cutoff, outbox_cutoff, false) {
+            Ok(report) => format!("sessions={} outbox={}", report.sessions, report.outbox),
+            Err(error) => format!("error({error})"),
+        }
+    };
+    let age_label = |age: Option<i64>| {
+        age.map(|seconds| format!("{seconds}s"))
+            .unwrap_or_else(|| "-".to_string())
+    };
+    let unknown_ids = if diagnostics.unknown_turn_ids.is_empty() {
+        "-".to_string()
+    } else {
+        diagnostics.unknown_turn_ids.join(",")
+    };
+    let dead_recent = if diagnostics.dead_letter_recent.is_empty() {
+        "-".to_string()
+    } else {
+        diagnostics.dead_letter_recent.join(" | ")
+    };
     let detail = format!(
-        "SQLite: {} · schema {}/{} · outbox pending={} retry={} sending={} dead_letter={} · interactions pending={} · unknown turns={} · event retention={}",
+        "SQLite: {} · schema {}/{} · outbox pending={} retry={} sending={} dead_letter={} oldest={} · interactions pending={} oldest={} · unknown turns={} ids={} · dead_letter_recent={} · event retention={} · cleanup={}",
         path.display(),
         diagnostics.schema_version,
         diagnostics.expected_schema_version,
@@ -453,9 +480,14 @@ fn check_runtime_store(ctx: &AppContext) -> Check {
         diagnostics.outbox_retry,
         diagnostics.outbox_sending,
         diagnostics.outbox_dead_letter,
+        age_label(diagnostics.oldest_outbox_age_secs),
         diagnostics.interactions_pending,
+        age_label(diagnostics.oldest_interaction_age_secs),
         diagnostics.turns_unknown,
-        retention_label
+        unknown_ids,
+        dead_recent,
+        retention_label,
+        cleanup_label
     );
     if diagnostics.schema_version != diagnostics.expected_schema_version {
         return Check::fail("runtime store", detail);

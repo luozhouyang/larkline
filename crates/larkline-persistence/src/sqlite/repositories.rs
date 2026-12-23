@@ -18,8 +18,8 @@ use larkline_core::domain::durable::{
 };
 use larkline_core::ports::durable::{
     AgentSessionRepository, ConversationRepository, DurableTransactionPort, EventRepository,
-    EventWriteResult, InteractionRepository, OutboxRepository, TurnRepository, TurnTransition,
-    WorkspaceRecordRepository,
+    EventWriteResult, InteractionRepository, InteractionWriteResult, OutboxRepository,
+    TurnFinalizeResult, TurnRepository, TurnTransition, WorkspaceRecordRepository,
 };
 use larkline_core::ports::repositories::RepositoryError;
 
@@ -68,6 +68,10 @@ pub struct StoreDiagnostics {
     pub outbox_dead_letter: usize,
     pub interactions_pending: usize,
     pub turns_unknown: usize,
+    pub oldest_outbox_age_secs: Option<i64>,
+    pub oldest_interaction_age_secs: Option<i64>,
+    pub unknown_turn_ids: Vec<String>,
+    pub dead_letter_recent: Vec<String>,
 }
 
 /// Collect synchronous diagnostics without taking async repository locks.
@@ -124,6 +128,53 @@ pub(crate) fn store_diagnostics(conn: &Connection) -> Result<StoreDiagnostics, R
             |row| row.get(0),
         )
         .map_err(repo_err)?;
+    let now = chrono::Utc::now();
+    let oldest_outbox_age_secs = conn
+        .query_row(
+            "SELECT MIN(created_at) FROM outbox              WHERE status IN ('pending','retry','sending','dead_letter')",
+            [],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .map_err(repo_err)?
+        .map(|raw| codec::parse_ts(&raw))
+        .transpose()?
+        .map(|created| (now - created).num_seconds().max(0));
+    let oldest_interaction_age_secs = conn
+        .query_row(
+            "SELECT MIN(requested_at) FROM pending_interactions              WHERE status IN ('pending','resolving')",
+            [],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .map_err(repo_err)?
+        .map(|raw| codec::parse_ts(&raw))
+        .transpose()?
+        .map(|requested| (now - requested).num_seconds().max(0));
+    let unknown_turn_ids = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id FROM turns WHERE status = 'unknown' ORDER BY created_at ASC LIMIT 5",
+            )
+            .map_err(repo_err)?;
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .map_err(repo_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(repo_err)?
+    };
+    let dead_letter_recent = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, COALESCE(last_error, '-') FROM outbox WHERE status = 'dead_letter' ORDER BY created_at DESC LIMIT 5",
+            )
+            .map_err(repo_err)?;
+        stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let error: String = row.get(1)?;
+            Ok(format!("{id}: {error}"))
+        })
+        .map_err(repo_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(repo_err)?
+    };
 
     Ok(StoreDiagnostics {
         schema_version,
@@ -136,6 +187,10 @@ pub(crate) fn store_diagnostics(conn: &Connection) -> Result<StoreDiagnostics, R
         outbox_dead_letter,
         interactions_pending: interactions_pending.max(0) as usize,
         turns_unknown: turns_unknown.max(0) as usize,
+        oldest_outbox_age_secs,
+        oldest_interaction_age_secs,
+        unknown_turn_ids,
+        dead_letter_recent,
     })
 }
 
@@ -1834,6 +1889,21 @@ impl TurnRepository for SqliteStore {
             .map_err(repo_err)?;
         Ok(count.max(0) as usize)
     }
+
+    async fn unknown_ids(&self, limit: usize) -> Result<Vec<TurnId>, RepositoryError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id FROM turns WHERE status = 'unknown'                  ORDER BY created_at ASC LIMIT ?1",
+            )
+            .map_err(repo_err)?;
+        let rows = stmt
+            .query_map(params![limit as i64], |row| row.get::<_, String>(0))
+            .map_err(repo_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(repo_err)?;
+        Ok(rows.into_iter().map(TurnId::new).collect())
+    }
 }
 
 #[async_trait]
@@ -1942,6 +2012,18 @@ impl OutboxRepository for SqliteStore {
         enqueue_outbox(&conn, entry)
     }
 
+    async fn oldest_active_created_at(&self) -> Result<Option<DateTime<Utc>>, RepositoryError> {
+        let conn = self.lock_conn();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT MIN(created_at) FROM outbox                  WHERE status IN ('pending','retry','sending','dead_letter')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(repo_err)?;
+        raw.as_deref().map(codec::parse_ts).transpose()
+    }
+
     async fn get(&self, id: &str) -> Result<Option<OutboxEntry>, RepositoryError> {
         let conn = self.lock_conn();
         get_outbox(&conn, id)
@@ -2041,6 +2123,87 @@ impl DurableTransactionPort for SqliteStore {
         Ok(EventWriteResult {
             appended,
             turn_updated,
+        })
+    }
+
+    async fn insert_interaction_with_turn_transition(
+        &self,
+        interaction: &PendingInteraction,
+        transition: Option<&TurnTransition>,
+    ) -> Result<InteractionWriteResult, RepositoryError> {
+        let conn = self.lock_conn();
+        let tx = conn.unchecked_transaction().map_err(repo_err)?;
+        insert_interaction(&tx, interaction)?;
+        let mut turn_updated = false;
+        if let Some(transition) = transition {
+            turn_updated = update_turn_status(
+                &tx,
+                &transition.turn_id,
+                transition.expected,
+                transition.next,
+                transition.error.as_ref(),
+            )?;
+        }
+        tx.commit().map_err(repo_err)?;
+        Ok(InteractionWriteResult {
+            changed: true,
+            turn_updated,
+        })
+    }
+
+    async fn resolve_interaction_with_turn_transition(
+        &self,
+        id: &InteractionId,
+        status: InteractionStatus,
+        responder_user_id: Option<&str>,
+        response: Option<&InteractionResponse>,
+        responded_at: DateTime<Utc>,
+        transition: Option<&TurnTransition>,
+    ) -> Result<InteractionWriteResult, RepositoryError> {
+        let conn = self.lock_conn();
+        let tx = conn.unchecked_transaction().map_err(repo_err)?;
+        let changed =
+            resolve_interaction(&tx, id, status, responder_user_id, response, responded_at)?;
+        let mut turn_updated = false;
+        if changed && let Some(transition) = transition {
+            turn_updated = update_turn_status(
+                &tx,
+                &transition.turn_id,
+                transition.expected,
+                transition.next,
+                transition.error.as_ref(),
+            )?;
+        }
+        tx.commit().map_err(repo_err)?;
+        Ok(InteractionWriteResult {
+            changed,
+            turn_updated,
+        })
+    }
+
+    async fn finalize_turn_with_outbox(
+        &self,
+        transition: &TurnTransition,
+        outbox: &OutboxEntry,
+    ) -> Result<TurnFinalizeResult, RepositoryError> {
+        let conn = self.lock_conn();
+        let tx = conn.unchecked_transaction().map_err(repo_err)?;
+        let turn_updated = update_turn_status(
+            &tx,
+            &transition.turn_id,
+            transition.expected,
+            transition.next,
+            transition.error.as_ref(),
+        )?;
+        let outbox_enqueued = if turn_updated {
+            enqueue_outbox(&tx, outbox)?
+        } else {
+            false
+        };
+        tx.commit().map_err(repo_err)?;
+        Ok(TurnFinalizeResult {
+            turn_updated,
+            outbox_enqueued,
         })
     }
 }
@@ -2170,5 +2333,25 @@ impl SqliteStore {
     pub fn get_session_record(&self, id: &SessionId) -> Result<Option<Session>, RepositoryError> {
         let conn = self.lock_conn();
         get_session(&conn, id)
+    }
+}
+
+#[async_trait]
+impl larkline_core::ports::durable::DurableMaintenancePort for SqliteStore {
+    async fn cleanup_before(
+        &self,
+        session_cutoff: Option<DateTime<Utc>>,
+        outbox_cutoff: Option<DateTime<Utc>>,
+        delete_audit: bool,
+        dry_run: bool,
+    ) -> Result<larkline_core::ports::durable::CleanupReport, RepositoryError> {
+        let conn = self.lock_conn();
+        super::maintenance::cleanup_before(
+            &conn,
+            session_cutoff,
+            outbox_cutoff,
+            delete_audit,
+            dry_run,
+        )
     }
 }

@@ -75,6 +75,12 @@ pub trait AgentRuntime: Send + Sync {
         session_id: Option<&str>,
     ) -> AgentRuntimeSnapshot;
 
+    /// Age in seconds of the cached provider snapshot when available.
+    fn snapshot_cache_age_secs(&self, kind: AgentKind) -> Option<i64> {
+        let _ = kind;
+        None
+    }
+
     async fn list_sessions(
         &self,
         kind: AgentKind,

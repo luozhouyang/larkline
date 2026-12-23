@@ -34,6 +34,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 
 use larkline_kernel::ports::{Clock, SystemClock};
 
+use crate::application::metrics::RuntimeMetrics;
 use crate::domain::durable::OutboxEntry;
 use crate::ports::durable::OutboxRepository;
 use crate::ports::repositories::RepositoryError;
@@ -165,6 +166,7 @@ pub struct OutboxDispatcher {
     transport: Arc<dyn OutboxTransport>,
     clock: Arc<dyn Clock>,
     config: OutboxDispatcherConfig,
+    metrics: Option<Arc<RuntimeMetrics>>,
 }
 
 impl OutboxDispatcher {
@@ -185,7 +187,14 @@ impl OutboxDispatcher {
             transport,
             clock,
             config,
+            metrics: None,
         }
+    }
+
+    /// Attach process metrics so dead-letter transitions are observable.
+    pub fn with_metrics(mut self, metrics: Arc<RuntimeMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     /// Convenience constructor using the system clock.
@@ -223,6 +232,9 @@ impl OutboxDispatcher {
                 self.repository
                     .mark_dead_letter(&claimed.id, "max attempts exceeded")
                     .await?;
+                if let Some(metrics) = &self.metrics {
+                    metrics.outbox_dead_letter();
+                }
                 report.dead_lettered += 1;
                 continue;
             }
@@ -239,6 +251,9 @@ impl OutboxDispatcher {
                         self.repository
                             .mark_dead_letter(&claimed.id, &error.message)
                             .await?;
+                        if let Some(metrics) = &self.metrics {
+                            metrics.outbox_dead_letter();
+                        }
                         report.dead_lettered += 1;
                     } else {
                         let delay = self.config.retry_delay(attempts);

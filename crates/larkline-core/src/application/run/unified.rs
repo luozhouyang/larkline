@@ -258,6 +258,11 @@ impl CoreRuntime {
                                     started,
                                     paused,
                                     agent,
+                                    Some(&mut durable_run),
+                                    crate::application::durable_runtime::failure_turn_status(
+                                        &error,
+                                    ),
+                                    Some(&error),
                                 )
                                 .await;
                             return Err(error.into());
@@ -279,6 +284,9 @@ impl CoreRuntime {
                             started,
                             paused,
                             agent,
+                            Some(&mut durable_run),
+                            crate::application::durable_runtime::failure_turn_status(&error),
+                            Some(&error),
                         )
                         .await;
                     return Err(error.into());
@@ -313,6 +321,9 @@ impl CoreRuntime {
                             started,
                             paused,
                             agent,
+                            Some(&mut durable_run),
+                            crate::application::durable_runtime::failure_turn_status(&error),
+                            Some(&error),
                         )
                         .await;
                     return Err(error.into());
@@ -360,6 +371,9 @@ impl CoreRuntime {
                     started,
                     paused,
                     agent,
+                    Some(&mut durable_run),
+                    crate::application::durable_runtime::failure_turn_status(&error),
+                    Some(&error),
                 )
                 .await;
             return Err(error.into());
@@ -475,7 +489,18 @@ impl CoreRuntime {
                     if envelope.agent_session_id != session.agent_session_id {
                         continue;
                     }
-                    if let Err(error) = durable_run.record(envelope.clone()).await {
+                    let deferred_terminal = matches!(
+                        &envelope.event,
+                        AgentEvent::TurnCompleted
+                            | AgentEvent::TurnFailed { .. }
+                            | AgentEvent::TurnCancelled
+                    );
+                    let record_result = if deferred_terminal {
+                        durable_run.record_deferred_terminal(envelope.clone()).await
+                    } else {
+                        durable_run.record(envelope.clone()).await
+                    };
+                    if let Err(error) = record_result {
                         self.metrics.durable_event_failure();
                         tracing::warn!(%error, "durable event record failed");
                     }
@@ -504,6 +529,7 @@ impl CoreRuntime {
                                     &mut view,
                                     &mut streaming,
                                     message_id.as_deref(),
+                                    &mut durable_run,
                                 )
                                 .await
                             {
@@ -526,6 +552,7 @@ impl CoreRuntime {
                                     &interrupt,
                                     &mut watchdog,
                                     &mut view,
+                                    &mut durable_run,
                                 )
                                 .await
                             {
@@ -602,7 +629,8 @@ impl CoreRuntime {
         durable_run
             .record_native_session(native_session.as_deref(), session_status)
             .await;
-        durable_run.finish(final_status, final_error.as_ref()).await;
+        // Terminal turn persistence and the final reply outbox commit
+        // together in finalize_conversation below.
         self.metrics.run_finished(final_status);
         descriptor.end_session(&session).await.ok();
 
@@ -652,6 +680,9 @@ impl CoreRuntime {
             started,
             paused,
             agent,
+            Some(&mut durable_run),
+            final_status,
+            final_error.as_ref(),
         )
         .await;
         Ok(())
@@ -666,7 +697,7 @@ impl CoreRuntime {
     ) {
         let status = crate::application::durable_runtime::failure_turn_status(&error);
         let _ = run
-            .record_event(
+            .record_deferred_terminal_event(
                 AgentEvent::TurnFailed {
                     error: error.clone(),
                 },
@@ -685,7 +716,7 @@ impl CoreRuntime {
             .permissions
             .cancel_for_turn(run.turn_id(), "run failed before interaction resolution")
             .await;
-        run.finish(status, Some(&error)).await;
+        // The caller finalizes the turn and final reply outbox atomically.
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -707,6 +738,7 @@ impl CoreRuntime {
         view: &mut ConversationView,
         streaming: &mut Option<Box<dyn PlatformStream>>,
         _message_id: Option<&str>,
+        durable_run: &mut crate::application::durable_runtime::DurableRun,
     ) -> anyhow::Result<()> {
         let request_id = request.id.to_string();
         // Non-interactive runs (no operator) deny immediately.
@@ -721,6 +753,7 @@ impl CoreRuntime {
             .create_permission(request.clone(), operator.to_string())
             .await
             .map_err(|error| anyhow::anyhow!("{error}"))?;
+        durable_run.set_tracked_status(TurnStatus::WaitingForPermission);
         let options: Vec<crate::application::presentation::PermissionCardOption> = request
             .options
             .iter()
@@ -777,6 +810,7 @@ impl CoreRuntime {
                     .permissions
                     .resolve_permission(&request.id, operator, PermissionDecision::DenyOnce, None)
                     .await;
+                durable_run.set_tracked_status(TurnStatus::Running);
                 driver
                     .respond_permission_request(session, &request, PermissionDecision::DenyOnce)
                     .await?;
@@ -805,6 +839,15 @@ impl CoreRuntime {
                 }
             }
         };
+        let _ = self
+            .permissions
+            .cancel(
+                &request.id,
+                "permission interaction finished without a response",
+                crate::application::permissions::InteractionSource::Cancellation,
+            )
+            .await;
+        durable_run.set_tracked_status(TurnStatus::Running);
         let _ = driver
             .respond_permission_request(session, &request, result.clone())
             .await;
@@ -859,6 +902,7 @@ impl CoreRuntime {
         interrupt: &Arc<RunInterrupt>,
         watchdog: &mut IdleWatchdog,
         view: &mut ConversationView,
+        durable_run: &mut crate::application::durable_runtime::DurableRun,
     ) -> anyhow::Result<()> {
         let request_id = request.id.to_string();
         if operator.trim().is_empty() {
@@ -870,6 +914,7 @@ impl CoreRuntime {
             .create_question(request.clone(), operator.to_string())
             .await
             .map_err(|error| anyhow::anyhow!("{error}"))?;
+        durable_run.set_tracked_status(TurnStatus::WaitingForUserInput);
         let mut selected: Vec<Vec<usize>> = vec![Vec::new(); request.questions.len()];
         let option_actions: Vec<Vec<(String, String)>> = request
             .questions
@@ -1040,6 +1085,17 @@ impl CoreRuntime {
                 answered = true;
             }
         }
+        if !answered {
+            let _ = self
+                .permissions
+                .cancel(
+                    &request.id,
+                    "question interaction finished without an answer",
+                    crate::application::permissions::InteractionSource::Cancellation,
+                )
+                .await;
+        }
+        durable_run.set_tracked_status(TurnStatus::Running);
         let _ = view.resolve_interaction(
             &request.id,
             larkline_kernel::domain::InteractionStatus::Responded,
@@ -1136,6 +1192,9 @@ impl CoreRuntime {
         started: Instant,
         paused: bool,
         agent: AgentKind,
+        durable_run: Option<&mut DurableRun>,
+        terminal_status: TurnStatus,
+        terminal_error: Option<&AgentError>,
     ) -> bool {
         let mut profile = self.live_profile();
         profile.agent_kind = agent;
@@ -1202,20 +1261,55 @@ impl CoreRuntime {
         if let Some(handle) = streaming.as_mut() {
             let _ = handle.finish("").await;
         }
-        let turn_key = format!("run-{}", uuid::Uuid::new_v4());
-        match self
-            .durable
-            .enqueue_platform_effect(&self.profile_name, &turn_key, chat_id, payload)
-            .await
-        {
-            Ok(true) => {
-                self.metrics.outbox_enqueued();
-                let _ = self.dispatch_outbox_due().await;
-                return true;
+        if let Some(run) = durable_run {
+            match run
+                .finalize_with_outbox(
+                    &self.profile_name,
+                    chat_id,
+                    payload,
+                    terminal_status,
+                    terminal_error,
+                )
+                .await
+            {
+                Ok(result) if result.turn_updated || result.outbox_enqueued => {
+                    if result.outbox_enqueued {
+                        self.metrics.outbox_enqueued();
+                    }
+                    let _ = self.dispatch_outbox_due().await;
+                    return true;
+                }
+                Ok(_) => {
+                    tracing::warn!(
+                        "final turn transition was rejected; falling back to direct delivery"
+                    );
+                    run.finish(terminal_status, terminal_error).await;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "atomic turn/outbox finalization failed; falling back to direct delivery"
+                    );
+                    self.metrics.transaction_failure();
+                    run.finish(terminal_status, terminal_error).await;
+                }
             }
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(%error, "cannot enqueue final platform effect; sending directly");
+        } else {
+            let turn_key = format!("run-{}", uuid::Uuid::new_v4());
+            match self
+                .durable
+                .enqueue_platform_effect(&self.profile_name, &turn_key, chat_id, payload)
+                .await
+            {
+                Ok(true) => {
+                    self.metrics.outbox_enqueued();
+                    let _ = self.dispatch_outbox_due().await;
+                    return true;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "cannot enqueue final platform effect; sending directly");
+                }
             }
         }
         // Fallback to direct delivery only if durable enqueue failed.

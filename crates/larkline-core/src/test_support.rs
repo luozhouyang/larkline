@@ -33,8 +33,8 @@ use crate::ports::chat::{ChatInfo, ChatProvisionError, ChatProvisioner};
 use crate::ports::cot::{CotPortError, CotTransportPort};
 use crate::ports::durable::{
     AgentSessionRepository, DurableTransactionPort, EventRepository, EventWriteResult,
-    InboundMessageRepository, InteractionRepository, OutboxRepository, TurnRepository,
-    TurnTransition,
+    InboundMessageRepository, InteractionRepository, InteractionWriteResult, OutboxRepository,
+    TurnFinalizeResult, TurnRepository, TurnTransition,
 };
 use crate::ports::media::{MediaResolverPort, NormalizedAttachment};
 use crate::ports::owner::{OwnerDirectory, OwnerInfo};
@@ -1486,6 +1486,17 @@ impl TurnRepository for TestDurableStore {
             .filter(|turn| turn.status == TurnStatus::Unknown)
             .count())
     }
+
+    async fn unknown_ids(&self, limit: usize) -> Result<Vec<TurnId>, RepositoryError> {
+        Ok(self
+            .lock()
+            .turns
+            .iter()
+            .filter(|turn| turn.status == TurnStatus::Unknown)
+            .take(limit)
+            .map(|turn| turn.id.clone())
+            .collect())
+    }
 }
 
 #[async_trait]
@@ -1687,6 +1698,18 @@ impl OutboxRepository for TestDurableStore {
         data.outbox.push(entry.clone());
         Ok(true)
     }
+    async fn oldest_active_created_at(
+        &self,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, RepositoryError> {
+        Ok(self
+            .lock()
+            .outbox
+            .iter()
+            .filter(|entry| entry.status != OutboxStatus::Sent)
+            .map(|entry| entry.created_at)
+            .min())
+    }
+
     async fn get(&self, id: &str) -> Result<Option<OutboxEntry>, RepositoryError> {
         Ok(self
             .lock()
@@ -1901,6 +1924,116 @@ impl DurableTransactionPort for TestDurableStore {
         Ok(EventWriteResult {
             appended: true,
             turn_updated,
+        })
+    }
+
+    async fn insert_interaction_with_turn_transition(
+        &self,
+        interaction: &PendingInteraction,
+        transition: Option<&TurnTransition>,
+    ) -> Result<InteractionWriteResult, RepositoryError> {
+        let mut data = self.lock();
+        if data.interactions.contains_key(&interaction.id) {
+            return Err(RepositoryError::new("duplicate interaction"));
+        }
+        data.interactions
+            .insert(interaction.id.clone(), interaction.clone());
+        let mut turn_updated = false;
+        if let Some(transition) = transition
+            && transition.expected.can_transition_to(transition.next)
+            && let Some(turn) = data
+                .turns
+                .iter_mut()
+                .find(|turn| turn.id == transition.turn_id && turn.status == transition.expected)
+        {
+            turn.status = transition.next;
+            turn.error = transition.error.clone();
+            turn_updated = true;
+        }
+        Ok(InteractionWriteResult {
+            changed: true,
+            turn_updated,
+        })
+    }
+
+    async fn resolve_interaction_with_turn_transition(
+        &self,
+        id: &InteractionId,
+        status: InteractionStatus,
+        responder_user_id: Option<&str>,
+        response: Option<&InteractionResponse>,
+        responded_at: chrono::DateTime<chrono::Utc>,
+        transition: Option<&TurnTransition>,
+    ) -> Result<InteractionWriteResult, RepositoryError> {
+        let mut data = self.lock();
+        let Some(interaction) = data.interactions.get_mut(id) else {
+            return Ok(InteractionWriteResult::default());
+        };
+        if interaction.status.is_terminal() {
+            return Ok(InteractionWriteResult::default());
+        }
+        interaction.status = status;
+        interaction.responder_user_id = responder_user_id.map(str::to_string);
+        interaction.response = response.cloned();
+        interaction.responded_at = Some(responded_at);
+        let mut turn_updated = false;
+        if let Some(transition) = transition
+            && transition.expected.can_transition_to(transition.next)
+            && let Some(turn) = data
+                .turns
+                .iter_mut()
+                .find(|turn| turn.id == transition.turn_id && turn.status == transition.expected)
+        {
+            turn.status = transition.next;
+            turn.error = transition.error.clone();
+            turn_updated = true;
+        }
+        Ok(InteractionWriteResult {
+            changed: true,
+            turn_updated,
+        })
+    }
+
+    async fn finalize_turn_with_outbox(
+        &self,
+        transition: &TurnTransition,
+        outbox: &OutboxEntry,
+    ) -> Result<TurnFinalizeResult, RepositoryError> {
+        let mut data = self.lock();
+        let Some(turn) = data
+            .turns
+            .iter_mut()
+            .find(|turn| turn.id == transition.turn_id)
+        else {
+            return Ok(TurnFinalizeResult::default());
+        };
+        let allowed = transition.expected.can_transition_to(transition.next)
+            || (transition.next == TurnStatus::Cancelled
+                && transition
+                    .expected
+                    .can_transition_to(TurnStatus::Cancelling));
+        if turn.status != transition.expected || !allowed {
+            return Ok(TurnFinalizeResult::default());
+        }
+        turn.status = transition.next;
+        turn.error = transition.error.clone();
+        if transition.next.is_terminal() {
+            turn.completed_at = Some(chrono::Utc::now());
+        }
+        let duplicate = data.outbox.iter().any(|existing| {
+            existing.destination == outbox.destination
+                && existing.aggregate_id == outbox.aggregate_id
+                && existing.aggregate_version == outbox.aggregate_version
+        });
+        let outbox_enqueued = if duplicate {
+            false
+        } else {
+            data.outbox.push(outbox.clone());
+            true
+        };
+        Ok(TurnFinalizeResult {
+            turn_updated: true,
+            outbox_enqueued,
         })
     }
 }

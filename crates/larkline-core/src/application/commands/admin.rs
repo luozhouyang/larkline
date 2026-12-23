@@ -88,13 +88,37 @@ pub(super) async fn handle_doctor(
         active_sessions
     );
     let durable_line = match bridge.durable_diagnostics().await {
-        Ok(diagnostics) => format!(
-            "durable: outbox pending={} · dead_letter={} · interactions pending={} · unknown turns={}",
-            diagnostics.outbox_pending,
-            diagnostics.outbox_dead_letters,
-            diagnostics.interactions_pending,
-            diagnostics.turns_unknown
-        ),
+        Ok(diagnostics) => {
+            let unknown_ids = if diagnostics.unknown_turn_ids.is_empty() {
+                "-".to_string()
+            } else {
+                diagnostics.unknown_turn_ids.join(",")
+            };
+            let dead_recent = if diagnostics.dead_letter_recent.is_empty() {
+                "-".to_string()
+            } else {
+                diagnostics.dead_letter_recent.join(" | ")
+            };
+            let outbox_age = diagnostics
+                .oldest_outbox_age_secs
+                .map(|age| format!("{age}s"))
+                .unwrap_or_else(|| "-".to_string());
+            let interaction_age = diagnostics
+                .oldest_interaction_age_secs
+                .map(|age| format!("{age}s"))
+                .unwrap_or_else(|| "-".to_string());
+            format!(
+                "durable: outbox pending={} · dead_letter={} · interactions pending={} · unknown turns={} · oldest_outbox={} · oldest_interaction={} · dead_letter_recent={} · unknown_ids={}",
+                diagnostics.outbox_pending,
+                diagnostics.outbox_dead_letters,
+                diagnostics.interactions_pending,
+                diagnostics.turns_unknown,
+                outbox_age,
+                interaction_age,
+                dead_recent,
+                unknown_ids
+            )
+        }
         Err(error) => format!("durable: diagnostics unavailable ({error})"),
     };
 
@@ -217,8 +241,13 @@ pub(super) async fn handle_doctor(
             ),
             agent_binary,
             format!(
-                "agent version: {}",
-                snapshot.version.as_deref().unwrap_or("未探测")
+                "agent version: {} · provider cache age={}",
+                snapshot.version.as_deref().unwrap_or("未探测"),
+                bridge
+                    .agent_registry()
+                    .snapshot_cache_age_secs(effective.agent)
+                    .map(|age| format!("{age}s"))
+                    .unwrap_or_else(|| "unavailable".to_string())
             ),
             format!(
                 "runtime: {}",

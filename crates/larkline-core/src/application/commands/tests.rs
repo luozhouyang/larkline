@@ -327,6 +327,13 @@ async fn doctor_summarizes_in_process_facts() {
         ),
         "{reply}"
     );
+    assert!(reply.contains("oldest_outbox=-"), "{reply}");
+    assert!(reply.contains("oldest_interaction=-"), "{reply}");
+    assert!(reply.contains("dead_letter_recent=-"), "{reply}");
+    assert!(reply.contains("unknown_ids=-"), "{reply}");
+    assert!(reply.contains("retention_pruned=0"), "{reply}");
+    assert!(reply.contains("provider cache age="), "{reply}");
+    assert!(reply.contains("transaction_failures=0"), "{reply}");
     assert!(
         reply.contains("connection: unknown (host did not report a status)"),
         "{reply}"
