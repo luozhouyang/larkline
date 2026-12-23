@@ -175,7 +175,13 @@ pub(super) async fn handle_doctor(
                 }
             ),
             format!("run slots: {}/{} active", limiter.active(), limiter.cap()),
-            "connection: unknown (lark-channel 0.6 exposes no connection status)".to_string(),
+            match bridge.connection_status() {
+                Some(status) => format!(
+                    "connection: {} (reconnect attempts: {})",
+                    status.state, status.reconnect_attempts
+                ),
+                None => "connection: unknown (host did not report a status)".to_string(),
+            },
             "agent echo check: skipped (not implemented in this build)".to_string(),
         ]
         .join("\n"),
@@ -197,8 +203,8 @@ pub(super) fn handle_exit(args: &str) -> CommandOutcome {
     }
 }
 
-/// Pure `/reconnect` parser. `--wait` exists in the TS command; this build
-/// cannot reconnect at all, so the flag only changes the wording.
+/// Pure `/reconnect` parser. `--wait` exists in the TS command; the request
+/// is asynchronous, so the flag only changes the wording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ReconnectRequest {
     pub wait: bool,
@@ -210,11 +216,18 @@ pub fn parse_reconnect(args: &str) -> ReconnectRequest {
     }
 }
 
-pub(super) fn handle_reconnect(args: &str) -> CommandOutcome {
+pub(super) fn handle_reconnect(bridge: &Arc<CoreRuntime>, args: &str) -> CommandOutcome {
     let request = parse_reconnect(args);
+    if bridge.request_reconnect() {
+        let mut reply = String::from("已请求重连: 正在断开当前 WebSocket 并重新连接。");
+        if request.wait {
+            reply.push_str("\n（`--wait` 不阻塞本轮命令；请稍后用 `/doctor` 查看连接状态。）");
+        }
+        return CommandOutcome::reply(reply);
+    }
     let mut reply = String::from(RECONNECT_UNAVAILABLE);
     if request.wait {
-        reply.push_str("\n（`--wait` 在当前构建中不生效：没有可挂起的重连流程。）");
+        reply.push_str("\n（`--wait` 在当前宿主中不生效：没有连接控制接口。）");
     }
     CommandOutcome::reply(reply)
 }

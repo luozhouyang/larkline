@@ -75,10 +75,9 @@
 //! `application/v6/applications/<app_id>`. The owner lookup fails closed for
 //! non-admins; see [`crate::application::owner`] for the cache/refresh semantics.
 //!
-//! The TypeScript keepalive watchdog is **not** started here: its decisions
-//! need a WebSocket connection status and a force-reconnect hook that
-//! `larkline-lark` does not expose yet. See
-//! [`crate::keepalive::KEEPALIVE_GAPS`] for the typed gap.
+//! The long-connection runner starts the keepalive watchdog around the
+//! WebSocket `EventLoop`; the CLI host supplies connection status, an HTTP
+//! reachability probe and a force-reconnect handle.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -113,6 +112,7 @@ use crate::domain::text::{TextFormat, TextRenderOptions, render_conversation_tex
 use crate::domain::view_model::ConversationView;
 use crate::ports::agent::AgentRuntime;
 use crate::ports::callback::{CallbackAuthPort, CallbackExpected, CallbackTokenPort};
+use crate::ports::connection::ConnectionControl;
 use crate::ports::cot::CotTransportPort;
 use crate::ports::media::{
     MediaAttachmentKind as AttachmentKind, MediaDecision as AttachmentDecision, MediaResolverPort,
@@ -307,6 +307,8 @@ pub struct CoreRuntime {
     pub(crate) approval_timeout: Duration,
     /// Optional adapter hook invoked for explicit `/stop <scope>` targets.
     pub(crate) scope_stop_hook: StdMutex<Option<Arc<dyn ScopeStopHook>>>,
+    /// Optional long-connection control injected by the CLI host.
+    pub(crate) connection_control: StdMutex<Option<Arc<dyn ConnectionControl>>>,
 }
 
 /// One live agent run, keyed by its run scope.

@@ -19,7 +19,7 @@
 //! | `/new` | `handleNewChat` | opens the session-creation wizard or creates a group from arguments; `/new chat` is a compatibility alias |
 //! | `/agent` | — | lists providers, shows the active provider/capabilities, and switches provider |
 //! | `/session` | — | shows or changes the scope's effective project/agent/model/effort |
-//! | `/reconnect` | `handleReconnect` | guidance (the SDK exposes no reconnect handle) |
+//! | `/reconnect` | `handleReconnect` | host connection-control request or guidance |
 //! | `/remove` | `handleRemove` | access-list mutation under the config lock |
 //! | `/resume` | `handleResume` | `/resume use <id>` (and `/resume <id>`) persist a session for the scope |
 //! | `/timeout` | `handleTimeout` | per-scope idle timeout in `sessions.json` |
@@ -109,10 +109,8 @@ const ACCOUNT_CHANGE_GUIDANCE: &str = "更换凭据需要走扫码/onboard 流�
 const EXIT_UNAVAILABLE: &str = "当前构建不能从聊天内关闭进程；请在工作机上执行 `larkline kill <id|#>`\
 （先用 `larkline ps` 查看），或 `larkline stop` 停止托管服务。";
 
-/// `/reconnect`: the SDK has no force-reconnect handle (see
-/// [`crate::keepalive::KEEPALIVE_GAPS`]).
-const RECONNECT_UNAVAILABLE: &str = "⚠️ 当前构建无法在进程内重连：`lark-channel` 0.6 没有暴露 WebSocket 重连接口，\
-保活看门狗也未启动。\n\
+/// `/reconnect` when the embedding host did not inject connection control.
+const RECONNECT_UNAVAILABLE: &str = "⚠️ 当前宿主没有提供进程内连接控制接口；`/reconnect` 仅在 `larkline run` 的长连接进程中可用。\n\
 请在工作机上执行 `larkline restart`（托管服务），或停止前台进程后重新运行 `larkline run`。";
 
 /// Guard against a copied separator in a user-supplied alias.
@@ -264,7 +262,7 @@ pub async fn handle(
         "/clear" | "/reset" => handle_clear(bridge, message).await,
         "/new" => handle_new_session_command(bridge, message, args).await,
         "/ps" => handle_ps(bridge),
-        "/reconnect" => handle_reconnect(args),
+        "/reconnect" => handle_reconnect(bridge, args),
         "/remove" => handle_remove(bridge, message, args).await,
         "/resume" => handle_resume(bridge, message, args).await,
         "/session" => handle_session(bridge, message, args).await,

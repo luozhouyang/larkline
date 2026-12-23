@@ -128,6 +128,7 @@ impl CoreRuntime {
             restored_pending: AtomicUsize::new(restored_pending),
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
             scope_stop_hook: StdMutex::new(None),
+            connection_control: StdMutex::new(None),
         }
     }
 
@@ -159,6 +160,31 @@ impl CoreRuntime {
     /// Install the adapter callback for explicit `/stop <scope>` handling.
     pub fn set_scope_stop_hook(&self, hook: Arc<dyn ScopeStopHook>) {
         *lock(&self.scope_stop_hook) = Some(hook);
+    }
+
+    /// Install the host connection-control implementation for `/doctor` and
+    /// `/reconnect`.
+    pub fn set_connection_control(
+        &self,
+        control: Arc<dyn crate::ports::connection::ConnectionControl>,
+    ) {
+        *lock(&self.connection_control) = Some(control);
+    }
+
+    pub fn connection_status(&self) -> Option<crate::domain::keepalive::ConnectionStatus> {
+        lock(&self.connection_control)
+            .as_ref()
+            .and_then(|control| control.connection_status())
+    }
+
+    pub fn request_reconnect(&self) -> bool {
+        let control = lock(&self.connection_control).clone();
+        if let Some(control) = control {
+            control.request_reconnect();
+            true
+        } else {
+            false
+        }
     }
 
     pub(super) fn interrupt_external_scope(&self, scope: &str) -> bool {

@@ -1,33 +1,16 @@
 //! App-level keepalive — port of `src/bot/keepalive.ts`.
 //!
 //! The TypeScript loop is a defense-in-depth watchdog for the long connection:
-//! every 15s it reads the SDK's connection status, and — only when the network
-//! can reach Feishu/Lark but the WebSocket is still not connected for three
-//! consecutive ticks — forces a reconnect (`controls.restart()`). It also
-//! detects machine sleep, guards against a timer storm on wake-up, and
-//! rate-limits "network unreachable" logs.
+//! every 15s it reads the connection status, and — only when the network can
+//! reach Feishu/Lark but the WebSocket is still not connected for three
+//! consecutive ticks — forces a reconnect. It also detects machine sleep,
+//! guards against a timer storm on wake-up, and rate-limits "network
+//! unreachable" logs.
 //!
-//! ## Typed gap
-//!
-//! `lark-channel` 0.6 (the SDK behind `larkline-lark`) exposes neither hook:
-//!
-//! 1. **No connection status.** The TS loop calls
-//!    `channel.getConnectionStatus()` and reads `{ state, reconnectAttempts }`.
-//!    Here the event loop is owned and driven by `larkline-cli`; its
-//!    `EventLoop::run` owns the connection and has no status accessor.
-//! 2. **No force-reconnect handle.** The TS loop calls `controls.restart()`.
-//!    `larkline-lark` has no in-process supervisor to bounce the socket, and
-//!    the CLI only restarts at the OS-service level (`larkline restart`).
-//!
-//! Because every *decision* the TS loop makes depends on connection status,
-//! the Bridge does **not** start this timer yet: it would only burn a timer.
-//! Those two hooks are recorded in [`KeepaliveGap`]; implement
-//! [`KeepaliveHost`] and call [`start_keepalive`] once they exist.
-//!
-//! Everything that does not depend on the missing hooks is ported and tested
-//! without network: the 15s cadence, wake-up detection, timer-storm guard, the
-//! 5s probe timeout, the network-down log rate-limit, and the consecutive-down
-//! counter that gates a force reconnect.
+//! The pure state machine is host-agnostic; [`KeepaliveHost`] supplies
+//! connection status, an HTTP reachability probe and a force-reconnect handle.
+//! The CLI production host wraps the SDK WebSocket connector/connection and
+//! restarts the event loop when requested (see `larkline_cli::runtime::connection`).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -37,20 +20,18 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 pub use crate::domain::keepalive::{
-    ConnectionStatus, DEAD_THRESHOLD, HTTP_PROBE_TIMEOUT, KEEPALIVE_GAPS, KEEPALIVE_INTERVAL,
-    KeepaliveGap, KeepaliveState, NETWORK_DOWN_LOG_EVERY, ProbeDecision, SLEEP_DETECT,
-    StatusDecision, TIMER_STORM_GUARD, TickGate,
+    ConnectionStatus, DEAD_THRESHOLD, HTTP_PROBE_TIMEOUT, KEEPALIVE_INTERVAL, KeepaliveState,
+    NETWORK_DOWN_LOG_EVERY, ProbeDecision, SLEEP_DETECT, StatusDecision, TIMER_STORM_GUARD,
+    TickGate,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
-/// The two SDK hooks plus the probe the timer needs.
+/// The two connection hooks plus the probe the timer needs.
 ///
-/// No production implementation exists yet — see [`KeepaliveGap`] and the
-/// module docs. This is the seam to implement when `larkline-lark` grows a
-/// connection-status/reconnect API: wire it in `run.rs` with
-/// `Channel::rest().base_url()` as the probe target.
+/// Production wiring lives in the CLI long-connection runner; tests can supply
+/// a deterministic host without a network or real socket.
 pub trait KeepaliveHost: Send + Sync + 'static {
     /// `channel.getConnectionStatus()`; `None` before the channel initializes.
     fn connection_status(&self) -> Option<ConnectionStatus>;
@@ -85,10 +66,6 @@ impl Drop for KeepaliveHandle {
 }
 
 /// Start the 15s keepalive timer.
-///
-/// GAP: the Bridge cannot call this yet because nothing implements
-/// [`KeepaliveHost`] (see [`KEEPALIVE_GAPS`]). Kept here so the ported state
-/// machine has its driver and shutdown path.
 pub fn start_keepalive<H: KeepaliveHost>(host: Arc<H>) -> KeepaliveHandle {
     let (shutdown, receiver) = watch::channel(false);
     let task = tokio::spawn(run(host, receiver));
@@ -319,12 +296,5 @@ mod tests {
         assert_eq!(HTTP_PROBE_TIMEOUT, Duration::from_secs(5));
         assert_eq!(DEAD_THRESHOLD, 3);
         assert_eq!(NETWORK_DOWN_LOG_EVERY, 20);
-        assert_eq!(
-            KEEPALIVE_GAPS,
-            [
-                KeepaliveGap::NoConnectionStatus,
-                KeepaliveGap::NoForceReconnect
-            ]
-        );
     }
 }

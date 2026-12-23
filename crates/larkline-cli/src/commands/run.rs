@@ -12,6 +12,7 @@ use lark_channel::event::{
     ChannelEvent, EventLoop, EventLoopOptions, OpenApiWebSocketEventConnector,
 };
 use lark_channel::lark_openapi::{TokioTungsteniteWebSocketTransport, WebSocketEventAck};
+use larkline_core::application::keepalive::start_keepalive;
 use larkline_core::{AgentKind, ProfileConfig};
 use larkline_lark::Channel;
 
@@ -19,6 +20,9 @@ use crate::cli::{AgentArg, Cli, RunArgs};
 use crate::context::AppContext;
 use crate::registry::{RegisterOptions, Registration};
 use crate::runtime::build_runtime;
+use crate::runtime::connection::{
+    ConnectionTracker, RunKeepaliveHost, TrackedConnector, run_supervised,
+};
 
 pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
     let ctx = AppContext::load(cli)?;
@@ -91,6 +95,7 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
     }
 
     let channel = Channel::new(app.id.clone(), secret.clone(), app.tenant);
+    let tracker = Arc::new(ConnectionTracker::new());
     let runtime = Arc::new(build_runtime(
         &ctx,
         profile.clone(),
@@ -127,6 +132,9 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
     // The constructor restored the persisted queue but does not spawn tasks;
     // the runtime is live here, so start the driver now.
     runtime.core.resume_pending();
+    let connection_control: Arc<dyn larkline_core::ports::connection::ConnectionControl> =
+        tracker.clone();
+    runtime.core.set_connection_control(connection_control);
 
     // Register this process before connecting so `larkline ps` / `kill` can see
     // it from the moment it starts talking to Feishu. Registration prunes dead
@@ -164,54 +172,40 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
         }
     }
 
-    let connector = OpenApiWebSocketEventConnector::new(
-        channel.openapi().clone(),
-        TokioTungsteniteWebSocketTransport::new(),
+    let connector = TrackedConnector::new(
+        OpenApiWebSocketEventConnector::new(
+            channel.openapi().clone(),
+            TokioTungsteniteWebSocketTransport::new(),
+        ),
+        Arc::clone(&tracker),
     );
     let mut event_loop = EventLoop::with_options(
         connector,
         EventLoopOptions::default().with_unlimited_reconnects(),
     );
+    let keepalive = start_keepalive(Arc::new(RunKeepaliveHost::new(
+        Arc::clone(&tracker),
+        channel.rest().base_url().to_string(),
+    )));
 
     println!("\nconnecting to the Feishu long connection… (ctrl-c to stop)");
-    let outcome: anyhow::Result<()> = tokio::select! {
-        result = event_loop.run({
+    let handler = {
+        let runtime = Arc::clone(&runtime);
+        move |event: lark_channel::event::ReceivedEvent| {
             let runtime = Arc::clone(&runtime);
-            move |event| {
-                let runtime = Arc::clone(&runtime);
-                async move {
-                    match event.event.clone() {
-                        ChannelEvent::Message(message) => {
-                            tracing::info!(
-                                chat = %message.chat_id,
-                                sender = %message.sender_id,
-                                "inbound message"
-                            );
-                            let message = crate::runtime::channel::inbound_message(&message);
-                            runtime.handle_inbound_message(message).await;
-                        }
-                        ChannelEvent::CardAction(action) => {
-                            let action = crate::runtime::channel::card_action(&action);
-                            if let Some(status) = runtime.handle_card_action_event(action).await {
-                                tracing::info!(%status, "card action handled");
-                            }
-                        }
-                        ChannelEvent::Unknown { raw, .. } => {
-                            runtime.handle_unknown_raw(&raw).await;
-                        }
-                    }
-                    Ok(WebSocketEventAck::ok())
-                }
+            async move {
+                dispatch_channel_event(&runtime, event.event).await;
+                Ok(WebSocketEventAck::ok())
             }
-        }) => match result {
-            Ok(_) => Ok(()),
-            Err(err) => Err(anyhow::Error::from(err)),
-        },
-        _ = wait_for_shutdown() => {
-            println!("\nstopping");
-            Ok(())
         }
     };
+    let outcome: anyhow::Result<()> = run_supervised(&mut event_loop, &tracker, handler, async {
+        wait_for_shutdown().await;
+        println!("\nstopping");
+    })
+    .await
+    .map_err(anyhow::Error::from);
+    keepalive.stop();
 
     // Unregister first: leaving meetings can take up to five seconds, while
     // `larkline kill` only waits two before escalating to SIGKILL. Removing the
@@ -225,6 +219,29 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
     // Leave the meetings we joined and release every agent adapter before exiting.
     runtime.shutdown().await;
     outcome
+}
+
+async fn dispatch_channel_event(runtime: &Arc<crate::runtime::Runtime>, event: ChannelEvent) {
+    match event {
+        ChannelEvent::Message(message) => {
+            tracing::info!(
+                chat = %message.chat_id,
+                sender = %message.sender_id,
+                "inbound message"
+            );
+            let message = crate::runtime::channel::inbound_message(&message);
+            runtime.handle_inbound_message(message).await;
+        }
+        ChannelEvent::CardAction(action) => {
+            let action = crate::runtime::channel::card_action(&action);
+            if let Some(status) = runtime.handle_card_action_event(action).await {
+                tracing::info!(%status, "card action handled");
+            }
+        }
+        ChannelEvent::Unknown { raw, .. } => {
+            runtime.handle_unknown_raw(&raw).await;
+        }
+    }
 }
 
 /// Pick the effective run agent: an explicit `--agent` overrides the profile

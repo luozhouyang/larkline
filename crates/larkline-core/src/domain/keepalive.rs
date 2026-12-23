@@ -20,33 +20,6 @@ pub const DEAD_THRESHOLD: u32 = 3;
 /// (TS `NETWORK_DOWN_LOG_EVERY`, roughly every 5 minutes).
 pub const NETWORK_DOWN_LOG_EVERY: u32 = 20;
 
-/// SDK facilities the TypeScript keepalive relies on and `larkline-lark` lacks.
-///
-/// This is the typed TODO for wiring the watchdog: until at least the status
-/// hook exists, the timer cannot make a decision and is not started by the
-/// Bridge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum KeepaliveGap {
-    /// TS `channel.getConnectionStatus()` — no equivalent in `lark-channel`
-    /// 0.6; the connection lives inside `EventLoop::run`.
-    #[error(
-        "lark-channel exposes no WebSocket connection status, so the keepalive cannot detect a stuck socket"
-    )]
-    NoConnectionStatus,
-    /// TS `controls.restart()` — `larkline-lark` has no in-process reconnect
-    /// handle (only the OS-service `larkline restart`).
-    #[error(
-        "larkline-lark has no in-process force-reconnect handle, so the keepalive cannot bounce a stuck socket"
-    )]
-    NoForceReconnect,
-}
-
-/// All missing hooks, for callers that want to report the full gap.
-pub const KEEPALIVE_GAPS: [KeepaliveGap; 2] = [
-    KeepaliveGap::NoConnectionStatus,
-    KeepaliveGap::NoForceReconnect,
-];
-
 /// A snapshot of the connection, mirroring the TS `getConnectionStatus()`
 /// result closely enough for the watchdog.
 #[derive(Debug, Clone, PartialEq, Eq)]

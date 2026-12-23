@@ -318,7 +318,7 @@ async fn doctor_summarizes_in_process_facts() {
     );
     assert!(reply.contains("run slots: 0/10 active"), "{reply}");
     assert!(
-        reply.contains("connection: unknown (lark-channel 0.6"),
+        reply.contains("connection: unknown (host did not report a status)"),
         "{reply}"
     );
     assert!(reply.contains("agent echo check: skipped"), "{reply}");
@@ -516,7 +516,7 @@ async fn reconnect_returns_guidance_instead_of_faking_a_restart() {
 
     let outcome = dispatch(&bridge, &group("/reconnect"), "/reconnect").await;
     assert!(
-        outcome.reply.contains("无法在进程内重连"),
+        outcome.reply.contains("没有提供进程内连接控制接口"),
         "{}",
         outcome.reply
     );
@@ -533,6 +533,55 @@ async fn reconnect_returns_guidance_instead_of_faking_a_restart() {
     assert!(parse_reconnect("--wait").wait);
 
     assert_admin_denied(root.path(), "/reconnect").await;
+}
+
+#[tokio::test]
+async fn reconnect_uses_host_control_and_doctor_reports_connection_status() {
+    use crate::domain::keepalive::ConnectionStatus;
+    use crate::ports::connection::ConnectionControl;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FakeControl {
+        requests: AtomicUsize,
+    }
+    impl ConnectionControl for FakeControl {
+        fn connection_status(&self) -> Option<ConnectionStatus> {
+            Some(ConnectionStatus::new("reconnecting", 2))
+        }
+        fn request_reconnect(&self) {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let bridge = test_bridge(root.path(), admin_profile());
+    let control = Arc::new(FakeControl {
+        requests: AtomicUsize::new(0),
+    });
+    bridge
+        .core
+        .set_connection_control(Arc::clone(&control) as Arc<dyn ConnectionControl>);
+
+    let reconnect = dispatch(&bridge, &group("/reconnect"), "/reconnect").await;
+    assert!(
+        reconnect.reply.contains("已请求重连"),
+        "{}",
+        reconnect.reply
+    );
+    assert_eq!(control.requests.load(Ordering::SeqCst), 1);
+
+    let wait = dispatch(&bridge, &group("/reconnect --wait"), "/reconnect --wait").await;
+    assert!(wait.reply.contains("/doctor"), "{}", wait.reply);
+    assert_eq!(control.requests.load(Ordering::SeqCst), 2);
+
+    let doctor = dispatch(&bridge, &group("/doctor"), "/doctor").await;
+    assert!(
+        doctor
+            .reply
+            .contains("connection: reconnecting (reconnect attempts: 2)"),
+        "{}",
+        doctor.reply
+    );
 }
 
 #[tokio::test]

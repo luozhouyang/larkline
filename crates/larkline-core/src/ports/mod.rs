@@ -6,6 +6,7 @@ pub mod callback;
 pub mod cards;
 pub use larkline_kernel::ports::{AtomicIdGenerator, Clock, IdGenerator, SystemClock, time};
 pub mod chat;
+pub mod connection;
 pub mod cot;
 pub mod durable;
 pub mod media;
@@ -29,6 +30,7 @@ pub use callback::{
 };
 pub use cards::CardRenderer;
 pub use chat::{ChatInfo, ChatProvisionError, ChatProvisioner};
+pub use connection::ConnectionControl;
 pub use cot::{CotPortError, CotTransportPort};
 pub use durable::{
     AgentSessionRepository, ConversationRepository, EventRepository, InteractionRepository,
