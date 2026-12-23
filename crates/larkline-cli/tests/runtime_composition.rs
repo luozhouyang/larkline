@@ -111,7 +111,32 @@ async fn cli_migration_binds_legacy_sessions_to_the_persisted_default_agent() {
         "the transient override drives this process's binary configuration"
     );
 
+    assert!(
+        runtime.runtime_health().is_empty(),
+        "no provider driver should be registered before first use"
+    );
+    let workspace = root.join("workspace");
+    let _driver = runtime
+        .core
+        .agent_registry()
+        .driver(AgentKind::Codex, Some(workspace.as_path()))
+        .await
+        .expect("driver through shared composition runtime");
+    let infos = runtime.runtime_manager.runtime_infos();
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0].key.profile_id.as_str(), "test");
+    assert!(infos[0].alive);
+    assert_eq!(runtime.runtime_health().len(), 1);
+
     runtime.shutdown().await;
+    assert!(
+        runtime
+            .runtime_manager
+            .runtime_infos()
+            .iter()
+            .all(|info| !info.alive),
+        "shutdown must close the shared runtime manager entries"
+    );
 }
 
 #[tokio::test]

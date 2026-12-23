@@ -66,6 +66,12 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    /// Snapshot of runtime identities, health and active session/turn counts
+    /// tracked by the shared `AgentRuntimeManager`.
+    pub fn runtime_health(&self) -> Vec<larkline_kernel::domain::RuntimeHealth> {
+        self.runtime_manager.health_snapshots()
+    }
+
     /// Start the meeting poller on first use, matching the legacy lazy-start
     /// contract. Returns false when meetings are disabled or no Tokio runtime
     /// is available to host the poll task.
@@ -495,11 +501,15 @@ pub fn build_runtime(
     if !binary_overrides.contains_key(&default_agent) && !agent_binary.as_os_str().is_empty() {
         binary_overrides.insert(default_agent, agent_binary.clone());
     }
-    let agent_runtime = Arc::new(DriverAgentRuntime::new(
-        profile.clone(),
-        binary_overrides,
-        Arc::clone(&drivers),
-    ));
+    let agent_runtime = Arc::new(
+        DriverAgentRuntime::with_manager(
+            profile.clone(),
+            binary_overrides,
+            Arc::clone(&drivers),
+            runtime_manager.clone(),
+        )
+        .with_profile_id(ctx.profile_name().to_string()),
+    );
     let agent_registry: Arc<dyn AgentRuntime> = agent_runtime;
 
     let durable = {

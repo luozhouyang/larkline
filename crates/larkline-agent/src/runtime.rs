@@ -9,10 +9,11 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
 
+use crate::runtime_manager::{AgentRuntimeManager, RuntimeLimits};
 use larkline_core::ports::agent::{AgentRuntime, AgentRuntimeSnapshot, AgentSessionSummary};
 use larkline_core::ports::agent_driver::AgentDriver;
 use larkline_kernel::config::{AgentKind, ProfileConfig};
@@ -36,18 +37,17 @@ struct CachedSessionConfig {
 
 #[derive(Default)]
 struct RuntimeState {
-    /// Weak references to drivers handed out by this runtime, so `close_all`
-    /// can release any still-live external/agent processes without retaining
-    /// them after callers drop or shut them down.
-    drivers: BTreeMap<ProviderId, Vec<Weak<dyn AgentDriver>>>,
     session_configs: BTreeMap<String, CachedSessionConfig>,
 }
 
 /// Runtime catalog backed by the unified driver registry.
 pub struct DriverAgentRuntime {
     profile: ProfileConfig,
+    profile_id: ProfileId,
     binary_overrides: BTreeMap<AgentKind, PathBuf>,
     registry: Arc<DriverRegistry>,
+    manager: AgentRuntimeManager,
+    limits: RuntimeLimits,
     state: Mutex<RuntimeState>,
 }
 
@@ -62,12 +62,48 @@ impl DriverAgentRuntime {
         binary_overrides: BTreeMap<AgentKind, PathBuf>,
         registry: Arc<DriverRegistry>,
     ) -> Self {
-        Self {
+        Self::with_manager(
             profile,
             binary_overrides,
             registry,
+            AgentRuntimeManager::new(),
+        )
+    }
+
+    /// Build a runtime sharing `manager` with the host so runtime health,
+    /// isolation and shutdown state are observable from one place.
+    pub fn with_manager(
+        profile: ProfileConfig,
+        binary_overrides: BTreeMap<AgentKind, PathBuf>,
+        registry: Arc<DriverRegistry>,
+        manager: AgentRuntimeManager,
+    ) -> Self {
+        Self {
+            profile,
+            profile_id: ProfileId::new("default"),
+            binary_overrides,
+            registry,
+            manager,
+            limits: RuntimeLimits::default(),
             state: Mutex::new(RuntimeState::default()),
         }
+    }
+
+    /// Set the profile identity used in runtime keys (CLI passes the active
+    /// profile name).
+    pub fn with_profile_id(mut self, profile_id: impl Into<ProfileId>) -> Self {
+        self.profile_id = profile_id.into();
+        self
+    }
+
+    /// Override per-runtime session/turn limits enforced by the manager.
+    pub fn with_runtime_limits(mut self, limits: RuntimeLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn runtime_manager(&self) -> &AgentRuntimeManager {
+        &self.manager
     }
 
     pub fn with_default_registry(
@@ -152,24 +188,18 @@ impl DriverAgentRuntime {
 
     fn live_driver_count(&self, kind: AgentKind) -> usize {
         let provider_id = ProviderId::from_agent_kind(kind);
-        let mut state = self.lock();
-        let Some(entries) = state.drivers.get_mut(&provider_id) else {
-            return 0;
-        };
-        entries.retain(|weak| weak.strong_count() > 0);
-        entries.len()
+        self.manager
+            .runtime_infos()
+            .into_iter()
+            .filter(|info| info.alive && info.key.provider_id == provider_id)
+            .count()
     }
 
-    fn track_driver(&self, provider_id: ProviderId, driver: &Arc<dyn AgentDriver>) {
-        let mut state = self.lock();
-        for entries in state.drivers.values_mut() {
-            entries.retain(|weak| weak.strong_count() > 0);
-        }
-        state
-            .drivers
-            .entry(provider_id)
-            .or_default()
-            .push(Arc::downgrade(driver));
+    fn workspace_id_for(project: Option<&Path>) -> WorkspaceId {
+        let path = project
+            .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+            .unwrap_or_default();
+        WorkspaceId::new(path.to_string_lossy().into_owned())
     }
 }
 
@@ -297,42 +327,41 @@ impl AgentRuntime for DriverAgentRuntime {
         if !selection.enabled {
             return Err(self.disabled_reason(kind));
         }
-        let request = DriverBuildRequest {
-            profile_id: ProfileId::new(""),
-            workspace_id: WorkspaceId::new(""),
-            cwd: project.map(Path::to_path_buf).unwrap_or_default(),
-            provider_id: selection.provider_id.clone(),
-            agent_kind: selection.agent_kind,
-            transport: selection.transport,
-            binary: selection.binary.clone(),
-            launch_args: selection.launch_args.clone(),
-            provider_config: selection.provider_config.clone(),
-            enabled: selection.enabled,
-        };
+        let request = DriverBuildRequest::from_selection(
+            selection.clone(),
+            self.profile_id.clone(),
+            Self::workspace_id_for(project),
+            project.map(Path::to_path_buf).unwrap_or_default(),
+        );
+        let key = request.runtime_key();
+        if let Some(runtime_id) = self.manager.runtime_id_for_key(&key)
+            && self.manager.is_runtime_alive(&runtime_id)
+            && let Some(driver) = self.manager.driver(&runtime_id)
+        {
+            return Ok(driver);
+        }
         let driver = self.registry.build_driver(request)?;
-        self.track_driver(selection.provider_id, &driver);
-        Ok(driver)
+        let runtime_id = self
+            .manager
+            .register_runtime_with_limits(key, driver, self.limits)?;
+        self.manager.driver(&runtime_id).ok_or_else(|| {
+            AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                format!("runtime `{runtime_id}` was not retained after registration"),
+            )
+        })
     }
 
     async fn close_all(&self) {
-        let drivers: Vec<Arc<dyn AgentDriver>> = {
-            let mut state = self.lock();
-            let mut live = Vec::new();
-            for entries in std::mem::take(&mut state.drivers).into_values() {
-                for weak in entries {
-                    if let Some(driver) = weak.upgrade() {
-                        live.push(driver);
-                    }
-                }
-            }
-            state.session_configs.clear();
-            live
-        };
-        for driver in drivers {
-            if let Err(error) = driver.shutdown().await {
-                tracing::warn!(error = %error, "failed to close agent driver");
-            }
+        let report = self.manager.shutdown_all().await;
+        for failure in &report.failed {
+            tracing::warn!(
+                runtime = %failure.runtime_id,
+                error = %failure.error,
+                "failed to close agent runtime"
+            );
         }
+        self.lock().session_configs.clear();
     }
 }
 
@@ -344,6 +373,7 @@ impl std::fmt::Debug for DriverAgentRuntime {
                 "binary_overrides",
                 &self.binary_overrides.keys().collect::<Vec<_>>(),
             )
+            .field("profile_id", &self.profile_id)
             .field("registry", &self.registry)
             .finish()
     }

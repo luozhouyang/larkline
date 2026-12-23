@@ -436,3 +436,115 @@ printf '%s\n' '{"id":1,"result":{"ok":true}}'
             .any(|event| matches!(event.event, AgentEvent::Native))
     );
 }
+
+#[tokio::test]
+async fn runtime_reuses_drivers_by_runtime_key_and_tracks_manager_health() {
+    use larkline_kernel::domain::{AgentTransport, RuntimeId};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let temp = tempfile::tempdir().unwrap();
+    let other_workspace = temp.path().join("other");
+    std::fs::create_dir_all(&other_workspace).unwrap();
+    let binary = dummy_binary(temp.path(), "claude-reuse");
+    let profile = ProfileConfig {
+        agents: Some(AgentsConfig {
+            enabled: Some(vec![AgentKind::Claude]),
+            ..AgentsConfig::default()
+        }),
+        ..ProfileConfig::default()
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let created: Arc<Mutex<Vec<Arc<FakeAgentDriver>>>> = Arc::new(Mutex::new(Vec::new()));
+    let registry = DriverRegistry::new();
+    registry.register_factory(Arc::new(FnProviderFactory::new(
+        ProviderId::CLAUDE,
+        AgentTransport::NativeStdio,
+        {
+            let calls = Arc::clone(&calls);
+            let created = Arc::clone(&created);
+            move |_request: DriverBuildRequest| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let fake = Arc::new(FakeAgentDriver::with_kind(AgentKind::Claude));
+                created.lock().unwrap().push(Arc::clone(&fake));
+                Ok(fake as Arc<dyn AgentDriver>)
+            }
+        },
+    )));
+    let runtime = DriverAgentRuntime::new(
+        profile,
+        BTreeMap::from([(AgentKind::Claude, binary)]),
+        Arc::new(registry),
+    )
+    .with_profile_id("profile-a");
+
+    let first = runtime
+        .driver(AgentKind::Claude, Some(temp.path()))
+        .await
+        .unwrap();
+    let second = runtime
+        .driver(AgentKind::Claude, Some(temp.path()))
+        .await
+        .unwrap();
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "same runtime key must reuse driver"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let infos = runtime.runtime_manager().runtime_infos();
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0].key.profile_id, ProfileId::from("profile-a"));
+    assert_eq!(
+        infos[0].key.workspace_id.as_str(),
+        temp.path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .as_ref()
+    );
+    assert!(infos[0].alive);
+    assert_eq!(runtime.runtime_manager().health_snapshots().len(), 1);
+    assert!(infos[0].runtime_id.as_str().starts_with("runtime-"));
+
+    let isolated = runtime
+        .driver(AgentKind::Claude, Some(&other_workspace))
+        .await
+        .unwrap();
+    assert!(
+        !Arc::ptr_eq(&first, &isolated),
+        "different workspace must not share a runtime"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(runtime.runtime_manager().runtime_infos().len(), 2);
+
+    let ids: Vec<RuntimeId> = runtime
+        .runtime_manager()
+        .runtime_ids()
+        .into_iter()
+        .collect();
+    assert_eq!(ids.len(), 2);
+    runtime.close_all().await;
+    assert!(
+        created
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|fake| fake.is_shutdown()),
+        "manager shutdown must close every registered driver"
+    );
+    assert!(
+        runtime
+            .runtime_manager()
+            .runtime_infos()
+            .iter()
+            .all(|info| !info.alive),
+        "closed runtimes must be marked dead"
+    );
+    assert!(
+        runtime
+            .driver(AgentKind::Claude, Some(temp.path()))
+            .await
+            .is_err(),
+        "closed runtime manager must reject new drivers"
+    );
+}
