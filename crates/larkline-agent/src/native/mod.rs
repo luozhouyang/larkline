@@ -285,10 +285,16 @@ impl SpawnedProcess {
         self.lines.recv().await
     }
 
-    pub(crate) async fn wait_child(&mut self) {
+    pub(crate) async fn wait_child(&mut self) -> Option<std::process::ExitStatus> {
         match self.child.wait().await {
-            Ok(status) => tracing::debug!(%status, "agent exited"),
-            Err(err) => tracing::warn!(error = %err, "agent wait failed"),
+            Ok(status) => {
+                tracing::debug!(%status, "agent exited");
+                Some(status)
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "agent wait failed");
+                None
+            }
         }
     }
 
@@ -555,16 +561,29 @@ impl PreparedNativeRun for LineRun {
                         return None;
                     }
                     self.eof_handled = true;
-                    self.process.wait_child().await;
+                    let exit_status = self.process.wait_child().await;
                     let mut events = self.translator.finish();
                     if events.is_empty() && !self.terminal_seen {
-                        events.push(AgentEvent::TurnCompleted);
+                        if let Some(status) = exit_status
+                            && !status.success()
+                        {
+                            events.push(AgentEvent::TurnFailed {
+                                error: AgentError::with_kind(
+                                    AgentErrorKind::ProcessExited,
+                                    format!(
+                                        "agent process exited before a terminal event ({status})"
+                                    ),
+                                ),
+                            });
+                        } else {
+                            events.push(AgentEvent::TurnCompleted);
+                        }
                     }
                     if events.is_empty() {
                         return None;
                     }
                     self.finish_queue.extend(events);
-                    continue;
+                    return self.finish_queue.pop_front().map(|event| vec![event]);
                 }
             }
         }

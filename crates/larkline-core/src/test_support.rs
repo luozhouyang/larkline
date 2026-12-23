@@ -1819,11 +1819,32 @@ impl InboundMessageRepository for TestDurableStore {
 #[derive(Default)]
 pub(crate) struct TestOutboxTransport {
     deliveries: StdMutex<Vec<OutboxEntry>>,
+    failures: std::sync::atomic::AtomicUsize,
+}
+
+impl TestOutboxTransport {
+    pub(crate) fn fail_next(&self, count: usize) {
+        self.failures
+            .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 #[async_trait]
 impl OutboxTransport for TestOutboxTransport {
     async fn deliver(&self, entry: &OutboxEntry, _key: &str) -> Result<(), OutboxTransportError> {
+        let failures = self
+            .failures
+            .fetch_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |remaining| remaining.checked_sub(1),
+            )
+            .is_ok();
+        if failures {
+            return Err(OutboxTransportError::retryable(
+                "injected outbox transport failure",
+            ));
+        }
         self.deliveries
             .lock()
             .unwrap_or_else(|error| error.into_inner())

@@ -17,8 +17,23 @@ fn write_fake_claude(dir: &Path, answer: &str) -> PathBuf {
     path
 }
 
-fn write_home(home: &Path, binary: &Path) {
+fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, body).expect("write fake provider script");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn write_home_with_binaries(home: &Path, binaries: &[(&str, &Path)]) {
     fs::create_dir_all(home).unwrap();
+    let enabled: Vec<&str> = binaries.iter().map(|(kind, _)| *kind).collect();
+    let mut binary_map = serde_json::Map::new();
+    for (kind, path) in binaries {
+        binary_map.insert(
+            (*kind).to_string(),
+            serde_json::Value::String(path.display().to_string()),
+        );
+    }
     let config = serde_json::json!({
         "schemaVersion": 2,
         "activeProfile": "test",
@@ -27,8 +42,8 @@ fn write_home(home: &Path, binary: &Path) {
                 "schemaVersion": 2,
                 "agentKind": "claude",
                 "agents": {
-                    "enabled": ["claude"],
-                    "binaries": { "claude": binary.display().to_string() }
+                    "enabled": enabled,
+                    "binaries": binary_map
                 }
             }
         }
@@ -38,6 +53,10 @@ fn write_home(home: &Path, binary: &Path) {
         serde_json::to_vec_pretty(&config).unwrap(),
     )
     .unwrap();
+}
+
+fn write_home(home: &Path, binary: &Path) {
+    write_home_with_binaries(home, &[("claude", binary)]);
 }
 
 fn run_cli(home: &Path, args: &[&str]) -> std::process::Output {
@@ -154,4 +173,142 @@ fn db_import_dry_run_reports_validation_without_network() {
         "stdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(stdout.contains("dry-run:"), "stdout:\n{stdout}");
+}
+
+fn write_fake_codex(dir: &Path, answer: &str) -> PathBuf {
+    let body = r#"#!/bin/sh
+cat >/dev/null 2>&1 || true
+printf '%s\n' '{"type":"thread.started","thread_id":"codex-cli-1"}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"msg-1","type":"agent_message","text":"__ANSWER__"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":2}}'
+"#
+    .replace("__ANSWER__", answer);
+    write_script(dir, "fake-codex", &body)
+}
+
+fn write_fake_acp_provider(dir: &Path, name: &str, answer: &str) -> PathBuf {
+    let body = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\("[^"]*"\|[0-9][0-9]*\).*/\1/p')
+  method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  case "$method" in
+    initialize)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{"image":true,"embeddedContext":true},"sessionCapabilities":{"resume":{}}},"authMethods":[],"agentInfo":{"name":"Fake ACP","version":"0.1.0"}}}\n' "$id"
+      ;;
+    session/new)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native-session-1"}}\n' "$id"
+      ;;
+    session/prompt)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-session-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"__ANSWER__"}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+"#
+    .replace("__ANSWER__", answer);
+    write_script(dir, name, &body)
+}
+
+fn write_fake_omp(dir: &Path, answer: &str) -> PathBuf {
+    let body = r#"#!/bin/sh
+IFS= read -r prompt
+prompt_id=$(printf '%s' "$prompt" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+printf '%s\n' '{"type":"session_metadata","session_id":"omp-cli-1","model":"m"}'
+printf '%s\n' '{"type":"text_delta","message_id":"m1","delta":"__ANSWER__"}'
+printf '{"id":%s,"result":{"session_id":"omp-cli-1","ok":true}}\n' "$prompt_id"
+"#
+    .replace("__ANSWER__", answer);
+    write_script(dir, "fake-omp", &body)
+}
+
+#[test]
+fn task_command_supports_all_five_provider_protocols() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let workspace = dir.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let claude = write_fake_claude(dir.path(), "answer-claude");
+    let codex = write_fake_codex(dir.path(), "answer-codex");
+    let opencode = write_fake_acp_provider(dir.path(), "fake-opencode", "answer-opencode");
+    let pi = write_fake_acp_provider(dir.path(), "fake-pi", "answer-pi");
+    let omp = write_fake_omp(dir.path(), "answer-omp");
+    write_home_with_binaries(
+        &home,
+        &[
+            ("claude", &claude),
+            ("codex", &codex),
+            ("opencode", &opencode),
+            ("pi", &pi),
+            ("omp", &omp),
+        ],
+    );
+    for (agent, answer) in [
+        ("claude", "answer-claude"),
+        ("codex", "answer-codex"),
+        ("opencode", "answer-opencode"),
+        ("pi", "answer-pi"),
+        ("omp", "answer-omp"),
+    ] {
+        let output = run_cli(
+            &home,
+            &[
+                "task",
+                "--agent",
+                agent,
+                "--cwd",
+                workspace.to_str().unwrap(),
+                "--prompt",
+                "say hello",
+            ],
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{agent} failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(stdout.contains("status=Completed"), "{agent}: {stdout}");
+        assert!(
+            stdout.contains(&format!("provider={agent}")),
+            "{agent}: {stdout}"
+        );
+        assert!(stdout.contains(answer), "{agent}: {stdout}");
+    }
+}
+
+#[test]
+fn task_command_reports_provider_failure_with_nonzero_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let workspace = dir.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let crash = write_script(
+        dir.path(),
+        "fake-codex-crash",
+        "#!/bin/sh\ncat >/dev/null 2>&1 || true\nprintf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"crash\"}'\nexit 7\n",
+    );
+    write_home_with_binaries(&home, &[("codex", &crash)]);
+    let output = run_cli(
+        &home,
+        &[
+            "task",
+            "--agent",
+            "codex",
+            "--cwd",
+            workspace.to_str().unwrap(),
+            "--prompt",
+            "hello",
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("status=Failed"), "stdout:\n{stdout}");
+    assert!(
+        stderr.contains("one or more subagent tasks did not complete"),
+        "stderr:\n{stderr}"
+    );
 }
