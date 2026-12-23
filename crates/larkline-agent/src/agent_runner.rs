@@ -24,6 +24,7 @@ use larkline_core::AgentKind;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
+use crate::driver_run::DriverRun;
 use crate::opencode::AcpRun;
 use larkline_core::domain::permission::RunPermissions;
 
@@ -110,6 +111,8 @@ enum Backend {
     },
     /// One OpenCode ACP run on the adapter's lazily started shared process.
     Acp(AcpRun),
+    /// A run owned by a unified `AgentDriver` (Pi/OMP and future providers).
+    Driver(DriverRun),
 }
 
 struct CodexServerRequest {
@@ -413,6 +416,13 @@ impl AgentProcess {
         }
     }
 
+    /// Wrap a unified-driver run behind the legacy process handle.
+    pub fn from_driver(run: DriverRun) -> Self {
+        Self {
+            backend: Backend::Driver(run),
+        }
+    }
+
     pub async fn spawn(spec: AgentSpec) -> anyhow::Result<Self> {
         let system_prompt = build_bridge_system_prompt(Some(&BridgePromptContext {
             bot_open_id: spec.bot_open_id.clone(),
@@ -445,9 +455,20 @@ impl AgentProcess {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let mut child = command
-            .spawn()
-            .with_context(|| format!("failed to spawn {}", spec.binary.display()))?;
+        let mut attempts = 0u8;
+        let mut child = loop {
+            match command.spawn() {
+                Ok(child) => break child,
+                Err(err) if err.raw_os_error() == Some(26) && attempts < 10 => {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("failed to spawn {}", spec.binary.display()));
+                }
+            }
+        };
 
         let stdout = child
             .stdout
@@ -535,9 +556,21 @@ impl AgentProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = command
-            .spawn()
-            .with_context(|| format!("failed to spawn {} app-server", spec.binary.display()))?;
+        let mut attempts = 0u8;
+        let mut child = loop {
+            match command.spawn() {
+                Ok(child) => break child,
+                Err(err) if err.raw_os_error() == Some(26) && attempts < 10 => {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("failed to spawn {} app-server", spec.binary.display())
+                    });
+                }
+            }
+        };
         let stdout = child
             .stdout
             .take()
@@ -663,6 +696,7 @@ impl AgentProcess {
             }
             Backend::CodexAppServer { server, .. } => server.next_events().await,
             Backend::Acp(run) => run.next_events().await,
+            Backend::Driver(run) => run.next_events().await,
         }
     }
 
@@ -724,6 +758,10 @@ impl AgentProcess {
                     "ACP permission responses are handled by the ACP interaction broker, not AgentProcess::respond_to_permission"
                 )
             }
+            Backend::Driver(run) => run
+                .respond_to_permission(request_id, response)
+                .await
+                .map_err(|err| anyhow!(err.message)),
         }
     }
 
@@ -777,6 +815,10 @@ impl AgentProcess {
                     "ACP interactions are handled by the ACP interaction broker, not AgentProcess::respond_to_question"
                 )
             }
+            Backend::Driver(run) => run
+                .respond_to_question(request_id, raw_input, answers)
+                .await
+                .map_err(|err| anyhow!(err.message)),
         }
     }
 
@@ -799,6 +841,7 @@ impl AgentProcess {
                 // The shared ACP process stays alive across runs; stdin is
                 // owned by the adapter and closed by `OpenCodeAdapter::close`.
             }
+            Backend::Driver(run) => run.close_stdin().await,
         }
     }
 
@@ -806,6 +849,7 @@ impl AgentProcess {
     pub async fn finish(&mut self) -> Vec<AgentEvent> {
         match &mut self.backend {
             Backend::Acp(run) => return run.finish().await,
+            Backend::Driver(run) => return run.finish().await,
             Backend::Line {
                 translator, child, ..
             } => {
@@ -830,6 +874,7 @@ impl AgentProcess {
     pub async fn kill(&mut self) {
         match &mut self.backend {
             Backend::Acp(run) => run.kill().await,
+            Backend::Driver(run) => run.kill().await,
             Backend::Line { child, .. } | Backend::CodexAppServer { child, .. } => {
                 let _ = child.kill().await;
             }

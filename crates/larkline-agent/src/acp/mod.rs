@@ -45,3 +45,15 @@ pub type ElicitationResponse = CreateElicitationResponse;
 /// Alias for the ACP permission response, avoiding ambiguity with the shared
 /// [`crate::types::PermissionResponse`] parent answer type.
 pub use protocol::RequestPermissionResponse as AcpPermissionResponse;
+pub mod driver;
+pub mod event_mapper;
+pub mod runtime;
+
+pub use driver::AcpDriver;
+pub use event_mapper::{
+    ACP_NATIVE_PROTOCOL, AcpEventMapper, acp_event_context, map_acp_notification,
+};
+pub use runtime::{
+    AcpLaunchSpec, AcpRuntimeConnector, AcpRuntimeHandle, CapabilityOverrides, StdioAcpConnector,
+    acp_error_to_agent_error, map_initialize_capabilities,
+};

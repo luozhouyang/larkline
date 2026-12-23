@@ -15,6 +15,7 @@ pub mod project;
 pub mod repositories;
 pub mod scope_settings;
 pub mod session;
+pub mod sqlite;
 pub mod store;
 pub mod workspace;
 

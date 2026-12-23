@@ -18,10 +18,7 @@ use crate::ports::repositories::RepositoryError;
 pub trait TurnRepository: Send + Sync {
     async fn insert(&self, turn: &Turn) -> Result<(), RepositoryError>;
     async fn get(&self, id: &TurnId) -> Result<Option<Turn>, RepositoryError>;
-    async fn find_by_idempotency_key(
-        &self,
-        key: &str,
-    ) -> Result<Option<Turn>, RepositoryError>;
+    async fn find_by_idempotency_key(&self, key: &str) -> Result<Option<Turn>, RepositoryError>;
     async fn update_status(
         &self,
         id: &TurnId,
@@ -29,8 +26,7 @@ pub trait TurnRepository: Send + Sync {
         next: TurnStatus,
         error: Option<&larkline_kernel::domain::AgentError>,
     ) -> Result<bool, RepositoryError>;
-    async fn list_by_session(&self, session_id: &SessionId)
-    -> Result<Vec<Turn>, RepositoryError>;
+    async fn list_by_session(&self, session_id: &SessionId) -> Result<Vec<Turn>, RepositoryError>;
     async fn next_sequence(&self, session_id: &SessionId) -> Result<u64, RepositoryError>;
     async fn list_recoverable(&self) -> Result<Vec<RecoverableTurn>, RepositoryError>;
 }
@@ -48,10 +44,7 @@ pub trait EventRepository: Send + Sync {
         &self,
         session_id: &SessionId,
     ) -> Result<Vec<StoredEvent>, RepositoryError>;
-    async fn list_by_turn(
-        &self,
-        turn_id: &TurnId,
-    ) -> Result<Vec<StoredEvent>, RepositoryError>;
+    async fn list_by_turn(&self, turn_id: &TurnId) -> Result<Vec<StoredEvent>, RepositoryError>;
     async fn get(&self, event_id: &EventId) -> Result<Option<StoredEvent>, RepositoryError>;
     async fn latest_sequence(
         &self,
@@ -67,8 +60,10 @@ pub trait EventRepository: Send + Sync {
 #[async_trait]
 pub trait InteractionRepository: Send + Sync {
     async fn insert(&self, interaction: &PendingInteraction) -> Result<(), RepositoryError>;
-    async fn get(&self, id: &larkline_kernel::domain::InteractionId)
-    -> Result<Option<PendingInteraction>, RepositoryError>;
+    async fn get(
+        &self,
+        id: &larkline_kernel::domain::InteractionId,
+    ) -> Result<Option<PendingInteraction>, RepositoryError>;
     async fn list_pending(&self) -> Result<Vec<PendingInteraction>, RepositoryError>;
     async fn list_by_turn(
         &self,
@@ -120,18 +115,14 @@ pub trait OutboxRepository: Send + Sync {
         next_attempt_at: chrono::DateTime<chrono::Utc>,
         error: &str,
     ) -> Result<(), RepositoryError>;
-    async fn mark_dead_letter(&self, id: &str, error: &str)
-    -> Result<(), RepositoryError>;
+    async fn mark_dead_letter(&self, id: &str, error: &str) -> Result<(), RepositoryError>;
     async fn pending_count(&self) -> Result<usize, RepositoryError>;
 }
 
 #[async_trait]
 pub trait ConversationRepository: Send + Sync {
     async fn upsert(&self, conversation: &Conversation) -> Result<(), RepositoryError>;
-    async fn get(
-        &self,
-        id: &ConversationScopeId,
-    ) -> Result<Option<Conversation>, RepositoryError>;
+    async fn get(&self, id: &ConversationScopeId) -> Result<Option<Conversation>, RepositoryError>;
     async fn list_by_profile(
         &self,
         profile_id: &ProfileId,
@@ -141,10 +132,8 @@ pub trait ConversationRepository: Send + Sync {
 #[async_trait]
 pub trait AgentSessionRepository: Send + Sync {
     async fn upsert(&self, session: &AgentSession) -> Result<(), RepositoryError>;
-    async fn get(
-        &self,
-        id: &AgentSessionRecordId,
-    ) -> Result<Option<AgentSession>, RepositoryError>;
+    async fn get(&self, id: &AgentSessionRecordId)
+    -> Result<Option<AgentSession>, RepositoryError>;
     async fn list_by_session(
         &self,
         session_id: &SessionId,

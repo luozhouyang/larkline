@@ -17,6 +17,7 @@
 //! | `/ps` | `handlePs` | live run scopes and queued batches from bridge state |
 //! | `/clear`, `/reset` | `handleNew` | interrupts the live run, bumps the scope session generation, clears the context while keeping settings |
 //! | `/new` | `handleNewChat` | opens the session-creation wizard or creates a group from arguments; `/new chat` is a compatibility alias |
+//! | `/agent` | — | lists providers, shows the active provider/capabilities, and switches provider |
 //! | `/session` | — | shows or changes the scope's effective project/agent/model/effort |
 //! | `/reconnect` | `handleReconnect` | guidance (the SDK exposes no reconnect handle) |
 //! | `/remove` | `handleRemove` | access-list mutation under the config lock |
@@ -254,6 +255,7 @@ pub async fn handle(
 
     let outcome = match canonical {
         "/account" => handle_account(bridge, args).await,
+        "/agent" => handle_agent(bridge, message, args).await,
         "/cd" => handle_cd(bridge, message, args).await,
         "/doc" => CommandOutcome::reply(DOC_REPLY),
         "/doctor" => handle_doctor(bridge, message).await,
@@ -474,20 +476,24 @@ async fn context_status(bridge: &CoreRuntime, scope: &str, agent: AgentKind, cwd
 // ---------------------------------------------------------------------------
 
 mod admin;
+mod agent;
 mod session;
 
 pub use crate::domain::command::{
-    AccessKind, AccountCommand, CommandTarget, InviteCommand, RemoveCommand, ResumeCommand,
-    TimeoutRequest, WsCommand, access_remove_reply, access_targets_reply, agent_kind_label, dedupe,
+    AGENT_USAGE, AccessKind, AccountCommand, AgentCommand, CommandTarget, InviteCommand,
+    RemoveCommand, ResumeCommand, TimeoutRequest, WsCommand, access_remove_reply,
+    access_targets_reply, agent_kind_label, agent_transport, agent_transport_is_configured, dedupe,
     global_idle_timeout_minutes, kind_from_tokens, kind_name, lower_tokens, normalize_session_id,
-    normalize_target_id, parse_account, parse_exit_target, parse_invite, parse_remove,
-    parse_resume, parse_timeout, parse_ws, secret_status, tenant_label,
+    normalize_target_id, parse_account, parse_agent, parse_exit_target, parse_invite,
+    parse_provider_id, parse_remove, parse_resume, parse_timeout, parse_ws, secret_status,
+    tenant_label,
 };
 pub use crate::domain::command::{
     SESSION_USAGE, SessionCommand, canonical_command, is_admin_command, is_owned_command,
     new_chat_alias_args, parse_session, parse_session_agent, preserves_pending,
 };
 use admin::*;
+use agent::*;
 use session::*;
 
 #[cfg(test)]

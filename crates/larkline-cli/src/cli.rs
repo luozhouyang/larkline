@@ -148,6 +148,8 @@ pub enum AgentArg {
     Claude,
     Codex,
     Opencode,
+    Pi,
+    Omp,
 }
 
 impl From<AgentArg> for larkline_core::AgentKind {
@@ -156,6 +158,8 @@ impl From<AgentArg> for larkline_core::AgentKind {
             AgentArg::Claude => larkline_core::AgentKind::Claude,
             AgentArg::Codex => larkline_core::AgentKind::Codex,
             AgentArg::Opencode => larkline_core::AgentKind::Opencode,
+            AgentArg::Pi => larkline_core::AgentKind::Pi,
+            AgentArg::Omp => larkline_core::AgentKind::Omp,
         }
     }
 }
@@ -226,6 +230,14 @@ mod tests {
         assert_eq!(
             larkline_core::AgentKind::from(AgentArg::Opencode),
             larkline_core::AgentKind::Opencode
+        );
+        assert_eq!(
+            larkline_core::AgentKind::from(AgentArg::Pi),
+            larkline_core::AgentKind::Pi
+        );
+        assert_eq!(
+            larkline_core::AgentKind::from(AgentArg::Omp),
+            larkline_core::AgentKind::Omp
         );
     }
 

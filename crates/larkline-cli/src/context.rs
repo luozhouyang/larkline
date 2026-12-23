@@ -287,12 +287,22 @@ fn probe_command(binary: &Path, args: &[&str]) -> Command {
 /// Run a short-lived probe process. Returns combined output on exit status 0;
 /// kills and reaps the child when it exceeds `timeout`.
 fn run_probe(binary: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let mut child = probe_command(binary, args)
+    let mut command = probe_command(binary, args);
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| format!("cannot spawn: {err}"))?;
+        .stderr(Stdio::piped());
+    let mut attempts = 0u8;
+    let mut child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            Err(err) if err.raw_os_error() == Some(26) && attempts < 10 => {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => return Err(format!("cannot spawn: {err}")),
+        }
+    };
     let started = Instant::now();
     loop {
         match child.try_wait() {

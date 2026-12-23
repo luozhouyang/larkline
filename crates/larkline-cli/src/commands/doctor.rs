@@ -4,8 +4,10 @@
 //! non-zero when any check fails, so CI and scripts can gate on it.
 
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use larkline_core::{AgentKind, ProfileConfig};
+use larkline_core::{AgentKind, AgentTransport, ProfileConfig};
 
 use crate::context::{AgentPreflight, AppContext, PreflightError};
 
@@ -126,6 +128,7 @@ pub fn execute(ctx: &AppContext) -> anyhow::Result<()> {
             "not found on PATH; in-chat /commands and user-identity tools will be unavailable",
         )),
     }
+    checks.push(check_runtime_store(ctx));
 
     let failures = checks.iter().filter(|c| c.status == Status::Fail).count();
     let warnings = checks.iter().filter(|c| c.status == Status::Warn).count();
@@ -169,42 +172,133 @@ fn agent_check_order(profile: &ProfileConfig) -> Vec<(AgentKind, bool)> {
         .collect()
 }
 
+#[derive(Debug, Clone)]
+struct TransportSpec {
+    transport: AgentTransport,
+    configured: bool,
+    invalid: Option<String>,
+}
+
+fn profile_transport(profile: &ProfileConfig, kind: AgentKind) -> TransportSpec {
+    let raw = profile
+        .agents
+        .as_ref()
+        .and_then(|agents| agents.providers.as_ref())
+        .and_then(|providers| providers.get(&kind))
+        .and_then(|provider| provider.transport.as_deref());
+    match raw {
+        Some(value) => match AgentTransport::parse(value) {
+            Some(transport) => TransportSpec {
+                transport,
+                configured: true,
+                invalid: None,
+            },
+            None => TransportSpec {
+                transport: kind.default_transport(),
+                configured: true,
+                invalid: Some(value.to_string()),
+            },
+        },
+        None => TransportSpec {
+            transport: kind.default_transport(),
+            configured: false,
+            invalid: None,
+        },
+    }
+}
+
 fn collect_agent_checks(
     profile: &ProfileConfig,
     mut probe: impl FnMut(AgentKind) -> Result<AgentPreflight, PreflightError>,
 ) -> Vec<Check> {
     agent_check_order(profile)
         .into_iter()
-        .map(|(kind, is_default)| agent_check(kind, is_default, probe(kind)))
+        .map(|(kind, is_default)| {
+            let transport = profile_transport(profile, kind);
+            agent_check(kind, is_default, transport, probe(kind))
+        })
         .collect()
 }
 
 fn agent_check(
     kind: AgentKind,
     is_default: bool,
+    transport: TransportSpec,
     result: Result<AgentPreflight, PreflightError>,
 ) -> Check {
     let name = format!("agent:{}", kind.binary_name());
     match result {
         Ok(preflight) => {
             let mut detail = format!(
-                "{} ({}) -> {} [{}]",
+                "{} ({}) -> {} [{}] · transport={} ({})",
                 kind.display_name(),
                 kind.binary_name(),
                 preflight.binary.display(),
-                preflight.version
+                preflight.version,
+                transport.transport.as_str(),
+                if transport.configured {
+                    "configured"
+                } else {
+                    "default"
+                },
             );
-            if kind == AgentKind::Opencode {
-                if preflight.acp_supported == Some(true) {
+            if let Some(invalid) = &transport.invalid {
+                detail.push_str(&format!(" · invalid configured transport `{invalid}`"));
+                return if is_default {
+                    Check::fail(name, format!("default agent: {detail}"))
+                } else {
+                    Check::warn(name, detail)
+                };
+            }
+            if transport.transport == AgentTransport::AcpStdio {
+                let acp_ok = if kind == AgentKind::Opencode {
+                    preflight.acp_supported == Some(true)
+                } else {
+                    match probe_acp(&preflight.binary, crate::context::AGENT_PROBE_TIMEOUT) {
+                        Ok(()) => true,
+                        Err(message) => {
+                            detail.push_str(&format!(" · ACP unsupported: {message}"));
+                            false
+                        }
+                    }
+                };
+                if acp_ok {
                     detail.push_str(" · ACP supported");
                 } else {
-                    detail.push_str(" · ACP unsupported");
+                    if !detail.contains("ACP unsupported") {
+                        detail.push_str(" · ACP unsupported");
+                    }
+                    return if is_default {
+                        Check::fail(name, format!("default agent: {detail}"))
+                    } else {
+                        Check::warn(name, detail)
+                    };
                 }
+            } else {
+                detail.push_str(" · native transport supported");
             }
+            let capabilities = larkline_core::static_capabilities(kind);
+            detail.push_str(&format!(
+                " · capabilities: {}",
+                capability_summary(&capabilities)
+            ));
             Check::ok(name, detail)
         }
         Err(err) => {
-            let mut detail = format!("{} ({}) {err}", kind.display_name(), kind.binary_name());
+            let mut detail = format!(
+                "{} ({}) transport={} ({}) {err}",
+                kind.display_name(),
+                kind.binary_name(),
+                transport.transport.as_str(),
+                if transport.configured {
+                    "configured"
+                } else {
+                    "default"
+                },
+            );
+            if let Some(invalid) = &transport.invalid {
+                detail.push_str(&format!(" · invalid configured transport `{invalid}`"));
+            }
             if kind == AgentKind::Opencode {
                 detail.push_str("；登录问题请在终端运行 `opencode auth login`");
             }
@@ -214,6 +308,118 @@ fn agent_check(
                 Check::warn(name, detail)
             }
         }
+    }
+}
+
+fn capability_summary(capabilities: &larkline_core::AgentCapabilities) -> String {
+    let flags = [
+        ("streaming", capabilities.streaming),
+        ("tool_updates", capabilities.tool_updates),
+        ("permission_requests", capabilities.permission_requests),
+        ("user_questions", capabilities.user_questions),
+        ("image_input", capabilities.image_input),
+        ("file_attachments", capabilities.file_attachments),
+        ("session_resume", capabilities.session_resume),
+        ("model_selection", capabilities.model_selection),
+        ("effort_selection", capabilities.effort_selection),
+        ("mode_selection", capabilities.mode_selection),
+        ("plan_updates", capabilities.plan_updates),
+        ("diff_updates", capabilities.diff_updates),
+        ("usage", capabilities.usage),
+        ("subagents", capabilities.subagents),
+    ];
+    let unsupported = flags
+        .into_iter()
+        .filter_map(|(name, supported)| (!supported).then_some(name))
+        .collect::<Vec<_>>();
+    let thinking = match capabilities.thinking {
+        larkline_core::CapabilitySupport::Supported => "supported",
+        larkline_core::CapabilitySupport::Unsupported => "unsupported",
+        larkline_core::CapabilitySupport::Experimental => "experimental",
+        larkline_core::CapabilitySupport::Unknown => "unknown",
+    };
+    if unsupported.is_empty() {
+        format!("thinking={thinking}, all flags supported")
+    } else {
+        format!(
+            "thinking={thinking}, unsupported: {}",
+            unsupported.join(",")
+        )
+    }
+}
+
+/// Short, bounded `acp --help` capability probe for ACP providers other than
+/// OpenCode (whose preflight already performs the same probe).
+fn probe_acp(binary: &Path, timeout: Duration) -> Result<(), String> {
+    let mut command = Command::new(binary);
+    command
+        .args(["acp", "--help"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut attempts = 0u8;
+    let mut child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            Err(err) if err.raw_os_error() == Some(26) && attempts < 10 => {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => return Err(format!("cannot spawn: {err}")),
+        }
+    };
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                let stderr = child
+                    .wait_with_output()
+                    .map(|output| String::from_utf8_lossy(&output.stderr).trim().to_string())
+                    .unwrap_or_default();
+                return Err(if stderr.is_empty() {
+                    format!("exited with {status}")
+                } else {
+                    format!("exited with {status}: {stderr}")
+                });
+            }
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("timed out after {}ms", timeout.as_millis()));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => return Err(format!("cannot wait: {err}")),
+        }
+    }
+}
+
+/// Optional durable-runtime diagnostics. SQLite/outbox runtime wiring is not
+/// required for the CLI to run yet, so a missing database only warns.
+fn check_runtime_store(ctx: &AppContext) -> Check {
+    let candidates = [
+        ctx.root_dir.join("state.db"),
+        ctx.root_dir.join("larkline.db"),
+        ctx.paths.profile_dir.join("state.db"),
+        ctx.paths.profile_dir.join("larkline.db"),
+    ];
+    let found = candidates.iter().find(|path| path.exists());
+    match found {
+        Some(path) => Check::ok(
+            "runtime store",
+            format!(
+                "SQLite: {} (outbox/runtime diagnostics available)",
+                path.display()
+            ),
+        ),
+        None => Check::warn(
+            "runtime store",
+            "SQLite/outbox runtime not configured; using file-backed state",
+        ),
     }
 }
 
@@ -383,5 +589,152 @@ exit 2
         assert_eq!(checks[0].status, Status::Fail);
         assert_eq!(checks[1].name, "agent:opencode");
         assert_eq!(checks[1].status, Status::Warn);
+    }
+
+    #[test]
+    fn doctor_checks_pi_transport_and_acp_capabilities() {
+        let dir = tempfile::tempdir().unwrap();
+        let pi = crate::context::write_executable_script(
+            dir.path(),
+            "pi",
+            r#"
+if [ "$1" = "--version" ]; then echo "pi 0.4.0"; exit 0; fi
+if [ "$1" = "acp" ] && [ "$2" = "--help" ]; then echo "usage: acp"; exit 0; fi
+exit 2
+"#,
+        );
+        let profile = profile_with(AgentKind::Pi, vec![AgentKind::Pi]);
+        let timeout = Duration::from_secs(10);
+        let checks = collect_agent_checks(&profile, |kind| {
+            crate::context::preflight_binary(kind, &pi, timeout)
+        });
+        assert_eq!(checks.len(), 1, "{checks:?}");
+        assert_eq!(checks[0].status, Status::Ok, "{checks:?}");
+        assert!(
+            checks[0].detail.contains("Pi Coding Agent"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            checks[0].detail.contains("pi 0.4.0"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            checks[0].detail.contains("transport=acp_stdio (default)"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            checks[0].detail.contains("ACP supported"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            checks[0].detail.contains("capabilities:"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            checks[0].detail.contains("unsupported: subagents"),
+            "{}",
+            checks[0].detail
+        );
+    }
+
+    #[test]
+    fn doctor_fails_acp_provider_without_acp_and_allows_native_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let no_acp = crate::context::write_executable_script(
+            dir.path(),
+            "pi-no-acp",
+            r#"
+if [ "$1" = "--version" ]; then echo "pi 0.4.0"; exit 0; fi
+echo "acp: unknown command" >&2
+exit 1
+"#,
+        );
+        let timeout = Duration::from_secs(10);
+        let profile = profile_with(AgentKind::Pi, vec![AgentKind::Pi]);
+        let checks = collect_agent_checks(&profile, |kind| {
+            crate::context::preflight_binary(kind, &no_acp, timeout)
+        });
+        assert_eq!(checks[0].status, Status::Fail, "{checks:?}");
+        assert!(
+            checks[0].detail.contains("ACP unsupported"),
+            "{}",
+            checks[0].detail
+        );
+
+        let mut native = profile_with(AgentKind::Pi, vec![AgentKind::Pi]);
+        native.agents.as_mut().unwrap().providers = Some(std::collections::BTreeMap::from([(
+            AgentKind::Pi,
+            larkline_core::config::ProviderConfig {
+                transport: Some("native".to_string()),
+                ..Default::default()
+            },
+        )]));
+        let checks = collect_agent_checks(&native, |kind| {
+            crate::context::preflight_binary(kind, &no_acp, timeout)
+        });
+        assert_eq!(checks[0].status, Status::Ok, "{checks:?}");
+        assert!(
+            checks[0]
+                .detail
+                .contains("transport=native_stdio (configured)"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            checks[0].detail.contains("native transport supported"),
+            "{}",
+            checks[0].detail
+        );
+    }
+
+    #[test]
+    fn doctor_flags_invalid_configured_transport_and_omp_stays_native() {
+        let dir = tempfile::tempdir().unwrap();
+        let omp = crate::context::write_executable_script(
+            dir.path(),
+            "omp",
+            r#"
+if [ "$1" = "--version" ]; then echo "omp 1.0.0"; exit 0; fi
+exit 2
+"#,
+        );
+        let timeout = Duration::from_secs(10);
+        let profile = profile_with(AgentKind::Omp, vec![AgentKind::Omp]);
+        let checks = collect_agent_checks(&profile, |kind| {
+            crate::context::preflight_binary(kind, &omp, timeout)
+        });
+        assert_eq!(checks[0].status, Status::Ok, "{checks:?}");
+        assert!(
+            checks[0]
+                .detail
+                .contains("transport=native_stdio (default)"),
+            "{}",
+            checks[0].detail
+        );
+
+        let mut invalid = profile_with(AgentKind::Omp, vec![AgentKind::Omp]);
+        invalid.agents.as_mut().unwrap().providers = Some(std::collections::BTreeMap::from([(
+            AgentKind::Omp,
+            larkline_core::config::ProviderConfig {
+                transport: Some("bogus".to_string()),
+                ..Default::default()
+            },
+        )]));
+        let checks = collect_agent_checks(&invalid, |kind| {
+            crate::context::preflight_binary(kind, &omp, timeout)
+        });
+        assert_eq!(checks[0].status, Status::Fail, "{checks:?}");
+        assert!(
+            checks[0]
+                .detail
+                .contains("invalid configured transport `bogus`"),
+            "{}",
+            checks[0].detail
+        );
     }
 }

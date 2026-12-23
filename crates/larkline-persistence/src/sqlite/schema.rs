@@ -1,0 +1,288 @@
+//! SQLite schema migrations for durable runtime state.
+//!
+//! Migrations are append-only and recorded in `schema_migrations`. Each
+//! migration runs in its own transaction so a failed upgrade leaves the
+//! database at the previous version instead of a half-applied schema.
+//!
+//! Current target schema matches plan section 15.2.
+
+use chrono::Utc;
+use rusqlite::{Connection, params};
+
+use super::codec::fmt_ts;
+
+pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+
+pub const REQUIRED_TABLES: [&str; 11] = [
+    "schema_migrations",
+    "profiles",
+    "conversations",
+    "workspaces",
+    "sessions",
+    "agent_sessions",
+    "turns",
+    "messages",
+    "events",
+    "pending_interactions",
+    "outbox",
+];
+
+struct Migration {
+    version: i64,
+    description: &'static str,
+    sql: &'static str,
+}
+
+const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    description: "initial durable runtime schema",
+    sql: V1_SCHEMA,
+}];
+
+const V1_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS profiles (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    config_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY,
+    profile_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    thread_id TEXT,
+    owner_user_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(profile_id, chat_id, thread_id)
+);
+
+-- SQLite treats NULLs as distinct in UNIQUE(profile_id, chat_id, thread_id).
+-- Normalize NULL thread_id to '' for a root chat so it can only exist once.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_scope_unique
+ON conversations(profile_id, chat_id, COALESCE(thread_id, ''));
+
+CREATE TABLE IF NOT EXISTS workspaces (
+    id TEXT PRIMARY KEY,
+    profile_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    canonical_path TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(profile_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    active_provider_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_sessions (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    transport TEXT NOT NULL,
+    native_session_id TEXT,
+    runtime_id TEXT,
+    cwd_at_creation TEXT NOT NULL,
+    resumability TEXT NOT NULL,
+    status TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_sessions_session
+ON agent_sessions(session_id, created_at);
+
+CREATE TABLE IF NOT EXISTS turns (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    agent_session_id TEXT NOT NULL,
+    sequence INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    input_json TEXT NOT NULL,
+    error_json TEXT,
+    started_at TEXT,
+    completed_at TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(session_id, sequence)
+);
+
+CREATE INDEX IF NOT EXISTS idx_turns_status
+ON turns(status, created_at);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    turn_id TEXT,
+    role TEXT NOT NULL,
+    content_json TEXT NOT NULL,
+    source_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_session
+ON messages(session_id, created_at);
+
+CREATE TABLE IF NOT EXISTS events (
+    event_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    agent_session_id TEXT NOT NULL,
+    turn_id TEXT,
+    provider_id TEXT NOT NULL,
+    sequence INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    native_json TEXT,
+    occurred_at TEXT NOT NULL,
+    persisted_at TEXT NOT NULL,
+    UNIQUE(agent_session_id, sequence)
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_turn
+ON events(turn_id, sequence);
+
+CREATE INDEX IF NOT EXISTS idx_events_session
+ON events(session_id, sequence);
+
+CREATE TABLE IF NOT EXISTS pending_interactions (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    agent_session_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    request_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    requested_at TEXT NOT NULL,
+    expires_at TEXT,
+    responded_at TEXT,
+    responder_user_id TEXT,
+    response_json TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_interactions_pending
+ON pending_interactions(status, expires_at);
+
+CREATE TABLE IF NOT EXISTS outbox (
+    id TEXT PRIMARY KEY,
+    profile_id TEXT NOT NULL,
+    conversation_id TEXT,
+    aggregate_id TEXT NOT NULL,
+    aggregate_version INTEGER NOT NULL,
+    destination TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TEXT,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    sent_at TEXT,
+    UNIQUE(destination, aggregate_id, aggregate_version)
+);
+
+CREATE INDEX IF NOT EXISTS idx_outbox_pending
+ON outbox(status, next_attempt_at, created_at);
+"#;
+
+/// Apply every pending migration. Returns the resulting schema version.
+pub fn migrate(conn: &Connection) -> Result<i64, String> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            description TEXT NOT NULL,
+            applied_at TEXT NOT NULL
+        );",
+    )
+    .map_err(sqlite_err)?;
+
+    let current: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sqlite_err)?;
+
+    if current > CURRENT_SCHEMA_VERSION {
+        return Err(format!(
+            "database schema version {current} is newer than supported version {CURRENT_SCHEMA_VERSION}"
+        ));
+    }
+
+    for migration in MIGRATIONS {
+        if migration.version <= current {
+            continue;
+        }
+        let tx = conn.unchecked_transaction().map_err(sqlite_err)?;
+        tx.execute_batch(migration.sql).map_err(sqlite_err)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, description, applied_at) VALUES (?1, ?2, ?3)",
+            params![migration.version, migration.description, fmt_ts(Utc::now())],
+        )
+        .map_err(sqlite_err)?;
+        tx.commit().map_err(sqlite_err)?;
+    }
+
+    version(conn)
+}
+
+/// Current schema version recorded in `schema_migrations` (0 for an empty DB).
+pub fn version(conn: &Connection) -> Result<i64, String> {
+    conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(sqlite_err)
+}
+
+/// Validation report for a migrated database. Used by the legacy import
+/// tooling before writing and by doctor-style checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaValidation {
+    pub version: i64,
+    pub expected_version: i64,
+    pub missing_tables: Vec<String>,
+}
+
+impl SchemaValidation {
+    pub fn is_ok(&self) -> bool {
+        self.version == self.expected_version && self.missing_tables.is_empty()
+    }
+}
+
+pub fn validate(conn: &Connection) -> Result<SchemaValidation, String> {
+    let version = version(conn)?;
+    let mut missing_tables = Vec::new();
+    for table in REQUIRED_TABLES {
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                params![table],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_err)?;
+        if exists == 0 {
+            missing_tables.push(table.to_string());
+        }
+    }
+    Ok(SchemaValidation {
+        version,
+        expected_version: CURRENT_SCHEMA_VERSION,
+        missing_tables,
+    })
+}
+
+fn sqlite_err(error: rusqlite::Error) -> String {
+    error.to_string()
+}

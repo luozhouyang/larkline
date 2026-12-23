@@ -17,8 +17,18 @@ pub mod claude;
 pub mod codex;
 pub mod codex_app_server;
 pub mod detect;
+pub mod driver;
+pub mod driver_run;
+pub mod event_map;
+pub mod fake_driver;
+pub mod native;
 pub mod opencode;
+pub mod process;
 pub mod prompt;
+pub mod provider;
+pub mod provider_adapter;
+pub mod provider_factory;
+pub mod runtime_manager;
 pub mod types;
 
 /// Serializes fake-agent script creation/spawning in unit tests.
@@ -56,10 +66,19 @@ pub use codex_app_server::{
     turn_interrupt_request, turn_start_request,
 };
 pub use detect::{ResolvedBinary, resolve_executable};
+pub use driver::{
+    DriverBuildRequest, DriverRegistry, FnProviderFactory, ProviderFactory, ProviderSelection,
+};
+pub use fake_driver::{FakeAgentConfig, FakeAgentDriver, FakeTurnScript, RecordingEventSink};
+pub use process::supervisor::{ProcessSupervisor, SupervisorConfig};
 pub use prompt::{
     BridgePromptContext, PromptAttachment, PromptContext, PromptMention, build_agent_prompt,
     build_agent_prompt_with_attachments, build_bridge_system_prompt, prefix_bridge_system_prompt,
 };
+pub use provider_factory::{
+    builtin_provider_factories, default_driver_registry, register_default_providers,
+};
+pub use runtime_manager::{AgentRuntimeManager, RuntimeLimits};
 pub use types::{
     AgentEvent, PermissionResponse, QuestionAnswer, SandboxMode, TerminationReason, UserQuestion,
     UserQuestionOption, usage_total_tokens,

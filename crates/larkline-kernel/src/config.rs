@@ -482,8 +482,18 @@ impl ProfileConfig {
             .unwrap_or(5_000)
     }
 
+    /// Whether a per-provider override has not disabled `agent`.
+    fn provider_not_disabled(&self, agent: AgentKind) -> bool {
+        self.agents
+            .as_ref()
+            .and_then(|agents| agents.providers.as_ref())
+            .and_then(|providers| providers.get(&agent))
+            .is_none_or(ProviderConfig::is_enabled)
+    }
+
     /// Enabled agents for this profile, de-duplicated in configured order.
-    /// Missing `agents.enabled` enables every known agent.
+    /// Missing `agents.enabled` enables the default provider set (Oh My Pi
+    /// remains opt-in until configured).
     pub fn enabled_agents(&self) -> Vec<AgentKind> {
         match self
             .agents
@@ -493,13 +503,7 @@ impl ProfileConfig {
             Some(enabled) => {
                 let mut deduped = Vec::new();
                 for &agent in enabled {
-                    let explicitly_disabled = self
-                        .agents
-                        .as_ref()
-                        .and_then(|agents| agents.providers.as_ref())
-                        .and_then(|providers| providers.get(&agent))
-                        .is_some_and(|provider| !provider.is_enabled());
-                    if !explicitly_disabled && !deduped.contains(&agent) {
+                    if self.provider_not_disabled(agent) && !deduped.contains(&agent) {
                         deduped.push(agent);
                     }
                 }
@@ -507,14 +511,7 @@ impl ProfileConfig {
             }
             None => AgentKind::DEFAULT_ENABLED
                 .into_iter()
-                .filter(|agent| {
-                    !self
-                        .agents
-                        .as_ref()
-                        .and_then(|agents| agents.providers.as_ref())
-                        .and_then(|providers| providers.get(agent))
-                        .is_some_and(|provider| !provider.is_enabled())
-                })
+                .filter(|agent| self.provider_not_disabled(*agent))
                 .collect(),
         }
     }
@@ -799,7 +796,7 @@ mod tests {
         let empty: ProfileConfig = serde_json::from_value(json!({})).unwrap();
         assert!(empty.agents.is_none());
         assert!(empty.defaults.is_none());
-        assert_eq!(empty.enabled_agents(), AgentKind::ALL.to_vec());
+        assert_eq!(empty.enabled_agents(), AgentKind::DEFAULT_ENABLED.to_vec());
         assert_eq!(empty.default_agent(), AgentKind::Claude);
         assert_eq!(empty.default_model(), None);
         assert_eq!(empty.default_effort(), None);
@@ -822,7 +819,10 @@ mod tests {
     #[test]
     fn enabled_agents_defaults_to_all_and_dedupes() {
         let default_profile: ProfileConfig = serde_json::from_value(json!({})).unwrap();
-        assert_eq!(default_profile.enabled_agents(), AgentKind::ALL.to_vec());
+        assert_eq!(
+            default_profile.enabled_agents(),
+            AgentKind::DEFAULT_ENABLED.to_vec()
+        );
 
         let profile: ProfileConfig = serde_json::from_value(json!({
             "agents": { "enabled": ["opencode", "claude", "opencode", "codex", "claude"] }

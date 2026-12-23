@@ -32,13 +32,147 @@ pub use crate::domain::new_session::{
     BrokerRejection, DEFAULT_OPTION_ACTION_VALUE, MAX_GROUP_NAME_CHARS, NEW_SESSION_ACTION_PREFIX,
     NEW_SESSION_USAGE, NewSessionArgs, NewSessionBroker, PendingWizard, WizardAction, WizardState,
     WizardStep, agent_action_value, default_group_name, is_new_session_action, next_request_id,
-    now_millis, parse_new_session_args, validate_group_name,
+    now_millis, validate_group_name,
 };
+
+/// One raw argument token span plus its unquoted value.
+struct RawArgToken {
+    start: usize,
+    end: usize,
+    value: String,
+}
+
+fn scan_raw_arg_tokens(input: &str) -> Vec<RawArgToken> {
+    let mut tokens = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut start: Option<usize> = None;
+    let mut token_end = 0usize;
+    let mut value = String::new();
+    for (index, ch) in input.char_indices() {
+        match quote {
+            Some(active) => {
+                if ch == active {
+                    quote = None;
+                } else {
+                    value.push(ch);
+                }
+                token_end = index + ch.len_utf8();
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    if start.is_none() {
+                        start = Some(index);
+                    }
+                    quote = Some(ch);
+                    token_end = index + ch.len_utf8();
+                } else if ch.is_whitespace() {
+                    if let Some(token_start) = start.take() {
+                        tokens.push(RawArgToken {
+                            start: token_start,
+                            end: token_end,
+                            value: std::mem::take(&mut value),
+                        });
+                    }
+                    token_end = index + ch.len_utf8();
+                } else {
+                    if start.is_none() {
+                        start = Some(index);
+                    }
+                    value.push(ch);
+                    token_end = index + ch.len_utf8();
+                }
+            }
+        }
+    }
+    if let Some(token_start) = start {
+        tokens.push(RawArgToken {
+            start: token_start,
+            end: token_end,
+            value,
+        });
+    }
+    tokens
+}
+
+/// Rewrite `--agent pi` / `--agent omp` (which the pure domain parser does
+/// not know yet) to a placeholder parsed provider, returning the real kind.
+fn rewrite_new_provider_agent_args(input: &str) -> (String, Option<AgentKind>) {
+    let tokens = scan_raw_arg_tokens(input);
+    let mut replacements: Vec<(usize, usize, &'static str)> = Vec::new();
+    let mut chosen = None;
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        if token.value == "--agent" {
+            if let Some(next) = tokens.get(index + 1)
+                && let Some(kind @ (AgentKind::Pi | AgentKind::Omp)) =
+                    crate::domain::command::parse_provider_id(&next.value)
+            {
+                chosen = Some(kind);
+                replacements.push((next.start, next.end, "claude"));
+            }
+            index += 2;
+            continue;
+        }
+        if let Some(raw) = token.value.strip_prefix("--agent=")
+            && let Some(kind @ (AgentKind::Pi | AgentKind::Omp)) =
+                crate::domain::command::parse_provider_id(raw)
+        {
+            chosen = Some(kind);
+            replacements.push((token.start, token.end, "--agent=claude"));
+        }
+        index += 1;
+    }
+    if replacements.is_empty() {
+        return (input.to_string(), None);
+    }
+    let mut rewritten = String::with_capacity(input.len());
+    let mut cursor = 0;
+    for (start, end, replacement) in replacements {
+        if start < cursor {
+            continue;
+        }
+        rewritten.push_str(&input[cursor..start]);
+        rewritten.push_str(replacement);
+        cursor = end;
+    }
+    rewritten.push_str(&input[cursor..]);
+    (rewritten, chosen)
+}
+
+/// Parse `/new` arguments, accepting every stable provider id (`claude`,
+/// `codex`, `opencode`, `pi`, `omp`) plus the legacy aliases.
+pub fn parse_new_session_args(input: &str) -> Result<NewSessionArgs, String> {
+    let (rewritten, provider) = rewrite_new_provider_agent_args(input);
+    let mut args = crate::domain::new_session::parse_new_session_args(&rewritten)?;
+    if let Some(kind) = provider
+        && args.agent == Some(AgentKind::Claude)
+    {
+        args.agent = Some(kind);
+    }
+    Ok(args)
+}
 
 pub use crate::domain::new_session::{
     NewSessionContext, NewSessionCreated, NewSessionOpened, NewSessionRequest,
     blocked_state_message, broker_rejection_message, option_label, validate_project_path,
 };
+
+/// Clear rejection for a provider that the active profile has not enabled.
+fn ensure_agent_enabled(
+    profile: &crate::config::ProfileConfig,
+    agent: AgentKind,
+) -> Result<(), String> {
+    if profile.enabled_agents().contains(&agent) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} (`{}`) 未在当前 Profile 启用；请在 `agents.enabled` / `agents.providers` 中启用。",
+            agent.display_name(),
+            agent.binary_name()
+        ))
+    }
+}
 
 #[derive(Debug, Clone)]
 struct EffectiveDefaults {
@@ -630,6 +764,7 @@ impl CoreRuntime {
             }
         };
         let agent = request.agent.unwrap_or(defaults.agent);
+        ensure_agent_enabled(&self.live_profile(), agent)?;
         let caps = self
             .agent_registry()
             .capabilities(agent, Some(project.canonical.as_path()))
@@ -1583,6 +1718,10 @@ impl CoreRuntime {
         else {
             return Some("操作已失效，请重新发起。".to_string());
         };
+        if let Err(error) = ensure_agent_enabled(&self.live_profile(), kind) {
+            self.show_step1_error(snapshot, card_context, &error).await;
+            return Some(error);
+        }
         let cwd_path = snapshot.selected_cwd.as_deref().map(PathBuf::from);
         let caps = self
             .agent_registry()

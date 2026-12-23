@@ -1,15 +1,21 @@
 //! Platform-agnostic command classification and parser rules.
 
 use crate::config::{AgentKind, MessageReplyMode, ProfileConfig, SecretInput, TenantBrand};
+use crate::domain::runtime::AgentTransport;
 
 /// `/session` usage text.
-pub const SESSION_USAGE: &str = "用法：`/session [show|project <名称|路径>|agent <claude|codex|opencode>|model <模型|default>|effort <思考强度|default>]`";
+pub const SESSION_USAGE: &str = "用法：`/session [show|project <名称|路径>|agent <claude|codex|opencode|pi|omp>|model <模型|default>|effort <思考强度|default>]`";
+
+/// `/agent` usage text.
+pub const AGENT_USAGE: &str = "用法：`/agent [list|show|use <provider>|capabilities]`\n\
+可用 Provider：claude、codex、opencode、pi、omp";
 
 /// Commands dispatched by the built-in command module.
 pub fn is_owned_command(command: &str) -> bool {
     matches!(
         command,
         "/account"
+            | "/agent"
             | "/cd"
             | "/clear"
             | "/doc"
@@ -65,6 +71,35 @@ pub fn new_chat_alias_args(args: &str) -> Option<&str> {
     }
 }
 
+/// Parsed `/agent` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentCommand {
+    List,
+    Show,
+    Use(String),
+    Capabilities,
+    Usage,
+}
+
+/// Pure `/agent` parser. Bare `/agent` behaves like `/agent list`.
+pub fn parse_agent(args: &str) -> AgentCommand {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return AgentCommand::List;
+    }
+    let (sub, rest) = match trimmed.find(char::is_whitespace) {
+        Some(index) => (&trimmed[..index], trimmed[index..].trim()),
+        None => (trimmed, ""),
+    };
+    match (sub.to_ascii_lowercase().as_str(), rest.is_empty()) {
+        ("list", true) => AgentCommand::List,
+        ("show", true) => AgentCommand::Show,
+        ("use", false) => AgentCommand::Use(rest.to_string()),
+        ("capabilities" | "caps", true) => AgentCommand::Capabilities,
+        _ => AgentCommand::Usage,
+    }
+}
+
 /// Parsed `/session` subcommand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionCommand {
@@ -107,18 +142,51 @@ pub fn preserves_pending(command: &str, args: &str) -> bool {
                 | SessionCommand::Effort(_)
                 | SessionCommand::Usage
         ),
+        "/agent" => !matches!(parse_agent(args), AgentCommand::Use(_)),
         _ => false,
     }
 }
 
+/// Parse a stable provider id/alias accepted by `/agent`, `/session agent`
+/// and `/new --agent`.
+pub fn parse_provider_id(raw: &str) -> Option<AgentKind> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if matches!(
+        normalized.as_str(),
+        "claude-code" | "claude code" | "claude_code"
+    ) {
+        return Some(AgentKind::Claude);
+    }
+    AgentKind::from_provider_id(&normalized)
+}
+
 /// Parse an agent id/name accepted by `/session agent`.
 pub fn parse_session_agent(raw: &str) -> Option<AgentKind> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "claude" | "claude-code" | "claude code" => Some(AgentKind::Claude),
-        "codex" => Some(AgentKind::Codex),
-        "opencode" | "open-code" => Some(AgentKind::Opencode),
-        _ => None,
-    }
+    parse_provider_id(raw)
+}
+
+/// Effective transport for `kind`: explicit `agents.providers.<id>.transport`
+/// when present and valid, otherwise the provider default (Pi defaults to ACP,
+/// OMP and the legacy Claude/Codex providers stay native).
+pub fn agent_transport(profile: &ProfileConfig, kind: AgentKind) -> AgentTransport {
+    profile
+        .agents
+        .as_ref()
+        .and_then(|agents| agents.providers.as_ref())
+        .and_then(|providers| providers.get(&kind))
+        .and_then(|provider| provider.transport())
+        .unwrap_or_else(|| kind.default_transport())
+}
+
+/// Whether the transport came from an explicit `agents.providers` entry.
+pub fn agent_transport_is_configured(profile: &ProfileConfig, kind: AgentKind) -> bool {
+    profile
+        .agents
+        .as_ref()
+        .and_then(|agents| agents.providers.as_ref())
+        .and_then(|providers| providers.get(&kind))
+        .and_then(|provider| provider.transport())
+        .is_some()
 }
 
 /// One access-list target extracted from a message mention.
@@ -515,5 +583,147 @@ pub fn parse_config_set(key: &str, value: &str) -> Result<PreferenceEdit, String
         }
         "" => Err(CONFIG_USAGE.to_string()),
         other => Err(format!("未知配置项 `{other}`。\n\n{CONFIG_USAGE}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AgentsConfig, ProviderConfig};
+
+    #[test]
+    fn parses_agent_subcommands_and_rejects_bad_shapes() {
+        assert_eq!(parse_agent(""), AgentCommand::List);
+        assert_eq!(parse_agent("list"), AgentCommand::List);
+        assert_eq!(parse_agent("LIST"), AgentCommand::List);
+        assert_eq!(parse_agent("show"), AgentCommand::Show);
+        assert_eq!(
+            parse_agent("use codex"),
+            AgentCommand::Use("codex".to_string())
+        );
+        assert_eq!(parse_agent("USE pi"), AgentCommand::Use("pi".to_string()));
+        assert_eq!(parse_agent("capabilities"), AgentCommand::Capabilities);
+        assert_eq!(parse_agent("caps"), AgentCommand::Capabilities);
+        assert_eq!(parse_agent("use"), AgentCommand::Usage);
+        assert_eq!(parse_agent("list extra"), AgentCommand::Usage);
+        assert_eq!(parse_agent("show codex"), AgentCommand::Usage);
+        assert_eq!(parse_agent("capabilities extra"), AgentCommand::Usage);
+        assert_eq!(parse_agent("nope"), AgentCommand::Usage);
+    }
+
+    #[test]
+    fn provider_ids_cover_every_stable_provider() {
+        for (raw, expected) in [
+            ("claude", AgentKind::Claude),
+            ("claude-code", AgentKind::Claude),
+            ("claude code", AgentKind::Claude),
+            ("codex", AgentKind::Codex),
+            ("CODEX", AgentKind::Codex),
+            ("opencode", AgentKind::Opencode),
+            ("open-code", AgentKind::Opencode),
+            ("pi", AgentKind::Pi),
+            ("pi-coding-agent", AgentKind::Pi),
+            ("omp", AgentKind::Omp),
+            ("oh-my-pi", AgentKind::Omp),
+        ] {
+            assert_eq!(parse_provider_id(raw), Some(expected), "raw={raw}");
+            assert_eq!(parse_session_agent(raw), Some(expected), "raw={raw}");
+        }
+        assert_eq!(parse_provider_id("bogus"), None);
+        assert_eq!(parse_provider_id(""), None);
+    }
+
+    #[test]
+    fn agent_transport_defaults_and_profile_overrides() {
+        let profile = ProfileConfig::default();
+        assert_eq!(
+            agent_transport(&profile, AgentKind::Claude),
+            AgentTransport::NativeStdio
+        );
+        assert_eq!(
+            agent_transport(&profile, AgentKind::Codex),
+            AgentTransport::NativeStdio
+        );
+        assert_eq!(
+            agent_transport(&profile, AgentKind::Opencode),
+            AgentTransport::AcpStdio
+        );
+        assert_eq!(
+            agent_transport(&profile, AgentKind::Pi),
+            AgentTransport::AcpStdio
+        );
+        assert_eq!(
+            agent_transport(&profile, AgentKind::Omp),
+            AgentTransport::NativeStdio
+        );
+        assert!(!agent_transport_is_configured(&profile, AgentKind::Claude));
+
+        let configured = ProfileConfig {
+            agents: Some(AgentsConfig {
+                providers: Some(std::collections::BTreeMap::from([
+                    (
+                        AgentKind::Claude,
+                        ProviderConfig {
+                            transport: Some("acp".to_string()),
+                            ..ProviderConfig::default()
+                        },
+                    ),
+                    (
+                        AgentKind::Pi,
+                        ProviderConfig {
+                            transport: Some("native".to_string()),
+                            mode: Some("rpc".to_string()),
+                            args: Some(vec!["--serve".to_string()]),
+                            ..ProviderConfig::default()
+                        },
+                    ),
+                ])),
+                ..AgentsConfig::default()
+            }),
+            ..ProfileConfig::default()
+        };
+        assert_eq!(
+            agent_transport(&configured, AgentKind::Claude),
+            AgentTransport::AcpStdio
+        );
+        assert_eq!(
+            agent_transport(&configured, AgentKind::Pi),
+            AgentTransport::NativeStdio
+        );
+        assert!(agent_transport_is_configured(
+            &configured,
+            AgentKind::Claude
+        ));
+        // Invalid explicit values fall back to the provider default.
+        let invalid = ProfileConfig {
+            agents: Some(AgentsConfig {
+                providers: Some(std::collections::BTreeMap::from([(
+                    AgentKind::Pi,
+                    ProviderConfig {
+                        transport: Some("bogus".to_string()),
+                        ..ProviderConfig::default()
+                    },
+                )])),
+                ..AgentsConfig::default()
+            }),
+            ..ProfileConfig::default()
+        };
+        assert_eq!(
+            agent_transport(&invalid, AgentKind::Pi),
+            AgentTransport::AcpStdio
+        );
+        assert!(!agent_transport_is_configured(&invalid, AgentKind::Pi));
+    }
+
+    #[test]
+    fn agent_preserves_pending_only_for_read_only_subcommands() {
+        assert!(preserves_pending("/agent", ""));
+        assert!(preserves_pending("/agent", "list"));
+        assert!(preserves_pending("/agent", "show"));
+        assert!(preserves_pending("/agent", "capabilities"));
+        assert!(!preserves_pending("/agent", "use codex"));
+        assert!(preserves_pending("/agent", "bogus"));
+        assert!(is_owned_command("/agent"));
+        assert!(!is_admin_command("/agent"));
     }
 }

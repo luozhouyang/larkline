@@ -7,9 +7,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::domain::ids::{
-    AgentSessionRecordId, InteractionId, ProviderId, SessionId, TurnId,
-};
+use crate::domain::ids::{AgentSessionRecordId, InteractionId, ProviderId, SessionId, TurnId};
 use crate::domain::permission::PermissionOptionKind;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,10 +62,22 @@ pub enum PermissionDecision {
     DenyAlways,
     /// The provider exposes an option that cannot be losslessly represented
     /// by the four standard decisions above.
-    ProviderOption { option_id: String },
+    ProviderOption {
+        option_id: String,
+    },
 }
 
 impl PermissionDecision {
+    pub fn from_option_id(option_id: &str) -> Option<Self> {
+        match option_id {
+            "allow_once" => Some(Self::AllowOnce),
+            "allow_always" => Some(Self::AllowAlways),
+            "deny_once" | "reject_once" => Some(Self::DenyOnce),
+            "deny_always" | "reject_always" => Some(Self::DenyAlways),
+            _ => None,
+        }
+    }
+
     pub fn allows(&self) -> bool {
         matches!(self, Self::AllowOnce | Self::AllowAlways)
     }
@@ -77,7 +87,12 @@ impl PermissionDecision {
             options
                 .iter()
                 .find(|option| option.kind == kind)
-                .map(|option| option.provider_option_id.clone().unwrap_or_else(|| option.id.clone()))
+                .map(|option| {
+                    option
+                        .provider_option_id
+                        .clone()
+                        .unwrap_or_else(|| option.id.clone())
+                })
         };
         match self {
             Self::AllowOnce => wanted(PermissionOptionKind::AllowOnce),

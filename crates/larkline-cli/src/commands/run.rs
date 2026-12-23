@@ -107,6 +107,18 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "(memory)".to_string())
     );
+    if let Some(report) = runtime.recover_durable().await
+        && (report.recovered_turns > 0 || report.closed_interactions > 0)
+    {
+        println!(
+            "durable recovery: {} turn(s) ({} interrupted, {} unknown), {} interaction(s) closed, {} outbox due",
+            report.recovered_turns,
+            report.interrupted_turns,
+            report.unknown_turns,
+            report.closed_interactions,
+            report.due_outbox
+        );
+    }
     let restored = runtime.core.restored_pending_count();
     if restored > 0 {
         println!("pending: {restored} restored message(s)");

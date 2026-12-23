@@ -7,8 +7,8 @@ use serde_json::Value;
 
 use larkline_kernel::domain::{
     AgentSession, AgentSessionRecordId, AgentSessionStatus, Conversation, ConversationScopeId,
-    EventId, InteractionResponse, InteractionStatus, PendingInteraction, ProfileId,
-    ProviderId, SessionId, Turn, TurnId, TurnStatus, Workspace, WorkspaceId,
+    EventId, InteractionResponse, InteractionStatus, PendingInteraction, ProfileId, ProviderId,
+    SessionId, Turn, TurnId, TurnStatus, Workspace, WorkspaceId,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -90,5 +90,18 @@ pub type AgentSessionRecord = AgentSession;
 pub type InteractionRecord = PendingInteraction;
 
 // Keep imports used by generated serde schemas and downstream adapters visible.
-const _: () =
-    { let _ = std::mem::size_of::<Option<(TurnStatus, InteractionStatus, EventId, InteractionResponse, AgentSessionStatus, TurnId, SessionId, AgentSessionRecordId, WorkspaceId)>>(); };
+const _: () = {
+    let _ = std::mem::size_of::<
+        Option<(
+            TurnStatus,
+            InteractionStatus,
+            EventId,
+            InteractionResponse,
+            AgentSessionStatus,
+            TurnId,
+            SessionId,
+            AgentSessionRecordId,
+            WorkspaceId,
+        )>,
+    >();
+};

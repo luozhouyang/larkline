@@ -65,14 +65,15 @@ impl CoreRuntime {
             "/config" => Some(self.handle_config(message, args).await),
             "/help" => Some(
                 "可用命令：\n\
-                 /new [群名] [--project <项目名|路径>] [--agent <claude|codex|opencode>] [--model <模型>] [--effort <思考强度>] 新建会话（创建新群聊；无参数打开向导）\n\
+                 /new [群名] [--project <项目名|路径>] [--agent <claude|codex|opencode|pi|omp>] [--model <模型>] [--effort <思考强度>] 新建会话（创建新群聊；无参数打开向导）\n\
                  /new chat [群名] 兼容别名（已迁移，等价于 /new，提示使用 /new）\n\
                  /clear 或 /reset 中断当前任务并清空上下文（保留会话设置、项目与 timeout）\n\
-                 /session [show|project <名称|路径>|agent <claude|codex|opencode>|model <模型|default>|effort <思考强度|default>] 查看/修改当前会话设置（修改需管理员；project/agent 会重置 session）\n\
+                 /session [show|project <名称|路径>|agent <claude|codex|opencode|pi|omp>|model <模型|default>|effort <思考强度|default>] 查看/修改当前会话设置（修改需管理员；project/agent 会重置 session）\n\
                  /cd <绝对路径|~/子路径> 切换工作目录（需管理员，会重置 session，保留 agent/model/effort）\n\
                  /pwd 显示当前工作目录\n\
                  /ws [list|save <name>|use <name>|remove <name>] 命名工作目录/项目别名（/work 同义，需管理员）\n\
                  /resume [use <session-id>] 查看/恢复会话\n\
+                 /agent [list|show|capabilities|use <provider>] 查看或切换当前会话 Provider（use 需管理员）\n\
                  /timeout [<1-120>|off|default] 当前 session 探活（指定 comment scope 需管理员）\n\
                  /status 显示当前状态\n\
                  /config 查看/修改机器人级回复偏好（修改需管理员）\n\

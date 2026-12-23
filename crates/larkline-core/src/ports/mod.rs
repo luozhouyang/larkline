@@ -13,17 +13,13 @@ pub mod owner;
 pub mod platform;
 pub mod repositories;
 
-pub use agent_driver::{
-    AgentDriver, AgentEventSink, AgentSessionHandle, ConfigSnapshot, DriverContext,
-    ResumeSessionRequest, SendMessageRequest, SetConfigRequest, StartSessionRequest, TurnHandle,
-};
-pub use durable::{
-    AgentSessionRepository, ConversationRepository, EventRepository, InteractionRepository,
-    OutboxRepository, RetentionPolicy, TurnRepository, WorkspaceRecordRepository,
-};
 pub use agent::{
     AgentConfigOptionView, AgentError, AgentRun, AgentRunCommand, AgentRuntime,
     AgentRuntimeSnapshot, AgentSessionSummary,
+};
+pub use agent_driver::{
+    AgentDriver, AgentEventSink, AgentSessionHandle, ConfigSnapshot, DriverContext,
+    ResumeSessionRequest, SendMessageRequest, SetConfigRequest, StartSessionRequest, TurnHandle,
 };
 pub use callback::{
     CallbackAuthPort, CallbackExpected, CallbackPayload, CallbackRejection, CallbackTokenPort,
@@ -32,6 +28,10 @@ pub use callback::{
 pub use cards::CardRenderer;
 pub use chat::{ChatInfo, ChatProvisionError, ChatProvisioner};
 pub use cot::{CotPortError, CotTransportPort};
+pub use durable::{
+    AgentSessionRepository, ConversationRepository, EventRepository, InteractionRepository,
+    OutboxRepository, RetentionPolicy, TurnRepository, WorkspaceRecordRepository,
+};
 pub use media::{
     MediaAttachmentKind, MediaDecision, MediaRequiredness, MediaResolverPort, NormalizedAttachment,
     to_prompt_attachments,

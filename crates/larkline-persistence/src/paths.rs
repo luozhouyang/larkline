@@ -53,6 +53,9 @@ pub struct AppPaths {
     /// Used/revoked card-callback nonces. TS writes this next to
     /// `sessions.json` (`dirname(mediaDir)/callback-nonces.json`).
     pub callback_nonces_file: PathBuf,
+    /// SQLite database for durable runtime state (turns, events, pending
+    /// interactions, outbox and structured session records).
+    pub runtime_db_file: PathBuf,
     pub secrets_file: PathBuf,
     pub keystore_salt_file: PathBuf,
     pub secrets_getter_script: PathBuf,
@@ -92,6 +95,7 @@ impl AppPaths {
             scope_settings_file: profile_dir.join("scope-settings.json"),
             pending_file: profile_dir.join("pending.json"),
             callback_nonces_file: profile_dir.join("callback-nonces.json"),
+            runtime_db_file: profile_dir.join("runtime.sqlite3"),
             secrets_file: profile_dir.join("secrets.enc"),
             keystore_salt_file: profile_dir.join(".keystore.salt"),
             secrets_getter_script: root_dir.join("secrets-getter"),

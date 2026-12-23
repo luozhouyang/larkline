@@ -13,7 +13,7 @@ use std::sync::{Arc, RwLock};
 use crate::resolve_executable;
 use anyhow::{anyhow, bail};
 use async_trait::async_trait;
-use larkline_core::AgentKind;
+use larkline_core::{AgentKind, ProviderConfig};
 
 use crate::agent_runner::{AgentProcess, AgentSpec};
 use crate::opencode::OpenCodeAdapter;
@@ -86,6 +86,7 @@ pub trait AgentAdapter: Send + Sync {
 }
 
 pub(crate) type BinaryOverrides = Arc<RwLock<BTreeMap<AgentKind, PathBuf>>>;
+pub(crate) type ProviderConfigs = Arc<RwLock<BTreeMap<AgentKind, ProviderConfig>>>;
 
 pub(crate) fn resolve_binary(
     kind: AgentKind,
@@ -199,6 +200,7 @@ impl AgentAdapter for BuiltinAdapter {
 pub struct AgentRegistry {
     adapters: RwLock<BTreeMap<AgentKind, Arc<dyn AgentAdapter>>>,
     overrides: BinaryOverrides,
+    provider_configs: ProviderConfigs,
     enabled: RwLock<Option<BTreeSet<AgentKind>>>,
 }
 
@@ -213,6 +215,7 @@ impl AgentRegistry {
         Self {
             adapters: RwLock::new(BTreeMap::new()),
             overrides: Arc::new(RwLock::new(BTreeMap::new())),
+            provider_configs: Arc::new(RwLock::new(BTreeMap::new())),
             enabled: RwLock::new(None),
         }
     }
@@ -288,6 +291,26 @@ impl AgentRegistry {
         }
     }
 
+    /// Configure per-provider launch options from `agents.providers`.
+    pub fn set_provider_configs(
+        &self,
+        configs: impl IntoIterator<Item = (AgentKind, ProviderConfig)>,
+    ) {
+        let mut map = self
+            .provider_configs
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.clear();
+        map.extend(configs);
+        drop(map);
+        // Existing provider adapters may have cached launch options; clear
+        // cached adapters so the next lookup rebuilds with current config.
+        self.adapters
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
     pub fn binary_override(&self, kind: AgentKind) -> Option<PathBuf> {
         self.overrides
             .read()
@@ -332,10 +355,11 @@ impl AgentRegistry {
                 Arc::new(OpenCodeAdapter::with_overrides(Arc::clone(&self.overrides)))
             }
             AgentKind::Pi | AgentKind::Omp => {
-                bail!(
-                    "{} runtime is not registered yet",
-                    kind.display_name()
-                );
+                Arc::new(crate::provider_adapter::UnifiedProviderAdapter::new(
+                    kind,
+                    Arc::clone(&self.overrides),
+                    Arc::clone(&self.provider_configs),
+                ))
             }
         };
         let mut adapters = self

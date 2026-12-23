@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::Context as _;
 use async_trait::async_trait;
-use larkline_agent::AgentRegistry;
+use larkline_agent::{AgentRegistry, AgentRuntimeManager, DriverRegistry, default_driver_registry};
 use larkline_comments::CommentService;
 use larkline_comments::ports::{CommentGateway, CommentHost};
 use larkline_core::application::owner::OwnerGate;
@@ -39,6 +39,7 @@ use larkline_lark::{Channel, LarkCardRenderer, LarkCommentGateway, LarkMeetingGa
 use larkline_meeting::domain::config_from_profile;
 use larkline_meeting::ports::{ImReplyTarget, MeetingGateway, MeetingHost};
 use larkline_meeting::{AgentSettings, MeetingHandle, MeetingService};
+use larkline_persistence::sqlite::SqliteStore;
 use larkline_persistence::{
     FilePendingRepository, FileProfileRepository, FileProjectRepository,
     FileScopeSettingsRepository, FileSessionRepository, FileWorkspaceRepository, ProjectStore,
@@ -52,6 +53,14 @@ pub struct Runtime {
     pub comments: Arc<CommentService>,
     pub meeting: Arc<MeetingService>,
     pub meeting_enabled: bool,
+    /// Durable runtime store (turns/events/interactions/outbox). Opened and
+    /// migrated at startup; file-backed stores remain the compatibility source
+    /// of truth until the dual-write migration is completed.
+    pub durable: Option<Arc<SqliteStore>>,
+    /// Provider/transport factory registry for the unified AgentDriver path.
+    pub drivers: Arc<DriverRegistry>,
+    /// Runtime process/session manager shared by new driver integrations.
+    pub runtime_manager: AgentRuntimeManager,
     meeting_handle: StdMutex<Option<MeetingHandle>>,
 }
 
@@ -103,6 +112,48 @@ impl Runtime {
         }
     }
 
+    /// Run startup recovery over the durable store when SQLite is available.
+    /// Unknown turns are never replayed; pending interactions are closed.
+    pub async fn recover_durable(&self) -> Option<larkline_core::domain::RecoveryReport> {
+        use larkline_core::application::recovery::{
+            ProviderTurnInspector, RecoveryManager, UnknownProviderInspector,
+        };
+        use larkline_core::ports::durable::{
+            AgentSessionRepository, InteractionRepository, OutboxRepository, TurnRepository,
+        };
+        let store = self.durable.clone()?;
+        let turns: Arc<dyn TurnRepository> = store.clone();
+        let interactions: Arc<dyn InteractionRepository> = store.clone();
+        let outbox: Arc<dyn OutboxRepository> = store.clone();
+        let agent_sessions: Arc<dyn AgentSessionRepository> = store;
+        let inspector: Arc<dyn ProviderTurnInspector> = Arc::new(UnknownProviderInspector);
+        let manager = RecoveryManager::new(
+            turns,
+            interactions,
+            outbox,
+            agent_sessions,
+            inspector,
+            Arc::new(larkline_kernel::ports::SystemClock),
+        );
+        match manager.recover().await {
+            Ok(report) => {
+                tracing::info!(
+                    recovered_turns = report.recovered_turns,
+                    interrupted_turns = report.interrupted_turns,
+                    unknown_turns = report.unknown_turns,
+                    closed_interactions = report.closed_interactions,
+                    due_outbox = report.due_outbox,
+                    "durable runtime recovery complete"
+                );
+                Some(report)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "durable runtime recovery failed");
+                None
+            }
+        }
+    }
+
     pub async fn shutdown(&self) {
         self.stop_meeting_handle();
         self.meeting.interrupt_all();
@@ -113,6 +164,7 @@ impl Runtime {
             tracing::warn!("timed out leaving meetings on shutdown");
         }
         self.core.shutdown_agents().await;
+        let _ = self.runtime_manager.shutdown_all().await;
     }
 }
 
@@ -345,6 +397,37 @@ pub fn build_runtime(
     let callback_auth: Option<Arc<dyn CallbackAuthPort>> =
         callback_auth.map(|auth| Arc::new(auth) as Arc<dyn CallbackAuthPort>);
 
+    let drivers = Arc::new(default_driver_registry());
+    let runtime_manager = AgentRuntimeManager::new();
+
+    let durable = match SqliteStore::open(&ctx.paths.runtime_db_file) {
+        Ok(store) => {
+            match store.schema_version() {
+                Ok(version) => {
+                    tracing::info!(
+                        path = %ctx.paths.runtime_db_file.display(),
+                        schema_version = version,
+                        "durable runtime sqlite store ready"
+                    );
+                }
+                Err(error) => tracing::warn!(
+                    path = %ctx.paths.runtime_db_file.display(),
+                    error = %error,
+                    "durable runtime sqlite schema version query failed"
+                ),
+            }
+            Some(Arc::new(store))
+        }
+        Err(error) => {
+            tracing::warn!(
+                path = %ctx.paths.runtime_db_file.display(),
+                error = %error,
+                "failed to open durable runtime sqlite store; continuing with file-backed state"
+            );
+            None
+        }
+    };
+
     let registry = AgentRegistry::new();
     registry.set_enabled_agents(profile.enabled_agents());
     if let Some(agents) = profile.agents.as_ref()
@@ -354,6 +437,15 @@ pub fn build_runtime(
             binaries
                 .iter()
                 .map(|(kind, path)| (*kind, PathBuf::from(path))),
+        );
+    }
+    if let Some(agents) = profile.agents.as_ref()
+        && let Some(providers) = agents.providers.as_ref()
+    {
+        registry.set_provider_configs(
+            providers
+                .iter()
+                .map(|(kind, config)| (*kind, config.clone())),
         );
     }
     let default_agent = profile.default_agent();
@@ -427,6 +519,9 @@ pub fn build_runtime(
         comments,
         meeting,
         meeting_enabled,
+        durable,
+        drivers,
+        runtime_manager,
         meeting_handle: StdMutex::new(None),
     })
 }

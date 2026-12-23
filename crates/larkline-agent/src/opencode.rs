@@ -1319,9 +1319,9 @@ impl RunControl {
     /// prompt, preventing a finishing/dropped run from cancelling a newer run.
     fn cancel_session_if_active(&self) -> bool {
         let active = lock(&self.inner.active_prompts);
-        if !active
+        if active
             .get(&self.session_id)
-            .is_some_and(|active_run| *active_run == self.run_id)
+            .is_none_or(|active_run| *active_run != self.run_id)
         {
             return false;
         }
@@ -2034,9 +2034,19 @@ async fn run_probe(binary: &Path, args: &[&str], timeout: Duration) -> Result<St
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let child = command
-        .spawn()
-        .map_err(|err| format!("cannot spawn: {err}"))?;
+    let mut attempts = 0u8;
+    let child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            Err(err) if err.raw_os_error() == Some(26) && attempts < 10 => {
+                // Freshly written executable scripts can transiently fail with
+                // ETXTBSY while another writer's descriptor is closing.
+                attempts += 1;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(err) => return Err(format!("cannot spawn: {err}")),
+        }
+    };
     let output = tokio::time::timeout(timeout, child.wait_with_output())
         .await
         .map_err(|_| format!("timed out after {}ms", timeout.as_millis()))?

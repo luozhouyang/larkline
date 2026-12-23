@@ -2,12 +2,16 @@
 
 pub mod commands;
 pub mod cot;
+pub mod events;
 pub mod interactions;
 pub mod keepalive;
 pub mod new_session;
+pub mod outbox;
 pub mod owner;
+pub mod permissions;
 pub mod policy;
 pub mod presentation;
+pub mod recovery;
 pub mod reply;
 pub mod run;
 pub mod settings;

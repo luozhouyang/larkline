@@ -88,8 +88,13 @@ pub(crate) fn initialize_new_profile_agents(
     let profile = root.profiles.get_mut(name).ok_or_else(|| {
         larkline_persistence::CoreError::Message(format!("profile {name} missing after creation"))
     })?;
+    let selected = profile.agent_kind;
+    let mut enabled = larkline_core::AgentKind::DEFAULT_ENABLED.to_vec();
+    if !enabled.contains(&selected) {
+        enabled.push(selected);
+    }
     profile.agents = Some(larkline_core::AgentsConfig {
-        enabled: Some(larkline_core::AgentKind::DEFAULT_ENABLED.to_vec()),
+        enabled: Some(enabled),
         binaries: None,
         ..Default::default()
     });
@@ -227,7 +232,7 @@ mod tests {
         assert_eq!(profile.agent_kind, larkline_core::AgentKind::Opencode);
         assert_eq!(
             profile.enabled_agents(),
-            larkline_core::AgentKind::ALL.to_vec()
+            larkline_core::AgentKind::DEFAULT_ENABLED.to_vec()
         );
         assert_eq!(profile.default_agent(), larkline_core::AgentKind::Opencode);
         assert_eq!(profile.default_agent().binary_name(), "opencode");
@@ -236,5 +241,56 @@ mod tests {
         assert!(shown.contains("\"agentKind\": \"opencode\""), "{shown}");
         assert!(shown.contains("\"enabled\""), "{shown}");
         assert!(shown.contains("\"opencode\""), "{shown}");
+    }
+
+    #[test]
+    fn create_omp_profile_enables_the_selected_opt_in_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_str().unwrap();
+        let cli = Cli::try_parse_from([
+            "larkline",
+            "--home",
+            home,
+            "profile",
+            "create",
+            "demo-omp",
+            "--agent",
+            "omp",
+            "--app-id",
+            "cli_omp_demo",
+            "--app-secret",
+            "secret",
+        ])
+        .unwrap();
+        let Commands::Profile(args) = &cli.command else {
+            panic!("expected profile command");
+        };
+        execute(&cli, args).unwrap();
+
+        let ctx = AppContext::load(&cli).unwrap();
+        let profile = ctx.root.profile("demo-omp").expect("profile saved");
+        assert_eq!(profile.agent_kind, larkline_core::AgentKind::Omp);
+        assert_eq!(profile.default_agent(), larkline_core::AgentKind::Omp);
+        assert!(
+            profile
+                .enabled_agents()
+                .contains(&larkline_core::AgentKind::Omp)
+        );
+        assert_eq!(
+            larkline_core::AgentKind::Claude.default_transport(),
+            larkline_core::AgentTransport::NativeStdio
+        );
+        assert_eq!(
+            larkline_core::AgentKind::Codex.default_transport(),
+            larkline_core::AgentTransport::NativeStdio
+        );
+        assert_eq!(
+            larkline_core::AgentKind::Pi.default_transport(),
+            larkline_core::AgentTransport::AcpStdio
+        );
+        assert_eq!(
+            larkline_core::AgentKind::Omp.default_transport(),
+            larkline_core::AgentTransport::NativeStdio
+        );
     }
 }

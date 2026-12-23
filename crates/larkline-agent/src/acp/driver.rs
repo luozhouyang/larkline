@@ -1,0 +1,1880 @@
+//! Reusable ACP [`AgentDriver`] implementation.
+//!
+//! `AcpDriver` turns any [`AcpLaunchSpec`] plus the shared [`AcpRuntime`]
+//! transport into the provider-neutral driver port. Provider-specific launch
+//! arguments/configuration live in the provider modules; this driver only
+//! speaks ACP and maps protocol events/interactions into unified domain types.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
+
+use larkline_core::ports::agent_driver::{
+    AgentDriver, AgentEventSink, AgentSessionHandle, ConfigSnapshot, DriverContext,
+    ResumeSessionRequest, SendMessageRequest, SetConfigRequest, StartSessionRequest, TurnHandle,
+};
+use larkline_kernel::domain::agent_event::{
+    AgentEvent, ConfigOption, ConfigOptionChoice, NativeEventPayload,
+};
+use larkline_kernel::domain::interaction::{
+    PermissionDecision, PermissionKind, PermissionOption, PermissionRequest, QuestionOption,
+    QuestionRequest, QuestionResponse, UserQuestion,
+};
+use larkline_kernel::domain::{
+    AgentCapabilities, AgentError, AgentErrorKind, AgentSessionRecordId, AgentTransport,
+    ContentBlock as UnifiedContentBlock, ImageSource, InteractionId, PermissionOptionKind,
+    ProviderDescriptor, SessionId, TurnId,
+};
+
+use crate::acp::event_mapper::{ACP_NATIVE_PROTOCOL, AcpEventMapper};
+use crate::acp::protocol::{
+    ContentBlock as AcpContentBlock, CreateElicitationRequest, ElicitationAction, ElicitationMode,
+    ElicitationScope, ImageContent, InitializeResponse, InitializeResponseExt, NewSessionRequest,
+    PermissionOptionKind as SdkPermissionOptionKind, RequestPermissionOutcome,
+    RequestPermissionRequest, SelectedPermissionOutcome, TextContent, ToolKind as SdkToolKind,
+};
+use crate::acp::runtime::{
+    AcpLaunchSpec, AcpRuntimeConnector, AcpRuntimeHandle, StdioAcpConnector,
+    acp_error_to_agent_error, map_initialize_capabilities,
+};
+use crate::acp_client::AcpServerRequestHandler;
+use crate::event_map::EventMapContext;
+
+/// Reusable ACP driver backed by the shared transport.
+pub struct AcpDriver {
+    spec: AcpLaunchSpec,
+    connector: Arc<dyn AcpRuntimeConnector>,
+    state: Arc<DriverState>,
+    runtime: AsyncMutex<Option<RuntimeSlot>>,
+}
+
+impl std::fmt::Debug for AcpDriver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcpDriver")
+            .field("provider_id", &self.spec.provider_id)
+            .field("binary", &self.spec.binary)
+            .field("args", &self.spec.args)
+            .finish_non_exhaustive()
+    }
+}
+
+struct RuntimeSlot {
+    runtime: Arc<dyn AcpRuntimeHandle>,
+    initialize: InitializeResponse,
+}
+
+struct DriverState {
+    sessions: StdMutex<SessionRegistry>,
+    pending: StdMutex<HashMap<String, PendingInteraction>>,
+    next_interaction_id: AtomicU64,
+    version: StdMutex<Option<String>>,
+}
+
+#[derive(Default)]
+struct SessionRegistry {
+    by_logical: HashMap<String, Arc<SessionEntry>>,
+    by_native: HashMap<String, Arc<SessionEntry>>,
+}
+
+impl SessionRegistry {
+    fn get_logical(&self, id: &str) -> Option<Arc<SessionEntry>> {
+        self.by_logical.get(id).cloned()
+    }
+
+    fn get_native(&self, id: &str) -> Option<Arc<SessionEntry>> {
+        self.by_native.get(id).cloned()
+    }
+
+    fn insert(&mut self, entry: Arc<SessionEntry>) -> Result<(), AgentError> {
+        let logical = entry.handle.session_id.as_str().to_string();
+        let native = entry.native_session_id.clone();
+        if self.by_logical.contains_key(&logical) {
+            return Err(AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                format!("session {logical} is already registered with this driver"),
+            ));
+        }
+        self.by_native.insert(native, entry.clone());
+        self.by_logical.insert(logical, entry);
+        Ok(())
+    }
+
+    fn remove(&mut self, entry: &SessionEntry) {
+        self.by_logical.remove(entry.handle.session_id.as_str());
+        self.by_native.remove(&entry.native_session_id);
+    }
+}
+
+struct SessionEntry {
+    handle: AgentSessionHandle,
+    native_session_id: String,
+    context: DriverContext,
+    event_sink: Arc<dyn AgentEventSink>,
+    mapper: StdMutex<AcpEventMapper>,
+    state: StdMutex<SessionState>,
+}
+
+struct SessionState {
+    active_turn: Option<TurnId>,
+    known_turns: HashSet<TurnId>,
+    config_options: Vec<crate::acp::ConfigOption>,
+}
+
+enum PendingInteraction {
+    Permission {
+        session_id: SessionId,
+        agent_session_id: AgentSessionRecordId,
+        turn_id: TurnId,
+        options: Vec<PermissionOption>,
+        sender: oneshot::Sender<PermissionReply>,
+    },
+    Elicitation {
+        session_id: SessionId,
+        agent_session_id: AgentSessionRecordId,
+        turn_id: TurnId,
+        schema: Value,
+        sender: oneshot::Sender<ElicitationReply>,
+    },
+}
+
+struct PermissionReply {
+    option_id: Option<String>,
+}
+
+enum ElicitationReply {
+    Accept(BTreeMap<String, crate::acp_interaction::ElicitationContentValue>),
+}
+
+struct PendingCleanup {
+    state: Arc<DriverState>,
+    request_id: String,
+}
+
+impl Drop for PendingCleanup {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.state.pending.lock() {
+            pending.remove(&self.request_id);
+        }
+    }
+}
+
+impl AcpDriver {
+    /// Create a driver using the default stdio ACP connector.
+    pub fn new(spec: AcpLaunchSpec) -> Self {
+        Self::with_connector(spec, Arc::new(StdioAcpConnector))
+    }
+
+    /// Create a driver with an injected runtime connector (tests/embedding).
+    pub fn with_connector(spec: AcpLaunchSpec, connector: Arc<dyn AcpRuntimeConnector>) -> Self {
+        let state = Arc::new(DriverState {
+            sessions: StdMutex::new(SessionRegistry::default()),
+            pending: StdMutex::new(HashMap::new()),
+            next_interaction_id: AtomicU64::new(0),
+            version: StdMutex::new(None),
+        });
+        Self {
+            spec,
+            connector,
+            state,
+            runtime: AsyncMutex::new(None),
+        }
+    }
+
+    pub fn launch_spec(&self) -> &AcpLaunchSpec {
+        &self.spec
+    }
+
+    async fn ensure_runtime(
+        &self,
+        cwd_hint: Option<PathBuf>,
+    ) -> Result<(Arc<dyn AcpRuntimeHandle>, InitializeResponse), AgentError> {
+        let mut guard = self.runtime.lock().await;
+        if let Some(slot) = guard.as_ref() {
+            return Ok((slot.runtime.clone(), slot.initialize.clone()));
+        }
+        let handler: Arc<dyn AcpServerRequestHandler> = Arc::new(DriverRequestHandler {
+            state: self.state.clone(),
+        });
+        let runtime = self
+            .connector
+            .connect(&self.spec, handler, cwd_hint.as_ref())
+            .await?;
+        let initialize = match runtime.initialize().await {
+            Ok(response) => response,
+            Err(error) => {
+                runtime.close().await;
+                return Err(acp_error_to_agent_error(error));
+            }
+        };
+        if let Some(version) = initialize
+            .agent_info
+            .as_ref()
+            .map(|info| info.version.clone())
+            && let Ok(mut cached) = self.state.version.lock()
+        {
+            *cached = Some(version);
+        }
+        *guard = Some(RuntimeSlot {
+            runtime: runtime.clone(),
+            initialize: initialize.clone(),
+        });
+        Ok((runtime, initialize))
+    }
+
+    async fn register_session(
+        &self,
+        context: DriverContext,
+        agent_session_id: AgentSessionRecordId,
+        native_session_id: String,
+        response_value: Value,
+        event_sink: Arc<dyn AgentEventSink>,
+        resumed: bool,
+    ) -> Result<AgentSessionHandle, AgentError> {
+        let mut mapper = AcpEventMapper::new(EventMapContext::new(
+            context.session_id.as_str(),
+            agent_session_id.as_str(),
+            "",
+            self.spec.provider_id.as_str(),
+        ));
+        mapper
+            .translator_mut()
+            .set_config_options_from_value(&response_value);
+        let config_options = mapper.translator().config_options().to_vec();
+        let handle = AgentSessionHandle {
+            session_id: context.session_id.clone(),
+            agent_session_id,
+            provider_id: self.spec.provider_id.clone(),
+            transport: AgentTransport::AcpStdio,
+            native_session_id: Some(native_session_id.clone()),
+        };
+        let entry = Arc::new(SessionEntry {
+            handle: handle.clone(),
+            native_session_id,
+            context,
+            event_sink,
+            mapper: StdMutex::new(mapper),
+            state: StdMutex::new(SessionState {
+                active_turn: None,
+                known_turns: HashSet::new(),
+                config_options,
+            }),
+        });
+        {
+            let mut registry = lock(&self.state.sessions);
+            registry.insert(entry.clone())?;
+        }
+        let event = if resumed {
+            AgentEvent::SessionResumed
+        } else {
+            AgentEvent::SessionStarted
+        };
+        let native = Some(NativeEventPayload {
+            protocol: ACP_NATIVE_PROTOCOL.to_string(),
+            event_type: if resumed {
+                "session_resumed".to_string()
+            } else {
+                "session_started".to_string()
+            },
+            payload: response_value,
+        });
+        let envelope = {
+            let mut mapper = lock(&entry.mapper);
+            mapper.emit(event, native)
+        };
+        if let Err(error) = entry.event_sink.publish(envelope).await {
+            let mut registry = lock(&self.state.sessions);
+            registry.remove(&entry);
+            return Err(error);
+        }
+        Ok(handle)
+    }
+
+    fn resolve_session(
+        &self,
+        handle: &AgentSessionHandle,
+    ) -> Result<Arc<SessionEntry>, AgentError> {
+        let entry = {
+            let registry = lock(&self.state.sessions);
+            registry.get_logical(handle.session_id.as_str())
+        }
+        .ok_or_else(|| {
+            AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                format!("unknown ACP session {}", handle.session_id),
+            )
+        })?;
+        if entry.handle.agent_session_id != handle.agent_session_id
+            || entry.handle.provider_id != handle.provider_id
+        {
+            return Err(AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                format!(
+                    "session handle {} does not match the registered ACP session",
+                    handle.session_id
+                ),
+            ));
+        }
+        Ok(entry)
+    }
+
+    async fn apply_config(
+        &self,
+        runtime: &Arc<dyn AcpRuntimeHandle>,
+        entry: &Arc<SessionEntry>,
+        request: SetConfigRequest,
+    ) -> Result<ConfigSnapshot, AgentError> {
+        if request.model == Some(None) {
+            return Err(AgentError::unsupported(
+                "ACP session/config options cannot reset the model to an implicit default",
+            ));
+        }
+        if request.effort == Some(None) {
+            return Err(AgentError::unsupported(
+                "ACP session/config options cannot reset effort to an implicit default",
+            ));
+        }
+
+        let mut assignments: Vec<(String, String)> = Vec::new();
+        if let Some(Some(model)) = &request.model {
+            assignments.push((resolve_config_id(entry, ConfigTarget::Model), model.clone()));
+        }
+        if let Some(Some(effort)) = &request.effort {
+            assignments.push((
+                resolve_config_id(entry, ConfigTarget::Effort),
+                effort.clone(),
+            ));
+        }
+        for (key, value) in &request.options {
+            assignments.push((key.clone(), value.clone()));
+        }
+
+        for (config_id, value) in assignments {
+            let response = runtime
+                .set_config_option(entry.native_session_id.clone(), config_id.clone(), value)
+                .await
+                .map_err(acp_error_to_agent_error)?;
+            let response_value = serde_json::to_value(&response).unwrap_or(Value::Null);
+            let updated = parse_config_options(&response_value);
+            if !updated.is_empty() {
+                {
+                    let mut state = lock(&entry.state);
+                    state.config_options = updated;
+                }
+                {
+                    let mut mapper = lock(&entry.mapper);
+                    mapper
+                        .translator_mut()
+                        .set_config_options_from_value(&response_value);
+                }
+            }
+        }
+        let options = {
+            let state = lock(&entry.state);
+            state
+                .config_options
+                .iter()
+                .map(unified_config_option)
+                .collect()
+        };
+        Ok(ConfigSnapshot { options })
+    }
+}
+
+#[async_trait]
+impl AgentDriver for AcpDriver {
+    async fn describe(&self) -> Result<ProviderDescriptor, AgentError> {
+        let version = lock(&self.state.version).clone();
+        Ok(ProviderDescriptor {
+            id: self.spec.provider_id.clone(),
+            display_name: self.spec.display_name.clone(),
+            version,
+            transport: AgentTransport::AcpStdio,
+            binary: self.spec.binary.clone(),
+        })
+    }
+
+    async fn capabilities(&self, context: &DriverContext) -> Result<AgentCapabilities, AgentError> {
+        let kind = self.spec.provider_kind()?;
+        let (_runtime, initialize) = self.ensure_runtime(Some(context.cwd.clone())).await?;
+        Ok(map_initialize_capabilities(
+            kind,
+            &self.spec.binary,
+            &initialize,
+            &self.spec.capability_overrides,
+        ))
+    }
+
+    async fn start_session(
+        &self,
+        request: StartSessionRequest,
+    ) -> Result<AgentSessionHandle, AgentError> {
+        let (runtime, _initialize) = self.ensure_runtime(Some(request.cwd.clone())).await?;
+        let response = runtime
+            .new_session(NewSessionRequest::new(request.cwd.clone()))
+            .await
+            .map_err(acp_error_to_agent_error)?;
+        let native_session_id = response.session_id.0.to_string();
+        let response_value = serde_json::to_value(&response).unwrap_or(Value::Null);
+        let agent_session_id = AgentSessionRecordId::new(uuid::Uuid::new_v4().to_string());
+        let handle = self
+            .register_session(
+                request.context,
+                agent_session_id,
+                native_session_id,
+                response_value,
+                request.event_sink,
+                false,
+            )
+            .await?;
+        let entry = self.resolve_session(&handle)?;
+        let config = SetConfigRequest {
+            model: request.model.map(Some),
+            effort: request.effort.map(Some),
+            options: BTreeMap::new(),
+        };
+        if config.model.is_some() || config.effort.is_some() {
+            self.apply_config(&runtime, &entry, config).await?;
+        }
+        Ok(handle)
+    }
+
+    async fn resume_session(
+        &self,
+        request: ResumeSessionRequest,
+    ) -> Result<AgentSessionHandle, AgentError> {
+        let (runtime, initialize) = self.ensure_runtime(Some(request.cwd.clone())).await?;
+        let native_session_id = request.native_session_id.clone();
+        let response_value = if initialize.supports_resume() {
+            match runtime
+                .resume_session(native_session_id.clone(), request.cwd.clone())
+                .await
+            {
+                Ok(response) => serde_json::to_value(&response).unwrap_or(Value::Null),
+                Err(resume_error) if initialize.supports_load_session() => {
+                    runtime
+                        .load_session(native_session_id.clone(), request.cwd.clone())
+                        .await
+                        .map(|response| serde_json::to_value(&response).unwrap_or(Value::Null))
+                        .map_err(|load_error| {
+                            AgentError::with_kind(
+                                load_error_kind(&load_error),
+                                format!(
+                                    "session/resume failed ({resume_error}); session/load fallback failed ({load_error})"
+                                ),
+                            )
+                        })?
+                }
+                Err(error) => return Err(acp_error_to_agent_error(error)),
+            }
+        } else if initialize.supports_load_session() {
+            runtime
+                .load_session(native_session_id.clone(), request.cwd.clone())
+                .await
+                .map(|response| serde_json::to_value(&response).unwrap_or(Value::Null))
+                .map_err(acp_error_to_agent_error)?
+        } else {
+            return Err(AgentError::unsupported(
+                "ACP agent does not advertise session/resume or session/load",
+            ));
+        };
+        let handle = self
+            .register_session(
+                request.context,
+                request.agent_session_id,
+                native_session_id,
+                response_value,
+                request.event_sink,
+                true,
+            )
+            .await?;
+        let entry = self.resolve_session(&handle)?;
+        let config = SetConfigRequest {
+            model: request.model.map(Some),
+            effort: request.effort.map(Some),
+            options: BTreeMap::new(),
+        };
+        if config.model.is_some() || config.effort.is_some() {
+            self.apply_config(&runtime, &entry, config).await?;
+        }
+        Ok(handle)
+    }
+
+    async fn send_message(
+        &self,
+        session: &AgentSessionHandle,
+        request: SendMessageRequest,
+    ) -> Result<TurnHandle, AgentError> {
+        let entry = self.resolve_session(session)?;
+        let prompt = map_prompt_blocks(request.content)?;
+        let (runtime, _initialize) = self.ensure_runtime(Some(entry.context.cwd.clone())).await?;
+        let turn = TurnHandle {
+            turn_id: request.turn_id.clone(),
+            session_id: entry.handle.session_id.clone(),
+            agent_session_id: entry.handle.agent_session_id.clone(),
+        };
+        {
+            let mut state = lock(&entry.state);
+            if let Some(active) = &state.active_turn {
+                return Err(AgentError::with_kind(
+                    AgentErrorKind::InvalidState,
+                    format!(
+                        "ACP session {} already has active turn {active}",
+                        entry.handle.session_id
+                    ),
+                ));
+            }
+            state.known_turns.insert(request.turn_id.clone());
+            state.active_turn = Some(request.turn_id.clone());
+        }
+        {
+            let mut mapper = lock(&entry.mapper);
+            mapper.set_turn_id(request.turn_id.clone());
+        }
+        let started_envelope = {
+            let mut mapper = lock(&entry.mapper);
+            mapper.emit(AgentEvent::TurnStarted, None)
+        };
+        if let Err(error) = entry.event_sink.publish(started_envelope).await {
+            clear_active_turn(&entry, &request.turn_id);
+            return Err(error);
+        }
+
+        let runtime_clone = runtime.clone();
+        let entry_clone = entry.clone();
+        let native_session_id = entry.native_session_id.clone();
+        let turn_id = request.turn_id.clone();
+        let message_id = request.message_id.clone();
+        let _ = message_id;
+        tokio::spawn(async move {
+            run_prompt_turn(
+                runtime_clone,
+                entry_clone,
+                native_session_id,
+                turn_id,
+                prompt,
+            )
+            .await;
+        });
+        Ok(turn)
+    }
+
+    async fn cancel_turn(
+        &self,
+        session: &AgentSessionHandle,
+        turn: &TurnHandle,
+    ) -> Result<(), AgentError> {
+        if turn.session_id != session.session_id
+            || turn.agent_session_id != session.agent_session_id
+        {
+            return Err(AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                "turn handle does not belong to the supplied ACP session",
+            ));
+        }
+        let entry = self.resolve_session(session)?;
+        let is_active = {
+            let state = lock(&entry.state);
+            if !state.known_turns.contains(&turn.turn_id) {
+                return Err(AgentError::with_kind(
+                    AgentErrorKind::InvalidState,
+                    format!(
+                        "unknown turn {} for ACP session {}",
+                        turn.turn_id, session.session_id
+                    ),
+                ));
+            }
+            state.active_turn.as_ref() == Some(&turn.turn_id)
+        };
+        if !is_active {
+            return Err(AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                format!(
+                    "turn {} is not active for ACP session {}",
+                    turn.turn_id, session.session_id
+                ),
+            ));
+        }
+        let (runtime, _) = self.ensure_runtime(Some(entry.context.cwd.clone())).await?;
+        runtime
+            .cancel_session(entry.native_session_id.clone())
+            .map_err(acp_error_to_agent_error)
+    }
+
+    async fn respond_permission(
+        &self,
+        session: &AgentSessionHandle,
+        request_id: &str,
+        decision: PermissionDecision,
+        provider_option_id: Option<String>,
+    ) -> Result<(), AgentError> {
+        let entry = self.resolve_session(session)?;
+        let (sender, option_id) = {
+            let mut pending = lock(&self.state.pending);
+            let Some(interaction) = pending.get(request_id) else {
+                return Err(AgentError::with_kind(
+                    AgentErrorKind::InvalidState,
+                    format!("unknown pending permission request {request_id}"),
+                ));
+            };
+            let PendingInteraction::Permission {
+                session_id,
+                agent_session_id,
+                turn_id,
+                options,
+                ..
+            } = interaction
+            else {
+                return Err(AgentError::with_kind(
+                    AgentErrorKind::InvalidState,
+                    format!("interaction {request_id} is not a permission request"),
+                ));
+            };
+            if *session_id != entry.handle.session_id
+                || *agent_session_id != entry.handle.agent_session_id
+            {
+                return Err(AgentError::with_kind(
+                    AgentErrorKind::InvalidState,
+                    format!("permission request {request_id} belongs to another session"),
+                ));
+            }
+            let active_turn = lock(&entry.state).active_turn.clone();
+            if active_turn.as_ref() != Some(turn_id) {
+                return Err(AgentError::with_kind(
+                    AgentErrorKind::InvalidState,
+                    format!("permission request {request_id} belongs to an inactive turn"),
+                ));
+            }
+            if let Some(requested) = provider_option_id.as_deref()
+                && !options.iter().any(|option| {
+                    option.id == requested
+                        || option.provider_option_id.as_deref() == Some(requested)
+                })
+            {
+                return Err(AgentError::with_kind(
+                    AgentErrorKind::InvalidState,
+                    format!(
+                        "permission option `{requested}` is not offered by request {request_id}"
+                    ),
+                ));
+            }
+            let option_id = provider_option_id
+                .or_else(|| decision.default_option_id(options))
+                .or_else(|| fallback_option_id(options, &decision));
+            let interaction = pending.remove(request_id).expect("checked above");
+            let PendingInteraction::Permission { sender, .. } = interaction else {
+                unreachable!("matched permission above");
+            };
+            (sender, option_id)
+        };
+        sender.send(PermissionReply { option_id }).map_err(|_| {
+            AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                format!("permission request {request_id} is no longer waiting"),
+            )
+        })
+    }
+
+    async fn respond_question(
+        &self,
+        session: &AgentSessionHandle,
+        response: QuestionResponse,
+    ) -> Result<(), AgentError> {
+        let entry = self.resolve_session(session)?;
+        let request_id = response.id.as_str().to_string();
+        let mut pending = lock(&self.state.pending);
+        let Some(interaction) = pending.get(&request_id) else {
+            return Err(AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                format!("unknown pending question request {request_id}"),
+            ));
+        };
+        let PendingInteraction::Elicitation {
+            session_id,
+            agent_session_id,
+            turn_id,
+            schema,
+            ..
+        } = interaction
+        else {
+            return Err(AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                format!("interaction {request_id} is not a question request"),
+            ));
+        };
+        if *session_id != entry.handle.session_id
+            || *agent_session_id != entry.handle.agent_session_id
+        {
+            return Err(AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                format!("question request {request_id} belongs to another session"),
+            ));
+        }
+        let active_turn = lock(&entry.state).active_turn.clone();
+        if active_turn.as_ref() != Some(turn_id) {
+            return Err(AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                format!("question request {request_id} belongs to an inactive turn"),
+            ));
+        }
+        let content = answers_to_elicitation_content(schema, &response.answers);
+        let interaction = pending.remove(&request_id).expect("checked above");
+        drop(pending);
+        let PendingInteraction::Elicitation { sender, .. } = interaction else {
+            unreachable!("matched elicitation above");
+        };
+        sender.send(ElicitationReply::Accept(content)).map_err(|_| {
+            AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                format!("question request {request_id} is no longer waiting"),
+            )
+        })
+    }
+
+    async fn set_config(
+        &self,
+        session: &AgentSessionHandle,
+        request: SetConfigRequest,
+    ) -> Result<ConfigSnapshot, AgentError> {
+        let entry = self.resolve_session(session)?;
+        let (runtime, _) = self.ensure_runtime(Some(entry.context.cwd.clone())).await?;
+        self.apply_config(&runtime, &entry, request).await
+    }
+
+    async fn shutdown(&self) -> Result<(), AgentError> {
+        let slot = {
+            let mut guard = self.runtime.lock().await;
+            guard.take()
+        };
+        if let Some(slot) = slot {
+            slot.runtime.close().await;
+        }
+        {
+            let mut pending = lock(&self.state.pending);
+            pending.clear();
+        }
+        let sessions: Vec<Arc<SessionEntry>> = {
+            let mut registry = lock(&self.state.sessions);
+            let entries = registry.by_logical.values().cloned().collect();
+            registry.by_logical.clear();
+            registry.by_native.clear();
+            entries
+        };
+        for entry in sessions {
+            let envelope = {
+                let mut mapper = lock(&entry.mapper);
+                mapper.emit(AgentEvent::SessionEnded, None)
+            };
+            let _ = entry.event_sink.publish(envelope).await;
+        }
+        Ok(())
+    }
+}
+
+async fn run_prompt_turn(
+    runtime: Arc<dyn AcpRuntimeHandle>,
+    entry: Arc<SessionEntry>,
+    native_session_id: String,
+    turn_id: TurnId,
+    prompt: Vec<AcpContentBlock>,
+) {
+    let mut updates = runtime.subscribe_session_updates();
+    let prompt_future = runtime.prompt(native_session_id, prompt);
+    tokio::pin!(prompt_future);
+    let mut updates_open = true;
+    let result = loop {
+        tokio::select! {
+            update = updates.recv(), if updates_open => {
+                match update {
+                    Some(raw) => process_update(&entry, raw).await,
+                    None => updates_open = false,
+                }
+            }
+            result = &mut prompt_future => break result,
+        }
+    };
+    // A prompt response can become ready in the same tick as queued
+    // session/update notifications; drain them before emitting the terminal
+    // event so no streamed content is lost.
+    while let Ok(raw) = updates.try_recv() {
+        process_update(&entry, raw).await;
+    }
+
+    let envelopes = {
+        let mut mapper = lock(&entry.mapper);
+        match result {
+            Ok(value) => mapper.map_prompt_result(&value),
+            Err(error) => mapper.map_prompt_error(&json!({
+                "message": error.to_string(),
+                "kind": format!("{error:?}"),
+            })),
+        }
+    };
+    clear_active_turn(&entry, &turn_id);
+    publish_all(&entry.event_sink, envelopes).await;
+}
+
+async fn process_update(entry: &Arc<SessionEntry>, raw: Value) {
+    let envelopes = {
+        let mut mapper = lock(&entry.mapper);
+        let events = mapper.translate_notification(&raw);
+        let config = mapper.translator().config_options().to_vec();
+        {
+            let mut state = lock(&entry.state);
+            state.config_options = config;
+        }
+        events
+    };
+    publish_all(&entry.event_sink, envelopes).await;
+}
+
+async fn publish_all(
+    sink: &Arc<dyn AgentEventSink>,
+    envelopes: Vec<larkline_kernel::domain::AgentEventEnvelope>,
+) {
+    for envelope in envelopes {
+        if let Err(error) = sink.publish(envelope).await {
+            tracing::warn!(error = %error, "failed to publish ACP event to sink");
+        }
+    }
+}
+
+fn clear_active_turn(entry: &SessionEntry, turn_id: &TurnId) {
+    let mut state = lock(&entry.state);
+    if state.active_turn.as_ref() == Some(turn_id) {
+        state.active_turn = None;
+    }
+}
+
+fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn load_error_kind(error: &crate::acp_client::AcpError) -> AgentErrorKind {
+    match error {
+        crate::acp_client::AcpError::Timeout { .. } => AgentErrorKind::RequestTimeout,
+        crate::acp_client::AcpError::ProcessExited(_) => AgentErrorKind::ProcessExited,
+        crate::acp_client::AcpError::Unsupported(_) => AgentErrorKind::Unsupported,
+        crate::acp_client::AcpError::Protocol(_) => AgentErrorKind::Protocol,
+        _ => AgentErrorKind::Unknown,
+    }
+}
+
+fn map_prompt_blocks(blocks: Vec<UnifiedContentBlock>) -> Result<Vec<AcpContentBlock>, AgentError> {
+    blocks
+        .into_iter()
+        .map(|block| match block {
+            UnifiedContentBlock::Text { text } => Ok(AcpContentBlock::Text(TextContent::new(text))),
+            UnifiedContentBlock::Image {
+                source: ImageSource::Base64 { media_type, data },
+                ..
+            } => Ok(AcpContentBlock::Image(ImageContent::new(data, media_type))),
+            UnifiedContentBlock::Image { source, .. } => Err(AgentError::unsupported(format!(
+                "ACP image prompt requires base64 data; unsupported source {source:?}"
+            ))),
+            UnifiedContentBlock::Resource { uri, mime_type } => {
+                let mut link = crate::acp::protocol::ResourceLink::new(uri.clone(), uri);
+                if let Some(mime_type) = mime_type {
+                    link = link.mime_type(mime_type);
+                }
+                Ok(AcpContentBlock::ResourceLink(link))
+            }
+            UnifiedContentBlock::File {
+                name,
+                path,
+                mime_type,
+            } => {
+                let uri = path.unwrap_or_else(|| name.clone());
+                let mut link = crate::acp::protocol::ResourceLink::new(name, uri);
+                if let Some(mime_type) = mime_type {
+                    link = link.mime_type(mime_type);
+                }
+                Ok(AcpContentBlock::ResourceLink(link))
+            }
+            UnifiedContentBlock::Json { value } => Ok(AcpContentBlock::Text(TextContent::new(
+                serde_json::to_string(&value).unwrap_or_default(),
+            ))),
+        })
+        .collect()
+}
+
+fn parse_config_options(value: &Value) -> Vec<crate::acp::ConfigOption> {
+    value
+        .get("configOptions")
+        .or_else(|| value.get("config_options"))
+        .cloned()
+        .and_then(|options| serde_json::from_value::<Vec<crate::acp::ConfigOption>>(options).ok())
+        .unwrap_or_default()
+}
+
+fn unified_config_option(option: &crate::acp::ConfigOption) -> ConfigOption {
+    ConfigOption {
+        id: option.id.clone(),
+        name: option.name.clone(),
+        current: option.current_string().map(str::to_string),
+        choices: option
+            .options
+            .iter()
+            .map(|choice| ConfigOptionChoice {
+                id: choice.value.clone(),
+                name: choice.name.clone(),
+                description: choice.description.clone(),
+            })
+            .collect(),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ConfigTarget {
+    Model,
+    Effort,
+}
+
+fn resolve_config_id(entry: &SessionEntry, target: ConfigTarget) -> String {
+    let state = lock(&entry.state);
+    if let Some(option) = state
+        .config_options
+        .iter()
+        .find(|option| config_option_matches(option, target))
+    {
+        return option.id.clone();
+    }
+    match target {
+        ConfigTarget::Model => "model".to_string(),
+        ConfigTarget::Effort => "effort".to_string(),
+    }
+}
+
+fn config_option_matches(option: &crate::acp::ConfigOption, target: ConfigTarget) -> bool {
+    let id = option.id.to_ascii_lowercase();
+    let category = option
+        .category
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match target {
+        ConfigTarget::Model => id == "model" || category == "model",
+        ConfigTarget::Effort => {
+            id == "effort"
+                || id == "thought_level"
+                || matches!(
+                    category.as_str(),
+                    "thought_level" | "reasoning_effort" | "effort"
+                )
+        }
+    }
+}
+
+fn fallback_option_id(
+    options: &[PermissionOption],
+    decision: &PermissionDecision,
+) -> Option<String> {
+    let kinds: &[PermissionOptionKind] = match decision {
+        PermissionDecision::AllowOnce => &[PermissionOptionKind::AllowOnce],
+        PermissionDecision::AllowAlways => &[
+            PermissionOptionKind::AllowAlways,
+            PermissionOptionKind::AllowOnce,
+        ],
+        PermissionDecision::DenyOnce => &[PermissionOptionKind::RejectOnce],
+        PermissionDecision::DenyAlways => &[
+            PermissionOptionKind::RejectAlways,
+            PermissionOptionKind::RejectOnce,
+        ],
+        PermissionDecision::ProviderOption { option_id } => {
+            return Some(option_id.clone());
+        }
+    };
+    for kind in kinds {
+        if let Some(option) = options.iter().find(|option| option.kind == *kind) {
+            return Some(
+                option
+                    .provider_option_id
+                    .clone()
+                    .unwrap_or_else(|| option.id.clone()),
+            );
+        }
+    }
+    None
+}
+
+fn map_permission_kind(kind: Option<SdkToolKind>) -> PermissionKind {
+    match kind {
+        Some(SdkToolKind::Read) => PermissionKind::FileRead,
+        Some(SdkToolKind::Edit | SdkToolKind::Delete | SdkToolKind::Move) => {
+            PermissionKind::FileWrite
+        }
+        Some(SdkToolKind::Execute) => PermissionKind::Command,
+        Some(SdkToolKind::Fetch) => PermissionKind::Network,
+        Some(_) => PermissionKind::Tool,
+        None => PermissionKind::Tool,
+    }
+}
+
+fn map_permission_option_kind(kind: SdkPermissionOptionKind) -> PermissionOptionKind {
+    match kind {
+        SdkPermissionOptionKind::AllowOnce => PermissionOptionKind::AllowOnce,
+        SdkPermissionOptionKind::AllowAlways => PermissionOptionKind::AllowAlways,
+        SdkPermissionOptionKind::RejectOnce => PermissionOptionKind::RejectOnce,
+        SdkPermissionOptionKind::RejectAlways => PermissionOptionKind::RejectAlways,
+        _ => PermissionOptionKind::Other,
+    }
+}
+
+fn unified_permission_request(
+    request: RequestPermissionRequest,
+    entry: &SessionEntry,
+    turn_id: TurnId,
+    request_id: String,
+) -> PermissionRequest {
+    let tool = &request.tool_call;
+    let raw_input = tool.fields.raw_input.clone().unwrap_or(Value::Null);
+    let title = tool
+        .fields
+        .title
+        .clone()
+        .or_else(|| tool.fields.name.clone())
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| "Tool permission".to_string());
+    let resource = tool
+        .fields
+        .locations
+        .as_ref()
+        .and_then(|locations| locations.first())
+        .map(|location| location.path.display().to_string());
+    let command = raw_input
+        .get("command")
+        .or_else(|| raw_input.get("cmd"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let options = request
+        .options
+        .iter()
+        .map(|option| {
+            let id = option.option_id.0.to_string();
+            PermissionOption {
+                id: id.clone(),
+                label: option.name.clone(),
+                kind: map_permission_option_kind(option.kind),
+                provider_option_id: Some(id),
+                description: None,
+            }
+        })
+        .collect();
+    PermissionRequest {
+        id: InteractionId::new(request_id),
+        session_id: entry.handle.session_id.clone(),
+        agent_session_id: entry.handle.agent_session_id.clone(),
+        turn_id,
+        provider_id: entry.handle.provider_id.clone(),
+        kind: map_permission_kind(tool.fields.kind),
+        title,
+        description: None,
+        resource,
+        command,
+        options,
+        expires_at: None,
+    }
+}
+
+fn questions_from_schema(schema: &Value, message: &str) -> Vec<UserQuestion> {
+    let mut questions = Vec::new();
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+        for (key, prop) in properties {
+            let title = prop
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_string);
+            let question = prop
+                .get("description")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_string)
+                .or_else(|| title.clone())
+                .unwrap_or_else(|| key.clone());
+            let mut options = Vec::new();
+            if let Some(values) = prop.get("enum").and_then(Value::as_array) {
+                for value in values {
+                    let label = match value {
+                        Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    };
+                    options.push(QuestionOption {
+                        label,
+                        description: None,
+                    });
+                }
+            }
+            if let Some(items) = prop.get("oneOf").and_then(Value::as_array) {
+                for item in items {
+                    let value = item.get("const").or_else(|| {
+                        item.get("enum")
+                            .and_then(Value::as_array)
+                            .and_then(|v| v.first())
+                    });
+                    let Some(value) = value else { continue };
+                    let label = item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| value.as_str().map(str::to_string))
+                        .unwrap_or_else(|| value.to_string());
+                    options.push(QuestionOption {
+                        label,
+                        description: item
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                    });
+                }
+            }
+            let multi_select = prop
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind == "array");
+            questions.push(UserQuestion {
+                id: key.clone(),
+                header: title,
+                question,
+                options,
+                multi_select,
+                is_other: false,
+                is_secret: false,
+            });
+        }
+    }
+    if questions.is_empty() {
+        questions.push(UserQuestion {
+            id: "response".to_string(),
+            header: None,
+            question: if message.trim().is_empty() {
+                "Input required".to_string()
+            } else {
+                message.to_string()
+            },
+            options: Vec::new(),
+            multi_select: false,
+            is_other: true,
+            is_secret: false,
+        });
+    }
+    questions
+}
+
+fn answers_to_elicitation_content(
+    schema: &Value,
+    answers: &[larkline_kernel::domain::interaction::QuestionAnswer],
+) -> BTreeMap<String, crate::acp_interaction::ElicitationContentValue> {
+    use crate::acp_interaction::ElicitationContentValue;
+    let mut content = BTreeMap::new();
+    for answer in answers {
+        let prop = schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .and_then(|properties| properties.get(&answer.question_id));
+        let first = answer.answers.first().cloned().unwrap_or_default();
+        let value = match prop
+            .and_then(|prop| prop.get("type"))
+            .and_then(Value::as_str)
+        {
+            Some("array") => ElicitationContentValue::StringArray(answer.answers.clone()),
+            Some("boolean") => {
+                ElicitationContentValue::Boolean(first.parse::<bool>().unwrap_or(false))
+            }
+            Some("integer") => {
+                ElicitationContentValue::Integer(first.parse::<i64>().unwrap_or_default())
+            }
+            Some("number") => ElicitationContentValue::Number(
+                first.parse::<f64>().unwrap_or_default().to_string(),
+            ),
+            _ => ElicitationContentValue::String(first),
+        };
+        content.insert(answer.question_id.clone(), value);
+    }
+    content
+}
+
+struct DriverRequestHandler {
+    state: Arc<DriverState>,
+}
+
+impl DriverRequestHandler {
+    fn next_request_id(&self, prefix: &str) -> String {
+        let sequence = self
+            .state
+            .next_interaction_id
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        format!("acp-{prefix}-{sequence}")
+    }
+}
+
+#[async_trait]
+impl AcpServerRequestHandler for DriverRequestHandler {
+    async fn request_permission(
+        &self,
+        request: RequestPermissionRequest,
+    ) -> RequestPermissionOutcome {
+        let native_session_id = request.session_id.0.to_string();
+        let entry = {
+            let registry = lock(&self.state.sessions);
+            registry.get_native(&native_session_id)
+        };
+        let Some(entry) = entry else {
+            return RequestPermissionOutcome::Cancelled;
+        };
+        let Some(turn_id) = lock(&entry.state).active_turn.clone() else {
+            return RequestPermissionOutcome::Cancelled;
+        };
+        let request_id = self.next_request_id("perm");
+        let request_value = serde_json::to_value(&request).unwrap_or(Value::Null);
+        let unified =
+            unified_permission_request(request, &entry, turn_id.clone(), request_id.clone());
+        let options = unified.options.clone();
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut pending = lock(&self.state.pending);
+            pending.insert(
+                request_id.clone(),
+                PendingInteraction::Permission {
+                    session_id: entry.handle.session_id.clone(),
+                    agent_session_id: entry.handle.agent_session_id.clone(),
+                    turn_id,
+                    options,
+                    sender,
+                },
+            );
+        }
+        let _cleanup = PendingCleanup {
+            state: self.state.clone(),
+            request_id: request_id.clone(),
+        };
+        let envelope = {
+            let mut mapper = lock(&entry.mapper);
+            mapper.emit(
+                AgentEvent::PermissionRequested { request: unified },
+                Some(NativeEventPayload {
+                    protocol: ACP_NATIVE_PROTOCOL.to_string(),
+                    event_type: "request_permission".to_string(),
+                    payload: request_value,
+                }),
+            )
+        };
+        if let Err(error) = entry.event_sink.publish(envelope).await {
+            tracing::warn!(error = %error, "failed to publish ACP permission request");
+            return RequestPermissionOutcome::Cancelled;
+        }
+        match receiver.await {
+            Ok(PermissionReply {
+                option_id: Some(option_id),
+            }) => RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option_id)),
+            _ => RequestPermissionOutcome::Cancelled,
+        }
+    }
+
+    async fn create_elicitation(&self, request: CreateElicitationRequest) -> ElicitationAction {
+        self.create_elicitation_with_raw_schema(request, None).await
+    }
+
+    async fn create_elicitation_with_raw_schema(
+        &self,
+        request: CreateElicitationRequest,
+        raw_requested_schema: Option<Value>,
+    ) -> ElicitationAction {
+        let message = request.message.clone();
+        let (session_id, schema) = match &request.mode {
+            ElicitationMode::Form(form) => {
+                let session_id = match &form.scope {
+                    ElicitationScope::Session(scope) => scope.session_id.0.to_string(),
+                    _ => return ElicitationAction::Cancel,
+                };
+                let schema = raw_requested_schema
+                    .or_else(|| serde_json::to_value(&form.requested_schema).ok())
+                    .unwrap_or(Value::Null);
+                (session_id, schema)
+            }
+            _ => return ElicitationAction::Cancel,
+        };
+        let entry = {
+            let registry = lock(&self.state.sessions);
+            registry.get_native(&session_id)
+        };
+        let Some(entry) = entry else {
+            return ElicitationAction::Cancel;
+        };
+        let Some(turn_id) = lock(&entry.state).active_turn.clone() else {
+            return ElicitationAction::Cancel;
+        };
+        let request_id = self.next_request_id("question");
+        let questions = questions_from_schema(&schema, &message);
+        let unified = QuestionRequest {
+            id: InteractionId::new(request_id.clone()),
+            session_id: entry.handle.session_id.clone(),
+            agent_session_id: entry.handle.agent_session_id.clone(),
+            turn_id: turn_id.clone(),
+            provider_id: entry.handle.provider_id.clone(),
+            title: if message.trim().is_empty() {
+                "Input required".to_string()
+            } else {
+                message.clone()
+            },
+            questions,
+            expires_at: None,
+        };
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut pending = lock(&self.state.pending);
+            pending.insert(
+                request_id.clone(),
+                PendingInteraction::Elicitation {
+                    session_id: entry.handle.session_id.clone(),
+                    agent_session_id: entry.handle.agent_session_id.clone(),
+                    turn_id,
+                    schema,
+                    sender,
+                },
+            );
+        }
+        let _cleanup = PendingCleanup {
+            state: self.state.clone(),
+            request_id: request_id.clone(),
+        };
+        let envelope = {
+            let mut mapper = lock(&entry.mapper);
+            mapper.emit(
+                AgentEvent::QuestionRequested { request: unified },
+                Some(NativeEventPayload {
+                    protocol: ACP_NATIVE_PROTOCOL.to_string(),
+                    event_type: "elicitation_create".to_string(),
+                    payload: json!({ "message": message }),
+                }),
+            )
+        };
+        if let Err(error) = entry.event_sink.publish(envelope).await {
+            tracing::warn!(error = %error, "failed to publish ACP elicitation request");
+            return ElicitationAction::Cancel;
+        }
+        match receiver.await {
+            Ok(ElicitationReply::Accept(content)) => {
+                crate::acp_interaction::sdk_elicitation_outcome(
+                    crate::acp_interaction::ElicitationOutcome::Accept { content },
+                )
+            }
+            Err(_) => ElicitationAction::Cancel,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    use tokio::sync::{Notify, mpsc};
+
+    use larkline_core::ports::agent_driver::{AgentEventSink, DriverContext};
+    use larkline_kernel::domain::AgentEventEnvelope;
+    use larkline_kernel::domain::{ConversationScopeId, ProfileId, SessionId, WorkspaceId};
+
+    use crate::acp::protocol::InitializeResponse;
+    use crate::acp::runtime::{AcpLaunchSpec, AcpRuntimeConnector};
+    use crate::acp_client::{AcpError, AcpServerRequestHandler};
+
+    #[derive(Default)]
+    struct RecordingSink {
+        events: StdMutex<Vec<AgentEventEnvelope>>,
+        notify: Notify,
+    }
+
+    impl RecordingSink {
+        fn events(&self) -> Vec<AgentEventEnvelope> {
+            lock(&self.events).clone()
+        }
+
+        async fn wait_for(
+            &self,
+            predicate: impl Fn(&AgentEventEnvelope) -> bool,
+        ) -> AgentEventEnvelope {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(found) = self.events().into_iter().find(|event| predicate(event)) {
+                    return found;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    panic!("timed out waiting for event; saw {:?}", self.events());
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    #[async_trait]
+    impl AgentEventSink for RecordingSink {
+        async fn publish(&self, event: AgentEventEnvelope) -> Result<(), AgentError> {
+            let _ = event.event_id;
+            lock(&self.events).push(event);
+            self.notify.notify_waiters();
+            Ok(())
+        }
+    }
+
+    struct FakeRuntime {
+        init: InitializeResponse,
+        updates: StdMutex<Vec<mpsc::UnboundedSender<Value>>>,
+        scripted_updates: StdMutex<Vec<Value>>,
+        prompt_result: Value,
+        cancel_calls: StdMutex<Vec<String>>,
+        config_sets: StdMutex<Vec<(String, String, String)>>,
+        config_response: Value,
+        prompt_delay_ms: StdMutex<u64>,
+        closed: StdMutex<bool>,
+    }
+
+    impl FakeRuntime {
+        fn new() -> Self {
+            let init: InitializeResponse = serde_json::from_value(json!({
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "loadSession": false,
+                    "promptCapabilities": { "image": true, "embeddedContext": true },
+                    "sessionCapabilities": { "resume": {} }
+                },
+                "authMethods": [],
+                "agentInfo": { "name": "Pi Fake", "version": "0.1.0" }
+            }))
+            .expect("init response");
+            Self {
+                init,
+                updates: StdMutex::new(Vec::new()),
+                scripted_updates: StdMutex::new(Vec::new()),
+                prompt_result: json!({ "stopReason": "end_turn" }),
+                cancel_calls: StdMutex::new(Vec::new()),
+                config_sets: StdMutex::new(Vec::new()),
+                config_response: json!({
+                    "configOptions": [{
+                        "id": "model",
+                        "name": "Model",
+                        "type": "select",
+                        "currentValue": "m2",
+                        "options": [
+                            { "value": "m1", "name": "Model 1" },
+                            { "value": "m2", "name": "Model 2" }
+                        ]
+                    }]
+                }),
+                prompt_delay_ms: StdMutex::new(20),
+                closed: StdMutex::new(false),
+            }
+        }
+
+        fn push_update(&self, update: Value) {
+            let mut senders = lock(&self.updates);
+            senders.retain(|sender| sender.send(update.clone()).is_ok());
+        }
+    }
+
+    #[async_trait]
+    impl AcpRuntimeHandle for FakeRuntime {
+        async fn initialize(&self) -> Result<InitializeResponse, AcpError> {
+            Ok(self.init.clone())
+        }
+
+        async fn new_session(
+            &self,
+            _request: NewSessionRequest,
+        ) -> Result<crate::acp::protocol::NewSessionResponse, AcpError> {
+            Ok(serde_json::from_value(json!({
+                "sessionId": "native-session-1",
+                "configOptions": [{
+                    "id": "model",
+                    "name": "Model",
+                    "type": "select",
+                    "currentValue": "m1",
+                    "options": [
+                        { "value": "m1", "name": "Model 1" },
+                        { "value": "m2", "name": "Model 2" }
+                    ]
+                }]
+            }))
+            .expect("new session"))
+        }
+
+        async fn resume_session(
+            &self,
+            _session_id: String,
+            _cwd: PathBuf,
+        ) -> Result<crate::acp::protocol::ResumeSessionResponse, AcpError> {
+            Ok(Default::default())
+        }
+
+        async fn load_session(
+            &self,
+            _session_id: String,
+            _cwd: PathBuf,
+        ) -> Result<crate::acp::protocol::LoadSessionResponse, AcpError> {
+            Err(AcpError::Unsupported("load not used".into()))
+        }
+
+        async fn prompt(
+            &self,
+            _session_id: String,
+            _content: Vec<AcpContentBlock>,
+        ) -> Result<Value, AcpError> {
+            let scripted: Vec<Value> = std::mem::take(&mut *lock(&self.scripted_updates));
+            for update in scripted {
+                self.push_update(update);
+            }
+            let delay = *lock(&self.prompt_delay_ms);
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            Ok(self.prompt_result.clone())
+        }
+
+        fn cancel_session(&self, session_id: String) -> Result<(), AcpError> {
+            lock(&self.cancel_calls).push(session_id);
+            Ok(())
+        }
+
+        async fn set_config_option(
+            &self,
+            session_id: String,
+            config_id: String,
+            value: String,
+        ) -> Result<crate::acp::protocol::SetSessionConfigOptionResponse, AcpError> {
+            lock(&self.config_sets).push((session_id, config_id, value));
+            Ok(serde_json::from_value(self.config_response.clone()).expect("config response"))
+        }
+
+        fn subscribe_session_updates(&self) -> mpsc::UnboundedReceiver<Value> {
+            let (tx, rx) = mpsc::unbounded_channel();
+            lock(&self.updates).push(tx);
+            rx
+        }
+
+        async fn close(&self) {
+            *lock(&self.closed) = true;
+        }
+    }
+
+    struct FakeConnector {
+        runtime: Arc<FakeRuntime>,
+        handler: StdMutex<Option<Arc<dyn AcpServerRequestHandler>>>,
+    }
+
+    #[async_trait]
+    impl AcpRuntimeConnector for FakeConnector {
+        async fn connect(
+            &self,
+            _spec: &AcpLaunchSpec,
+            handler: Arc<dyn AcpServerRequestHandler>,
+            _cwd_hint: Option<&PathBuf>,
+        ) -> Result<Arc<dyn AcpRuntimeHandle>, AgentError> {
+            *lock(&self.handler) = Some(handler);
+            Ok(self.runtime.clone() as Arc<dyn AcpRuntimeHandle>)
+        }
+    }
+
+    fn test_spec() -> AcpLaunchSpec {
+        AcpLaunchSpec::new("pi", "/fake/pi")
+            .display_name("Pi Coding Agent")
+            .args(["acp"])
+    }
+
+    fn context() -> DriverContext {
+        DriverContext {
+            profile_id: ProfileId::new("profile-1"),
+            conversation_id: ConversationScopeId::new("conv-1"),
+            session_id: SessionId::new("session-1"),
+            workspace_id: WorkspaceId::new("ws-1"),
+            cwd: PathBuf::from("/tmp/workspace"),
+        }
+    }
+
+    fn driver_with_fake() -> (AcpDriver, Arc<FakeRuntime>, Arc<FakeConnector>) {
+        let runtime = Arc::new(FakeRuntime::new());
+        let connector = Arc::new(FakeConnector {
+            runtime: runtime.clone(),
+            handler: StdMutex::new(None),
+        });
+        let driver = AcpDriver::with_connector(test_spec(), connector.clone());
+        (driver, runtime, connector)
+    }
+
+    async fn start(driver: &AcpDriver, sink: Arc<RecordingSink>) -> AgentSessionHandle {
+        driver
+            .start_session(StartSessionRequest {
+                context: context(),
+                cwd: PathBuf::from("/tmp/workspace"),
+                model: None,
+                effort: None,
+                permissions: Default::default(),
+                event_sink: sink,
+            })
+            .await
+            .expect("start session")
+    }
+
+    #[tokio::test]
+    async fn describes_provider_and_negotiated_capabilities() {
+        let (driver, runtime, _) = driver_with_fake();
+        let descriptor = driver.describe().await.expect("describe");
+        assert_eq!(descriptor.id.as_str(), "pi");
+        assert_eq!(descriptor.display_name, "Pi Coding Agent");
+        assert_eq!(descriptor.transport, AgentTransport::AcpStdio);
+        assert_eq!(descriptor.binary, PathBuf::from("/fake/pi"));
+
+        let sink = Arc::new(RecordingSink::default());
+        let caps = driver.capabilities(&context()).await.expect("capabilities");
+        assert_eq!(caps.agent, larkline_kernel::config::AgentKind::Pi);
+        assert!(caps.streaming);
+        assert!(caps.tool_updates);
+        assert!(caps.permission_requests);
+        assert!(caps.image_input);
+        assert!(caps.file_attachments);
+        assert!(caps.session_resume);
+        assert!(!caps.user_questions);
+        let descriptor = driver.describe().await.expect("describe after handshake");
+        assert_eq!(descriptor.version.as_deref(), Some("0.1.0"));
+        let _ = runtime;
+        let _ = sink;
+    }
+
+    #[tokio::test]
+    async fn starts_session_streams_updates_and_emits_terminal_event() {
+        let (driver, runtime, _) = driver_with_fake();
+        let sink = Arc::new(RecordingSink::default());
+        let handle = start(&driver, sink.clone()).await;
+        assert_eq!(handle.provider_id.as_str(), "pi");
+        assert_eq!(
+            handle.native_session_id.as_deref(),
+            Some("native-session-1")
+        );
+
+        lock(&runtime.scripted_updates).push(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "native-session-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "hello pi" }
+                }
+            }
+        }));
+
+        let turn = driver
+            .send_message(
+                &handle,
+                SendMessageRequest {
+                    turn_id: TurnId::new("turn-1"),
+                    message_id: Some("msg-1".into()),
+                    idempotency_key: "idem-1".into(),
+                    content: vec![UnifiedContentBlock::text("hi")],
+                },
+            )
+            .await
+            .expect("send message");
+
+        let text = sink
+            .wait_for(|event| matches!(event.event, AgentEvent::TextDelta { .. }))
+            .await;
+        match text.event {
+            AgentEvent::TextDelta { text, .. } => assert_eq!(text, "hello pi"),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(
+            text.native.as_ref().map(|native| native.protocol.as_str()),
+            Some("acp")
+        );
+        let completed = sink
+            .wait_for(|event| matches!(event.event, AgentEvent::TurnCompleted))
+            .await;
+        assert_eq!(completed.turn_id.as_ref(), Some(&turn.turn_id));
+        assert!(
+            sink.events()
+                .iter()
+                .any(|event| matches!(event.event, AgentEvent::TurnStarted))
+        );
+        // Terminal event clears the active turn so a later turn can start.
+        let second = driver
+            .send_message(
+                &handle,
+                SendMessageRequest {
+                    turn_id: TurnId::new("turn-2"),
+                    message_id: None,
+                    idempotency_key: "idem-2".into(),
+                    content: vec![UnifiedContentBlock::text("again")],
+                },
+            )
+            .await
+            .expect("second turn");
+        assert_eq!(second.turn_id, TurnId::new("turn-2"));
+    }
+
+    #[tokio::test]
+    async fn validates_turn_ownership_and_cancel_sends_session_cancel() {
+        let (driver, runtime, _) = driver_with_fake();
+        *lock(&runtime.prompt_delay_ms) = 2_000;
+        let sink = Arc::new(RecordingSink::default());
+        let handle = start(&driver, sink).await;
+
+        let bad_turn = TurnHandle {
+            turn_id: TurnId::new("turn-x"),
+            session_id: SessionId::new("other-session"),
+            agent_session_id: handle.agent_session_id.clone(),
+        };
+        let error = driver
+            .cancel_turn(&handle, &bad_turn)
+            .await
+            .expect_err("foreign turn rejected");
+        assert_eq!(error.kind, Some(AgentErrorKind::InvalidState));
+
+        // Fake prompt completes after 20ms; send then immediately cancel.
+        let turn = driver
+            .send_message(
+                &handle,
+                SendMessageRequest {
+                    turn_id: TurnId::new("turn-cancel"),
+                    message_id: None,
+                    idempotency_key: "idem-cancel".into(),
+                    content: vec![UnifiedContentBlock::text("cancel me")],
+                },
+            )
+            .await
+            .expect("send");
+        let unknown_turn = TurnHandle {
+            turn_id: TurnId::new("turn-unknown"),
+            session_id: handle.session_id.clone(),
+            agent_session_id: handle.agent_session_id.clone(),
+        };
+        let error = driver
+            .cancel_turn(&handle, &unknown_turn)
+            .await
+            .expect_err("unknown turn rejected");
+        assert_eq!(error.kind, Some(AgentErrorKind::InvalidState));
+        let _ = driver.cancel_turn(&handle, &turn).await;
+        assert!(
+            lock(&runtime.cancel_calls)
+                .iter()
+                .any(|session| session == "native-session-1")
+        );
+    }
+
+    #[tokio::test]
+    async fn set_config_routes_model_and_options_through_session_config() {
+        let (driver, runtime, _) = driver_with_fake();
+        let sink = Arc::new(RecordingSink::default());
+        let handle = start(&driver, sink).await;
+
+        let snapshot = driver
+            .set_config(
+                &handle,
+                SetConfigRequest {
+                    model: Some(Some("m2".into())),
+                    effort: None,
+                    options: BTreeMap::from([("mode".to_string(), "plan".to_string())]),
+                },
+            )
+            .await
+            .expect("set config");
+        let calls = lock(&runtime.config_sets).clone();
+        assert_eq!(
+            calls,
+            vec![
+                (
+                    "native-session-1".to_string(),
+                    "model".to_string(),
+                    "m2".to_string()
+                ),
+                (
+                    "native-session-1".to_string(),
+                    "mode".to_string(),
+                    "plan".to_string()
+                )
+            ]
+        );
+        assert_eq!(snapshot.options[0].id, "model");
+        assert_eq!(snapshot.options[0].current.as_deref(), Some("m2"));
+
+        let error = driver
+            .set_config(
+                &handle,
+                SetConfigRequest {
+                    model: Some(None),
+                    effort: None,
+                    options: BTreeMap::new(),
+                },
+            )
+            .await
+            .expect_err("reset unsupported");
+        assert_eq!(error.kind, Some(AgentErrorKind::Unsupported));
+    }
+
+    #[tokio::test]
+    async fn routes_permission_request_to_sink_and_responds_with_option() {
+        let (driver, runtime, connector) = driver_with_fake();
+        *lock(&runtime.prompt_delay_ms) = 2_000;
+        let sink = Arc::new(RecordingSink::default());
+        let handle = start(&driver, sink.clone()).await;
+        let handler = lock(&connector.handler).clone().expect("handler captured");
+        let _ = runtime;
+        let turn = driver
+            .send_message(
+                &handle,
+                SendMessageRequest {
+                    turn_id: TurnId::new("turn-perm"),
+                    message_id: None,
+                    idempotency_key: "idem-perm".into(),
+                    content: vec![UnifiedContentBlock::text("run")],
+                },
+            )
+            .await
+            .expect("send");
+
+        let request: RequestPermissionRequest = serde_json::from_value(json!({
+            "sessionId": "native-session-1",
+            "toolCall": {
+                "toolCallId": "call-1",
+                "title": "Run command",
+                "kind": "execute",
+                "rawInput": { "command": "ls" }
+            },
+            "options": [
+                { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+            ]
+        }))
+        .expect("permission request");
+        let handler_task = tokio::spawn(async move { handler.request_permission(request).await });
+        let permission_event = sink
+            .wait_for(|event| matches!(event.event, AgentEvent::PermissionRequested { .. }))
+            .await;
+        let request_id = match &permission_event.event {
+            AgentEvent::PermissionRequested { request } => request.id.as_str().to_string(),
+            _ => unreachable!(),
+        };
+        driver
+            .respond_permission(&handle, &request_id, PermissionDecision::AllowOnce, None)
+            .await
+            .expect("respond permission");
+        let outcome = handler_task.await.expect("handler task");
+        match outcome {
+            RequestPermissionOutcome::Selected(selected) => {
+                assert_eq!(selected.option_id.0.to_string(), "allow")
+            }
+            other => panic!("unexpected outcome {other:?}"),
+        }
+        // Wrong session can't answer the same id.
+        let error = driver
+            .respond_permission(&handle, &request_id, PermissionDecision::AllowOnce, None)
+            .await
+            .expect_err("already answered");
+        assert_eq!(error.kind, Some(AgentErrorKind::InvalidState));
+        let _ = turn;
+    }
+}

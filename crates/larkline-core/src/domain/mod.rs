@@ -22,18 +22,21 @@ pub mod scope_session;
 pub mod scope_settings;
 pub mod settings;
 pub mod text;
+pub mod view_model;
 pub mod workspace_alias;
 
 pub use action::{CallbackError, CardActionEvent, PlatformRawEvent};
 pub use chat::CreatedChat;
-pub use durable::{OutboxEntry, OutboxStatus, RecoveryReport, RecoverableTurn, SessionBundle, StoredEvent};
 pub use command::{
     SessionCommand, canonical_command, is_admin_command, is_owned_command, new_chat_alias_args,
     parse_session, parse_session_agent, preserves_pending,
 };
+pub use durable::{
+    OutboxEntry, OutboxStatus, RecoverableTurn, RecoveryReport, SessionBundle, StoredEvent,
+};
 pub use interaction::{
     ElicitationDecision, InteractionDecision, InteractionRequest, InteractionState,
-    PermissionDecision, ToolCategory,
+    PermissionDecision as LegacyPermissionDecision, ToolCategory,
 };
 pub use new_session::{
     BrokerRejection, MAX_GROUP_NAME_CHARS, NEW_SESSION_ACTION_PREFIX, NEW_SESSION_USAGE,

@@ -1,0 +1,955 @@
+//! Startup recovery for durable runtime state.
+//!
+//! When larkline restarts, in-flight turns and pending interactions from the
+//! previous process must not silently disappear or be replayed.
+//!
+//! ## Flow
+//!
+//! 1. Load every active turn via [`TurnRepository::list_recoverable`].
+//! 2. Ask the injected [`ProviderTurnInspector`] about each turn:
+//!    * `Interrupted` (provider confirms the turn/session was closed or
+//!      interrupted) -> transition the turn to `Interrupted`;
+//!    * `Unknown` (status cannot be confirmed) -> transition the turn to
+//!      `Unknown`;
+//!    * `Running` (provider confirms it is still alive) -> leave untouched.
+//!      Terminal turns are never inspected and no prompt is ever replayed.
+//! 3. Stale agent sessions belonging to terminalised turns are closed/failed
+//!    through [`AgentSessionRepository`].
+//! 4. Expire due interactions, then cancel every remaining pending
+//!    interaction (a callback from the previous process can no longer be
+//!    answered safely).
+//! 5. Count due outbox entries so the dispatcher can drain them after startup.
+//!
+//! The manager only mutates state through repository ports; it holds no
+//! agent driver and therefore cannot resend the original prompt.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+
+use larkline_kernel::domain::{
+    AgentError, AgentErrorKind, AgentSession, AgentSessionStatus, InteractionResponse,
+    InteractionStatus, SessionId, TurnStatus,
+};
+use larkline_kernel::ports::Clock;
+
+use crate::domain::durable::{RecoverableTurn, RecoveryReport};
+use crate::ports::durable::{
+    AgentSessionRepository, InteractionRepository, OutboxRepository, TurnRepository,
+};
+use crate::ports::repositories::RepositoryError;
+
+/// Provider-confirmed state for a turn that was active when larkline stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderTurnState {
+    /// Provider reports the turn/session as interrupted or already closed.
+    Interrupted,
+    /// Provider confirms the turn is still running (for example an external
+    /// supervisor owns it). Recovery leaves the turn untouched.
+    Running,
+    /// Provider state could not be confirmed (process gone, provider
+    /// unavailable, no native session). The turn becomes `Unknown`.
+    Unknown,
+}
+
+/// Checks provider/session state for a previously active turn.
+#[async_trait]
+pub trait ProviderTurnInspector: Send + Sync {
+    async fn inspect(&self, turn: &RecoverableTurn) -> ProviderTurnState;
+}
+
+/// Default inspector used when no provider probe is available: every active
+/// turn is treated as unconfirmable and becomes `Unknown` (never replayed).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnknownProviderInspector;
+
+#[async_trait]
+impl ProviderTurnInspector for UnknownProviderInspector {
+    async fn inspect(&self, _turn: &RecoverableTurn) -> ProviderTurnState {
+        ProviderTurnState::Unknown
+    }
+}
+
+/// Coordinates startup recovery over durable repository ports.
+pub struct RecoveryManager {
+    turns: Arc<dyn TurnRepository>,
+    interactions: Arc<dyn InteractionRepository>,
+    outbox: Arc<dyn OutboxRepository>,
+    agent_sessions: Arc<dyn AgentSessionRepository>,
+    inspector: Arc<dyn ProviderTurnInspector>,
+    clock: Arc<dyn Clock>,
+}
+
+impl RecoveryManager {
+    pub fn new(
+        turns: Arc<dyn TurnRepository>,
+        interactions: Arc<dyn InteractionRepository>,
+        outbox: Arc<dyn OutboxRepository>,
+        agent_sessions: Arc<dyn AgentSessionRepository>,
+        inspector: Arc<dyn ProviderTurnInspector>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            turns,
+            interactions,
+            outbox,
+            agent_sessions,
+            inspector,
+            clock,
+        }
+    }
+
+    /// Run one startup recovery pass and return what changed.
+    pub async fn recover(&self) -> Result<RecoveryReport, RepositoryError> {
+        let now = clock_now(self.clock.as_ref());
+        let mut report = RecoveryReport::default();
+
+        let recoverable = self.turns.list_recoverable().await?;
+        let mut session_cache: HashMap<SessionId, Vec<AgentSession>> = HashMap::new();
+
+        for recoverable_turn in &recoverable {
+            let state = self.inspector.inspect(recoverable_turn).await;
+            let (next, error) = match state {
+                ProviderTurnState::Interrupted => (
+                    TurnStatus::Interrupted,
+                    AgentError::with_kind(
+                        AgentErrorKind::Cancelled,
+                        "provider confirmed turn interrupted during recovery",
+                    ),
+                ),
+                ProviderTurnState::Unknown => (
+                    TurnStatus::Unknown,
+                    AgentError::with_kind(
+                        AgentErrorKind::Unknown,
+                        "turn state could not be confirmed during recovery",
+                    ),
+                ),
+                ProviderTurnState::Running => continue,
+            };
+
+            let current = recoverable_turn.turn.status;
+            let changed = self
+                .turns
+                .update_status(&recoverable_turn.turn.id, current, next, Some(&error))
+                .await?;
+            if !changed {
+                continue;
+            }
+
+            report.recovered_turns += 1;
+            match next {
+                TurnStatus::Interrupted => report.interrupted_turns += 1,
+                TurnStatus::Unknown => report.unknown_turns += 1,
+                _ => {}
+            }
+
+            let session_status = match next {
+                TurnStatus::Interrupted => AgentSessionStatus::Closed,
+                TurnStatus::Unknown => AgentSessionStatus::Failed,
+                _ => continue,
+            };
+            self.mark_agent_session(recoverable_turn, session_status, &mut session_cache)
+                .await?;
+        }
+
+        // Expire due interactions first so they keep their Expired status,
+        // then close everything still pending as Cancelled. Both transitions
+        // count toward `closed_interactions`.
+        let mut closed_interactions = self.interactions.expire_due(now).await?;
+        let pending = self.interactions.list_pending().await?;
+        let cancel_response = InteractionResponse::Cancelled {
+            reason: "larkline restarted before the interaction was answered".to_string(),
+        };
+        for interaction in pending {
+            let changed = self
+                .interactions
+                .resolve(
+                    &interaction.id,
+                    InteractionStatus::Cancelled,
+                    None,
+                    Some(&cancel_response),
+                    now,
+                )
+                .await?;
+            if changed {
+                closed_interactions += 1;
+            }
+        }
+        report.closed_interactions = closed_interactions;
+
+        let due = self.outbox.due(now, usize::MAX).await?;
+        report.due_outbox = due.len();
+
+        Ok(report)
+    }
+
+    /// Alias for [`Self::recover`].
+    pub async fn run(&self) -> Result<RecoveryReport, RepositoryError> {
+        self.recover().await
+    }
+
+    async fn mark_agent_session(
+        &self,
+        recoverable_turn: &RecoverableTurn,
+        status: AgentSessionStatus,
+        cache: &mut HashMap<SessionId, Vec<AgentSession>>,
+    ) -> Result<(), RepositoryError> {
+        let session_id = &recoverable_turn.turn.session_id;
+        if !cache.contains_key(session_id) {
+            let sessions = self.agent_sessions.list_by_session(session_id).await?;
+            cache.insert(session_id.clone(), sessions);
+        }
+        let Some(sessions) = cache.get_mut(session_id) else {
+            return Ok(());
+        };
+        let Some(agent_session) = sessions
+            .iter_mut()
+            .find(|session| session.id == recoverable_turn.turn.agent_session_id)
+        else {
+            return Ok(());
+        };
+        // Only stale live sessions are rewritten; an already idle/closed/failed
+        // session is left exactly as recorded.
+        if !matches!(
+            agent_session.status,
+            AgentSessionStatus::Starting | AgentSessionStatus::Active
+        ) {
+            return Ok(());
+        }
+        agent_session.status = status;
+        self.agent_sessions.upsert(agent_session).await?;
+        Ok(())
+    }
+}
+
+fn clock_now(clock: &dyn Clock) -> DateTime<Utc> {
+    DateTime::<Utc>::from_timestamp_millis(clock.now_ms())
+        .unwrap_or_else(|| DateTime::<Utc>::from_timestamp_millis(0).expect("epoch is valid"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    use chrono::{Duration as ChronoDuration, TimeZone};
+    use serde_json::json;
+
+    use larkline_kernel::domain::ids::{
+        AgentSessionRecordId, InteractionId, ProfileId, ProviderId, TurnId,
+    };
+    use larkline_kernel::domain::{
+        AgentSessionRecordId as AgentSessionId, AgentTransport, InteractionPayload,
+        PendingInteraction, QuestionRequest, Resumability, Turn,
+    };
+
+    struct FakeClock {
+        now_ms: AtomicI64,
+    }
+
+    impl FakeClock {
+        fn new(ms: i64) -> Self {
+            Self {
+                now_ms: AtomicI64::new(ms),
+            }
+        }
+
+        fn now(&self) -> DateTime<Utc> {
+            Utc.timestamp_millis_opt(self.now_ms.load(Ordering::SeqCst))
+                .single()
+                .expect("valid fake clock")
+        }
+    }
+
+    impl Clock for FakeClock {
+        fn now_ms(&self) -> i64 {
+            self.now_ms.load(Ordering::SeqCst)
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeState {
+        turns: Mutex<Vec<Turn>>,
+        agent_sessions: Mutex<Vec<AgentSession>>,
+        interactions: Mutex<Vec<PendingInteraction>>,
+        outbox: Mutex<Vec<crate::domain::durable::OutboxEntry>>,
+        inserted_turns: Mutex<usize>,
+        enqueued_outbox: Mutex<usize>,
+    }
+
+    impl FakeState {
+        fn turn(&self, id: &TurnId) -> Turn {
+            self.turns
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|turn| &turn.id == id)
+                .cloned()
+                .expect("turn exists")
+        }
+
+        fn interaction(&self, id: &InteractionId) -> PendingInteraction {
+            self.interactions
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|interaction| &interaction.id == id)
+                .cloned()
+                .expect("interaction exists")
+        }
+
+        fn agent_session(&self, id: &AgentSessionRecordId) -> AgentSession {
+            self.agent_sessions
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|session| &session.id == id)
+                .cloned()
+                .expect("agent session exists")
+        }
+    }
+
+    #[async_trait]
+    impl TurnRepository for FakeState {
+        async fn insert(&self, turn: &Turn) -> Result<(), RepositoryError> {
+            *self.inserted_turns.lock().unwrap() += 1;
+            self.turns.lock().unwrap().push(turn.clone());
+            Ok(())
+        }
+
+        async fn get(&self, id: &TurnId) -> Result<Option<Turn>, RepositoryError> {
+            Ok(self
+                .turns
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|turn| &turn.id == id)
+                .cloned())
+        }
+
+        async fn find_by_idempotency_key(
+            &self,
+            key: &str,
+        ) -> Result<Option<Turn>, RepositoryError> {
+            Ok(self
+                .turns
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|turn| turn.idempotency_key == key)
+                .cloned())
+        }
+
+        async fn update_status(
+            &self,
+            id: &TurnId,
+            expected: TurnStatus,
+            next: TurnStatus,
+            error: Option<&AgentError>,
+        ) -> Result<bool, RepositoryError> {
+            let mut turns = self.turns.lock().unwrap();
+            let Some(turn) = turns.iter_mut().find(|turn| &turn.id == id) else {
+                return Ok(false);
+            };
+            if turn.status != expected || !expected.can_transition_to(next) {
+                return Ok(false);
+            }
+            turn.status = next;
+            if let Some(error) = error {
+                turn.error = Some(error.clone());
+            }
+            Ok(true)
+        }
+
+        async fn list_by_session(
+            &self,
+            session_id: &SessionId,
+        ) -> Result<Vec<Turn>, RepositoryError> {
+            Ok(self
+                .turns
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|turn| &turn.session_id == session_id)
+                .cloned()
+                .collect())
+        }
+
+        async fn next_sequence(&self, session_id: &SessionId) -> Result<u64, RepositoryError> {
+            let max = self
+                .turns
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|turn| &turn.session_id == session_id)
+                .map(|turn| turn.sequence)
+                .max()
+                .unwrap_or(0);
+            Ok(max + 1)
+        }
+
+        async fn list_recoverable(&self) -> Result<Vec<RecoverableTurn>, RepositoryError> {
+            let agent_sessions = self.agent_sessions.lock().unwrap().clone();
+            let mut result = Vec::new();
+            for turn in self.turns.lock().unwrap().iter() {
+                if !turn.status.is_active() {
+                    continue;
+                }
+                let Some(agent_session) = agent_sessions
+                    .iter()
+                    .find(|session| session.id == turn.agent_session_id)
+                else {
+                    continue;
+                };
+                result.push(RecoverableTurn {
+                    turn: turn.clone(),
+                    provider_id: agent_session.provider_id.clone(),
+                    native_session_id: agent_session.native_session_id.clone(),
+                    runtime_id: agent_session.runtime_id.clone(),
+                });
+            }
+            Ok(result)
+        }
+    }
+
+    #[async_trait]
+    impl AgentSessionRepository for FakeState {
+        async fn upsert(&self, session: &AgentSession) -> Result<(), RepositoryError> {
+            let mut sessions = self.agent_sessions.lock().unwrap();
+            if let Some(existing) = sessions.iter_mut().find(|s| s.id == session.id) {
+                *existing = session.clone();
+            } else {
+                sessions.push(session.clone());
+            }
+            Ok(())
+        }
+
+        async fn get(
+            &self,
+            id: &AgentSessionRecordId,
+        ) -> Result<Option<AgentSession>, RepositoryError> {
+            Ok(self
+                .agent_sessions
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|session| &session.id == id)
+                .cloned())
+        }
+
+        async fn list_by_session(
+            &self,
+            session_id: &SessionId,
+        ) -> Result<Vec<AgentSession>, RepositoryError> {
+            Ok(self
+                .agent_sessions
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|session| &session.session_id == session_id)
+                .cloned()
+                .collect())
+        }
+
+        async fn find_resumable(
+            &self,
+            session_id: &SessionId,
+            provider_id: &ProviderId,
+        ) -> Result<Option<AgentSession>, RepositoryError> {
+            Ok(self
+                .agent_sessions
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|session| {
+                    &session.session_id == session_id
+                        && &session.provider_id == provider_id
+                        && session.resumability == Resumability::Resumable
+                })
+                .cloned())
+        }
+    }
+
+    #[async_trait]
+    impl InteractionRepository for FakeState {
+        async fn insert(&self, interaction: &PendingInteraction) -> Result<(), RepositoryError> {
+            self.interactions.lock().unwrap().push(interaction.clone());
+            Ok(())
+        }
+
+        async fn get(
+            &self,
+            id: &InteractionId,
+        ) -> Result<Option<PendingInteraction>, RepositoryError> {
+            Ok(self
+                .interactions
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|interaction| &interaction.id == id)
+                .cloned())
+        }
+
+        async fn list_pending(&self) -> Result<Vec<PendingInteraction>, RepositoryError> {
+            Ok(self
+                .interactions
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|interaction| !interaction.status.is_terminal())
+                .cloned()
+                .collect())
+        }
+
+        async fn list_by_turn(
+            &self,
+            turn_id: &TurnId,
+        ) -> Result<Vec<PendingInteraction>, RepositoryError> {
+            Ok(self
+                .interactions
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|interaction| &interaction.turn_id == turn_id)
+                .cloned()
+                .collect())
+        }
+
+        async fn resolve(
+            &self,
+            id: &InteractionId,
+            status: InteractionStatus,
+            responder_user_id: Option<&str>,
+            response: Option<&InteractionResponse>,
+            responded_at: DateTime<Utc>,
+        ) -> Result<bool, RepositoryError> {
+            if !status.is_terminal() {
+                return Ok(false);
+            }
+            let mut interactions = self.interactions.lock().unwrap();
+            let Some(interaction) = interactions.iter_mut().find(|i| &i.id == id) else {
+                return Ok(false);
+            };
+            if interaction.status.is_terminal() {
+                return Ok(false);
+            }
+            interaction.status = status;
+            interaction.responder_user_id = responder_user_id.map(str::to_string);
+            interaction.response = response.cloned();
+            interaction.responded_at = Some(responded_at);
+            Ok(true)
+        }
+
+        async fn cancel_for_turn(
+            &self,
+            turn_id: &TurnId,
+            reason: &str,
+        ) -> Result<usize, RepositoryError> {
+            let mut interactions = self.interactions.lock().unwrap();
+            let mut count = 0;
+            for interaction in interactions
+                .iter_mut()
+                .filter(|interaction| &interaction.turn_id == turn_id)
+            {
+                if interaction.status.is_terminal() {
+                    continue;
+                }
+                interaction.status = InteractionStatus::Cancelled;
+                interaction.response = Some(InteractionResponse::Cancelled {
+                    reason: reason.to_string(),
+                });
+                count += 1;
+            }
+            Ok(count)
+        }
+
+        async fn expire_due(&self, now: DateTime<Utc>) -> Result<usize, RepositoryError> {
+            let mut interactions = self.interactions.lock().unwrap();
+            let mut count = 0;
+            for interaction in interactions.iter_mut() {
+                if !interaction.status.is_terminal() && interaction.is_expired(now) {
+                    interaction.status = InteractionStatus::Expired;
+                    interaction.responded_at = Some(now);
+                    count += 1;
+                }
+            }
+            Ok(count)
+        }
+    }
+
+    #[async_trait]
+    impl OutboxRepository for FakeState {
+        async fn enqueue(
+            &self,
+            entry: &crate::domain::durable::OutboxEntry,
+        ) -> Result<bool, RepositoryError> {
+            *self.enqueued_outbox.lock().unwrap() += 1;
+            self.outbox.lock().unwrap().push(entry.clone());
+            Ok(true)
+        }
+
+        async fn get(
+            &self,
+            id: &str,
+        ) -> Result<Option<crate::domain::durable::OutboxEntry>, RepositoryError> {
+            Ok(self
+                .outbox
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|entry| entry.id == id)
+                .cloned())
+        }
+
+        async fn due(
+            &self,
+            now: DateTime<Utc>,
+            limit: usize,
+        ) -> Result<Vec<crate::domain::durable::OutboxEntry>, RepositoryError> {
+            let mut entries: Vec<_> = self
+                .outbox
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|entry| entry.is_due(now))
+                .cloned()
+                .collect();
+            entries.truncate(limit);
+            Ok(entries)
+        }
+
+        async fn claim(
+            &self,
+            _id: &str,
+            _now: DateTime<Utc>,
+        ) -> Result<Option<crate::domain::durable::OutboxEntry>, RepositoryError> {
+            Ok(None)
+        }
+
+        async fn mark_sent(&self, _id: &str, _now: DateTime<Utc>) -> Result<(), RepositoryError> {
+            Ok(())
+        }
+
+        async fn mark_retry(
+            &self,
+            _id: &str,
+            _attempts: u32,
+            _next_attempt_at: DateTime<Utc>,
+            _error: &str,
+        ) -> Result<(), RepositoryError> {
+            Ok(())
+        }
+
+        async fn mark_dead_letter(&self, _id: &str, _error: &str) -> Result<(), RepositoryError> {
+            Ok(())
+        }
+
+        async fn pending_count(&self) -> Result<usize, RepositoryError> {
+            Ok(self.outbox.lock().unwrap().len())
+        }
+    }
+
+    struct FakeInspector {
+        states: Mutex<HashMap<TurnId, ProviderTurnState>>,
+        inspected: Mutex<Vec<TurnId>>,
+    }
+
+    impl FakeInspector {
+        fn new(states: Vec<(&str, ProviderTurnState)>) -> Self {
+            Self {
+                states: Mutex::new(
+                    states
+                        .into_iter()
+                        .map(|(id, state)| (TurnId::new(id), state))
+                        .collect(),
+                ),
+                inspected: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn inspected(&self) -> Vec<TurnId> {
+            self.inspected.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl ProviderTurnInspector for FakeInspector {
+        async fn inspect(&self, turn: &RecoverableTurn) -> ProviderTurnState {
+            self.inspected.lock().unwrap().push(turn.turn.id.clone());
+            self.states
+                .lock()
+                .unwrap()
+                .get(&turn.turn.id)
+                .copied()
+                .unwrap_or(ProviderTurnState::Unknown)
+        }
+    }
+
+    fn turn(id: &str, sequence: u64, status: TurnStatus) -> Turn {
+        Turn {
+            id: TurnId::new(id),
+            session_id: SessionId::new("session-1"),
+            agent_session_id: AgentSessionId::new(format!("agent-{id}")),
+            sequence,
+            status,
+            idempotency_key: format!("key-{id}"),
+            started_at: None,
+            completed_at: None,
+            error: None,
+        }
+    }
+
+    fn agent_session(id: &str, status: AgentSessionStatus) -> AgentSession {
+        AgentSession {
+            id: AgentSessionId::new(id),
+            session_id: SessionId::new("session-1"),
+            provider_id: ProviderId::new("claude"),
+            transport: AgentTransport::NativeStdio,
+            native_session_id: Some("native-1".to_string()),
+            runtime_id: None,
+            cwd_at_creation: PathBuf::from("/work"),
+            resumability: Resumability::Resumable,
+            status,
+            metadata: json!({}),
+        }
+    }
+
+    fn interaction(
+        id: &str,
+        turn_id: &str,
+        status: InteractionStatus,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> PendingInteraction {
+        PendingInteraction {
+            id: InteractionId::new(id),
+            session_id: SessionId::new("session-1"),
+            agent_session_id: AgentSessionId::new(format!("agent-{turn_id}")),
+            turn_id: TurnId::new(turn_id),
+            provider_id: ProviderId::new("claude"),
+            payload: InteractionPayload::Question(QuestionRequest {
+                id: InteractionId::new(id),
+                session_id: SessionId::new("session-1"),
+                agent_session_id: AgentSessionId::new(format!("agent-{turn_id}")),
+                turn_id: TurnId::new(turn_id),
+                provider_id: ProviderId::new("claude"),
+                title: "Question".to_string(),
+                questions: Vec::new(),
+                expires_at,
+            }),
+            status,
+            requested_at: Utc.timestamp_millis_opt(1_000_000).unwrap(),
+            expires_at,
+            responded_at: None,
+            responder_user_id: None,
+            response: None,
+        }
+    }
+
+    fn outbox_entry(
+        id: &str,
+        status: crate::domain::durable::OutboxStatus,
+        next_attempt_at: Option<DateTime<Utc>>,
+    ) -> crate::domain::durable::OutboxEntry {
+        crate::domain::durable::OutboxEntry {
+            id: id.to_string(),
+            profile_id: ProfileId::new("bot"),
+            conversation_id: None,
+            aggregate_id: "turn-1".to_string(),
+            aggregate_version: 1,
+            destination: "feishu:card".to_string(),
+            payload: json!({"ok": true}),
+            status,
+            attempts: 0,
+            next_attempt_at,
+            last_error: None,
+            created_at: Utc.timestamp_millis_opt(1_000_000).unwrap(),
+            sent_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn recovers_active_turns_and_closes_interactions_without_replay() {
+        let clock = Arc::new(FakeClock::new(2_000_000));
+        let now = clock.now();
+        let state = Arc::new(FakeState::default());
+
+        // Active turns plus a terminal one that must be ignored.
+        state.turns.lock().unwrap().extend([
+            turn("turn-interrupted", 1, TurnStatus::Running),
+            turn("turn-unknown", 2, TurnStatus::Starting),
+            turn("turn-running", 3, TurnStatus::Running),
+            turn("turn-completed", 4, TurnStatus::Completed),
+        ]);
+        state.agent_sessions.lock().unwrap().extend([
+            agent_session("agent-turn-interrupted", AgentSessionStatus::Active),
+            agent_session("agent-turn-unknown", AgentSessionStatus::Active),
+            agent_session("agent-turn-running", AgentSessionStatus::Active),
+            agent_session("agent-turn-completed", AgentSessionStatus::Closed),
+        ]);
+
+        state.interactions.lock().unwrap().extend([
+            interaction(
+                "interaction-pending",
+                "turn-interrupted",
+                InteractionStatus::Pending,
+                Some(now + ChronoDuration::seconds(60)),
+            ),
+            interaction(
+                "interaction-expired",
+                "turn-unknown",
+                InteractionStatus::Pending,
+                Some(now - ChronoDuration::seconds(1)),
+            ),
+            interaction(
+                "interaction-responded",
+                "turn-completed",
+                InteractionStatus::Responded,
+                None,
+            ),
+        ]);
+
+        state.outbox.lock().unwrap().extend([
+            outbox_entry(
+                "outbox-due",
+                crate::domain::durable::OutboxStatus::Pending,
+                None,
+            ),
+            outbox_entry(
+                "outbox-future",
+                crate::domain::durable::OutboxStatus::Retry,
+                Some(now + ChronoDuration::seconds(30)),
+            ),
+            outbox_entry(
+                "outbox-sent",
+                crate::domain::durable::OutboxStatus::Sent,
+                None,
+            ),
+        ]);
+
+        let inspector = Arc::new(FakeInspector::new(vec![
+            ("turn-interrupted", ProviderTurnState::Interrupted),
+            ("turn-unknown", ProviderTurnState::Unknown),
+            ("turn-running", ProviderTurnState::Running),
+        ]));
+
+        let manager = RecoveryManager::new(
+            state.clone(),
+            state.clone(),
+            state.clone(),
+            state.clone(),
+            inspector.clone(),
+            clock.clone(),
+        );
+
+        let report = manager.recover().await.unwrap();
+        assert_eq!(
+            report,
+            RecoveryReport {
+                recovered_turns: 2,
+                interrupted_turns: 1,
+                unknown_turns: 1,
+                closed_interactions: 2,
+                due_outbox: 1,
+            }
+        );
+
+        // Terminal turns are never inspected; running turn was confirmed alive.
+        let inspected = inspector.inspected();
+        assert!(!inspected.contains(&TurnId::new("turn-completed")));
+        assert_eq!(
+            state.turn(&TurnId::new("turn-interrupted")).status,
+            TurnStatus::Interrupted
+        );
+        let unknown = state.turn(&TurnId::new("turn-unknown"));
+        assert_eq!(unknown.status, TurnStatus::Unknown);
+        assert!(unknown.error.is_some());
+        assert_eq!(
+            state.turn(&TurnId::new("turn-running")).status,
+            TurnStatus::Running
+        );
+        assert_eq!(
+            state.turn(&TurnId::new("turn-completed")).status,
+            TurnStatus::Completed
+        );
+
+        // Pending interactions are cancelled with a reason; due ones expired.
+        let pending = state.interaction(&InteractionId::new("interaction-pending"));
+        assert_eq!(pending.status, InteractionStatus::Cancelled);
+        assert!(matches!(
+            pending.response,
+            Some(InteractionResponse::Cancelled { .. })
+        ));
+        let expired = state.interaction(&InteractionId::new("interaction-expired"));
+        assert_eq!(expired.status, InteractionStatus::Expired);
+        assert_eq!(
+            state
+                .interaction(&InteractionId::new("interaction-responded"))
+                .status,
+            InteractionStatus::Responded
+        );
+
+        // Agent sessions for terminalised turns are closed/failed; alive stays.
+        assert_eq!(
+            state
+                .agent_session(&AgentSessionId::new("agent-turn-interrupted"))
+                .status,
+            AgentSessionStatus::Closed
+        );
+        assert_eq!(
+            state
+                .agent_session(&AgentSessionId::new("agent-turn-unknown"))
+                .status,
+            AgentSessionStatus::Failed
+        );
+        assert_eq!(
+            state
+                .agent_session(&AgentSessionId::new("agent-turn-running"))
+                .status,
+            AgentSessionStatus::Active
+        );
+
+        // No prompt replay: no turn was inserted and no outbox entry enqueued.
+        assert_eq!(*state.inserted_turns.lock().unwrap(), 0);
+        assert_eq!(*state.enqueued_outbox.lock().unwrap(), 0);
+        assert_eq!(state.turns.lock().unwrap().len(), 4);
+        assert_eq!(state.outbox.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn default_unknown_inspector_marks_all_active_turns_unknown() {
+        let clock = Arc::new(FakeClock::new(2_000_000));
+        let state = Arc::new(FakeState::default());
+        state
+            .turns
+            .lock()
+            .unwrap()
+            .push(turn("turn-1", 1, TurnStatus::WaitingForPermission));
+        state
+            .agent_sessions
+            .lock()
+            .unwrap()
+            .push(agent_session("agent-turn-1", AgentSessionStatus::Active));
+
+        let manager = RecoveryManager::new(
+            state.clone(),
+            state.clone(),
+            state.clone(),
+            state.clone(),
+            Arc::new(UnknownProviderInspector),
+            clock,
+        );
+        let report = manager.run().await.unwrap();
+        assert_eq!(report.recovered_turns, 1);
+        assert_eq!(report.unknown_turns, 1);
+        assert_eq!(report.interrupted_turns, 0);
+        assert_eq!(
+            state.turn(&TurnId::new("turn-1")).status,
+            TurnStatus::Unknown
+        );
+    }
+}

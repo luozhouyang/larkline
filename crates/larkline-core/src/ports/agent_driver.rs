@@ -10,12 +10,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use larkline_kernel::domain::interaction::PermissionRequest;
 use larkline_kernel::domain::{
     AgentCapabilities, AgentError, AgentEventEnvelope, AgentSessionRecordId, AgentTransport,
     ContentBlock, ConversationScopeId, PermissionDecision, ProfileId, ProviderDescriptor,
     ProviderId, QuestionResponse, RunPermissions, SessionId, TurnId, WorkspaceId,
 };
-use larkline_kernel::domain::interaction::PermissionRequest;
 
 /// Sink injected into a driver session. Implementations must apply
 /// backpressure rather than silently dropping critical events.
@@ -96,21 +96,11 @@ impl std::fmt::Debug for SendMessageRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetConfigRequest {
     pub model: Option<Option<String>>,
     pub effort: Option<Option<String>>,
     pub options: BTreeMap<String, String>,
-}
-
-impl Default for SetConfigRequest {
-    fn default() -> Self {
-        Self {
-            model: None,
-            effort: None,
-            options: BTreeMap::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,10 +128,7 @@ pub struct TurnHandle {
 pub trait AgentDriver: Send + Sync {
     async fn describe(&self) -> Result<ProviderDescriptor, AgentError>;
 
-    async fn capabilities(
-        &self,
-        context: &DriverContext,
-    ) -> Result<AgentCapabilities, AgentError>;
+    async fn capabilities(&self, context: &DriverContext) -> Result<AgentCapabilities, AgentError>;
 
     async fn start_session(
         &self,

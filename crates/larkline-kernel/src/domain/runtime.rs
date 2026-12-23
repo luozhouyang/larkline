@@ -10,8 +10,8 @@ use crate::domain::agent_event::{ContentBlock, MessageRole};
 use crate::domain::capabilities::AgentCapabilities;
 use crate::domain::error::AgentError;
 use crate::domain::ids::{
-    AgentSessionRecordId, ConversationScopeId, ProfileId, ProviderId, RuntimeId, SessionId,
-    TurnId, WorkspaceId,
+    AgentSessionRecordId, ConversationScopeId, ProfileId, ProviderId, RuntimeId, SessionId, TurnId,
+    WorkspaceId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +58,22 @@ pub struct ProviderDescriptor {
 pub struct ProviderSnapshot {
     pub descriptor: ProviderDescriptor,
     pub capabilities: AgentCapabilities,
+}
+
+impl RuntimeKey {
+    pub fn new(
+        profile_id: impl Into<ProfileId>,
+        provider_id: impl Into<ProviderId>,
+        workspace_id: impl Into<WorkspaceId>,
+        launch_fingerprint: impl Into<String>,
+    ) -> Self {
+        Self {
+            profile_id: profile_id.into(),
+            provider_id: provider_id.into(),
+            workspace_id: workspace_id.into(),
+            launch_fingerprint: launch_fingerprint.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,11 +174,7 @@ impl TurnStatus {
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            Self::Completed
-                | Self::Failed
-                | Self::Cancelled
-                | Self::Interrupted
-                | Self::Unknown
+            Self::Completed | Self::Failed | Self::Cancelled | Self::Interrupted | Self::Unknown
         )
     }
 
@@ -233,6 +245,39 @@ pub struct Turn {
     pub completed_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<AgentError>,
+}
+
+impl Turn {
+    pub fn mark_started(&mut self, now: DateTime<Utc>) -> Result<(), AgentError> {
+        let next = self.status.transition_to(TurnStatus::Running)?;
+        self.status = next;
+        self.started_at.get_or_insert(now);
+        Ok(())
+    }
+
+    pub fn transition(
+        &mut self,
+        next: TurnStatus,
+        now: DateTime<Utc>,
+        error: Option<AgentError>,
+    ) -> Result<(), AgentError> {
+        let next = self.status.transition_to(next)?;
+        self.status = next;
+        if next == TurnStatus::Running {
+            self.started_at.get_or_insert(now);
+        }
+        if next.is_terminal() {
+            self.completed_at = Some(now);
+            self.error = error.or_else(|| {
+                if next == TurnStatus::Failed {
+                    Some(AgentError::new("turn failed"))
+                } else {
+                    None
+                }
+            });
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
