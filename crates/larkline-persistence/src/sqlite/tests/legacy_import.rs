@@ -256,7 +256,10 @@ async fn legacy_import_skips_unresolved_paths_and_resolves_symlinks() {
     fs::create_dir_all(&real_dir).unwrap();
     let real_dir = fs::canonicalize(&real_dir).unwrap();
     let link_dir = root.join("link");
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+    #[cfg(windows)]
+    let _ = std::os::windows::fs::symlink_dir(&real_dir, &link_dir);
     let unresolved = root.join("does-not-exist");
 
     let config_json = json!({
