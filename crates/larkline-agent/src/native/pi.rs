@@ -11,6 +11,11 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine;
+use larkline_kernel::domain::interaction::{
+    PermissionDecision, PermissionKind, PermissionOption, PermissionRequest, QuestionOption,
+    QuestionRequest, QuestionResponse, UserQuestion,
+};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
@@ -21,7 +26,10 @@ use larkline_core::domain::agent_event::{
     ToolResult, UsageInfo,
 };
 use larkline_core::domain::error::AgentErrorKind;
-use larkline_core::domain::ids::{AgentSessionRecordId, ProviderId, SessionId, TurnId};
+use larkline_core::domain::ids::{
+    AgentSessionRecordId, InteractionId, ProviderId, SessionId, TurnId,
+};
+use larkline_core::domain::permission::PermissionOptionKind;
 use larkline_core::domain::runtime::{AgentTransport, ProviderDescriptor};
 use larkline_core::ports::agent_driver::{
     AgentDriver, AgentEventSink, AgentSessionHandle, ConfigSnapshot, DriverContext,
@@ -43,6 +51,10 @@ pub struct PiNativeConfig {
     pub env_allowlist: Vec<String>,
     pub env: Vec<(String, String)>,
     pub cwd: Option<PathBuf>,
+    /// Load the built-in tool permission gate extension.
+    pub permission_gate: bool,
+    /// Maximum accepted image attachment size in bytes.
+    pub max_image_bytes: usize,
 }
 
 impl Default for PiNativeConfig {
@@ -68,6 +80,8 @@ impl Default for PiNativeConfig {
             .collect(),
             env: Vec::new(),
             cwd: None,
+            permission_gate: true,
+            max_image_bytes: 10 * 1024 * 1024,
         }
     }
 }
@@ -80,6 +94,16 @@ impl PiNativeConfig {
 
     pub fn with_args(mut self, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.args = args.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_permission_gate(mut self, enabled: bool) -> Self {
+        self.permission_gate = enabled;
+        self
+    }
+
+    pub fn with_max_image_bytes(mut self, bytes: usize) -> Self {
+        self.max_image_bytes = bytes;
         self
     }
 
@@ -127,9 +151,9 @@ pub fn pi_capabilities() -> AgentCapabilities {
     caps.streaming = true;
     caps.thinking = larkline_core::domain::capabilities::CapabilitySupport::Supported;
     caps.tool_updates = true;
-    caps.permission_requests = false;
-    caps.user_questions = false;
-    caps.image_input = false;
+    caps.permission_requests = true;
+    caps.user_questions = true;
+    caps.image_input = true;
     caps.file_attachments = false;
     caps.session_resume = true;
     caps.model_selection = true;
@@ -154,10 +178,28 @@ struct PiHandshake {
     provider: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct PiImage {
+    data: String,
+    mime_type: String,
+}
+
+enum PendingUi {
+    Permission {
+        raw_id: String,
+        options: Vec<PermissionOption>,
+    },
+    Question {
+        raw_id: String,
+        method: String,
+    },
+}
+
 enum PiCommand {
     StartTurn {
         turn_id: TurnId,
         message: String,
+        images: Vec<PiImage>,
         reply: oneshot::Sender<Result<(), larkline_kernel::domain::AgentError>>,
     },
     Cancel {
@@ -171,6 +213,20 @@ enum PiCommand {
     },
     SetThinking {
         level: String,
+        reply: oneshot::Sender<Result<(), larkline_kernel::domain::AgentError>>,
+    },
+    RespondPermission {
+        request_id: String,
+        decision: PermissionDecision,
+        provider_option_id: Option<String>,
+        reply: oneshot::Sender<Result<(), larkline_kernel::domain::AgentError>>,
+    },
+    RespondQuestion {
+        response: QuestionResponse,
+        reply: oneshot::Sender<Result<(), larkline_kernel::domain::AgentError>>,
+    },
+    DeclineInteraction {
+        request_id: String,
         reply: oneshot::Sender<Result<(), larkline_kernel::domain::AgentError>>,
     },
     Close {
@@ -227,15 +283,33 @@ fn lock<T>(value: &StdMutex<T>) -> MutexGuard<'_, T> {
 pub struct PiNativeDriver {
     config: PiNativeConfig,
     state: Arc<StdMutex<PiDriverState>>,
+    extension_path: Option<PathBuf>,
 }
 
 impl PiNativeDriver {
     pub fn new(config: PiNativeConfig) -> Self {
+        let extension_path = if config.permission_gate {
+            let path = std::env::temp_dir().join(format!(
+                "larkline-pi-permission-gate-{}-{}.ts",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            match std::fs::write(&path, include_str!("pi_permission_gate.ts")) {
+                Ok(()) => Some(path),
+                Err(error) => {
+                    tracing::warn!(%error, "failed to write Pi permission gate extension");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Self {
             config,
             state: Arc::new(StdMutex::new(PiDriverState {
                 sessions: HashMap::new(),
             })),
+            extension_path,
         }
     }
 
@@ -287,9 +361,13 @@ impl PiNativeDriver {
         native_session_id: Option<String>,
         resumed: bool,
     ) -> Result<AgentSessionHandle, larkline_kernel::domain::AgentError> {
-        let args = self
+        let mut args = self
             .config
             .resolved_args(native_session_id.as_deref(), model.as_deref());
+        if let Some(extension) = &self.extension_path {
+            args.push("--extension".to_string());
+            args.push(extension.to_string_lossy().into_owned());
+        }
         let (mut process, handshake) = spawn_and_handshake(&self.config.binary, &args, &cwd)
             .await
             .map_err(|error| {
@@ -617,6 +695,228 @@ async fn publish_native(
     .await;
 }
 
+fn permission_options(labels: &[String]) -> Vec<PermissionOption> {
+    labels
+        .iter()
+        .enumerate()
+        .map(|(index, label)| {
+            let lower = label.to_ascii_lowercase();
+            let kind = if lower.contains("always") || label.contains("始终") {
+                if lower.contains("deny") || lower.contains("reject") || label.contains("拒绝") {
+                    PermissionOptionKind::RejectAlways
+                } else {
+                    PermissionOptionKind::AllowAlways
+                }
+            } else if lower.contains("deny") || lower.contains("reject") || label.contains("拒绝")
+            {
+                PermissionOptionKind::RejectOnce
+            } else {
+                PermissionOptionKind::AllowOnce
+            };
+            PermissionOption {
+                id: format!("option-{index}"),
+                label: label.clone(),
+                kind,
+                provider_option_id: Some(label.clone()),
+                description: None,
+            }
+        })
+        .collect()
+}
+
+fn permission_kind_for_tool(tool: &str) -> PermissionKind {
+    match tool.to_ascii_lowercase().as_str() {
+        "bash" => PermissionKind::Command,
+        "read" => PermissionKind::FileRead,
+        "edit" | "write" => PermissionKind::FileWrite,
+        _ => PermissionKind::Tool,
+    }
+}
+
+fn build_question_request(
+    handle: &AgentSessionHandle,
+    turn_id: TurnId,
+    raw_id: &str,
+    title: &str,
+    options: Vec<String>,
+    method: &str,
+) -> QuestionRequest {
+    let options = options
+        .into_iter()
+        .map(|label| QuestionOption {
+            label,
+            description: None,
+        })
+        .collect();
+    QuestionRequest {
+        id: InteractionId::new(raw_id),
+        session_id: handle.session_id.clone(),
+        agent_session_id: handle.agent_session_id.clone(),
+        turn_id,
+        provider_id: handle.provider_id.clone(),
+        title: title.to_string(),
+        questions: vec![UserQuestion {
+            id: "0".to_string(),
+            header: Some(method.to_string()),
+            question: title.to_string(),
+            options,
+            multi_select: false,
+            is_other: matches!(method, "input" | "editor"),
+            is_secret: false,
+        }],
+        expires_at: None,
+    }
+}
+
+fn ui_label_for_permission(
+    decision: &PermissionDecision,
+    provider_option_id: Option<&str>,
+    options: &[PermissionOption],
+) -> String {
+    let find_label = |id: &str| {
+        options
+            .iter()
+            .find(|option| option.id == id || option.provider_option_id.as_deref() == Some(id))
+            .map(|option| {
+                option
+                    .provider_option_id
+                    .clone()
+                    .unwrap_or_else(|| option.label.clone())
+            })
+            .unwrap_or_else(|| id.to_string())
+    };
+    if let Some(id) = provider_option_id {
+        return find_label(id);
+    }
+    if let PermissionDecision::ProviderOption { option_id } = decision {
+        return find_label(option_id);
+    }
+    if let Some(id) = decision.default_option_id(options) {
+        return find_label(&id);
+    }
+    match decision {
+        PermissionDecision::AllowOnce => "Allow once".to_string(),
+        PermissionDecision::AllowAlways => "Allow always".to_string(),
+        PermissionDecision::DenyOnce | PermissionDecision::DenyAlways => "Deny".to_string(),
+        PermissionDecision::ProviderOption { option_id } => option_id.clone(),
+    }
+}
+
+fn answer_for_question(response: &QuestionResponse, method: &str) -> Option<String> {
+    let answer = response
+        .answers
+        .iter()
+        .find(|answer| answer.question_id == "0")
+        .or_else(|| response.answers.first())
+        .and_then(|answer| answer.answers.first())
+        .cloned();
+    if method == "confirm" {
+        let confirmed = answer.as_deref().is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "yes" | "true" | "allow" | "ok" | "confirm"
+            )
+        });
+        Some(confirmed.to_string())
+    } else {
+        answer
+    }
+}
+
+fn infer_mime_type(path: &std::path::Path) -> String {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+fn prepare_pi_prompt(
+    content: &[ContentBlock],
+    max_image_bytes: usize,
+) -> Result<(String, Vec<PiImage>), larkline_kernel::domain::AgentError> {
+    let rendered = render_prompt(content);
+    let mut images = Vec::new();
+    for block in content {
+        let ContentBlock::Image { source, .. } = block else {
+            continue;
+        };
+        match source {
+            larkline_core::domain::agent_event::ImageSource::File { path, media_type } => {
+                let bytes = std::fs::read(path).map_err(|error| {
+                    larkline_kernel::domain::AgentError::with_kind(
+                        AgentErrorKind::InvalidState,
+                        format!("failed to read Pi image {path}: {error}"),
+                    )
+                })?;
+                if bytes.len() > max_image_bytes {
+                    return Err(larkline_kernel::domain::AgentError::with_kind(
+                        AgentErrorKind::InvalidState,
+                        format!(
+                            "Pi image {} exceeds limit of {} bytes",
+                            path, max_image_bytes
+                        ),
+                    ));
+                }
+                images.push(PiImage {
+                    data: base64::engine::general_purpose::STANDARD.encode(bytes),
+                    mime_type: media_type
+                        .clone()
+                        .unwrap_or_else(|| infer_mime_type(std::path::Path::new(path))),
+                });
+            }
+            larkline_core::domain::agent_event::ImageSource::Base64 { media_type, data } => {
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .map_err(|error| {
+                        larkline_kernel::domain::AgentError::with_kind(
+                            AgentErrorKind::InvalidState,
+                            format!("invalid base64 Pi image: {error}"),
+                        )
+                    })?;
+                if decoded.len() > max_image_bytes {
+                    return Err(larkline_kernel::domain::AgentError::with_kind(
+                        AgentErrorKind::InvalidState,
+                        format!("Pi image exceeds limit of {} bytes", max_image_bytes),
+                    ));
+                }
+                images.push(PiImage {
+                    data: data.clone(),
+                    mime_type: media_type.clone(),
+                });
+            }
+            larkline_core::domain::agent_event::ImageSource::Url { .. } => {
+                // URL images are deliberately not fetched by the driver.
+            }
+        }
+    }
+    Ok((rendered.text, images))
+}
+
+fn cancel_pending_ui(process: &mut SpawnedProcess, pending_ui: &mut HashMap<String, PendingUi>) {
+    for (_, pending) in pending_ui.drain() {
+        let (id, confirm) = match pending {
+            PendingUi::Permission { raw_id, .. } => (raw_id, false),
+            PendingUi::Question { raw_id, method, .. } => (raw_id, method == "confirm"),
+        };
+        let response = if confirm {
+            json!({"type": "extension_ui_response", "id": id, "confirmed": false})
+        } else {
+            json!({"type": "extension_ui_response", "id": id, "cancelled": true})
+        };
+        let _ = process.send_value(&response);
+    }
+}
+
 async fn run_pi_session(
     mut process: SpawnedProcess,
     handle: AgentSessionHandle,
@@ -628,6 +928,7 @@ async fn run_pi_session(
 ) {
     let _ = native_session_id;
     let mut pending: HashMap<String, PendingReply> = HashMap::new();
+    let mut pending_ui: HashMap<String, PendingUi> = HashMap::new();
     let mut next_id = 1u64;
     let mut active_turn: Option<TurnId> = None;
     loop {
@@ -647,6 +948,7 @@ async fn run_pi_session(
                                     let handled = value.get("data").and_then(|data| data.get("disposition")).and_then(Value::as_str) == Some("handled");
                                     let _ = reply.send(Ok(()));
                                     if handled {
+                                        cancel_pending_ui(&mut process, &mut pending_ui);
                                         if active_turn.as_ref() == Some(&turn_id) {
                                             active_turn = None;
                                             lock(&mutable).active_turn = None;
@@ -654,6 +956,7 @@ async fn run_pi_session(
                                         publish_event(&mut emitter, &sink, Some(turn_id), UnifiedEvent::TurnCompleted, None).await;
                                     }
                                 } else {
+                                    cancel_pending_ui(&mut process, &mut pending_ui);
                                     active_turn = None;
                                     lock(&mutable).active_turn = None;
                                     let error = larkline_kernel::domain::AgentError::with_kind(AgentErrorKind::InvalidState, error_message.clone());
@@ -663,6 +966,7 @@ async fn run_pi_session(
                             }
                             PendingReply::Abort { turn_id, reply } => {
                                 if success {
+                                    cancel_pending_ui(&mut process, &mut pending_ui);
                                     if active_turn.as_ref() == Some(&turn_id) {
                                         active_turn = None;
                                         lock(&mutable).active_turn = None;
@@ -694,15 +998,176 @@ async fn run_pi_session(
                     continue;
                 }
                 if kind == "extension_ui_request" {
-                    let method = value.get("method").and_then(Value::as_str).unwrap_or("");
-                    if matches!(method, "select" | "confirm" | "input" | "editor") {
-                        let id = value.get("id").cloned().unwrap_or(Value::Null);
-                        let response = if method == "confirm" {
-                            json!({"type": "extension_ui_response", "id": id, "confirmed": false})
-                        } else {
-                            json!({"type": "extension_ui_response", "id": id, "cancelled": true})
-                        };
-                        let _ = process.send_value(&response);
+                    let method = value
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let raw_id = value
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let title = value
+                        .get("title")
+                        .or_else(|| value.get("message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("Pi extension request")
+                        .to_string();
+                    match method.as_str() {
+                        "select" => {
+                            let labels: Vec<String> = value
+                                .get("options")
+                                .and_then(Value::as_array)
+                                .map(|items| {
+                                    items
+                                        .iter()
+                                        .filter_map(|item| item.as_str().map(str::to_string))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if title.starts_with("Larkline permission:") {
+                                let tool = title
+                                    .trim_start_matches("Larkline permission:")
+                                    .trim()
+                                    .to_string();
+                                let turn_id = active_turn
+                                    .clone()
+                                    .unwrap_or_else(|| TurnId::new(""));
+                                let options = permission_options(&labels);
+                                let request = PermissionRequest {
+                                    id: InteractionId::new(&raw_id),
+                                    session_id: handle.session_id.clone(),
+                                    agent_session_id: handle.agent_session_id.clone(),
+                                    turn_id,
+                                    provider_id: handle.provider_id.clone(),
+                                    kind: permission_kind_for_tool(&tool),
+                                    title: format!("Allow {tool}?"),
+                                    description: Some(
+                                        value
+                                            .get("message")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or(&title)
+                                            .to_string(),
+                                    ),
+                                    resource: None,
+                                    command: None,
+                                    options: options.clone(),
+                                    expires_at: None,
+                                };
+                                pending_ui.insert(
+                                    raw_id.clone(),
+                                    PendingUi::Permission { raw_id, options },
+                                );
+                                publish_event(
+                                    &mut emitter,
+                                    &sink,
+                                    active_turn.clone(),
+                                    UnifiedEvent::PermissionRequested { request },
+                                    None,
+                                )
+                                .await;
+                            } else {
+                                let turn_id = active_turn
+                                    .clone()
+                                    .unwrap_or_else(|| TurnId::new(""));
+                                let request = build_question_request(
+                                    &handle,
+                                    turn_id,
+                                    &raw_id,
+                                    &title,
+                                    labels,
+                                    "select",
+                                );
+                                pending_ui.insert(
+                                    raw_id.clone(),
+                                    PendingUi::Question {
+                                        raw_id,
+                                        method: "select".to_string(),
+                                    },
+                                );
+                                publish_event(
+                                    &mut emitter,
+                                    &sink,
+                                    active_turn.clone(),
+                                    UnifiedEvent::QuestionRequested { request },
+                                    None,
+                                )
+                                .await;
+                            }
+                        }
+                        "confirm" => {
+                            let turn_id = active_turn
+                                .clone()
+                                .unwrap_or_else(|| TurnId::new(""));
+                            let request = build_question_request(
+                                &handle,
+                                turn_id,
+                                &raw_id,
+                                &title,
+                                vec!["Yes".to_string(), "No".to_string()],
+                                "confirm",
+                            );
+                            pending_ui.insert(
+                                raw_id.clone(),
+                                PendingUi::Question {
+                                    raw_id,
+                                    method: "confirm".to_string(),
+                                },
+                            );
+                            publish_event(
+                                &mut emitter,
+                                &sink,
+                                active_turn.clone(),
+                                UnifiedEvent::QuestionRequested { request },
+                                None,
+                            )
+                            .await;
+                        }
+                        "input" | "editor" => {
+                            let turn_id = active_turn
+                                .clone()
+                                .unwrap_or_else(|| TurnId::new(""));
+                            let request = build_question_request(
+                                &handle,
+                                turn_id,
+                                &raw_id,
+                                &title,
+                                Vec::new(),
+                                &method,
+                            );
+                            pending_ui.insert(
+                                raw_id.clone(),
+                                PendingUi::Question {
+                                    raw_id,
+                                    method: method.clone(),
+                                },
+                            );
+                            publish_event(
+                                &mut emitter,
+                                &sink,
+                                active_turn.clone(),
+                                UnifiedEvent::QuestionRequested { request },
+                                None,
+                            )
+                            .await;
+                        }
+                        "notify" => {
+                            let message = value
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            publish_event(
+                                &mut emitter,
+                                &sink,
+                                active_turn.clone(),
+                                UnifiedEvent::Notice { message },
+                                None,
+                            )
+                            .await;
+                        }
+                        _ => {}
                     }
                     continue;
                 }
@@ -715,6 +1180,7 @@ async fn run_pi_session(
                 }
                 match kind {
                     "agent_settled" => {
+                        cancel_pending_ui(&mut process, &mut pending_ui);
                         if let Some(turn_id) = active_turn.take() {
                             lock(&mutable).active_turn = None;
                             let aborted = value.get("aborted").and_then(Value::as_bool).unwrap_or(false);
@@ -757,7 +1223,7 @@ async fn run_pi_session(
             command = commands.recv() => {
                 let Some(command) = command else { break };
                 match command {
-                    PiCommand::StartTurn { turn_id, message, reply } => {
+                    PiCommand::StartTurn { turn_id, message, images, reply } => {
                         if active_turn.is_some() {
                             let _ = reply.send(Err(larkline_kernel::domain::AgentError::with_kind(AgentErrorKind::InvalidState, "a Pi turn is already active for this session")));
                             continue;
@@ -767,7 +1233,20 @@ async fn run_pi_session(
                         publish_event(&mut emitter, &sink, Some(turn_id.clone()), UnifiedEvent::TurnStarted, None).await;
                         let id = format!("larkline-{}", next_id);
                         next_id += 1;
-                        let params = json!({"id": id, "type": "prompt", "message": message});
+                        let params = if images.is_empty() {
+                            json!({"id": id, "type": "prompt", "message": message})
+                        } else {
+                            json!({
+                                "id": id,
+                                "type": "prompt",
+                                "message": message,
+                                "images": images.iter().map(|image| json!({
+                                    "type": "image",
+                                    "data": image.data,
+                                    "mimeType": image.mime_type,
+                                })).collect::<Vec<_>>()
+                            })
+                        };
                         if let Err(error) = process.send_value(&params) {
                             active_turn = None;
                             lock(&mutable).active_turn = None;
@@ -809,7 +1288,95 @@ async fn run_pi_session(
                             pending.insert(id, PendingReply::SetThinking { reply });
                         }
                     }
+                    PiCommand::RespondPermission { request_id, decision, provider_option_id, reply } => {
+                        let Some(pending) = pending_ui.remove(&request_id) else {
+                            let _ = reply.send(Err(larkline_kernel::domain::AgentError::with_kind(
+                                AgentErrorKind::InvalidState,
+                                format!("no pending Pi permission request {request_id}"),
+                            )));
+                            continue;
+                        };
+                        let PendingUi::Permission { raw_id, options, .. } = pending else {
+                            let _ = reply.send(Err(larkline_kernel::domain::AgentError::with_kind(
+                                AgentErrorKind::InvalidState,
+                                format!("pending Pi interaction {request_id} is not a permission request"),
+                            )));
+                            continue;
+                        };
+                        let label = ui_label_for_permission(&decision, provider_option_id.as_deref(), &options);
+                        let result = process.send_value(&json!({
+                            "type": "extension_ui_response",
+                            "id": raw_id,
+                            "value": label,
+                        }));
+                        let _ = reply.send(result);
+                    }
+                    PiCommand::RespondQuestion { response, reply } => {
+                        let request_id = response.id.as_str().to_string();
+                        let Some(pending) = pending_ui.remove(&request_id) else {
+                            let _ = reply.send(Err(larkline_kernel::domain::AgentError::with_kind(
+                                AgentErrorKind::InvalidState,
+                                format!("no pending Pi question request {request_id}"),
+                            )));
+                            continue;
+                        };
+                        let PendingUi::Question { raw_id, method, .. } = pending else {
+                            let _ = reply.send(Err(larkline_kernel::domain::AgentError::with_kind(
+                                AgentErrorKind::InvalidState,
+                                format!("pending Pi interaction {request_id} is not a question request"),
+                            )));
+                            continue;
+                        };
+                        let frame = match answer_for_question(&response, &method) {
+                            Some(answer) if method == "confirm" => json!({
+                                "type": "extension_ui_response",
+                                "id": raw_id,
+                                "confirmed": answer == "true",
+                            }),
+                            Some(value) => json!({
+                                "type": "extension_ui_response",
+                                "id": raw_id,
+                                "value": value,
+                            }),
+                            None => json!({
+                                "type": "extension_ui_response",
+                                "id": raw_id,
+                                "cancelled": true,
+                            }),
+                        };
+                        let result = process.send_value(&frame);
+                        let _ = reply.send(result);
+                    }
+                    PiCommand::DeclineInteraction { request_id, reply } => {
+                        let Some(pending) = pending_ui.remove(&request_id) else {
+                            let _ = reply.send(Err(larkline_kernel::domain::AgentError::with_kind(
+                                AgentErrorKind::InvalidState,
+                                format!("no pending Pi interaction {request_id}"),
+                            )));
+                            continue;
+                        };
+                        let frame = match pending {
+                            PendingUi::Permission { raw_id, .. } => json!({
+                                "type": "extension_ui_response",
+                                "id": raw_id,
+                                "cancelled": true,
+                            }),
+                            PendingUi::Question { raw_id, method, .. } if method == "confirm" => json!({
+                                "type": "extension_ui_response",
+                                "id": raw_id,
+                                "confirmed": false,
+                            }),
+                            PendingUi::Question { raw_id, .. } => json!({
+                                "type": "extension_ui_response",
+                                "id": raw_id,
+                                "cancelled": true,
+                            }),
+                        };
+                        let result = process.send_value(&frame);
+                        let _ = reply.send(result);
+                    }
                     PiCommand::Close { reply } => {
+                        cancel_pending_ui(&mut process, &mut pending_ui);
                         if let Some(turn_id) = active_turn.take() {
                             lock(&mutable).active_turn = None;
                             publish_event(&mut emitter, &sink, Some(turn_id), UnifiedEvent::TurnCancelled, None).await;
@@ -821,6 +1388,7 @@ async fn run_pi_session(
             }
         }
     }
+    cancel_pending_ui(&mut process, &mut pending_ui);
     if let Some(turn_id) = active_turn.take() {
         lock(&mutable).active_turn = None;
         let error = larkline_kernel::domain::AgentError::with_kind(
@@ -954,13 +1522,14 @@ impl AgentDriver for PiNativeDriver {
         request: SendMessageRequest,
     ) -> Result<TurnHandle, larkline_kernel::domain::AgentError> {
         let resolved = self.resolve(session)?;
-        let rendered = render_prompt(&request.content);
+        let (message, images) = prepare_pi_prompt(&request.content, self.config.max_image_bytes)?;
         let (reply_tx, reply_rx) = oneshot::channel();
         resolved
             .commands
             .send(PiCommand::StartTurn {
                 turn_id: request.turn_id.clone(),
-                message: rendered.text,
+                message,
+                images,
                 reply: reply_tx,
             })
             .await
@@ -1017,6 +1586,94 @@ impl AgentDriver for PiNativeDriver {
                     "Pi session ended before abort response",
                 )
             })?
+    }
+
+    async fn respond_permission(
+        &self,
+        session: &AgentSessionHandle,
+        request_id: &str,
+        decision: PermissionDecision,
+        provider_option_id: Option<String>,
+    ) -> Result<(), larkline_kernel::domain::AgentError> {
+        let resolved = self.resolve(session)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        resolved
+            .commands
+            .send(PiCommand::RespondPermission {
+                request_id: request_id.to_string(),
+                decision,
+                provider_option_id,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| {
+                larkline_kernel::domain::AgentError::with_kind(
+                    AgentErrorKind::InvalidState,
+                    "Pi session task is not running",
+                )
+            })?;
+        reply_rx.await.map_err(|_| {
+            larkline_kernel::domain::AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                "Pi session ended before permission response",
+            )
+        })?
+    }
+
+    async fn respond_question(
+        &self,
+        session: &AgentSessionHandle,
+        response: QuestionResponse,
+    ) -> Result<(), larkline_kernel::domain::AgentError> {
+        let resolved = self.resolve(session)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        resolved
+            .commands
+            .send(PiCommand::RespondQuestion {
+                response,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| {
+                larkline_kernel::domain::AgentError::with_kind(
+                    AgentErrorKind::InvalidState,
+                    "Pi session task is not running",
+                )
+            })?;
+        reply_rx.await.map_err(|_| {
+            larkline_kernel::domain::AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                "Pi session ended before question response",
+            )
+        })?
+    }
+
+    async fn decline_interaction(
+        &self,
+        session: &AgentSessionHandle,
+        request_id: &str,
+    ) -> Result<(), larkline_kernel::domain::AgentError> {
+        let resolved = self.resolve(session)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        resolved
+            .commands
+            .send(PiCommand::DeclineInteraction {
+                request_id: request_id.to_string(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| {
+                larkline_kernel::domain::AgentError::with_kind(
+                    AgentErrorKind::InvalidState,
+                    "Pi session task is not running",
+                )
+            })?;
+        reply_rx.await.map_err(|_| {
+            larkline_kernel::domain::AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                "Pi session ended before interaction decline",
+            )
+        })?
     }
 
     async fn set_config(
@@ -1123,7 +1780,111 @@ impl AgentDriver for PiNativeDriver {
     }
 }
 
+impl Drop for PiNativeDriver {
+    fn drop(&mut self) {
+        if let Some(path) = &self.extension_path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Build the default native Pi RPC driver.
 pub fn driver(config: PiNativeConfig) -> PiNativeDriver {
     PiNativeDriver::new(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use larkline_core::domain::agent_event::ImageSource;
+    use larkline_kernel::domain::interaction::QuestionAnswer;
+
+    #[test]
+    fn permission_gate_extension_file_is_created_and_cleaned_up() {
+        let driver = PiNativeDriver::new(PiNativeConfig::default());
+        let path = driver.extension_path.clone().expect("extension path");
+        assert!(path.exists());
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("Larkline permission:")
+        );
+        drop(driver);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn permission_option_labels_map_to_decisions() {
+        let options = permission_options(&[
+            "Allow once".to_string(),
+            "Allow always".to_string(),
+            "Deny".to_string(),
+        ]);
+        assert_eq!(options[0].kind, PermissionOptionKind::AllowOnce);
+        assert_eq!(options[1].kind, PermissionOptionKind::AllowAlways);
+        assert_eq!(options[2].kind, PermissionOptionKind::RejectOnce);
+        assert_eq!(
+            ui_label_for_permission(&PermissionDecision::AllowOnce, None, &options),
+            "Allow once"
+        );
+        assert_eq!(
+            ui_label_for_permission(&PermissionDecision::DenyOnce, None, &options),
+            "Deny"
+        );
+    }
+
+    #[test]
+    fn prepare_pi_prompt_reads_file_images_and_enforces_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let image_path = dir.path().join("pixel.png");
+        std::fs::write(&image_path, b"png-bytes").unwrap();
+        let blocks = vec![
+            ContentBlock::text("look"),
+            ContentBlock::Image {
+                source: ImageSource::File {
+                    path: image_path.to_string_lossy().into_owned(),
+                    media_type: None,
+                },
+                alt: None,
+            },
+        ];
+        let (text, images) = prepare_pi_prompt(&blocks, 1024).unwrap();
+        assert!(text.contains("look"));
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].mime_type, "image/png");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&images[0].data)
+                .unwrap(),
+            b"png-bytes"
+        );
+        let error = prepare_pi_prompt(&blocks, 2).unwrap_err();
+        assert!(error.to_string().contains("exceeds limit"));
+    }
+
+    #[test]
+    fn question_answers_map_confirm_and_free_text() {
+        let confirmed = QuestionResponse {
+            id: InteractionId::new("q1"),
+            answers: vec![QuestionAnswer {
+                question_id: "0".to_string(),
+                answers: vec!["Yes".to_string()],
+            }],
+        };
+        assert_eq!(
+            answer_for_question(&confirmed, "confirm").as_deref(),
+            Some("true")
+        );
+        let text = QuestionResponse {
+            id: InteractionId::new("q2"),
+            answers: vec![QuestionAnswer {
+                question_id: "0".to_string(),
+                answers: vec!["hello".to_string()],
+            }],
+        };
+        assert_eq!(
+            answer_for_question(&text, "input").as_deref(),
+            Some("hello")
+        );
+    }
 }

@@ -1013,3 +1013,192 @@ done
     .await;
     driver.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn pi_rpc_routes_extension_ui_permissions_and_questions() {
+    let temp = tempfile::tempdir().unwrap();
+    let ui_log = temp.path().join("pi-ui.log");
+    let body = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  type=$(printf '%s' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
+  case "$type" in
+    get_state)
+      printf '{"id":"%s","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-ui-session","model":{"provider":"mock"}}}\n' "$id"
+      ;;
+    prompt)
+      printf '{"id":"%s","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}\n' "$id"
+      printf '%s\n' '{"type":"extension_ui_request","id":"ui-perm","method":"select","title":"Larkline permission: bash","options":["Allow once","Allow always","Deny"]}'
+      IFS= read -r first
+      printf '%s\n' "$first" >> "__UI_LOG__"
+      printf '%s\n' '{"type":"extension_ui_request","id":"ui-confirm","method":"confirm","title":"Continue?","message":"Proceed?"}'
+      IFS= read -r second
+      printf '%s\n' "$second" >> "__UI_LOG__"
+      printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"ui-done"}}'
+      printf '%s\n' '{"type":"agent_settled","aborted":false}'
+      ;;
+  esac
+done
+"#
+    .replace("__UI_LOG__", &ui_log.to_string_lossy());
+    let binary = script_binary(temp.path(), "fake-pi-ui", &body);
+    let runtime = runtime_with(
+        profile_for(&[AgentKind::Pi], None),
+        [(AgentKind::Pi, binary)],
+    );
+    let driver = runtime
+        .driver(AgentKind::Pi, Some(temp.path()))
+        .await
+        .expect("Pi RPC driver");
+    let sink = Arc::new(RecordingEventSink::default());
+    let handle = driver
+        .start_session(larkline_core::ports::agent_driver::StartSessionRequest {
+            context: context("session-pi-ui", temp.path()),
+            agent_session_id: AgentSessionRecordId::new("agent-pi-ui"),
+            cwd: temp.path().to_path_buf(),
+            model: Some("mock/mock-model".to_string()),
+            effort: None,
+            permissions: permissions_workspace(),
+            event_sink: sink.clone(),
+        })
+        .await
+        .expect("start Pi UI session");
+    driver
+        .send_message(&handle, send_request("turn-ui", "run tool"))
+        .await
+        .expect("send Pi prompt");
+    let permission = wait_for_event(&sink, "Pi permission", |event| {
+        matches!(event, AgentEvent::PermissionRequested { .. })
+    })
+    .await;
+    let AgentEvent::PermissionRequested { request } = permission.event else {
+        unreachable!();
+    };
+    assert_eq!(request.provider_id.as_str(), "pi");
+    assert_eq!(request.title, "Allow bash?");
+    assert!(
+        request
+            .options
+            .iter()
+            .any(|option| option.label == "Allow always")
+    );
+    driver
+        .respond_permission(
+            &handle,
+            request.id.as_str(),
+            PermissionDecision::AllowOnce,
+            None,
+        )
+        .await
+        .expect("allow Pi permission");
+    let question = wait_for_event(&sink, "Pi question", |event| {
+        matches!(event, AgentEvent::QuestionRequested { .. })
+    })
+    .await;
+    let AgentEvent::QuestionRequested { request } = question.event else {
+        unreachable!();
+    };
+    driver
+        .respond_question(
+            &handle,
+            QuestionResponse {
+                id: request.id.clone(),
+                answers: vec![QuestionAnswer {
+                    question_id: "0".to_string(),
+                    answers: vec!["Yes".to_string()],
+                }],
+            },
+        )
+        .await
+        .expect("answer Pi question");
+    wait_for_event(&sink, "Pi UI completed", |event| {
+        matches!(event, AgentEvent::TurnCompleted)
+    })
+    .await;
+    driver.end_session(&handle).await.unwrap();
+    driver.shutdown().await.unwrap();
+    let log = std::fs::read_to_string(&ui_log).unwrap();
+    assert!(log.contains("\"value\":\"Allow once\""), "{log}");
+    assert!(log.contains("\"confirmed\":true"), "{log}");
+}
+
+#[tokio::test]
+async fn pi_rpc_forwards_image_blocks_in_prompt() {
+    let temp = tempfile::tempdir().unwrap();
+    let prompt_log = temp.path().join("pi-prompt.log");
+    let body = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '{"id":"%s","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-image-session","model":{"provider":"mock"}}}\n' "$id"
+      ;;
+    *'"type":"prompt"'*)
+      printf '%s\n' "$line" >> "__PROMPT_LOG__"
+      printf '{"id":"%s","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}\n' "$id"
+      printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"image-seen"}}'
+      printf '%s\n' '{"type":"agent_settled","aborted":false}'
+      ;;
+  esac
+done
+"#
+    .replace("__PROMPT_LOG__", &prompt_log.to_string_lossy());
+    let binary = script_binary(temp.path(), "fake-pi-image", &body);
+    let runtime = runtime_with(
+        profile_for(&[AgentKind::Pi], None),
+        [(AgentKind::Pi, binary)],
+    );
+    let driver = runtime
+        .driver(AgentKind::Pi, Some(temp.path()))
+        .await
+        .expect("Pi RPC driver");
+    let sink = Arc::new(RecordingEventSink::default());
+    let handle = driver
+        .start_session(larkline_core::ports::agent_driver::StartSessionRequest {
+            context: context("session-pi-image", temp.path()),
+            agent_session_id: AgentSessionRecordId::new("agent-pi-image"),
+            cwd: temp.path().to_path_buf(),
+            model: Some("mock/mock-model".to_string()),
+            effort: None,
+            permissions: permissions_workspace(),
+            event_sink: sink.clone(),
+        })
+        .await
+        .expect("start Pi image session");
+    driver
+        .send_message(
+            &handle,
+            SendMessageRequest {
+                turn_id: TurnId::new("turn-image"),
+                message_id: None,
+                idempotency_key: "key-image".to_string(),
+                content: vec![
+                    ContentBlock::text("describe"),
+                    ContentBlock::Image {
+                        source: larkline_kernel::domain::agent_event::ImageSource::Base64 {
+                            media_type: "image/png".to_string(),
+                            data: "aGVsbG8=".to_string(),
+                        },
+                        alt: None,
+                    },
+                ],
+            },
+        )
+        .await
+        .expect("send Pi image prompt");
+    wait_for_event(
+        &sink,
+        "Pi image completed",
+        |event| matches!(event, AgentEvent::TextDelta { text, .. } if text == "image-seen"),
+    )
+    .await;
+    wait_for_event(&sink, "Pi image turn completed", |event| {
+        matches!(event, AgentEvent::TurnCompleted)
+    })
+    .await;
+    driver.end_session(&handle).await.unwrap();
+    driver.shutdown().await.unwrap();
+    let log = std::fs::read_to_string(&prompt_log).unwrap();
+    assert!(log.contains("\"mimeType\":\"image/png\""), "{log}");
+    assert!(log.contains("\"data\":\"aGVsbG8=\""), "{log}");
+}
