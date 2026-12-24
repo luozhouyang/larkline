@@ -1299,7 +1299,7 @@ impl AcpRuntime {
             if let Some(info) = self.exit_info() {
                 return error_from_exit_info(info);
             }
-            return AcpError::ProcessExited(AcpExitInfo {
+            return error_from_exit_info(AcpExitInfo {
                 description: crate::process::redact_for_log(
                     &format_sdk_error(&error),
                     ERROR_MESSAGE_MAX_CHARS,
