@@ -12,9 +12,6 @@ jobs:
   test:
     name: Rust on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    # GitHub-hosted macOS capacity shortages can cancel queued jobs before
-    # they start; keep macOS coverage visible without blocking Linux/Windows.
-    continue-on-error: ${{ matrix.os == 'macos-15-intel' }}
     strategy:
       fail-fast: false
       matrix:
