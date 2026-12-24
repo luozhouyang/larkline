@@ -11,7 +11,7 @@ use rusqlite::{Connection, params};
 
 use super::codec::fmt_ts;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 6;
+pub const CURRENT_SCHEMA_VERSION: i64 = 7;
 
 pub const REQUIRED_TABLES: [&str; 18] = [
     "schema_migrations",
@@ -152,6 +152,11 @@ const MIGRATIONS: &[Migration] = &[
         description: "interaction operator audit",
         sql: V6_INTERACTION_OPERATIONS,
     },
+    Migration {
+        version: 7,
+        description: "maintenance task duration",
+        sql: V7_MAINTENANCE_DURATION,
+    },
 ];
 
 const V2_INBOUND_MESSAGES: &str = r#"
@@ -234,6 +239,10 @@ CREATE TABLE IF NOT EXISTS interaction_operations (
 );
 CREATE INDEX IF NOT EXISTS idx_interaction_operations_interaction
 ON interaction_operations(interaction_id, created_at);
+"#;
+
+const V7_MAINTENANCE_DURATION: &str = r#"
+ALTER TABLE maintenance_state ADD COLUMN last_duration_ms INTEGER;
 "#;
 
 const V1_SCHEMA: &str = r#"
@@ -495,6 +504,63 @@ pub fn validate(conn: &Connection) -> Result<SchemaValidation, String> {
         missing_tables,
         missing_indexes,
     })
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(sqlite_err)?;
+    for name in rows {
+        if name.map_err(sqlite_err)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn execute_v5_objects(conn: &Connection) -> Result<(), String> {
+    for statement in V5_REASON_AND_SNAPSHOT.split(';') {
+        let statement = statement.trim();
+        if statement.is_empty() {
+            continue;
+        }
+        if statement
+            .to_ascii_uppercase()
+            .starts_with("ALTER TABLE TURNS")
+            && column_exists(conn, "turns", "unknown_reason")?
+        {
+            continue;
+        }
+        conn.execute_batch(&format!("{statement};"))
+            .map_err(sqlite_err)?;
+    }
+    Ok(())
+}
+
+/// Recreate missing tables/columns/indexes from the current schema definitions
+/// without touching existing rows. Returns the number of missing tables found
+/// before repair.
+pub fn recreate_missing_tables(conn: &Connection) -> Result<usize, String> {
+    let before = validate(conn)?;
+    for sql in [
+        V1_SCHEMA,
+        V2_INBOUND_MESSAGES,
+        V3_TURN_RECONCILIATIONS,
+        V4_TURN_ORIGINS,
+        V6_INTERACTION_OPERATIONS,
+    ] {
+        conn.execute_batch(sql).map_err(sqlite_err)?;
+    }
+    execute_v5_objects(conn)?;
+    if !column_exists(conn, "maintenance_state", "last_duration_ms")? {
+        conn.execute_batch("ALTER TABLE maintenance_state ADD COLUMN last_duration_ms INTEGER;")
+            .map_err(sqlite_err)?;
+    }
+    ensure_indexes(conn)?;
+    Ok(before.missing_tables.len())
 }
 
 /// Idempotently recreate every required index. Returns the number of indexes

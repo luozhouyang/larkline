@@ -108,13 +108,26 @@ pub(super) async fn handle_doctor(
                 .map(|age| format!("{age}s"))
                 .unwrap_or_else(|| "-".to_string());
             let maintenance = &diagnostics.maintenance;
-            let maintenance_label = match maintenance.last_run_at.as_deref() {
-                Some(at) => format!(
-                    "at={at} ok={} summary={}",
-                    maintenance.last_success.unwrap_or(false),
-                    maintenance.last_summary.as_deref().unwrap_or("-")
-                ),
-                None => "never".to_string(),
+            let maintenance_label = if maintenance.tasks.is_empty() {
+                "never".to_string()
+            } else {
+                maintenance
+                    .tasks
+                    .iter()
+                    .map(|task| {
+                        format!(
+                            "{}:at={} ok={} ms={} summary={}",
+                            task.task,
+                            task.last_run_at.as_deref().unwrap_or("-"),
+                            task.last_success.unwrap_or(false),
+                            task.duration_ms
+                                .map(|ms| ms.to_string())
+                                .unwrap_or_else(|| "-".to_string()),
+                            task.last_summary.as_deref().unwrap_or("-")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
             };
             let lease_label = match (
                 maintenance.lease_owner.as_deref(),
@@ -125,7 +138,7 @@ pub(super) async fn handle_doctor(
                 _ => String::new(),
             };
             format!(
-                "durable: outbox pending={} · dead_letter={} · interactions pending={} · unknown turns={} · oldest_outbox={} · oldest_interaction={} · dead_letter_recent={} · unknown_ids={} · maintenance={maintenance_label} · storage=db={}B wal={}B pages={}x{} mode={}{lease_label}",
+                "durable: outbox pending={} · dead_letter={} · interactions pending={} · unknown turns={} · oldest_outbox={} · oldest_interaction={} · dead_letter_recent={} · unknown_ids={} · maintenance={maintenance_label} · storage=db={}B wal={}B pages={}x{} free={} mode={}{lease_label}",
                 diagnostics.outbox_pending,
                 diagnostics.outbox_dead_letters,
                 diagnostics.interactions_pending,
@@ -138,6 +151,7 @@ pub(super) async fn handle_doctor(
                 maintenance.wal_bytes,
                 maintenance.page_count,
                 maintenance.page_size,
+                maintenance.freelist_count,
                 maintenance.journal_mode
             )
         }
@@ -190,7 +204,7 @@ pub(super) async fn handle_doctor(
         )
     } else if let Some(report) = retention_status.last_cleanup {
         format!(
-            "cleanup: policy={cleanup_policy_label} · last_at={cleanup_last_at} · sessions={} top={} turns={} events={} messages={} interactions={} inbound={} outbox={} outbox_ops={} skipped_sessions={} orphans_removed={}",
+            "cleanup: policy={cleanup_policy_label} · last_at={cleanup_last_at} · sessions={} top={} turns={} events={} messages={} interactions={} inbound={} outbox={} outbox_ops={} interaction_ops={} skipped_sessions={} orphans_removed={}",
             report.sessions,
             report.top_level_sessions,
             report.turns,
@@ -200,6 +214,7 @@ pub(super) async fn handle_doctor(
             report.inbound_messages,
             report.outbox,
             report.outbox_operations,
+            report.interaction_operations,
             report.skipped_sessions,
             report.orphan_rows_removed
         )

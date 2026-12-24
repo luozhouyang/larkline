@@ -28,7 +28,7 @@ async fn dispatch(cli: Cli) -> anyhow::Result<()> {
         Commands::Run(args) => commands::run::execute(&cli, args).await,
         Commands::Doctor(args) => {
             let ctx = AppContext::load(&cli)?;
-            commands::doctor::execute(&ctx, args.strict)
+            commands::doctor::execute(&ctx, args.strict, args.json)
         }
         Commands::Onboard(args) => commands::onboard::execute(&cli, args).await,
         Commands::Profile(args) => commands::profile::execute(&cli, args),

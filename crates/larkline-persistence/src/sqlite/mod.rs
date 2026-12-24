@@ -99,6 +99,7 @@ impl SqliteStore {
         session_cutoff: Option<chrono::DateTime<chrono::Utc>>,
         outbox_cutoff: Option<chrono::DateTime<chrono::Utc>>,
         inbound_cutoff: Option<chrono::DateTime<chrono::Utc>>,
+        operations_cutoff: Option<chrono::DateTime<chrono::Utc>>,
         delete_audit: bool,
     ) -> std::result::Result<
         larkline_core::ports::durable::CleanupReport,
@@ -110,6 +111,7 @@ impl SqliteStore {
             session_cutoff,
             outbox_cutoff,
             inbound_cutoff,
+            operations_cutoff,
             delete_audit,
             true,
         )

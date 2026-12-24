@@ -387,6 +387,26 @@ async fn db_outbox_commands_list_retry_and_purge_dead_letters() {
         OutboxRepository::dead_letter_count(&store).await.unwrap(),
         0
     );
+    let verify = run_cli(&home, &["db", "verify"]);
+    let stdout = String::from_utf8_lossy(&verify.stdout);
+    let stderr = String::from_utf8_lossy(&verify.stderr);
+    assert!(
+        verify.status.success(),
+        "purged audit rows must not fail verify; stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("detached_outbox_operations=1"),
+        "stdout:\n{stdout}"
+    );
+    let repaired = run_cli(&home, &["db", "repair"]);
+    assert!(repaired.status.success());
+    let verify_after = run_cli(&home, &["db", "verify"]);
+    let stdout = String::from_utf8_lossy(&verify_after.stdout);
+    assert!(verify_after.status.success(), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("detached_outbox_operations=1"),
+        "stdout:\n{stdout}"
+    );
 }
 
 #[test]
@@ -423,7 +443,7 @@ fn db_cleanup_command_reports_dry_run_and_cleanup_counts() {
     );
     assert!(
         stdout.contains(
-            "dry-run: sessions=0 top_level_sessions=0 turns=0 events=0 messages=0 interactions=0 inbound=0 outbox=0 outbox_operations=0 turn_origins=0 turn_reconciliations=0 turn_final_replies=0 audit_deleted=false skipped_sessions=0 orphan_rows_removed=0"
+            "dry-run: sessions=0 top_level_sessions=0 turns=0 events=0 messages=0 interactions=0 inbound=0 outbox=0 outbox_operations=0 interaction_operations=0 turn_origins=0 turn_reconciliations=0 turn_final_replies=0 audit_deleted=false skipped_sessions=0 orphan_rows_removed=0"
         ),
         "stdout:\n{stdout}"
     );
@@ -437,7 +457,7 @@ fn db_cleanup_command_reports_dry_run_and_cleanup_counts() {
     );
     assert!(
         stdout.contains(
-            "cleaned: sessions=0 top_level_sessions=0 turns=0 events=0 messages=0 interactions=0 inbound=0 outbox=0 outbox_operations=0 turn_origins=0 turn_reconciliations=0 turn_final_replies=0 audit_deleted=true skipped_sessions=0 orphan_rows_removed=0"
+            "cleaned: sessions=0 top_level_sessions=0 turns=0 events=0 messages=0 interactions=0 inbound=0 outbox=0 outbox_operations=0 interaction_operations=0 turn_origins=0 turn_reconciliations=0 turn_final_replies=0 audit_deleted=true skipped_sessions=0 orphan_rows_removed=0"
         ),
         "stdout:\n{stdout}"
     );
@@ -870,6 +890,14 @@ async fn db_repair_dry_run_applies_and_verifies_orphans() {
     );
     assert!(stdout.contains("vacuum=ok"), "stdout:\n{stdout}");
     assert!(stdout.contains("indexes_restored=0"), "stdout:\n{stdout}");
+    let recreate = run_cli(&home, &["db", "repair", "--recreate-missing"]);
+    let stdout = String::from_utf8_lossy(&recreate.stdout);
+    let stderr = String::from_utf8_lossy(&recreate.stderr);
+    assert!(
+        recreate.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("tables_recreated=0"), "stdout:\n{stdout}");
 }
 
 #[tokio::test]
@@ -1113,6 +1141,10 @@ async fn db_repair_requires_maintenance_lease_and_all_profiles_skips_locked_prof
         stdout.contains("profile beta: cleaned:"),
         "stdout:\n{stdout}"
     );
+    assert!(
+        stdout.contains("all-profiles: processed=1 skipped=1 failed=0"),
+        "stdout:\n{stdout}"
+    );
     let beta_paths = AppPaths::resolve(home.clone(), "beta").unwrap();
     let beta_store = SqliteStore::open(&beta_paths.runtime_db_file).unwrap();
     assert!(
@@ -1161,5 +1193,51 @@ async fn db_repair_requires_maintenance_lease_and_all_profiles_skips_locked_prof
         "stdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&repaired.stdout),
         String::from_utf8_lossy(&repaired.stderr)
+    );
+}
+
+#[test]
+fn json_outputs_are_machine_readable_for_verify_repair_and_doctor() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let binary = write_fake_claude(dir.path(), "unused");
+    write_home(&home, &binary);
+
+    let verify = run_cli(&home, &["db", "verify", "--json"]);
+    assert!(
+        verify.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    let verified: serde_json::Value = serde_json::from_slice(&verify.stdout).unwrap();
+    assert_eq!(verified["ok"], true);
+    assert_eq!(verified["schema_ok"], true);
+    assert_eq!(verified["orphan_total"], 0);
+
+    let repair = run_cli(&home, &["db", "repair", "--json"]);
+    assert!(
+        repair.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&repair.stderr)
+    );
+    let repaired: serde_json::Value = serde_json::from_slice(&repair.stdout).unwrap();
+    assert_eq!(repaired["dry_run"], false);
+    assert_eq!(repaired["verify_ok"], true);
+    assert_eq!(repaired["indexes_restored"], 0);
+
+    let doctor = run_cli(&home, &["doctor", "--json"]);
+    let checks: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert!(
+        checks["checks"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    );
+    assert!(checks["summary"]["total"].as_u64().unwrap() > 0);
+    assert!(
+        checks["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == "runtime store")
     );
 }

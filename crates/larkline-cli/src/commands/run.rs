@@ -143,6 +143,7 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
                 + report.events
                 + report.outbox
                 + report.outbox_operations
+                + report.interaction_operations
                 + report.inbound_messages
                 + report.messages
                 + report.interactions
@@ -150,7 +151,7 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
                 > 0 =>
         {
             println!(
-                "cleanup: sessions={} top_sessions={} turns={} events={} messages={} interactions={} inbound={} outbox={} outbox_ops={} skipped_sessions={} orphans_removed={}",
+                "cleanup: sessions={} top_sessions={} turns={} events={} messages={} interactions={} inbound={} outbox={} outbox_ops={} interaction_ops={} skipped_sessions={} orphans_removed={}",
                 report.sessions,
                 report.top_level_sessions,
                 report.turns,
@@ -160,6 +161,7 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
                 report.inbound_messages,
                 report.outbox,
                 report.outbox_operations,
+                report.interaction_operations,
                 report.skipped_sessions,
                 report.orphan_rows_removed
             );

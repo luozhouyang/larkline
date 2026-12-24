@@ -296,6 +296,11 @@ pub struct Preferences {
     /// retained before cleanup. `0` or unset disables outbox pruning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbox_audit_retention_days: Option<u64>,
+    /// Number of days operator operation audit rows (outbox retries/purges and
+    /// interaction cancellations) are retained before cleanup. Falls back to
+    /// `outboxAuditRetentionDays` when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_operation_retention_days: Option<u64>,
     /// Number of days inbound message deduplication keys are retained.
     /// `0` or unset disables pruning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -310,6 +315,9 @@ pub struct Preferences {
     /// Whether automatic runtime startup runs durable cleanup once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleanup_on_startup: Option<bool>,
+    /// WAL size threshold in bytes above which doctor warns. Defaults to 64 MiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_warn_bytes: Option<u64>,
     /// Legacy per-profile default model, superseded by `defaults.model`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -332,10 +340,12 @@ impl Default for Preferences {
             event_retention_days: None,
             session_retention_days: None,
             outbox_audit_retention_days: None,
+            audit_operation_retention_days: None,
             inbound_dedup_retention_days: None,
             recovery_policy: None,
             cleanup_max_batch: None,
             cleanup_on_startup: None,
+            wal_warn_bytes: None,
             model: None,
             extra: Map::new(),
         }

@@ -318,6 +318,7 @@ impl CoreRuntime {
             }
             return Ok(None);
         };
+        let started = std::time::Instant::now();
         let lease_owner = format!("runtime-{}", std::process::id());
         if !dry_run
             && !maintenance
@@ -328,13 +329,15 @@ impl CoreRuntime {
             self.metrics.cleanup_skipped_lease();
             return Ok(None);
         }
-        let (session_cutoff, outbox_cutoff, inbound_cutoff) = policy.cutoffs(chrono::Utc::now());
+        let (session_cutoff, outbox_cutoff, inbound_cutoff, operations_cutoff) =
+            policy.cutoffs(chrono::Utc::now());
         if !dry_run && policy.max_batch > 0 {
             let preview = match maintenance
                 .cleanup_before(
                     session_cutoff,
                     outbox_cutoff,
                     inbound_cutoff,
+                    operations_cutoff,
                     delete_audit,
                     true,
                 )
@@ -358,20 +361,27 @@ impl CoreRuntime {
                 }
                 self.metrics.cleanup_skipped_large_batch();
                 let _ = maintenance.release_maintenance_lease(&lease_owner).await;
+                let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 let _ = maintenance
-                    .record_maintenance_result(
+                    .record_maintenance_task(
+                        "cleanup",
                         true,
                         &format!("skipped: projected {projected} rows exceeds max batch"),
+                        Some(duration_ms),
                     )
                     .await;
                 return Ok(None);
             }
+        }
+        if !dry_run {
+            let _ = maintenance.renew_maintenance_lease(&lease_owner, 300).await;
         }
         let result = maintenance
             .cleanup_before(
                 session_cutoff,
                 outbox_cutoff,
                 inbound_cutoff,
+                operations_cutoff,
                 delete_audit,
                 dry_run,
             )
@@ -380,18 +390,20 @@ impl CoreRuntime {
             let _ = maintenance.release_maintenance_lease(&lease_owner).await;
             let summary = match &result {
                 Ok(report) => format!(
-                    "deleted={} sessions={} turns={} events={} messages={} outbox={}",
+                    "deleted={} sessions={} turns={} events={} messages={} outbox={} ops={}",
                     cleanup_report_total(report),
                     report.sessions,
                     report.turns,
                     report.events,
                     report.messages,
-                    report.outbox
+                    report.outbox,
+                    report.outbox_operations + report.interaction_operations
                 ),
                 Err(error) => format!("failed: {error}"),
             };
+            let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
             let _ = maintenance
-                .record_maintenance_result(result.is_ok(), &summary)
+                .record_maintenance_task("cleanup", result.is_ok(), &summary, Some(duration_ms))
                 .await;
             let mut status = lock(&self.retention_status);
             match &result {
@@ -419,7 +431,21 @@ impl CoreRuntime {
         let Some(maintenance) = self.durable.maintenance() else {
             return Ok(None);
         };
-        maintenance.checkpoint_wal_passive().await.map(Some)
+        let started = std::time::Instant::now();
+        let result = maintenance.checkpoint_wal_passive().await;
+        let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let summary = match &result {
+            Ok(()) => "passive checkpoint ok".to_string(),
+            Err(error) => format!("failed: {error}"),
+        };
+        match &result {
+            Ok(()) => self.metrics.wal_checkpoint_success(),
+            Err(_) => self.metrics.wal_checkpoint_failure(),
+        }
+        let _ = maintenance
+            .record_maintenance_task("checkpoint", result.is_ok(), &summary, Some(duration_ms))
+            .await;
+        result.map(Some)
     }
 
     /// Verify durable storage integrity through the maintenance port.

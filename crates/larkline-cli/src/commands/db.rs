@@ -5,8 +5,8 @@ use anyhow::Context as _;
 use larkline_core::application::retention::DurableCleanupPolicy;
 use larkline_core::domain::durable::OutboxStatus;
 use larkline_core::ports::durable::{
-    CleanupReport, DurableMaintenancePort, DurableTransactionPort, InteractionRepository,
-    OutboxRepository, TurnRepository, TurnTransition,
+    CleanupReport, DurableMaintenancePort, InteractionRepository, OutboxRepository, TurnRepository,
+    TurnTransition,
 };
 use larkline_core::{AgentError, TurnId, TurnStatus};
 use larkline_persistence::sqlite::{SqliteStore, import_legacy_state};
@@ -320,30 +320,22 @@ pub async fn execute(cli: &Cli, command: &DbCommand) -> anyhow::Result<()> {
                         reason: format!("cancelled by {operator}: {reason}"),
                     };
                     let result = store
-                        .resolve_interaction_with_turn_transition(
+                        .resolve_interaction_with_turn_transition_and_audit(
                             &interaction_id,
                             InteractionStatus::Cancelled,
                             Some(operator),
                             Some(&response),
                             chrono::Utc::now(),
                             transition.as_ref(),
+                            "cancel",
+                            operator,
+                            reason,
                         )
                         .await
                         .context("cancel interaction")?;
                     if !result.changed {
                         anyhow::bail!("interaction `{id}` could not be cancelled");
                     }
-                    let old_status = format!("{:?}", interaction.status).to_lowercase();
-                    store
-                        .record_interaction_operation(
-                            id,
-                            "cancel",
-                            operator,
-                            reason,
-                            Some(&old_status),
-                            Some("cancelled"),
-                        )
-                        .context("record interaction cancel audit")?;
                     println!(
                         "cancelled interaction `{id}` (operator={operator}, turn_updated={})",
                         result.turn_updated
@@ -391,6 +383,9 @@ pub async fn execute(cli: &Cli, command: &DbCommand) -> anyhow::Result<()> {
                         }
                     }
                 }
+                let mut processed = 0usize;
+                let mut skipped = 0usize;
+                let mut failed = 0usize;
                 for profile in profiles {
                     let paths = larkline_persistence::paths::AppPaths::resolve(
                         ctx.root_dir.clone(),
@@ -398,6 +393,7 @@ pub async fn execute(cli: &Cli, command: &DbCommand) -> anyhow::Result<()> {
                     )?;
                     if !paths.runtime_db_file.exists() {
                         println!("profile {profile}: skipped (no durable database)");
+                        skipped += 1;
                         continue;
                     }
                     let store = SqliteStore::open(&paths.runtime_db_file)?;
@@ -415,14 +411,27 @@ pub async fn execute(cli: &Cli, command: &DbCommand) -> anyhow::Result<()> {
                         .unwrap_or_default();
                     if !policy.is_enabled() {
                         println!("profile {profile}: cleanup disabled");
+                        skipped += 1;
                         continue;
                     }
-                    match cleanup_store(&store, &policy, *delete_audit, *dry_run).await? {
-                        Some(report) => print_cleanup(Some(&profile), &report),
-                        None => {
-                            println!("profile {profile}: skipped (maintenance lease held)")
+                    match cleanup_store(&store, &policy, *delete_audit, *dry_run).await {
+                        Ok(Some(report)) => {
+                            print_cleanup(Some(&profile), &report);
+                            processed += 1;
+                        }
+                        Ok(None) => {
+                            println!("profile {profile}: skipped (maintenance lease held)");
+                            skipped += 1;
+                        }
+                        Err(error) => {
+                            println!("profile {profile}: failed ({error:#})");
+                            failed += 1;
                         }
                     }
+                }
+                println!("all-profiles: processed={processed} skipped={skipped} failed={failed}");
+                if failed > 0 {
+                    anyhow::bail!("{failed} profile cleanup(s) failed");
                 }
                 return Ok(());
             }
@@ -444,47 +453,78 @@ pub async fn execute(cli: &Cli, command: &DbCommand) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        DbCommand::Verify => {
+        DbCommand::Verify { json } => {
             let ctx = AppContext::load(cli)?;
             let store = SqliteStore::open(&ctx.paths.runtime_db_file)
                 .with_context(|| format!("open {}", ctx.paths.runtime_db_file.display()))?;
             let report = store
                 .verify_integrity_sync()
                 .context("verify durable store")?;
-            println!(
-                "verify: ok={} schema_ok={} schema={}/{} missing={} missing_indexes={} quick_check_ok={} quick_check={} orphan_events={} orphan_turns={} orphan_messages={} orphan_interactions={} orphan_turn_origins={} orphan_turn_reconciliations={} orphan_turn_final_replies={} orphan_outbox_operations={} orphan_interaction_operations={}",
-                report.is_ok(),
-                report.schema_ok,
-                report.schema_version,
-                report.expected_schema_version,
-                if report.missing_tables.is_empty() {
-                    "-".to_string()
-                } else {
-                    report.missing_tables.join(",")
-                },
-                if report.missing_indexes.is_empty() {
-                    "-".to_string()
-                } else {
-                    report.missing_indexes.join(",")
-                },
-                report.quick_check_ok,
-                report.quick_check,
-                report.orphan_events,
-                report.orphan_turns,
-                report.orphan_messages,
-                report.orphan_interactions,
-                report.orphan_turn_origins,
-                report.orphan_turn_reconciliations,
-                report.orphan_turn_final_replies,
-                report.orphan_outbox_operations,
-                report.orphan_interaction_operations
-            );
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": report.is_ok(),
+                        "schema_ok": report.schema_ok,
+                        "schema_version": report.schema_version,
+                        "expected_schema_version": report.expected_schema_version,
+                        "missing_tables": report.missing_tables,
+                        "missing_indexes": report.missing_indexes,
+                        "quick_check_ok": report.quick_check_ok,
+                        "quick_check": report.quick_check,
+                        "orphan_total": report.orphan_total(),
+                        "orphan_events": report.orphan_events,
+                        "orphan_turns": report.orphan_turns,
+                        "orphan_messages": report.orphan_messages,
+                        "orphan_interactions": report.orphan_interactions,
+                        "orphan_turn_origins": report.orphan_turn_origins,
+                        "orphan_turn_reconciliations": report.orphan_turn_reconciliations,
+                        "orphan_turn_final_replies": report.orphan_turn_final_replies,
+                        "detached_outbox_operations": report.detached_outbox_operations,
+                        "detached_interaction_operations": report.detached_interaction_operations,
+                    }))?
+                );
+            } else {
+                println!(
+                    "verify: ok={} schema_ok={} schema={}/{} missing={} missing_indexes={} quick_check_ok={} quick_check={} orphan_events={} orphan_turns={} orphan_messages={} orphan_interactions={} orphan_turn_origins={} orphan_turn_reconciliations={} orphan_turn_final_replies={} detached_outbox_operations={} detached_interaction_operations={}",
+                    report.is_ok(),
+                    report.schema_ok,
+                    report.schema_version,
+                    report.expected_schema_version,
+                    if report.missing_tables.is_empty() {
+                        "-".to_string()
+                    } else {
+                        report.missing_tables.join(",")
+                    },
+                    if report.missing_indexes.is_empty() {
+                        "-".to_string()
+                    } else {
+                        report.missing_indexes.join(",")
+                    },
+                    report.quick_check_ok,
+                    report.quick_check,
+                    report.orphan_events,
+                    report.orphan_turns,
+                    report.orphan_messages,
+                    report.orphan_interactions,
+                    report.orphan_turn_origins,
+                    report.orphan_turn_reconciliations,
+                    report.orphan_turn_final_replies,
+                    report.detached_outbox_operations,
+                    report.detached_interaction_operations
+                );
+            }
             if !report.is_ok() {
                 anyhow::bail!("durable store integrity check failed");
             }
             Ok(())
         }
-        DbCommand::Repair { dry_run, vacuum } => {
+        DbCommand::Repair {
+            dry_run,
+            vacuum,
+            recreate_missing,
+            json,
+        } => {
             let ctx = AppContext::load(cli)?;
             let store = SqliteStore::open(&ctx.paths.runtime_db_file)
                 .with_context(|| format!("open {}", ctx.paths.runtime_db_file.display()))?;
@@ -501,59 +541,31 @@ pub async fn execute(cli: &Cli, command: &DbCommand) -> anyhow::Result<()> {
                 }
                 true
             };
-            let outcome = (|| -> anyhow::Result<()> {
-                let before = store
-                    .verify_integrity_sync()
-                    .context("verify durable store")?;
-                let report = store
-                    .repair_integrity_sync(*dry_run)
-                    .context("repair durable store")?;
-                println!(
-                    "repair: dry_run={} orphan_rows_removed={} indexes_restored={} analyze_done={} orphans_before={} missing_indexes_before={}",
-                    report.dry_run,
-                    report.orphan_rows_removed,
-                    report.indexes_restored,
-                    report.analyze_done,
-                    before.orphan_total(),
-                    before.missing_indexes.len()
-                );
-                if !dry_run {
-                    let checkpoint = store
-                        .wal_checkpoint_sync()
-                        .context("checkpoint durable store WAL");
-                    let vacuum_result = if *vacuum {
-                        Some(store.vacuum_sync().context("vacuum durable store"))
-                    } else {
-                        None
-                    };
-                    let after = store
-                        .verify_integrity_sync()
-                        .context("verify repaired durable store")?;
-                    println!(
-                        "repair verify: ok={} orphans={} missing_indexes={} wal_checkpoint={} vacuum={}",
-                        after.is_ok(),
-                        after.orphan_total(),
-                        after.missing_indexes.len(),
-                        if checkpoint.is_ok() { "ok" } else { "error" },
-                        match &vacuum_result {
-                            Some(Ok(())) => "ok",
-                            Some(Err(_)) => "error",
-                            None => "skipped",
-                        }
-                    );
-                    if let Some(result) = vacuum_result {
-                        result?;
-                    }
-                    if !after.is_ok() {
-                        anyhow::bail!("durable store still fails integrity check after repair");
-                    }
-                }
-                Ok(())
-            })();
+            let started = std::time::Instant::now();
+            let outcome = execute_repair_store(&store, *dry_run, *vacuum, *recreate_missing, *json);
+            let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
             if leased {
+                let _ = store
+                    .record_maintenance_task(
+                        "repair",
+                        outcome.as_ref().is_ok_and(|outcome| outcome.success),
+                        &outcome
+                            .as_ref()
+                            .map(|outcome| outcome.summary.clone())
+                            .unwrap_or_else(|error| format!("failed: {error:#}")),
+                        Some(duration_ms),
+                    )
+                    .await;
                 let _ = store.release_maintenance_lease(&owner).await;
             }
-            outcome
+            let outcome = outcome?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&outcome.json)?);
+            }
+            if !outcome.success {
+                anyhow::bail!("durable store still fails integrity check after repair");
+            }
+            Ok(())
         }
         DbCommand::Turns { command } => {
             let ctx = AppContext::load(cli)?;
@@ -709,12 +721,123 @@ fn parse_turn_status(raw: &str) -> anyhow::Result<TurnStatus> {
     }
 }
 
+struct RepairOutcome {
+    success: bool,
+    summary: String,
+    json: serde_json::Value,
+}
+
+fn execute_repair_store(
+    store: &SqliteStore,
+    dry_run: bool,
+    vacuum: bool,
+    recreate_missing: bool,
+    json: bool,
+) -> anyhow::Result<RepairOutcome> {
+    let before = store
+        .verify_integrity_sync()
+        .context("verify durable store")?;
+    let tables_recreated = if recreate_missing {
+        if dry_run {
+            before.missing_tables.len()
+        } else {
+            store
+                .recreate_missing_tables_sync()
+                .context("recreate missing schema objects")?
+        }
+    } else {
+        0
+    };
+    let report = store
+        .repair_integrity_sync(dry_run)
+        .context("repair durable store")?;
+    let mut wal_status = "skipped".to_string();
+    let mut vacuum_status = "skipped".to_string();
+    let mut vacuum_error = None;
+    let mut after = None;
+    if !dry_run {
+        wal_status = match store.wal_checkpoint_sync() {
+            Ok(()) => "ok".to_string(),
+            Err(error) => format!("error({error})"),
+        };
+        if vacuum {
+            match store.vacuum_sync() {
+                Ok(()) => vacuum_status = "ok".to_string(),
+                Err(error) => {
+                    vacuum_status = "error".to_string();
+                    vacuum_error = Some(error);
+                }
+            }
+        }
+        after = Some(
+            store
+                .verify_integrity_sync()
+                .context("verify repaired durable store")?,
+        );
+    }
+    let verify_ok = after.as_ref().map(|report| report.is_ok());
+    let summary = format!(
+        "dry_run={} tables_recreated={} orphan_rows_removed={} indexes_restored={} ok={}",
+        report.dry_run,
+        tables_recreated,
+        report.orphan_rows_removed,
+        report.indexes_restored,
+        verify_ok.unwrap_or(true)
+    );
+    let json_value = serde_json::json!({
+        "dry_run": dry_run,
+        "tables_recreated": tables_recreated,
+        "orphan_rows_removed": report.orphan_rows_removed,
+        "indexes_restored": report.indexes_restored,
+        "analyze_done": report.analyze_done,
+        "orphans_before": before.orphan_total(),
+        "missing_indexes_before": before.missing_indexes.len(),
+        "wal_checkpoint": wal_status,
+        "vacuum": vacuum_status,
+        "verify_ok": verify_ok,
+        "orphans_after": after.as_ref().map(|report| report.orphan_total()),
+        "missing_indexes_after": after.as_ref().map(|report| report.missing_indexes.len()),
+        "missing_tables_after": after.as_ref().map(|report| report.missing_tables.len()),
+    });
+    if !json {
+        println!(
+            "repair: dry_run={} tables_recreated={} orphan_rows_removed={} indexes_restored={} analyze_done={} orphans_before={} missing_indexes_before={}",
+            report.dry_run,
+            tables_recreated,
+            report.orphan_rows_removed,
+            report.indexes_restored,
+            report.analyze_done,
+            before.orphan_total(),
+            before.missing_indexes.len()
+        );
+        if let Some(after) = after.as_ref() {
+            println!(
+                "repair verify: ok={} orphans={} missing_indexes={} wal_checkpoint={} vacuum={}",
+                after.is_ok(),
+                after.orphan_total(),
+                after.missing_indexes.len(),
+                wal_status,
+                vacuum_status
+            );
+        }
+    }
+    if let Some(error) = vacuum_error {
+        return Err(error).context("vacuum durable store");
+    }
+    Ok(RepairOutcome {
+        success: verify_ok.unwrap_or(true),
+        summary,
+        json: json_value,
+    })
+}
+
 async fn cleanup_store(
     store: &SqliteStore,
     policy: &DurableCleanupPolicy,
     delete_audit: bool,
     dry_run: bool,
 ) -> anyhow::Result<Option<CleanupReport>> {
+    let started = std::time::Instant::now();
     let owner = format!("cli-{}", std::process::id());
     if !dry_run
         && !store
@@ -724,12 +847,17 @@ async fn cleanup_store(
     {
         return Ok(None);
     }
-    let (session_cutoff, outbox_cutoff, inbound_cutoff) = policy.cutoffs(chrono::Utc::now());
+    let (session_cutoff, outbox_cutoff, inbound_cutoff, operations_cutoff) =
+        policy.cutoffs(chrono::Utc::now());
+    if !dry_run {
+        let _ = store.renew_maintenance_lease(&owner, 300).await;
+    }
     let result = store
         .cleanup_before(
             session_cutoff,
             outbox_cutoff,
             inbound_cutoff,
+            operations_cutoff,
             delete_audit,
             dry_run,
         )
@@ -738,7 +866,7 @@ async fn cleanup_store(
         let _ = store.release_maintenance_lease(&owner).await;
         let summary = match &result {
             Ok(report) => format!(
-                "deleted={} sessions={} turns={} events={} messages={} outbox={}",
+                "deleted={} sessions={} turns={} events={} messages={} outbox={} ops={}",
                 report.sessions
                     + report.top_level_sessions
                     + report.turns
@@ -748,6 +876,7 @@ async fn cleanup_store(
                     + report.inbound_messages
                     + report.outbox
                     + report.outbox_operations
+                    + report.interaction_operations
                     + report.turn_origins
                     + report.turn_reconciliations
                     + report.turn_final_replies
@@ -756,12 +885,14 @@ async fn cleanup_store(
                 report.turns,
                 report.events,
                 report.messages,
-                report.outbox
+                report.outbox,
+                report.outbox_operations + report.interaction_operations
             ),
             Err(error) => format!("failed: {error}"),
         };
+        let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         let _ = store
-            .record_maintenance_result(result.is_ok(), &summary)
+            .record_maintenance_task("cleanup", result.is_ok(), &summary, Some(duration_ms))
             .await;
     }
     result.map(Some).context("durable cleanup")
@@ -773,7 +904,7 @@ fn print_cleanup(profile: Option<&str>, report: &CleanupReport) {
         .map(|profile| format!("profile {profile}: "))
         .unwrap_or_default();
     println!(
-        "{label}{prefix}: sessions={} top_level_sessions={} turns={} events={} messages={} interactions={} inbound={} outbox={} outbox_operations={} turn_origins={} turn_reconciliations={} turn_final_replies={} audit_deleted={} skipped_sessions={} orphan_rows_removed={}",
+        "{label}{prefix}: sessions={} top_level_sessions={} turns={} events={} messages={} interactions={} inbound={} outbox={} outbox_operations={} interaction_operations={} turn_origins={} turn_reconciliations={} turn_final_replies={} audit_deleted={} skipped_sessions={} orphan_rows_removed={}",
         report.sessions,
         report.top_level_sessions,
         report.turns,
@@ -783,6 +914,7 @@ fn print_cleanup(profile: Option<&str>, report: &CleanupReport) {
         report.inbound_messages,
         report.outbox,
         report.outbox_operations,
+        report.interaction_operations,
         report.turn_origins,
         report.turn_reconciliations,
         report.turn_final_replies,

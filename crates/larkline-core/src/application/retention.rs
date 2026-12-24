@@ -64,6 +64,7 @@ impl RetentionPolicy for EventRetentionPolicy {
 pub struct DurableCleanupPolicy {
     pub session_days: u64,
     pub outbox_days: u64,
+    pub operations_days: u64,
     pub inbound_days: u64,
     /// Maximum rows one automatic cleanup pass may delete; `0` disables.
     pub max_batch: usize,
@@ -80,6 +81,13 @@ impl DurableCleanupPolicy {
                 .unwrap_or(0),
             outbox_days: preferences
                 .and_then(|preferences| preferences.outbox_audit_retention_days)
+                .unwrap_or(0),
+            operations_days: preferences
+                .and_then(|preferences| {
+                    preferences
+                        .audit_operation_retention_days
+                        .or(preferences.outbox_audit_retention_days)
+                })
                 .unwrap_or(0),
             inbound_days: preferences
                 .and_then(|preferences| preferences.inbound_dedup_retention_days)
@@ -101,16 +109,21 @@ impl DurableCleanupPolicy {
             cutoff(self.session_days),
             cutoff(self.outbox_days),
             cutoff(self.inbound_days),
+            cutoff(self.operations_days),
         )
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.session_days > 0 || self.outbox_days > 0 || self.inbound_days > 0
+        self.session_days > 0
+            || self.outbox_days > 0
+            || self.operations_days > 0
+            || self.inbound_days > 0
     }
 }
 
-/// Session, outbox and inbound-dedup cleanup cutoffs.
+/// Session, outbox, inbound-dedup and operator-audit cleanup cutoffs.
 pub type CleanupCutoffs = (
+    Option<DateTime<Utc>>,
     Option<DateTime<Utc>>,
     Option<DateTime<Utc>>,
     Option<DateTime<Utc>>,

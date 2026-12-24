@@ -433,6 +433,7 @@ pub struct CleanupReport {
     pub inbound_messages: usize,
     pub outbox: usize,
     pub outbox_operations: usize,
+    pub interaction_operations: usize,
     pub turn_origins: usize,
     pub turn_reconciliations: usize,
     pub turn_final_replies: usize,
@@ -460,8 +461,10 @@ pub struct IntegrityReport {
     pub orphan_turn_origins: usize,
     pub orphan_turn_reconciliations: usize,
     pub orphan_turn_final_replies: usize,
-    pub orphan_outbox_operations: usize,
-    pub orphan_interaction_operations: usize,
+    /// Operator audit rows retained after their parent was purged or pruned.
+    /// These are valid historical audit, not structural corruption.
+    pub detached_outbox_operations: usize,
+    pub detached_interaction_operations: usize,
 }
 
 impl Default for IntegrityReport {
@@ -481,8 +484,8 @@ impl Default for IntegrityReport {
             orphan_turn_origins: 0,
             orphan_turn_reconciliations: 0,
             orphan_turn_final_replies: 0,
-            orphan_outbox_operations: 0,
-            orphan_interaction_operations: 0,
+            detached_outbox_operations: 0,
+            detached_interaction_operations: 0,
         }
     }
 }
@@ -499,8 +502,6 @@ impl IntegrityReport {
             && self.orphan_turn_origins == 0
             && self.orphan_turn_reconciliations == 0
             && self.orphan_turn_final_replies == 0
-            && self.orphan_outbox_operations == 0
-            && self.orphan_interaction_operations == 0
     }
 
     pub fn orphan_total(&self) -> usize {
@@ -511,9 +512,17 @@ impl IntegrityReport {
             + self.orphan_turn_origins
             + self.orphan_turn_reconciliations
             + self.orphan_turn_final_replies
-            + self.orphan_outbox_operations
-            + self.orphan_interaction_operations
     }
+}
+
+/// One maintenance task's most recent outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaintenanceTaskDiagnostics {
+    pub task: String,
+    pub last_run_at: Option<String>,
+    pub last_success: Option<bool>,
+    pub last_summary: Option<String>,
+    pub duration_ms: Option<u64>,
 }
 
 /// Read-only storage-level maintenance diagnostics surfaced by in-chat doctor.
@@ -523,12 +532,16 @@ pub struct MaintenanceDiagnostics {
     pub wal_bytes: u64,
     pub page_count: i64,
     pub page_size: i64,
+    pub freelist_count: i64,
     pub journal_mode: String,
     pub lease_owner: Option<String>,
     pub lease_until: Option<String>,
     pub last_run_at: Option<String>,
     pub last_success: Option<bool>,
     pub last_summary: Option<String>,
+    /// Recent outcomes for every recorded maintenance task (`cleanup`,
+    /// `repair`, `checkpoint`).
+    pub tasks: Vec<MaintenanceTaskDiagnostics>,
 }
 
 #[async_trait]
@@ -544,6 +557,7 @@ pub trait DurableMaintenancePort: Send + Sync {
         session_cutoff: Option<chrono::DateTime<chrono::Utc>>,
         outbox_cutoff: Option<chrono::DateTime<chrono::Utc>>,
         inbound_cutoff: Option<chrono::DateTime<chrono::Utc>>,
+        operations_cutoff: Option<chrono::DateTime<chrono::Utc>>,
         delete_audit: bool,
         dry_run: bool,
     ) -> Result<CleanupReport, RepositoryError>;
@@ -575,6 +589,15 @@ pub trait DurableMaintenancePort: Send + Sync {
         Ok(true)
     }
 
+    async fn renew_maintenance_lease(
+        &self,
+        owner: &str,
+        ttl_secs: u64,
+    ) -> Result<bool, RepositoryError> {
+        let _ = (owner, ttl_secs);
+        Ok(true)
+    }
+
     async fn release_maintenance_lease(&self, owner: &str) -> Result<(), RepositoryError> {
         let _ = owner;
         Ok(())
@@ -585,7 +608,19 @@ pub trait DurableMaintenancePort: Send + Sync {
         success: bool,
         summary: &str,
     ) -> Result<(), RepositoryError> {
-        let _ = (success, summary);
+        self.record_maintenance_task("cleanup", success, summary, None)
+            .await
+    }
+
+    /// Record the outcome of one named maintenance task.
+    async fn record_maintenance_task(
+        &self,
+        task: &str,
+        success: bool,
+        summary: &str,
+        duration_ms: Option<u64>,
+    ) -> Result<(), RepositoryError> {
+        let _ = (task, success, summary, duration_ms);
         Ok(())
     }
 }

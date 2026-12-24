@@ -26,6 +26,8 @@ pub struct RuntimeMetrics {
     cleanup_deleted_rows: AtomicU64,
     cleanup_skipped_large_batches: AtomicU64,
     cleanup_skipped_lease: AtomicU64,
+    wal_checkpoints: AtomicU64,
+    wal_checkpoint_failures: AtomicU64,
     recovery_runs: AtomicU64,
     recovery_turns: AtomicU64,
     recovery_terminal_event_turns: AtomicU64,
@@ -53,6 +55,8 @@ pub struct RuntimeMetricsSnapshot {
     pub cleanup_deleted_rows: u64,
     pub cleanup_skipped_large_batches: u64,
     pub cleanup_skipped_lease: u64,
+    pub wal_checkpoints: u64,
+    pub wal_checkpoint_failures: u64,
     pub recovery_runs: u64,
     pub recovery_turns: u64,
     pub recovery_terminal_event_turns: u64,
@@ -130,6 +134,15 @@ impl RuntimeMetrics {
         Self::add(&self.cleanup_skipped_lease, 1);
     }
 
+    pub fn wal_checkpoint_success(&self) {
+        Self::add(&self.wal_checkpoints, 1);
+    }
+
+    pub fn wal_checkpoint_failure(&self) {
+        Self::add(&self.wal_checkpoints, 1);
+        Self::add(&self.wal_checkpoint_failures, 1);
+    }
+
     pub fn recovery_completed(&self, recovered_turns: usize) {
         Self::add(&self.recovery_runs, 1);
         Self::add(&self.recovery_turns, recovered_turns as u64);
@@ -182,6 +195,8 @@ impl RuntimeMetrics {
                 .cleanup_skipped_large_batches
                 .load(Ordering::Relaxed),
             cleanup_skipped_lease: self.cleanup_skipped_lease.load(Ordering::Relaxed),
+            wal_checkpoints: self.wal_checkpoints.load(Ordering::Relaxed),
+            wal_checkpoint_failures: self.wal_checkpoint_failures.load(Ordering::Relaxed),
             recovery_runs: self.recovery_runs.load(Ordering::Relaxed),
             recovery_turns: self.recovery_turns.load(Ordering::Relaxed),
             recovery_terminal_event_turns: self
@@ -197,7 +212,7 @@ impl RuntimeMetrics {
     pub fn format_line(&self) -> String {
         let snapshot = self.snapshot();
         format!(
-            "metrics: runs={} (ok={} failed={} cancelled={}) duplicate_inbound={} durable_errors={} interactions_resolved={} outbox={} (dispatch_errors={} dead_letters={}) retention_pruned={} transaction_failures={} cleanup_runs={} cleanup_deleted={} cleanup_skipped_large={} cleanup_skipped_lease={} recovery_runs={} recovery_turns={} recovery_terminal={} recovery_reconstructed={} recovery_unknown={} dead_letter_requeues={} dead_letter_purges={}",
+            "metrics: runs={} (ok={} failed={} cancelled={}) duplicate_inbound={} durable_errors={} interactions_resolved={} outbox={} (dispatch_errors={} dead_letters={}) retention_pruned={} transaction_failures={} cleanup_runs={} cleanup_deleted={} cleanup_skipped_large={} cleanup_skipped_lease={} wal_checkpoints={} wal_checkpoint_failures={} recovery_runs={} recovery_turns={} recovery_terminal={} recovery_reconstructed={} recovery_unknown={} dead_letter_requeues={} dead_letter_purges={}",
             snapshot.runs_started,
             snapshot.runs_completed,
             snapshot.runs_failed,
@@ -214,6 +229,8 @@ impl RuntimeMetrics {
             snapshot.cleanup_deleted_rows,
             snapshot.cleanup_skipped_large_batches,
             snapshot.cleanup_skipped_lease,
+            snapshot.wal_checkpoints,
+            snapshot.wal_checkpoint_failures,
             snapshot.recovery_runs,
             snapshot.recovery_turns,
             snapshot.recovery_terminal_event_turns,
@@ -245,6 +262,8 @@ mod tests {
         metrics.cleanup_completed(4);
         metrics.cleanup_skipped_large_batch();
         metrics.cleanup_skipped_lease();
+        metrics.wal_checkpoint_success();
+        metrics.wal_checkpoint_failure();
         metrics.recovery_outcome(2, 3, 1, 1);
         metrics.outbox_dead_letter_requeued();
         metrics.outbox_dead_letter_purged(2);
@@ -261,6 +280,8 @@ mod tests {
         assert_eq!(snapshot.cleanup_deleted_rows, 4);
         assert_eq!(snapshot.cleanup_skipped_large_batches, 1);
         assert_eq!(snapshot.cleanup_skipped_lease, 1);
+        assert_eq!(snapshot.wal_checkpoints, 2);
+        assert_eq!(snapshot.wal_checkpoint_failures, 1);
         assert_eq!(snapshot.recovery_runs, 1);
         assert_eq!(snapshot.recovery_turns, 2);
         assert_eq!(snapshot.recovery_terminal_event_turns, 3);
@@ -277,6 +298,8 @@ mod tests {
         assert!(line.contains("cleanup_deleted=4"));
         assert!(line.contains("cleanup_skipped_large=1"));
         assert!(line.contains("cleanup_skipped_lease=1"));
+        assert!(line.contains("wal_checkpoints=2"));
+        assert!(line.contains("wal_checkpoint_failures=1"));
         assert!(line.contains("recovery_runs=1"));
         assert!(line.contains("recovery_terminal=3"));
         assert!(line.contains("recovery_reconstructed=1"));

@@ -15,8 +15,12 @@ use crate::context::{AgentPreflight, AppContext, PreflightError};
 /// Warn when the SQLite WAL grows beyond this size.
 const WAL_WARN_BYTES: u64 = 64 * 1024 * 1024;
 
-fn wal_warning_threshold_exceeded(wal_bytes: u64) -> bool {
-    wal_bytes >= WAL_WARN_BYTES
+fn wal_warning_threshold_exceeded(wal_bytes: u64, threshold: u64) -> bool {
+    wal_bytes >= threshold
+}
+
+fn vacuum_recommended(page_count: i64, freelist_count: i64) -> bool {
+    page_count > 0 && freelist_count > 0 && (freelist_count as f64 / page_count as f64) >= 0.25
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +63,7 @@ impl Check {
     }
 }
 
-pub fn execute(ctx: &AppContext, strict: bool) -> anyhow::Result<()> {
+pub fn execute(ctx: &AppContext, strict: bool, json: bool) -> anyhow::Result<()> {
     let mut checks = Vec::new();
     checks.push(check_home(&ctx.root_dir));
 
@@ -143,22 +147,45 @@ pub fn execute(ctx: &AppContext, strict: bool) -> anyhow::Result<()> {
     let warnings = checks.iter().filter(|c| c.status == Status::Warn).count();
     let ok = checks.iter().filter(|c| c.status == Status::Ok).count();
 
-    println!("larkline doctor\n");
-    for check in &checks {
-        let mark = match check.status {
-            Status::Ok => "✓",
-            Status::Warn => "!",
-            Status::Fail => "✗",
-        };
-        println!("  {mark} {:<15} {}", check.name, check.detail);
+    if json {
+        let payload = serde_json::json!({
+            "ok": failures == 0,
+            "strict": strict,
+            "checks": checks.iter().map(|check| serde_json::json!({
+                "name": check.name,
+                "status": match check.status {
+                    Status::Ok => "ok",
+                    Status::Warn => "warn",
+                    Status::Fail => "fail",
+                },
+                "detail": check.detail,
+            })).collect::<Vec<_>>(),
+            "summary": {
+                "total": checks.len(),
+                "ok": ok,
+                "warnings": warnings,
+                "failures": failures,
+            }
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!("larkline doctor\n");
+        for check in &checks {
+            let mark = match check.status {
+                Status::Ok => "✓",
+                Status::Warn => "!",
+                Status::Fail => "✗",
+            };
+            println!("  {mark} {:<15} {}", check.name, check.detail);
+        }
+        println!(
+            "\n{} check(s): {} ok, {} warning, {} failure",
+            checks.len(),
+            ok,
+            warnings,
+            failures
+        );
     }
-    println!(
-        "\n{} check(s): {} ok, {} warning, {} failure",
-        checks.len(),
-        ok,
-        warnings,
-        failures
-    );
 
     if failures > 0 {
         anyhow::bail!("{failures} problem(s) found");
@@ -456,27 +483,35 @@ fn check_runtime_store(ctx: &AppContext) -> Check {
         .profile()
         .map(larkline_core::application::retention::DurableCleanupPolicy::from_profile)
         .unwrap_or_default();
-    let (session_cutoff, outbox_cutoff, inbound_cutoff) =
+    let (session_cutoff, outbox_cutoff, inbound_cutoff, operations_cutoff) =
         cleanup_policy.cutoffs(chrono::Utc::now());
     let cleanup_label = if !cleanup_policy.is_enabled() {
         "disabled".to_string()
     } else {
         let policy = format!(
-            "{}d/{}d/{}d max_batch={} startup={}",
+            "{}d/{}d/{}d/{}d max_batch={} startup={}",
             cleanup_policy.session_days,
             cleanup_policy.outbox_days,
+            cleanup_policy.operations_days,
             cleanup_policy.inbound_days,
             cleanup_policy.max_batch,
             cleanup_policy.on_startup
         );
-        match store.cleanup_preview(session_cutoff, outbox_cutoff, inbound_cutoff, false) {
+        match store.cleanup_preview(
+            session_cutoff,
+            outbox_cutoff,
+            inbound_cutoff,
+            operations_cutoff,
+            false,
+        ) {
             Ok(report) => format!(
-                "policy={} sessions={} top_sessions={} outbox={} outbox_ops={} inbound={} messages={} skipped_sessions={}",
+                "policy={} sessions={} top_sessions={} outbox={} outbox_ops={} interaction_ops={} inbound={} messages={} skipped_sessions={}",
                 policy,
                 report.sessions,
                 report.top_level_sessions,
                 report.outbox,
                 report.outbox_operations,
+                report.interaction_operations,
                 report.inbound_messages,
                 report.messages,
                 report.skipped_sessions
@@ -512,23 +547,44 @@ fn check_runtime_store(ctx: &AppContext) -> Check {
         Err(error) => (format!("error({error})"), false),
     };
     let size_label = format!(
-        "db={}B wal={}B pages={}x{} mode={}",
+        "db={}B wal={}B pages={}x{} free={} mode={}",
         diagnostics.database_bytes,
         diagnostics.wal_bytes,
         diagnostics.page_count,
         diagnostics.page_size,
+        diagnostics.freelist_count,
         diagnostics.journal_mode
     );
-    let mut maintenance_label = match &diagnostics.maintenance_last_at {
-        Some(at) => format!(
-            "at={at} ok={} summary={}",
-            diagnostics.maintenance_last_success.unwrap_or(false),
-            diagnostics
-                .maintenance_last_summary
-                .as_deref()
-                .unwrap_or("-")
-        ),
-        None => "never".to_string(),
+    let mut maintenance_label = if diagnostics.maintenance_tasks.is_empty() {
+        match &diagnostics.maintenance_last_at {
+            Some(at) => format!(
+                "at={at} ok={} summary={}",
+                diagnostics.maintenance_last_success.unwrap_or(false),
+                diagnostics
+                    .maintenance_last_summary
+                    .as_deref()
+                    .unwrap_or("-")
+            ),
+            None => "never".to_string(),
+        }
+    } else {
+        diagnostics
+            .maintenance_tasks
+            .iter()
+            .map(|task| {
+                format!(
+                    "{}:at={} ok={} ms={} summary={}",
+                    task.task,
+                    task.last_run_at.as_deref().unwrap_or("-"),
+                    task.last_success.unwrap_or(false),
+                    task.duration_ms
+                        .map(|ms| ms.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    task.last_summary.as_deref().unwrap_or("-")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
     };
     if let Some(owner) = diagnostics.maintenance_lease_owner.as_deref() {
         maintenance_label.push_str(&format!(
@@ -540,9 +596,18 @@ fn check_runtime_store(ctx: &AppContext) -> Check {
                 .unwrap_or("-")
         ));
     }
-    let wal_warning = wal_warning_threshold_exceeded(diagnostics.wal_bytes);
+    let wal_threshold = ctx
+        .profile()
+        .and_then(|profile| profile.preferences.as_ref())
+        .and_then(|preferences| preferences.wal_warn_bytes)
+        .unwrap_or(WAL_WARN_BYTES);
+    let wal_warning = wal_warning_threshold_exceeded(diagnostics.wal_bytes, wal_threshold);
     if wal_warning {
-        maintenance_label.push_str(&format!(" WAL>{}B", WAL_WARN_BYTES));
+        maintenance_label.push_str(&format!(" WAL>{wal_threshold}B"));
+    }
+    let vacuum_advice = vacuum_recommended(diagnostics.page_count, diagnostics.freelist_count);
+    if vacuum_advice {
+        maintenance_label.push_str(" vacuum_recommended");
     }
     let detail = format!(
         "SQLite: {} · schema {}/{} · verify={} · {size_label} · maintenance={maintenance_label} · outbox pending={} retry={} sending={} dead_letter={} oldest={} · interactions pending={} oldest={} · unknown turns={} ids={} · dead_letter_recent={} · event retention={} · cleanup={}",
@@ -566,7 +631,7 @@ fn check_runtime_store(ctx: &AppContext) -> Check {
     if diagnostics.schema_version != diagnostics.expected_schema_version || !verify_ok {
         return Check::fail("runtime store", detail);
     }
-    if wal_warning {
+    if wal_warning || vacuum_advice {
         return Check::warn("runtime store", detail);
     }
     Check::ok("runtime store", detail)
@@ -971,8 +1036,24 @@ mod strict_tests {
 
     #[test]
     fn wal_warning_threshold_is_boundary_inclusive() {
-        assert!(!wal_warning_threshold_exceeded(WAL_WARN_BYTES - 1));
-        assert!(wal_warning_threshold_exceeded(WAL_WARN_BYTES));
+        assert!(!wal_warning_threshold_exceeded(
+            WAL_WARN_BYTES - 1,
+            WAL_WARN_BYTES
+        ));
+        assert!(wal_warning_threshold_exceeded(
+            WAL_WARN_BYTES,
+            WAL_WARN_BYTES
+        ));
+        assert!(wal_warning_threshold_exceeded(2048, 1024));
+        assert!(!wal_warning_threshold_exceeded(1023, 1024));
+    }
+
+    #[test]
+    fn vacuum_recommendation_triggers_at_quarter_free_pages() {
+        assert!(!vacuum_recommended(0, 10));
+        assert!(!vacuum_recommended(100, 24));
+        assert!(vacuum_recommended(100, 25));
+        assert!(vacuum_recommended(10, 5));
     }
 
     #[test]

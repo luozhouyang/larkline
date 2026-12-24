@@ -258,6 +258,19 @@ fn outbox_operations_count(
     .map_err(|err| RepositoryError::new(format!("cleanup outbox operations count: {err}")))
 }
 
+fn interaction_operations_count(
+    conn: &Connection,
+    cutoff: DateTime<Utc>,
+) -> Result<usize, RepositoryError> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM interaction_operations WHERE created_at < ?1",
+        params![codec::fmt_ts(cutoff)],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|count| count.max(0) as usize)
+    .map_err(|err| RepositoryError::new(format!("cleanup interaction operations count: {err}")))
+}
+
 fn inbound_count(conn: &Connection, cutoff: DateTime<Utc>) -> Result<usize, RepositoryError> {
     conn.query_row(
         "SELECT COUNT(*) FROM inbound_messages WHERE received_at < ?1",
@@ -278,8 +291,6 @@ fn orphan_counts(conn: &Connection) -> Result<usize, RepositoryError> {
         "SELECT COUNT(*) FROM turn_origins WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_origins.turn_id)",
         "SELECT COUNT(*) FROM turn_reconciliations WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_reconciliations.turn_id)",
         "SELECT COUNT(*) FROM turn_final_replies WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_final_replies.turn_id)",
-        "SELECT COUNT(*) FROM outbox_operations WHERE NOT EXISTS (SELECT 1 FROM outbox o WHERE o.id = outbox_operations.outbox_id)",
-        "SELECT COUNT(*) FROM interaction_operations WHERE NOT EXISTS (SELECT 1 FROM pending_interactions i WHERE i.id = interaction_operations.interaction_id)",
     ] {
         total += conn
             .query_row(sql, [], |row| row.get::<_, i64>(0))
@@ -299,8 +310,6 @@ fn delete_orphan_rows(tx: &rusqlite::Transaction<'_>) -> Result<usize, Repositor
         "DELETE FROM turn_origins WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_origins.turn_id)",
         "DELETE FROM turn_reconciliations WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_reconciliations.turn_id)",
         "DELETE FROM turn_final_replies WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_final_replies.turn_id)",
-        "DELETE FROM outbox_operations WHERE NOT EXISTS (SELECT 1 FROM outbox o WHERE o.id = outbox_operations.outbox_id)",
-        "DELETE FROM interaction_operations WHERE NOT EXISTS (SELECT 1 FROM pending_interactions i WHERE i.id = interaction_operations.interaction_id)",
     ] {
         total += tx
             .execute(sql, [])
@@ -315,6 +324,7 @@ pub(crate) fn cleanup_before(
     session_cutoff: Option<DateTime<Utc>>,
     outbox_cutoff: Option<DateTime<Utc>>,
     inbound_cutoff: Option<DateTime<Utc>>,
+    operations_cutoff: Option<DateTime<Utc>>,
     delete_audit: bool,
     dry_run: bool,
 ) -> Result<CleanupReport, RepositoryError> {
@@ -368,8 +378,12 @@ pub(crate) fn cleanup_before(
         Some(cutoff) => settled_outbox_count(conn, cutoff)?,
         None => 0,
     };
-    let projected_outbox_operations = match outbox_cutoff {
+    let projected_outbox_operations = match operations_cutoff {
         Some(cutoff) => outbox_operations_count(conn, cutoff)?,
+        None => 0,
+    };
+    let projected_interaction_operations = match operations_cutoff {
+        Some(cutoff) => interaction_operations_count(conn, cutoff)?,
         None => 0,
     };
     let projected_inbound = match inbound_cutoff {
@@ -389,6 +403,7 @@ pub(crate) fn cleanup_before(
             inbound_messages: projected_inbound,
             outbox: projected_outbox,
             outbox_operations: projected_outbox_operations,
+            interaction_operations: projected_interaction_operations,
             turn_origins: projected_turn_origins,
             turn_reconciliations: projected_turn_reconciliations,
             turn_final_replies: projected_turn_final_replies,
@@ -490,13 +505,23 @@ pub(crate) fn cleanup_before(
             .map_err(|err| RepositoryError::new(format!("cleanup outbox: {err}")))?,
         None => 0,
     };
-    let deleted_outbox_operations = match outbox_cutoff {
+    let deleted_outbox_operations = match operations_cutoff {
         Some(cutoff) => tx
             .execute(
                 "DELETE FROM outbox_operations WHERE created_at < ?1",
                 params![codec::fmt_ts(cutoff)],
             )
             .map_err(|err| RepositoryError::new(format!("cleanup outbox operations: {err}")))?,
+        None => 0,
+    };
+    let deleted_interaction_operations = match operations_cutoff {
+        Some(cutoff) => {
+            tx.execute(
+                "DELETE FROM interaction_operations WHERE created_at < ?1",
+                params![codec::fmt_ts(cutoff)],
+            )
+            .map_err(|err| RepositoryError::new(format!("cleanup interaction operations: {err}")))?
+        }
         None => 0,
     };
     let deleted_inbound = match inbound_cutoff {
@@ -522,6 +547,7 @@ pub(crate) fn cleanup_before(
         inbound_messages: deleted_inbound,
         outbox: deleted_outbox,
         outbox_operations: deleted_outbox_operations,
+        interaction_operations: deleted_interaction_operations,
         turn_origins: deleted_turn_origins,
         turn_reconciliations: deleted_turn_reconciliations,
         turn_final_replies: deleted_turn_final_replies,
@@ -539,84 +565,59 @@ pub fn verify_integrity(
     let quick_check: String = conn
         .query_row("PRAGMA quick_check", [], |row| row.get(0))
         .map_err(sql_err)?;
-    let orphan_events: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM events e \
-             LEFT JOIN agent_sessions a ON a.id = e.agent_session_id \
-             LEFT JOIN turns t ON t.id = e.turn_id \
-             WHERE a.id IS NULL OR (e.turn_id IS NOT NULL AND t.id IS NULL)",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(sql_err)?;
-    let orphan_turns: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM turns t \
-             LEFT JOIN agent_sessions a ON a.id = t.agent_session_id \
-             WHERE a.id IS NULL",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(sql_err)?;
-    let orphan_messages: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM messages m \
-             LEFT JOIN sessions s ON s.id = m.session_id \
-             WHERE s.id IS NULL AND NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.session_id = m.session_id)",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(sql_err)?;
-    let orphan_interactions: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM pending_interactions i \
-             LEFT JOIN turns t ON t.id = i.turn_id \
-             LEFT JOIN agent_sessions a ON a.id = i.agent_session_id \
-             WHERE t.id IS NULL OR a.id IS NULL",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(sql_err)?;
-    let orphan_turn_origins: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM turn_origins o \
-             LEFT JOIN turns t ON t.id = o.turn_id WHERE t.id IS NULL",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(sql_err)?;
-    let orphan_turn_reconciliations: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM turn_reconciliations r \
-             LEFT JOIN turns t ON t.id = r.turn_id WHERE t.id IS NULL",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(sql_err)?;
-    let orphan_turn_final_replies: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM turn_final_replies f \
-             LEFT JOIN turns t ON t.id = f.turn_id WHERE t.id IS NULL",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(sql_err)?;
-    let orphan_outbox_operations: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM outbox_operations o \
-             LEFT JOIN outbox b ON b.id = o.outbox_id WHERE b.id IS NULL",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(sql_err)?;
-    let orphan_interaction_operations: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM interaction_operations o \
-             LEFT JOIN pending_interactions i ON i.id = o.interaction_id WHERE i.id IS NULL",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(sql_err)?;
+    let tables_complete = validation.missing_tables.is_empty();
+    macro_rules! count_if_complete {
+        ($sql:expr) => {
+            if tables_complete {
+                conn.query_row($sql, [], |row| row.get(0))
+                    .map_err(sql_err)?
+            } else {
+                0i64
+            }
+        };
+    }
+    let orphan_events: i64 = count_if_complete!(
+        "SELECT COUNT(*) FROM events e \
+         LEFT JOIN agent_sessions a ON a.id = e.agent_session_id \
+         LEFT JOIN turns t ON t.id = e.turn_id \
+         WHERE a.id IS NULL OR (e.turn_id IS NOT NULL AND t.id IS NULL)"
+    );
+    let orphan_turns: i64 = count_if_complete!(
+        "SELECT COUNT(*) FROM turns t \
+         LEFT JOIN agent_sessions a ON a.id = t.agent_session_id \
+         WHERE a.id IS NULL"
+    );
+    let orphan_messages: i64 = count_if_complete!(
+        "SELECT COUNT(*) FROM messages m \
+         LEFT JOIN sessions s ON s.id = m.session_id \
+         WHERE s.id IS NULL AND NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.session_id = m.session_id)"
+    );
+    let orphan_interactions: i64 = count_if_complete!(
+        "SELECT COUNT(*) FROM pending_interactions i \
+         LEFT JOIN turns t ON t.id = i.turn_id \
+         LEFT JOIN agent_sessions a ON a.id = i.agent_session_id \
+         WHERE t.id IS NULL OR a.id IS NULL"
+    );
+    let orphan_turn_origins: i64 = count_if_complete!(
+        "SELECT COUNT(*) FROM turn_origins o \
+         LEFT JOIN turns t ON t.id = o.turn_id WHERE t.id IS NULL"
+    );
+    let orphan_turn_reconciliations: i64 = count_if_complete!(
+        "SELECT COUNT(*) FROM turn_reconciliations r \
+         LEFT JOIN turns t ON t.id = r.turn_id WHERE t.id IS NULL"
+    );
+    let orphan_turn_final_replies: i64 = count_if_complete!(
+        "SELECT COUNT(*) FROM turn_final_replies f \
+         LEFT JOIN turns t ON t.id = f.turn_id WHERE t.id IS NULL"
+    );
+    let detached_outbox_operations: i64 = count_if_complete!(
+        "SELECT COUNT(*) FROM outbox_operations o \
+         LEFT JOIN outbox b ON b.id = o.outbox_id WHERE b.id IS NULL"
+    );
+    let detached_interaction_operations: i64 = count_if_complete!(
+        "SELECT COUNT(*) FROM interaction_operations o \
+         LEFT JOIN pending_interactions i ON i.id = o.interaction_id WHERE i.id IS NULL"
+    );
     Ok(larkline_core::ports::durable::IntegrityReport {
         schema_ok: validation.is_ok(),
         schema_version: validation.version,
@@ -632,8 +633,8 @@ pub fn verify_integrity(
         orphan_turn_origins: orphan_turn_origins.max(0) as usize,
         orphan_turn_reconciliations: orphan_turn_reconciliations.max(0) as usize,
         orphan_turn_final_replies: orphan_turn_final_replies.max(0) as usize,
-        orphan_outbox_operations: orphan_outbox_operations.max(0) as usize,
-        orphan_interaction_operations: orphan_interaction_operations.max(0) as usize,
+        detached_outbox_operations: detached_outbox_operations.max(0) as usize,
+        detached_interaction_operations: detached_interaction_operations.max(0) as usize,
     })
 }
 
@@ -650,7 +651,7 @@ pub struct RepairReport {
     pub analyze_done: bool,
 }
 
-const ORPHAN_DELETE_ORDER: [&str; 10] = [
+const ORPHAN_DELETE_ORDER: [&str; 8] = [
     "DELETE FROM turn_origins WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_origins.turn_id)",
     "DELETE FROM turn_reconciliations WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_reconciliations.turn_id)",
     "DELETE FROM turn_final_replies WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_final_replies.turn_id)",
@@ -659,8 +660,6 @@ const ORPHAN_DELETE_ORDER: [&str; 10] = [
     "DELETE FROM events WHERE NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.id = events.agent_session_id) OR (turn_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = events.turn_id))",
     "DELETE FROM turns WHERE NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.id = turns.agent_session_id)",
     "DELETE FROM agent_sessions WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = agent_sessions.session_id)",
-    "DELETE FROM outbox_operations WHERE NOT EXISTS (SELECT 1 FROM outbox o WHERE o.id = outbox_operations.outbox_id)",
-    "DELETE FROM interaction_operations WHERE NOT EXISTS (SELECT 1 FROM pending_interactions i WHERE i.id = interaction_operations.interaction_id)",
 ];
 
 fn count_orphan_rows(conn: &Connection) -> Result<usize, RepositoryError> {

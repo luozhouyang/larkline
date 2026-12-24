@@ -2348,6 +2348,7 @@ impl DurableMaintenancePort for TestDurableStore {
         _session_cutoff: Option<chrono::DateTime<chrono::Utc>>,
         outbox_cutoff: Option<chrono::DateTime<chrono::Utc>>,
         _inbound_cutoff: Option<chrono::DateTime<chrono::Utc>>,
+        _operations_cutoff: Option<chrono::DateTime<chrono::Utc>>,
         delete_audit: bool,
         dry_run: bool,
     ) -> Result<CleanupReport, RepositoryError> {

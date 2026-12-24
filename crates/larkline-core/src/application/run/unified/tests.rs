@@ -1,0 +1,1180 @@
+use super::*;
+use crate::ports::agent_driver::{
+    AgentSessionHandle, ConfigSnapshot, SetConfigRequest, StartSessionRequest,
+};
+use crate::test_support::{TestAgentAdapter, TestBridge};
+use larkline_kernel::config::{AgentKind, Preferences, ProfileConfig};
+use larkline_kernel::domain::agent_event::{AgentEvent as Event, MessageRole};
+use larkline_kernel::domain::interaction::{PermissionOption, QuestionOption, UserQuestion};
+use larkline_kernel::domain::{
+    AgentAvailability, AgentCapabilities, AgentSessionRecordId, AgentTransport, ProviderDescriptor,
+    ProviderId, SessionId, TurnId,
+};
+use serde_json::json;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+struct EchoDriver {
+    sinks: Mutex<HashMap<SessionId, Arc<dyn AgentEventSink>>>,
+    ended_sessions: std::sync::atomic::AtomicUsize,
+    failure: Option<AgentError>,
+}
+
+impl EchoDriver {
+    fn new() -> Self {
+        Self {
+            sinks: Mutex::new(HashMap::new()),
+            ended_sessions: std::sync::atomic::AtomicUsize::new(0),
+            failure: None,
+        }
+    }
+
+    fn crashing(failure: AgentError) -> Self {
+        Self {
+            failure: Some(failure),
+            ..Self::new()
+        }
+    }
+
+    fn ended_sessions(&self) -> usize {
+        self.ended_sessions
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl crate::ports::agent_driver::AgentDriver for EchoDriver {
+    async fn describe(&self) -> Result<ProviderDescriptor, AgentError> {
+        Ok(ProviderDescriptor {
+            id: ProviderId::new(ProviderId::CLAUDE),
+            display_name: "Claude Code".into(),
+            version: Some("test-1".into()),
+            transport: AgentTransport::NativeStdio,
+            binary: PathBuf::from("/bin/true"),
+        })
+    }
+    async fn capabilities(
+        &self,
+        _context: &DriverContext,
+    ) -> Result<AgentCapabilities, AgentError> {
+        Ok(AgentCapabilities::from_availability(
+            AgentKind::Claude,
+            &AgentAvailability::available(PathBuf::from("/bin/true")),
+        ))
+    }
+    async fn start_session(
+        &self,
+        request: StartSessionRequest,
+    ) -> Result<AgentSessionHandle, AgentError> {
+        self.sinks.lock().unwrap().insert(
+            request.context.session_id.clone(),
+            Arc::clone(&request.event_sink),
+        );
+        Ok(AgentSessionHandle {
+            session_id: request.context.session_id.clone(),
+            agent_session_id: request.agent_session_id.clone(),
+            provider_id: ProviderId::new(ProviderId::CLAUDE),
+            transport: AgentTransport::NativeStdio,
+            native_session_id: Some("native-test-1".into()),
+        })
+    }
+    async fn resume_session(
+        &self,
+        _request: crate::ports::agent_driver::ResumeSessionRequest,
+    ) -> Result<AgentSessionHandle, AgentError> {
+        Err(AgentError::unsupported(
+            "resume not implemented by test driver",
+        ))
+    }
+    async fn end_session(&self, session: &AgentSessionHandle) -> Result<(), AgentError> {
+        self.sinks.lock().unwrap().remove(&session.session_id);
+        self.ended_sessions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    async fn send_message(
+        &self,
+        session: &AgentSessionHandle,
+        request: SendMessageRequest,
+    ) -> Result<crate::ports::agent_driver::TurnHandle, AgentError> {
+        // Emit synchronously into the unbounded sink; the run loop reads
+        // them after send_message returns.
+        let sink = self
+            .sinks
+            .lock()
+            .unwrap()
+            .get(&session.session_id)
+            .cloned()
+            .unwrap();
+        if let Some(error) = &self.failure {
+            let mut sequence = 0u64;
+            for event in [
+                Event::TurnStarted,
+                Event::TurnFailed {
+                    error: error.clone(),
+                },
+            ] {
+                sequence += 1;
+                sink.publish(AgentEventEnvelope {
+                    event_id: larkline_kernel::domain::EventId::new(format!(
+                        "evt-crash-{sequence}"
+                    )),
+                    session_id: session.session_id.clone(),
+                    agent_session_id: session.agent_session_id.clone(),
+                    turn_id: Some(request.turn_id.clone()),
+                    provider_id: session.provider_id.clone(),
+                    sequence,
+                    occurred_at: Utc::now(),
+                    event,
+                    native: None,
+                })
+                .await?;
+            }
+            return Ok(crate::ports::agent_driver::TurnHandle {
+                turn_id: request.turn_id,
+                session_id: session.session_id.clone(),
+                agent_session_id: session.agent_session_id.clone(),
+            });
+        }
+        let mut sequence = 0u64;
+        for event in [
+            Event::TurnStarted,
+            Event::MessageStarted {
+                message_id: Some("m1".into()),
+                role: MessageRole::Assistant,
+            },
+            Event::TextDelta {
+                message_id: Some("m1".into()),
+                text: "hello unified".into(),
+            },
+            Event::MessageCompleted {
+                message_id: Some("m1".into()),
+            },
+            Event::TurnCompleted,
+        ] {
+            sequence += 1;
+            sink.publish(AgentEventEnvelope {
+                event_id: larkline_kernel::domain::EventId::new(format!("evt-{sequence}")),
+                session_id: session.session_id.clone(),
+                agent_session_id: session.agent_session_id.clone(),
+                turn_id: Some(request.turn_id.clone()),
+                provider_id: session.provider_id.clone(),
+                sequence,
+                occurred_at: Utc::now(),
+                event,
+                native: None,
+            })
+            .await?;
+        }
+        Ok(crate::ports::agent_driver::TurnHandle {
+            turn_id: request.turn_id,
+            session_id: session.session_id.clone(),
+            agent_session_id: session.agent_session_id.clone(),
+        })
+    }
+    async fn cancel_turn(
+        &self,
+        _session: &AgentSessionHandle,
+        _turn: &crate::ports::agent_driver::TurnHandle,
+    ) -> Result<(), AgentError> {
+        Ok(())
+    }
+    async fn set_config(
+        &self,
+        _session: &AgentSessionHandle,
+        _request: SetConfigRequest,
+    ) -> Result<ConfigSnapshot, AgentError> {
+        Ok(ConfigSnapshot {
+            options: Vec::new(),
+        })
+    }
+    async fn shutdown(&self) -> Result<(), AgentError> {
+        Ok(())
+    }
+}
+
+struct EchoAdapter(Arc<EchoDriver>);
+
+#[async_trait]
+impl TestAgentAdapter for EchoAdapter {
+    fn kind(&self) -> AgentKind {
+        AgentKind::Claude
+    }
+    async fn availability(&self) -> AgentAvailability {
+        AgentAvailability::available(PathBuf::from("/bin/true"))
+    }
+    async fn capabilities(&self, _project: Option<&Path>) -> AgentCapabilities {
+        AgentCapabilities::from_availability(
+            AgentKind::Claude,
+            &AgentAvailability::available(PathBuf::from("/bin/true")),
+        )
+    }
+    async fn list_sessions(
+        &self,
+        _cwd: &Path,
+    ) -> Result<Vec<crate::ports::agent::AgentSessionSummary>, AgentError> {
+        Ok(Vec::new())
+    }
+    fn runtime_snapshot(
+        &self,
+        _project: Option<&Path>,
+        _session_id: Option<&str>,
+    ) -> crate::ports::agent::AgentRuntimeSnapshot {
+        crate::ports::agent::AgentRuntimeSnapshot::default()
+    }
+    fn driver(&self) -> Option<Arc<dyn crate::ports::agent_driver::AgentDriver>> {
+        Some(self.0.clone())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InteractionMode {
+    Permission,
+    Question,
+    Blocking,
+}
+
+struct InteractionDriver {
+    mode: InteractionMode,
+    sinks: Mutex<HashMap<SessionId, Arc<dyn AgentEventSink>>>,
+    turns: Mutex<HashMap<SessionId, TurnId>>,
+    sequence: std::sync::atomic::AtomicU64,
+    permission_decision: Mutex<Option<(String, PermissionDecision, Option<String>)>>,
+    question_response: Mutex<Option<KernelQuestionResponse>>,
+    canceled: std::sync::atomic::AtomicBool,
+    started: tokio::sync::Notify,
+}
+
+impl InteractionDriver {
+    fn new(mode: InteractionMode) -> Self {
+        Self {
+            mode,
+            sinks: Mutex::new(HashMap::new()),
+            turns: Mutex::new(HashMap::new()),
+            sequence: std::sync::atomic::AtomicU64::new(0),
+            permission_decision: Mutex::new(None),
+            question_response: Mutex::new(None),
+            canceled: std::sync::atomic::AtomicBool::new(false),
+            started: tokio::sync::Notify::new(),
+        }
+    }
+
+    async fn emit(
+        &self,
+        sink: &Arc<dyn AgentEventSink>,
+        session: &AgentSessionHandle,
+        turn_id: &TurnId,
+        event: Event,
+    ) -> Result<(), AgentError> {
+        let sequence = self
+            .sequence
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let envelope = AgentEventEnvelope {
+            event_id: larkline_kernel::domain::EventId::new(format!("interaction-evt-{sequence}")),
+            session_id: session.session_id.clone(),
+            agent_session_id: session.agent_session_id.clone(),
+            turn_id: Some(turn_id.clone()),
+            provider_id: session.provider_id.clone(),
+            sequence,
+            occurred_at: Utc::now(),
+            event,
+            native: None,
+        };
+        sink.publish(envelope).await
+    }
+
+    fn sink_for(&self, session: &AgentSessionHandle) -> Arc<dyn AgentEventSink> {
+        self.sinks
+            .lock()
+            .unwrap()
+            .get(&session.session_id)
+            .cloned()
+            .expect("session sink")
+    }
+
+    fn turn_for(&self, session: &AgentSessionHandle) -> TurnId {
+        self.turns
+            .lock()
+            .unwrap()
+            .get(&session.session_id)
+            .cloned()
+            .expect("active turn")
+    }
+
+    fn permission_request(
+        &self,
+        session: &AgentSessionHandle,
+        turn_id: &TurnId,
+    ) -> UnifiedPermissionRequest {
+        UnifiedPermissionRequest {
+            id: larkline_kernel::domain::InteractionId::new("perm-core-1"),
+            session_id: session.session_id.clone(),
+            agent_session_id: session.agent_session_id.clone(),
+            turn_id: turn_id.clone(),
+            provider_id: session.provider_id.clone(),
+            kind: larkline_kernel::domain::PermissionKind::Command,
+            title: "Run shell".into(),
+            description: Some("run a command".into()),
+            resource: None,
+            command: Some("echo hi".into()),
+            options: vec![
+                PermissionOption {
+                    id: "allow_once".into(),
+                    label: "Allow once".into(),
+                    kind: larkline_kernel::domain::PermissionOptionKind::AllowOnce,
+                    provider_option_id: Some("allow_once".into()),
+                    description: None,
+                },
+                PermissionOption {
+                    id: "reject_once".into(),
+                    label: "Deny".into(),
+                    kind: larkline_kernel::domain::PermissionOptionKind::RejectOnce,
+                    provider_option_id: Some("reject_once".into()),
+                    description: None,
+                },
+            ],
+            expires_at: None,
+        }
+    }
+
+    fn question_request(
+        &self,
+        session: &AgentSessionHandle,
+        turn_id: &TurnId,
+    ) -> UnifiedQuestionRequest {
+        UnifiedQuestionRequest {
+            id: larkline_kernel::domain::InteractionId::new("q-core-1"),
+            session_id: session.session_id.clone(),
+            agent_session_id: session.agent_session_id.clone(),
+            turn_id: turn_id.clone(),
+            provider_id: session.provider_id.clone(),
+            title: "Pick a fruit".into(),
+            questions: vec![UserQuestion {
+                id: "fruit".into(),
+                header: Some("Fruit".into()),
+                question: "Which fruit?".into(),
+                options: vec![
+                    QuestionOption {
+                        label: "Apple".into(),
+                        description: None,
+                    },
+                    QuestionOption {
+                        label: "Banana".into(),
+                        description: None,
+                    },
+                ],
+                multi_select: false,
+                is_other: false,
+                is_secret: false,
+            }],
+            expires_at: None,
+        }
+    }
+}
+
+#[async_trait]
+impl crate::ports::agent_driver::AgentDriver for InteractionDriver {
+    async fn describe(&self) -> Result<ProviderDescriptor, AgentError> {
+        Ok(ProviderDescriptor {
+            id: ProviderId::new(ProviderId::CLAUDE),
+            display_name: "Claude Code".into(),
+            version: Some("test-interaction".into()),
+            transport: AgentTransport::NativeStdio,
+            binary: PathBuf::from("/bin/true"),
+        })
+    }
+    async fn capabilities(
+        &self,
+        _context: &DriverContext,
+    ) -> Result<AgentCapabilities, AgentError> {
+        Ok(AgentCapabilities::from_availability(
+            AgentKind::Claude,
+            &AgentAvailability::available(PathBuf::from("/bin/true")),
+        ))
+    }
+    async fn start_session(
+        &self,
+        request: StartSessionRequest,
+    ) -> Result<AgentSessionHandle, AgentError> {
+        self.sinks.lock().unwrap().insert(
+            request.context.session_id.clone(),
+            Arc::clone(&request.event_sink),
+        );
+        Ok(AgentSessionHandle {
+            session_id: request.context.session_id.clone(),
+            agent_session_id: request.agent_session_id.clone(),
+            provider_id: ProviderId::new(ProviderId::CLAUDE),
+            transport: AgentTransport::NativeStdio,
+            native_session_id: Some("native-interaction-1".into()),
+        })
+    }
+    async fn resume_session(
+        &self,
+        _request: crate::ports::agent_driver::ResumeSessionRequest,
+    ) -> Result<AgentSessionHandle, AgentError> {
+        Err(AgentError::unsupported(
+            "resume not implemented by test driver",
+        ))
+    }
+    async fn send_message(
+        &self,
+        session: &AgentSessionHandle,
+        request: SendMessageRequest,
+    ) -> Result<crate::ports::agent_driver::TurnHandle, AgentError> {
+        self.turns
+            .lock()
+            .unwrap()
+            .insert(session.session_id.clone(), request.turn_id.clone());
+        let sink = self.sink_for(session);
+        self.emit(&sink, session, &request.turn_id, Event::TurnStarted)
+            .await?;
+        match self.mode {
+            InteractionMode::Permission => {
+                let request = self.permission_request(session, &request.turn_id);
+                self.emit(
+                    &sink,
+                    session,
+                    &request.turn_id.clone(),
+                    Event::PermissionRequested { request },
+                )
+                .await?;
+            }
+            InteractionMode::Question => {
+                let request = self.question_request(session, &request.turn_id);
+                self.emit(
+                    &sink,
+                    session,
+                    &request.turn_id.clone(),
+                    Event::QuestionRequested { request },
+                )
+                .await?;
+            }
+            InteractionMode::Blocking => {
+                self.emit(
+                    &sink,
+                    session,
+                    &request.turn_id,
+                    Event::TextDelta {
+                        message_id: Some("partial".into()),
+                        text: "partial answer".into(),
+                    },
+                )
+                .await?;
+                self.started.notify_one();
+            }
+        }
+        Ok(crate::ports::agent_driver::TurnHandle {
+            turn_id: request.turn_id,
+            session_id: session.session_id.clone(),
+            agent_session_id: session.agent_session_id.clone(),
+        })
+    }
+    async fn cancel_turn(
+        &self,
+        _session: &AgentSessionHandle,
+        _turn: &crate::ports::agent_driver::TurnHandle,
+    ) -> Result<(), AgentError> {
+        self.canceled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    async fn respond_permission(
+        &self,
+        session: &AgentSessionHandle,
+        request_id: &str,
+        decision: PermissionDecision,
+        provider_option_id: Option<String>,
+    ) -> Result<(), AgentError> {
+        *self.permission_decision.lock().unwrap() =
+            Some((request_id.to_string(), decision.clone(), provider_option_id));
+        let turn_id = self.turn_for(session);
+        let sink = self.sink_for(session);
+        self.emit(
+            &sink,
+            session,
+            &turn_id,
+            Event::TextDelta {
+                message_id: Some("permission-answer".into()),
+                text: "permission allowed".into(),
+            },
+        )
+        .await?;
+        self.emit(&sink, session, &turn_id, Event::TurnCompleted)
+            .await
+    }
+    async fn respond_question(
+        &self,
+        session: &AgentSessionHandle,
+        response: KernelQuestionResponse,
+    ) -> Result<(), AgentError> {
+        *self.question_response.lock().unwrap() = Some(response);
+        let turn_id = self.turn_for(session);
+        let sink = self.sink_for(session);
+        self.emit(
+            &sink,
+            session,
+            &turn_id,
+            Event::TextDelta {
+                message_id: Some("question-answer".into()),
+                text: "question answered".into(),
+            },
+        )
+        .await?;
+        self.emit(&sink, session, &turn_id, Event::TurnCompleted)
+            .await
+    }
+    async fn set_config(
+        &self,
+        _session: &AgentSessionHandle,
+        _request: SetConfigRequest,
+    ) -> Result<ConfigSnapshot, AgentError> {
+        Ok(ConfigSnapshot {
+            options: Vec::new(),
+        })
+    }
+    async fn shutdown(&self) -> Result<(), AgentError> {
+        Ok(())
+    }
+}
+
+struct InteractionAdapter(Arc<InteractionDriver>);
+
+#[async_trait]
+impl TestAgentAdapter for InteractionAdapter {
+    fn kind(&self) -> AgentKind {
+        AgentKind::Claude
+    }
+    async fn availability(&self) -> AgentAvailability {
+        AgentAvailability::available(PathBuf::from("/bin/true"))
+    }
+    async fn capabilities(&self, _project: Option<&Path>) -> AgentCapabilities {
+        AgentCapabilities::from_availability(
+            AgentKind::Claude,
+            &AgentAvailability::available(PathBuf::from("/bin/true")),
+        )
+    }
+    async fn list_sessions(
+        &self,
+        _cwd: &Path,
+    ) -> Result<Vec<crate::ports::agent::AgentSessionSummary>, AgentError> {
+        Ok(Vec::new())
+    }
+    fn runtime_snapshot(
+        &self,
+        _project: Option<&Path>,
+        _session_id: Option<&str>,
+    ) -> crate::ports::agent::AgentRuntimeSnapshot {
+        crate::ports::agent::AgentRuntimeSnapshot::default()
+    }
+    fn driver(&self) -> Option<Arc<dyn crate::ports::agent_driver::AgentDriver>> {
+        Some(self.0.clone())
+    }
+}
+
+fn interaction_bridge(
+    root: &Path,
+    mode: InteractionMode,
+) -> (Arc<TestBridge>, Arc<InteractionDriver>) {
+    let mut profile = ProfileConfig::new(
+        AgentKind::Claude,
+        "cli_test_app",
+        larkline_kernel::config::SecretInput::Plain("secret".into()),
+        larkline_kernel::config::TenantBrand::Feishu,
+    );
+    profile.preferences = Some(Preferences {
+        message_reply: Some(larkline_kernel::config::MessageReplyMode::Text),
+        message_reply_migrated: Some(true),
+        ..Default::default()
+    });
+    let bridge = TestBridge::new(root, profile);
+    let driver = Arc::new(InteractionDriver::new(mode));
+    bridge
+        .agent_registry()
+        .register(Arc::new(InteractionAdapter(driver.clone())));
+    (bridge, driver)
+}
+
+fn test_message(id: &str, chat: &str) -> InboundMessage {
+    serde_json::from_value(json!({
+        "message_id": id,
+        "chat_id": chat,
+        "chat_type": "p2p",
+        "sender_id": "ou_user",
+        "sender": { "open_id": "ou_user", "sender_type": "user" },
+        "text": "hi",
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn unified_run_roundtrips_permission_and_question_and_persists_status() {
+    use crate::ports::durable::InteractionRepository;
+
+    let root = tempfile::tempdir().unwrap();
+    let (bridge, driver) = interaction_bridge(root.path(), InteractionMode::Permission);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let interrupt = Arc::new(super::super::RunInterrupt::default());
+    let run = tokio::spawn(bridge.core.clone().run_batch(
+        vec![test_message("om_perm", "oc_perm")],
+        interrupt,
+        bridge.core.scope_generation("oc_perm"),
+        1,
+        "ou_user".into(),
+        rx,
+    ));
+    // The production card callback resolves the persisted interaction
+    // before forwarding the decision to the live run. Wait for the
+    // handler to persist it, then perform the same resolution.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(interaction) = InteractionRepository::get(
+            bridge.durable.as_ref(),
+            &larkline_kernel::domain::InteractionId::new("perm-core-1"),
+        )
+        .await
+        .unwrap()
+            && interaction.status == larkline_kernel::domain::InteractionStatus::Pending
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "permission was not persisted"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let resolution = bridge
+        .core
+        .permissions
+        .resolve_permission(
+            &larkline_kernel::domain::InteractionId::new("perm-core-1"),
+            "ou_user",
+            PermissionDecision::AllowOnce,
+            Some("allow_once"),
+        )
+        .await
+        .unwrap();
+    assert!(resolution.applied);
+    tx.send(InteractionDecision::Permission {
+        request_id: "perm-core-1".into(),
+        decision: resolution.decision,
+        provider_option_id: resolution.provider_option_id,
+        by: "ou_user".into(),
+    })
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("permission run timed out")
+        .expect("run task")
+        .expect("permission run");
+    let recorded = driver.permission_decision.lock().unwrap().clone().unwrap();
+    assert_eq!(recorded.0, "perm-core-1");
+    assert_eq!(recorded.1, PermissionDecision::AllowOnce);
+    assert_eq!(recorded.2.as_deref(), Some("allow_once"));
+    let interaction = InteractionRepository::get(
+        bridge.durable.as_ref(),
+        &larkline_kernel::domain::InteractionId::new("perm-core-1"),
+    )
+    .await
+    .unwrap()
+    .expect("permission interaction persisted");
+    assert_eq!(
+        interaction.status,
+        larkline_kernel::domain::InteractionStatus::Responded
+    );
+    assert_eq!(bridge.durable.turn_statuses(), vec![TurnStatus::Completed]);
+    let deliveries = bridge.delivered_outbox();
+    assert_eq!(deliveries.len(), 1);
+    assert!(
+        deliveries[0].payload["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("permission allowed"))
+    );
+
+    let root = tempfile::tempdir().unwrap();
+    let (bridge, driver) = interaction_bridge(root.path(), InteractionMode::Question);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let interrupt = Arc::new(super::super::RunInterrupt::default());
+    let run = tokio::spawn(bridge.core.clone().run_batch(
+        vec![test_message("om_question", "oc_question")],
+        interrupt,
+        bridge.core.scope_generation("oc_question"),
+        2,
+        "ou_user".into(),
+        rx,
+    ));
+    tx.send(InteractionDecision::Question {
+        request_id: "q-core-1".into(),
+        question_index: 0,
+        option_index: 1,
+        submit: false,
+        texts: Vec::new(),
+        by: "ou_user".into(),
+    })
+    .unwrap();
+    tx.send(InteractionDecision::Question {
+        request_id: "q-core-1".into(),
+        question_index: 0,
+        option_index: 1,
+        submit: true,
+        texts: Vec::new(),
+        by: "ou_user".into(),
+    })
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("question run timed out")
+        .expect("run task")
+        .expect("question run");
+    let response = driver.question_response.lock().unwrap().clone().unwrap();
+    assert_eq!(response.answers[0].question_id, "fruit");
+    assert_eq!(response.answers[0].answers, vec!["Banana"]);
+    let interaction = InteractionRepository::get(
+        bridge.durable.as_ref(),
+        &larkline_kernel::domain::InteractionId::new("q-core-1"),
+    )
+    .await
+    .unwrap()
+    .expect("question interaction persisted");
+    assert_eq!(
+        interaction.status,
+        larkline_kernel::domain::InteractionStatus::Responded
+    );
+    assert_eq!(bridge.durable.turn_statuses(), vec![TurnStatus::Completed]);
+    assert!(
+        bridge.delivered_outbox()[0].payload["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("question answered"))
+    );
+}
+
+#[tokio::test]
+async fn unified_run_cancellation_preserves_partial_answer_and_cancels_turn() {
+    let root = tempfile::tempdir().unwrap();
+    let (bridge, driver) = interaction_bridge(root.path(), InteractionMode::Blocking);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    drop(tx);
+    let interrupt = Arc::new(super::super::RunInterrupt::default());
+    let run = tokio::spawn(bridge.core.clone().run_batch(
+        vec![test_message("om_cancel", "oc_cancel")],
+        Arc::clone(&interrupt),
+        bridge.core.scope_generation("oc_cancel"),
+        3,
+        "ou_user".into(),
+        rx,
+    ));
+    tokio::time::timeout(Duration::from_secs(5), driver.started.notified())
+        .await
+        .expect("driver did not start");
+    interrupt.request();
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("cancel run timed out")
+        .expect("run task")
+        .expect("cancel run");
+    assert!(driver.canceled.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(bridge.durable.turn_statuses(), vec![TurnStatus::Cancelled]);
+    let deliveries = bridge.delivered_outbox();
+    assert_eq!(deliveries.len(), 1);
+    let text = deliveries[0].payload["text"].as_str().unwrap_or_default();
+    assert!(text.contains("partial answer"), "{text}");
+}
+
+#[tokio::test]
+async fn unified_run_persists_events_turn_outbox_and_native_session() {
+    let root = tempfile::tempdir().unwrap();
+    let mut profile = ProfileConfig::new(
+        AgentKind::Claude,
+        "cli_test_app",
+        larkline_kernel::config::SecretInput::Plain("secret".into()),
+        larkline_kernel::config::TenantBrand::Feishu,
+    );
+    profile.preferences = Some(Preferences {
+        message_reply: Some(larkline_kernel::config::MessageReplyMode::Text),
+        message_reply_migrated: Some(true),
+        ..Default::default()
+    });
+    let bridge = TestBridge::new(root.path(), profile);
+    let driver = Arc::new(EchoDriver::new());
+    bridge
+        .agent_registry()
+        .register(Arc::new(EchoAdapter(driver.clone())));
+    let message: InboundMessage = serde_json::from_value(json!({
+        "message_id": "om_live_1",
+        "chat_id": "oc_live",
+        "chat_type": "p2p",
+        "sender_id": "ou_user",
+        "sender": { "open_id": "ou_user", "sender_type": "user" },
+        "text": "hi",
+    }))
+    .unwrap();
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let interrupt = Arc::new(super::super::RunInterrupt::default());
+    bridge
+        .core
+        .clone()
+        .run_batch(
+            vec![message],
+            interrupt,
+            bridge.core.scope_generation("oc_live"),
+            7,
+            "ou_user".into(),
+            rx,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(bridge.durable.turn_count(), 1);
+    assert_eq!(bridge.durable.turn_statuses(), vec![TurnStatus::Completed]);
+    assert!(bridge.durable.event_count() >= 5);
+    let deliveries = bridge.delivered_outbox();
+    assert_eq!(deliveries.len(), 1);
+    assert!(
+        deliveries[0].payload["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("hello unified")),
+        "{:?}",
+        deliveries[0].payload
+    );
+    let snapshots = bridge.durable.final_replies();
+    assert_eq!(snapshots.len(), 1, "final reply snapshot must be persisted");
+    assert!(
+        snapshots[0].1["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("hello unified")),
+        "{:?}",
+        snapshots[0].1
+    );
+    let session = bridge
+        .durable
+        .agent_session(&AgentSessionRecordId::new("agent-session:oc_live:claude"))
+        .expect("agent session persisted");
+    assert_eq!(session.native_session_id.as_deref(), Some("native-test-1"));
+    assert_eq!(driver.ended_sessions(), 1, "core run must end its session");
+}
+
+#[tokio::test]
+async fn duplicate_idempotency_turn_is_rejected() {
+    let root = tempfile::tempdir().unwrap();
+    let mut profile = ProfileConfig::new(
+        AgentKind::Claude,
+        "cli_test_app",
+        larkline_kernel::config::SecretInput::Plain("secret".into()),
+        larkline_kernel::config::TenantBrand::Feishu,
+    );
+    profile.preferences = Some(Preferences {
+        message_reply: Some(larkline_kernel::config::MessageReplyMode::Text),
+        message_reply_migrated: Some(true),
+        ..Default::default()
+    });
+    let bridge = TestBridge::new(root.path(), profile);
+    let driver = Arc::new(EchoDriver::new());
+    bridge
+        .agent_registry()
+        .register(Arc::new(EchoAdapter(driver)));
+    let message: InboundMessage = serde_json::from_value(json!({
+        "message_id": "om_dup",
+        "chat_id": "oc_dup",
+        "chat_type": "p2p",
+        "sender_id": "ou_user",
+        "sender": { "open_id": "ou_user", "sender_type": "user" },
+        "text": "hi",
+    }))
+    .unwrap();
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let interrupt = Arc::new(super::super::RunInterrupt::default());
+    bridge
+        .core
+        .clone()
+        .run_batch(
+            vec![message.clone()],
+            Arc::clone(&interrupt),
+            bridge.core.scope_generation("oc_dup"),
+            1,
+            "ou_user".into(),
+            rx,
+        )
+        .await
+        .unwrap();
+    let (_tx2, rx2) = tokio::sync::mpsc::unbounded_channel();
+    bridge
+        .core
+        .clone()
+        .run_batch(
+            vec![message],
+            interrupt,
+            bridge.core.scope_generation("oc_dup"),
+            2,
+            "ou_user".into(),
+            rx2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        bridge.durable.turn_count(),
+        1,
+        "duplicate run idempotency key must not create or execute another turn"
+    );
+    assert_eq!(bridge.delivered_outbox().len(), 1);
+}
+#[tokio::test]
+async fn unified_run_retries_transient_outbox_failure_without_losing_reply() {
+    use crate::ports::durable::OutboxRepository;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut profile = ProfileConfig::new(
+        AgentKind::Claude,
+        "cli_test_app",
+        larkline_kernel::config::SecretInput::Plain("secret".into()),
+        larkline_kernel::config::TenantBrand::Feishu,
+    );
+    profile.preferences = Some(Preferences {
+        message_reply: Some(larkline_kernel::config::MessageReplyMode::Text),
+        message_reply_migrated: Some(true),
+        ..Default::default()
+    });
+    let bridge = TestBridge::new(root.path(), profile);
+    let driver = Arc::new(EchoDriver::new());
+    bridge
+        .agent_registry()
+        .register(Arc::new(EchoAdapter(driver)));
+    bridge.outbox_transport.fail_next(1);
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let interrupt = Arc::new(super::super::RunInterrupt::default());
+    bridge
+        .core
+        .clone()
+        .run_batch(
+            vec![test_message("om_outbox", "oc_outbox")],
+            interrupt,
+            bridge.core.scope_generation("oc_outbox"),
+            4,
+            "ou_user".into(),
+            rx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(bridge.durable.turn_statuses(), vec![TurnStatus::Completed]);
+    assert!(bridge.delivered_outbox().is_empty());
+    assert_eq!(
+        OutboxRepository::pending_count(bridge.durable.as_ref())
+            .await
+            .unwrap(),
+        1,
+        "failed delivery must remain durable for retry"
+    );
+
+    let due = OutboxRepository::due(
+        bridge.durable.as_ref(),
+        Utc::now() + chrono::Duration::seconds(10),
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(due.len(), 1);
+    OutboxRepository::mark_retry(
+        bridge.durable.as_ref(),
+        &due[0].id,
+        1,
+        Utc::now() - chrono::Duration::seconds(1),
+        "made due for test",
+    )
+    .await
+    .unwrap();
+    let report = bridge.core.dispatch_outbox_due().await.unwrap();
+    assert_eq!(report.sent, 1);
+    let deliveries = bridge.delivered_outbox();
+    assert_eq!(deliveries.len(), 1);
+    assert!(
+        deliveries[0].payload["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("hello unified"))
+    );
+    assert_eq!(
+        OutboxRepository::pending_count(bridge.durable.as_ref())
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn unified_runtime_store_recovery_marks_inflight_unknown_without_replay() {
+    use crate::application::durable_runtime::{BeginRun, DurableRuntime};
+    use crate::application::recovery::{RecoveryManager, UnknownProviderInspector};
+    use crate::ports::durable::{
+        AgentSessionRepository, EventRepository, InboundMessageRepository, InteractionRepository,
+        OutboxRepository, TurnRepository,
+    };
+    use larkline_kernel::domain::agent_event::AgentEvent as Event;
+    use larkline_kernel::domain::{AgentTransport, EventId};
+
+    let root = tempfile::tempdir().unwrap();
+    let (bridge, _) = interaction_bridge(root.path(), InteractionMode::Blocking);
+    let turns: Arc<dyn TurnRepository> = bridge.durable.clone();
+    let events: Arc<dyn EventRepository> = bridge.durable.clone();
+    let interactions: Arc<dyn InteractionRepository> = bridge.durable.clone();
+    let outbox: Arc<dyn OutboxRepository> = bridge.durable.clone();
+    let agent_sessions: Arc<dyn AgentSessionRepository> = bridge.durable.clone();
+    let inbound: Arc<dyn InboundMessageRepository> = bridge.durable.clone();
+    let durable = DurableRuntime::new(
+        Arc::clone(&turns),
+        events,
+        Arc::clone(&interactions),
+        Arc::clone(&outbox),
+        Arc::clone(&agent_sessions),
+        inbound,
+    );
+    let BeginRun::Active(mut run) = durable
+        .begin_run(
+            "oc_recovery",
+            AgentKind::Claude,
+            AgentTransport::NativeStdio,
+            root.path().to_path_buf(),
+            "message:om_recovery",
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("fresh idempotency key must create an active run");
+    };
+    run.record(AgentEventEnvelope {
+        event_id: EventId::new("recovery-evt-1"),
+        session_id: run.session_id().clone(),
+        agent_session_id: run.agent_session_id().clone(),
+        turn_id: Some(run.turn_id().clone()),
+        provider_id: run.provider_id().clone(),
+        sequence: 0,
+        occurred_at: Utc::now(),
+        event: Event::TurnStarted,
+        native: None,
+    })
+    .await
+    .unwrap();
+    let recovery = RecoveryManager::new(
+        turns,
+        interactions,
+        outbox,
+        agent_sessions,
+        Arc::new(UnknownProviderInspector),
+        Arc::new(larkline_kernel::ports::SystemClock),
+    );
+    let report = recovery.recover().await.unwrap();
+    assert_eq!(report.unknown_turns, 1);
+    assert_eq!(report.due_outbox, 0);
+    assert_eq!(bridge.durable.turn_statuses(), vec![TurnStatus::Unknown]);
+    let session = bridge
+        .durable
+        .agent_session(&AgentSessionRecordId::new(
+            "agent-session:oc_recovery:claude",
+        ))
+        .unwrap();
+    assert_eq!(session.status, AgentSessionStatus::Failed);
+    assert!(
+        bridge.delivered_outbox().is_empty(),
+        "recovery must not replay a prompt or deliver a fabricated reply"
+    );
+}
+
+#[tokio::test]
+async fn unified_run_records_process_exit_as_unknown_durable_turn() {
+    let root = tempfile::tempdir().unwrap();
+    let mut profile = ProfileConfig::new(
+        AgentKind::Claude,
+        "cli_test_app",
+        larkline_kernel::config::SecretInput::Plain("secret".into()),
+        larkline_kernel::config::TenantBrand::Feishu,
+    );
+    profile.preferences = Some(Preferences {
+        message_reply: Some(larkline_kernel::config::MessageReplyMode::Text),
+        message_reply_migrated: Some(true),
+        ..Default::default()
+    });
+    let bridge = TestBridge::new(root.path(), profile);
+    let driver = Arc::new(EchoDriver::crashing(AgentError::with_kind(
+        larkline_kernel::domain::error::AgentErrorKind::ProcessExited,
+        "fake provider crashed",
+    )));
+    bridge
+        .agent_registry()
+        .register(Arc::new(EchoAdapter(driver.clone())));
+    let message: InboundMessage = serde_json::from_value(json!({
+        "message_id": "om_crash_1",
+        "chat_id": "oc_crash",
+        "chat_type": "p2p",
+        "sender_id": "ou_user",
+        "sender": { "open_id": "ou_user", "sender_type": "user" },
+        "text": "hi",
+    }))
+    .unwrap();
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let interrupt = Arc::new(super::super::RunInterrupt::default());
+    bridge
+        .core
+        .clone()
+        .run_batch(
+            vec![message],
+            interrupt,
+            bridge.core.scope_generation("oc_crash"),
+            9,
+            "ou_user".into(),
+            rx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        bridge.durable.turn_statuses(),
+        vec![TurnStatus::Unknown],
+        "process exit must be recorded as Unknown, not Failed"
+    );
+    assert_eq!(driver.ended_sessions(), 1);
+}
+
+#[tokio::test]
+async fn doctor_echo_runs_opt_in_probe_without_durable_side_effects() {
+    let root = tempfile::tempdir().unwrap();
+    let mut profile = ProfileConfig::new(
+        AgentKind::Claude,
+        "cli_test_app",
+        larkline_kernel::config::SecretInput::Plain("secret".into()),
+        larkline_kernel::config::TenantBrand::Feishu,
+    );
+    profile.access = Some(crate::config::Access {
+        admins: vec!["ou_user".into()],
+        ..crate::config::Access::default()
+    });
+    let bridge = TestBridge::new(root.path(), profile);
+    let driver = Arc::new(EchoDriver::new());
+    bridge
+        .agent_registry()
+        .register(Arc::new(EchoAdapter(driver.clone())));
+    let message: InboundMessage = serde_json::from_value(json!({
+        "message_id": "om_doctor_echo",
+        "chat_id": "oc_doctor",
+        "chat_type": "group",
+        "sender_id": "ou_user",
+        "sender": { "open_id": "ou_user", "sender_type": "user" },
+        "text": "/doctor echo",
+    }))
+    .unwrap();
+    let before_turns = bridge.durable.turn_count();
+    let outcome = crate::application::commands::handle(&bridge.core, &message, "/doctor", "echo")
+        .await
+        .expect("doctor command handled");
+    assert!(
+        outcome
+            .reply
+            .contains("agent echo check: ok (hello unified)"),
+        "{}",
+        outcome.reply
+    );
+    assert_eq!(driver.ended_sessions(), 1);
+    assert_eq!(
+        bridge.durable.turn_count(),
+        before_turns,
+        "opt-in echo probe must not write a durable turn"
+    );
+}

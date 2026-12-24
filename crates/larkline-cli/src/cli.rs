@@ -71,6 +71,9 @@ pub struct DoctorArgs {
     /// Treat warnings as failures.
     #[arg(long)]
     pub strict: bool,
+    /// Emit machine-readable JSON instead of text.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -131,7 +134,11 @@ pub enum DbCommand {
         all_profiles: bool,
     },
     /// Verify SQLite schema, quick_check and orphan audit references.
-    Verify,
+    Verify {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Repair missing indexes and orphan audit rows, then refresh planner statistics.
     Repair {
         /// Count repairs without mutating the database.
@@ -140,6 +147,12 @@ pub enum DbCommand {
         /// Run VACUUM after a successful repair to reclaim free pages.
         #[arg(long)]
         vacuum: bool,
+        /// Recreate missing tables/indexes from current DDL before repairing rows.
+        #[arg(long)]
+        recreate_missing: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Inspect and reconcile durable turns, including parked Unknown turns.
     Turns {

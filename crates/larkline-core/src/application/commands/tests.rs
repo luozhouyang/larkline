@@ -2950,6 +2950,8 @@ async fn maintenance_cleanup_updates_status_metrics_and_doctor() {
     let metrics = bridge.core.metrics.snapshot();
     assert_eq!(metrics.cleanup_runs, 1);
     assert_eq!(metrics.cleanup_deleted_rows, 1);
+    assert!(metrics.wal_checkpoints >= 1);
+    assert_eq!(metrics.wal_checkpoint_failures, 0);
     let _ = DurableCleanupPolicy::from_profile(&bridge.core.live_profile());
 }
 
