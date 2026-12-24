@@ -120,12 +120,20 @@ impl WorktreeManager for GitWorktreeManager {
 
     async fn remove(&self, worktree: &Path) -> Result<(), WorktreeError> {
         let path = worktree.to_string_lossy().into_owned();
-        let cwd = if worktree.exists() {
-            Some(worktree)
-        } else {
-            worktree.parent()
-        };
-        Self::git(&["worktree", "remove", "--force", &path], cwd).await?;
+        // Never run git from inside the worktree being removed: Windows holds
+        // the current directory open and `git worktree remove` then fails
+        // with Permission denied. Resolve the repository's common git dir from
+        // the worktree first, then remove it from outside.
+        let common = Self::git(
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            Some(worktree),
+        )
+        .await?;
+        Self::git(
+            &["worktree", "remove", "--force", &path],
+            Some(Path::new(&common)),
+        )
+        .await?;
         Ok(())
     }
 }
