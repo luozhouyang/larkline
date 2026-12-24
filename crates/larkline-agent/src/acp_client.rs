@@ -533,6 +533,8 @@ fn looks_like_spawn_error(description: &str) -> bool {
     let lower = description.to_ascii_lowercase();
     lower.contains("failed to spawn")
         || lower.contains("no such file or directory")
+        || lower.contains("cannot find the path specified")
+        || lower.contains("cannot find the file specified")
         || lower.contains("spawn")
 }
 
@@ -2460,6 +2462,17 @@ mod tests {
         assert!(!diagnostics.contains("leaked-secret"), "{diagnostics}");
         assert!(!diagnostics.contains("top-secret-token"), "{diagnostics}");
         assert!(!diagnostics.contains("sk-live-secret"), "{diagnostics}");
+    }
+
+    #[test]
+    fn spawn_error_detection_covers_windows_messages() {
+        assert!(looks_like_spawn_error(
+            "Internal error: The system cannot find the file specified. (os error 2)"
+        ));
+        assert!(looks_like_spawn_error(
+            "Internal error: The system cannot find the path specified. (os error 3)"
+        ));
+        assert!(!looks_like_spawn_error("connection reset by peer"));
     }
 
     #[tokio::test(flavor = "current_thread")]
