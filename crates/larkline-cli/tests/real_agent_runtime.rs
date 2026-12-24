@@ -1,11 +1,16 @@
-//! Opt-in integration smoke through CoreRuntime + real provider + fake Lark.
+//! Opt-in integration scenarios through CoreRuntime + real provider + fake Lark.
 //!
 //! Skipped by default. Run with:
-//! `LARKLINE_REAL_TESTS=1 LARKLINE_REAL_PROVIDER=claude cargo test -p larkline-cli --test real_agent_runtime -- --ignored --nocapture`
+//! `LARKLINE_REAL_TESTS=1 LARKLINE_REAL_PROVIDER=opencode cargo test -p larkline-cli --test real_agent_runtime -- --ignored --nocapture`
+//!
+//! Runtime scenarios: `smoke` (default), `permission`, `cancel`, `resume`, or
+//! `all` (also accepts `runtime`). Optional model overrides use
+//! `LARKLINE_REAL_<PROVIDER>_MODEL`; binary overrides use
+//! `LARKLINE_REAL_<PROVIDER>_BIN`.
 
 #![cfg(unix)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,9 +19,48 @@ use larkline_agent::{DriverAgentRuntime, resolve_executable};
 use larkline_core::config::{
     AgentKind, AgentsConfig, MessageReplyMode, Preferences, ProfileConfig, SessionDefaults,
 };
+use larkline_core::domain::action::{CardActionEvent, CardActionOperator, CardActionPayload};
 use larkline_core::domain::message::InboundMessage;
-use larkline_core::test_support::{RuntimeHarness, TestPlatform, build_runtime_harness};
+use larkline_core::ports::durable::InteractionRepository;
+use larkline_core::test_support::{
+    RuntimeHarness, TestDurableStore, TestPlatform, TestSessionHandle,
+    build_runtime_harness_with_store_and_sessions,
+};
+use larkline_kernel::domain::interaction::permission_action;
+use larkline_kernel::domain::{InteractionPayload, PendingInteraction, PermissionOptionKind};
 use serde_json::json;
+
+const SCENARIO_TIMEOUT: Duration = Duration::from_secs(120);
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(25);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimeScenario {
+    Smoke,
+    Permission,
+    Cancel,
+    Resume,
+}
+
+impl RuntimeScenario {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "smoke" | "roundtrip" => Ok(Self::Smoke),
+            "permission" | "permissions" => Ok(Self::Permission),
+            "cancel" | "stop" => Ok(Self::Cancel),
+            "resume" | "restart" => Ok(Self::Resume),
+            other => Err(format!("unknown runtime scenario `{other}`")),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Smoke => "smoke",
+            Self::Permission => "permission",
+            Self::Cancel => "cancel",
+            Self::Resume => "resume",
+        }
+    }
+}
 
 fn selected_providers() -> Vec<(AgentKind, &'static str)> {
     if std::env::var("LARKLINE_REAL_TESTS").as_deref() != Ok("1") {
@@ -42,6 +86,39 @@ fn selected_providers() -> Vec<(AgentKind, &'static str)> {
         }
     }
     providers
+}
+
+fn runtime_scenarios() -> Vec<RuntimeScenario> {
+    let raw = std::env::var("LARKLINE_REAL_RUNTIME_SCENARIO")
+        .ok()
+        .or_else(|| std::env::var("LARKLINE_REAL_AGENT_SCENARIO").ok())
+        .unwrap_or_else(|| "smoke".into());
+    if raw.trim().eq_ignore_ascii_case("all") || raw.trim().eq_ignore_ascii_case("runtime") {
+        return vec![
+            RuntimeScenario::Smoke,
+            RuntimeScenario::Permission,
+            RuntimeScenario::Cancel,
+            RuntimeScenario::Resume,
+        ];
+    }
+    let mut scenarios = Vec::new();
+    for item in raw.split(',') {
+        if item.trim().is_empty() {
+            continue;
+        }
+        match RuntimeScenario::parse(item) {
+            Ok(scenario) => {
+                if !scenarios.contains(&scenario) {
+                    scenarios.push(scenario);
+                }
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+    if scenarios.is_empty() {
+        scenarios.push(RuntimeScenario::Smoke);
+    }
+    scenarios
 }
 
 fn binary_for(kind: AgentKind, provider: &str) -> PathBuf {
@@ -93,10 +170,56 @@ fn profile_for(kind: AgentKind, provider: &str) -> ProfileConfig {
     }
 }
 
-fn inbound_message(provider: &str, run_id: &str, text: String) -> InboundMessage {
+struct ProviderSetup {
+    temp: tempfile::TempDir,
+    workspace: PathBuf,
+    kind: AgentKind,
+    provider: &'static str,
+    profile: ProfileConfig,
+    binary: PathBuf,
+}
+
+impl ProviderSetup {
+    fn new(kind: AgentKind, provider: &'static str) -> Result<Self, String> {
+        let temp = tempfile::tempdir().map_err(|error| format!("tempdir: {error}"))?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace)
+            .map_err(|error| format!("create workspace: {error}"))?;
+        Ok(Self {
+            profile: profile_for(kind, provider),
+            binary: binary_for(kind, provider),
+            temp,
+            workspace,
+            kind,
+            provider,
+        })
+    }
+
+    fn harness(
+        &self,
+        durable: Arc<TestDurableStore>,
+        sessions: TestSessionHandle,
+    ) -> Arc<RuntimeHarness> {
+        let runtime = Arc::new(DriverAgentRuntime::with_default_registry(
+            self.profile.clone(),
+            BTreeMap::from([(self.kind, self.binary.clone())]),
+        ));
+        let platform = Arc::new(TestPlatform::new());
+        build_runtime_harness_with_store_and_sessions(
+            self.temp.path(),
+            self.profile.clone(),
+            runtime,
+            platform,
+            durable,
+            sessions,
+        )
+    }
+}
+
+fn inbound_message(provider: &str, chat_id: &str, suffix: &str, text: String) -> InboundMessage {
     serde_json::from_value(json!({
-        "message_id": format!("om_real_{provider}_{run_id}"),
-        "chat_id": format!("oc_real_{provider}_{run_id}"),
+        "message_id": format!("om_real_{provider}_{suffix}"),
+        "chat_id": chat_id,
         "chat_type": "p2p",
         "sender_id": "ou_real_smoke",
         "sender": { "open_id": "ou_real_smoke", "sender_type": "user" },
@@ -118,60 +241,387 @@ fn captured_texts(platform: &TestPlatform) -> String {
     text
 }
 
+fn reply_present(harness: &RuntimeHarness, platform: &TestPlatform, marker: &str) -> bool {
+    captured_texts(platform).contains(marker)
+        || harness
+            .delivered_outbox()
+            .iter()
+            .any(|entry| entry.payload.to_string().contains(marker))
+}
+
 async fn wait_for_reply(
     harness: &RuntimeHarness,
     platform: &TestPlatform,
     marker: &str,
 ) -> Result<(), String> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let deadline = tokio::time::Instant::now() + SCENARIO_TIMEOUT;
     loop {
-        let text = captured_texts(platform);
-        let outbox = harness.delivered_outbox();
-        if text.contains(marker)
-            || outbox
-                .iter()
-                .any(|entry| entry.payload.to_string().contains(marker))
-        {
+        if reply_present(harness, platform, marker) {
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(format!(
-                "timed out waiting for `{marker}`; captured platform output:\n{text}\noutbox: {outbox:?}"
+                "timed out waiting for `{marker}`; captured platform output:\n{}\noutbox: {:?}",
+                captured_texts(platform),
+                harness.delivered_outbox()
             ));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
-async fn run_provider(kind: AgentKind, provider: &str) -> Result<(), String> {
-    let temp = tempfile::tempdir().map_err(|error| format!("tempdir: {error}"))?;
-    let binary = binary_for(kind, provider);
-    let profile = profile_for(kind, provider);
-    let runtime = Arc::new(DriverAgentRuntime::with_default_registry(
-        profile.clone(),
-        BTreeMap::from([(kind, binary.clone())]),
-    ));
-    let platform = Arc::new(TestPlatform::new());
-    let harness = build_runtime_harness(temp.path(), profile, runtime, platform.clone());
-    let marker = format!("BRIDGE-{}-OK", provider.to_ascii_uppercase());
-    let message = inbound_message(
-        provider,
-        &std::process::id().to_string(),
-        format!("Reply with exactly {marker}. Do not call tools."),
+async fn wait_for_captured_text(
+    platform: &TestPlatform,
+    needle: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if captured_texts(platform).contains(needle) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for `{needle}`; captured platform output:\n{}",
+                captured_texts(platform)
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn pending_permission(
+    harness: &RuntimeHarness,
+) -> Result<Option<PendingInteraction>, String> {
+    let pending = InteractionRepository::list_pending(&*harness.durable)
+        .await
+        .map_err(|error| format!("list pending interactions: {error}"))?;
+    Ok(pending
+        .into_iter()
+        .find(|interaction| matches!(interaction.payload, InteractionPayload::Permission(_))))
+}
+
+async fn click_permission(
+    harness: &RuntimeHarness,
+    scope: &str,
+    interaction: &PendingInteraction,
+) -> Result<(), String> {
+    let InteractionPayload::Permission(request) = &interaction.payload else {
+        return Err("pending interaction is not a permission request".to_string());
+    };
+    let option_index = request
+        .options
+        .iter()
+        .position(|option| option.kind == PermissionOptionKind::AllowOnce)
+        .ok_or_else(|| {
+            format!(
+                "permission request `{}` has no AllowOnce option: {:?}",
+                request.id,
+                request
+                    .options
+                    .iter()
+                    .map(|option| option.kind)
+                    .collect::<Vec<_>>()
+            )
+        })?;
+    let run_id = harness
+        .core
+        .active_run_id_for_scope(scope)
+        .ok_or_else(|| "active run disappeared before permission click".to_string())?;
+    let operator = "ou_real_smoke";
+    let interaction_id = interaction.id.to_string();
+    let action = permission_action(option_index, run_id, &interaction_id, operator);
+    let token = harness.core.callback_token_for(scope, &action);
+    let value = json!({
+        "__bridge_cb": true,
+        "action": action,
+        "scope": scope,
+        "token": token,
+        "request_id": interaction_id,
+        "operator": operator,
+        "run_id": run_id,
+        "option_index": option_index as u64,
+    });
+    let event = CardActionEvent {
+        operator: CardActionOperator {
+            open_id: Some(operator.to_string()),
+            user_id: Some(operator.to_string()),
+            ..Default::default()
+        },
+        action: CardActionPayload {
+            value: value.clone(),
+            form_value: None,
+            raw: value,
+        },
+        card_context: None,
+        raw: serde_json::Value::Null,
+    };
+    let status = harness
+        .core
+        .handle_card_action(&event)
+        .await
+        .ok_or_else(|| "permission card action was not handled".to_string())?;
+    if !status.contains("已收到") {
+        return Err(format!("permission card action rejected: {status}"));
+    }
+    Ok(())
+}
+
+async fn run_smoke(setup: &ProviderSetup) -> Result<(), String> {
+    let harness = setup.harness(
+        Arc::new(TestDurableStore::default()),
+        TestSessionHandle::new(),
     );
-    harness.core.handle_message(message).await;
-    let result = wait_for_reply(&harness, &platform, &marker).await;
+    let chat = format!("oc_real_{}_smoke", setup.provider);
+    let marker = format!("BRIDGE-{}-OK", setup.provider.to_ascii_uppercase());
+    harness
+        .core
+        .handle_message(inbound_message(
+            setup.provider,
+            &chat,
+            "smoke",
+            format!("Reply with exactly {marker}. Do not call tools."),
+        ))
+        .await;
+    let result = wait_for_reply(&harness, &harness.platform, &marker).await;
     harness.core.shutdown_agents().await;
     result
+}
+
+async fn run_permission(setup: &ProviderSetup) -> Result<(), String> {
+    let harness = setup.harness(
+        Arc::new(TestDurableStore::default()),
+        TestSessionHandle::new(),
+    );
+    let chat = format!("oc_real_{}_permission", setup.provider);
+    let file = setup.workspace.join("runtime-permission.txt");
+    let prompt = format!(
+        "Use the shell/bash tool to execute `printf RUNTIME-PERM > {}`. Then reply exactly PERMISSION-DONE.",
+        file.display()
+    );
+    harness
+        .core
+        .handle_message(inbound_message(setup.provider, &chat, "permission", prompt))
+        .await;
+    let deadline = tokio::time::Instant::now() + SCENARIO_TIMEOUT;
+    loop {
+        if let Some(interaction) = pending_permission(&harness).await? {
+            click_permission(&harness, &chat, &interaction).await?;
+            break;
+        }
+        let file_ok = std::fs::read_to_string(&file)
+            .map(|value| value.trim() == "RUNTIME-PERM")
+            .unwrap_or(false);
+        if file_ok && reply_present(&harness, &harness.platform, "PERMISSION-DONE") {
+            eprintln!(
+                "{}: permission runtime scenario finished via auto-approved workspace policy",
+                setup.provider
+            );
+            harness.core.shutdown_agents().await;
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let displayed = captured_texts(&harness.platform);
+            harness.core.shutdown_agents().await;
+            return Err(format!(
+                "timed out waiting for permission card or auto-approved tool; output:\n{displayed}\noutbox: {:?}",
+                harness.delivered_outbox()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if let Err(error) = wait_for_reply(&harness, &harness.platform, "PERMISSION-DONE").await {
+        harness.core.shutdown_agents().await;
+        return Err(error);
+    }
+    let content = std::fs::read_to_string(&file).unwrap_or_default();
+    if content.trim() != "RUNTIME-PERM" {
+        harness.core.shutdown_agents().await;
+        return Err(format!(
+            "permission allowed but tool file content was `{content}`; output:\n{}",
+            captured_texts(&harness.platform)
+        ));
+    }
+    harness.core.shutdown_agents().await;
+    Ok(())
+}
+
+async fn run_cancel(setup: &ProviderSetup) -> Result<(), String> {
+    let harness = setup.harness(
+        Arc::new(TestDurableStore::default()),
+        TestSessionHandle::new(),
+    );
+    let chat = format!("oc_real_{}_cancel", setup.provider);
+    let marker = format!(
+        "RUNTIME-{}-CANCEL-SHOULD-NOT-FINISH",
+        setup.provider.to_ascii_uppercase()
+    );
+    let prompt = format!(
+        "Use the shell/bash tool to execute `sleep 30; printf {marker}`. Then reply CANCEL-DONE. Do not skip the tool."
+    );
+    harness
+        .core
+        .handle_message(inbound_message(setup.provider, &chat, "cancel", prompt))
+        .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let mut responded: HashSet<String> = HashSet::new();
+    loop {
+        if let Some(interaction) = pending_permission(&harness).await? {
+            let id = interaction.id.to_string();
+            if responded.insert(id) {
+                click_permission(&harness, &chat, &interaction).await?;
+            }
+        }
+        if harness.core.active_run_id_for_scope(&chat).is_some() {
+            break;
+        }
+        if captured_texts(&harness.platform).contains("CANCEL-DONE") {
+            harness.core.shutdown_agents().await;
+            return Err("cancel scenario completed before /stop could cancel it".to_string());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            harness.core.shutdown_agents().await;
+            return Err(format!(
+                "timed out waiting for active cancel run; output:\n{}",
+                captured_texts(&harness.platform)
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Give the run a brief moment to enter provider/tool execution while
+    // resolving any permission prompt that appears.
+    let grace = tokio::time::Instant::now() + Duration::from_millis(1500);
+    while tokio::time::Instant::now() < grace {
+        if let Some(interaction) = pending_permission(&harness).await? {
+            let id = interaction.id.to_string();
+            if responded.insert(id) {
+                click_permission(&harness, &chat, &interaction).await?;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if harness.core.active_run_id_for_scope(&chat).is_none() {
+        harness.core.shutdown_agents().await;
+        return Err(format!(
+            "run ended before /stop; output:\n{}",
+            captured_texts(&harness.platform)
+        ));
+    }
+    harness
+        .core
+        .handle_message(inbound_message(
+            setup.provider,
+            &chat,
+            "cancel-stop",
+            "/stop".to_string(),
+        ))
+        .await;
+    if let Err(error) =
+        wait_for_captured_text(&harness.platform, "已停止当前任务", Duration::from_secs(10)).await
+    {
+        harness.core.shutdown_agents().await;
+        return Err(error);
+    }
+    let stop_deadline = tokio::time::Instant::now() + CANCEL_TIMEOUT;
+    while harness.core.active_run_id_for_scope(&chat).is_some() {
+        if tokio::time::Instant::now() >= stop_deadline {
+            harness.core.shutdown_agents().await;
+            return Err(format!(
+                "active run did not stop after /stop; output:\n{}",
+                captured_texts(&harness.platform)
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    if reply_present(&harness, &harness.platform, &marker)
+        || captured_texts(&harness.platform).contains("CANCEL-DONE")
+    {
+        harness.core.shutdown_agents().await;
+        return Err(format!(
+            "cancelled run still produced completion output; output:\n{}",
+            captured_texts(&harness.platform)
+        ));
+    }
+    harness.core.shutdown_agents().await;
+    Ok(())
+}
+
+async fn run_resume(setup: &ProviderSetup) -> Result<(), String> {
+    let durable = Arc::new(TestDurableStore::default());
+    let sessions = TestSessionHandle::new();
+    let chat = format!("oc_real_{}_resume", setup.provider);
+    let codeword = format!("RUNTIME-{}-RESUME-OK", setup.provider.to_ascii_uppercase());
+    let harness1 = setup.harness(Arc::clone(&durable), sessions.clone());
+    harness1
+        .core
+        .handle_message(inbound_message(
+            setup.provider,
+            &chat,
+            "resume-one",
+            format!(
+                "Remember this codeword for my next message: {codeword}. Reply exactly READY. Do not call tools."
+            ),
+        ))
+        .await;
+    let first = wait_for_reply(&harness1, &harness1.platform, "READY").await;
+    harness1.core.shutdown_agents().await;
+    first?;
+
+    let harness2 = setup.harness(durable, sessions);
+    harness2
+        .core
+        .handle_message(inbound_message(
+            setup.provider,
+            &chat,
+            "resume-two",
+            "Reply with exactly the codeword I gave you in my previous message. Do not call tools."
+                .to_string(),
+        ))
+        .await;
+    let second = wait_for_reply(&harness2, &harness2.platform, &codeword).await;
+    if let Err(error) = second {
+        harness2.core.shutdown_agents().await;
+        return Err(format!(
+            "session did not resume across bridge restart (expected `{codeword}`): {error}"
+        ));
+    }
+    harness2.core.shutdown_agents().await;
+    Ok(())
+}
+
+async fn run_provider(
+    kind: AgentKind,
+    provider: &'static str,
+    scenario: RuntimeScenario,
+) -> Result<(), String> {
+    let setup = ProviderSetup::new(kind, provider)?;
+    match scenario {
+        RuntimeScenario::Smoke => run_smoke(&setup).await,
+        RuntimeScenario::Permission => run_permission(&setup).await,
+        RuntimeScenario::Cancel => run_cancel(&setup).await,
+        RuntimeScenario::Resume => run_resume(&setup).await,
+    }
 }
 
 #[tokio::test]
 #[ignore = "requires real provider CLIs and LARKLINE_REAL_TESTS=1"]
 async fn real_provider_through_core_runtime_roundtrip() {
+    let scenarios = runtime_scenarios();
     for (kind, provider) in selected_providers() {
-        run_provider(kind, provider)
-            .await
-            .unwrap_or_else(|error| panic!("real runtime smoke `{provider}` failed: {error}"));
-        eprintln!("real runtime smoke `{provider}` passed");
+        for scenario in &scenarios {
+            run_provider(kind, provider, *scenario)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "real runtime scenario `{}` for `{provider}` failed: {error}",
+                        scenario.name()
+                    )
+                });
+            eprintln!(
+                "real runtime smoke `{provider}` scenario `{}` passed",
+                scenario.name()
+            );
+        }
     }
 }

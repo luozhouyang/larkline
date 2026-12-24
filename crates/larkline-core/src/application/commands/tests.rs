@@ -148,6 +148,13 @@ fn parsers_match_the_typescript_shapes() {
         parse_resume("page 2"),
         ResumeCommand::Page { limit: 5, page: 2 }
     );
+    assert_eq!(
+        parse_resume("search Alpha"),
+        ResumeCommand::Search {
+            query: "Alpha".into()
+        }
+    );
+    assert_eq!(parse_resume("search"), ResumeCommand::List { limit: 5 });
     assert_eq!(parse_resume("3"), ResumeCommand::List { limit: 3 });
     assert_eq!(parse_resume("99"), ResumeCommand::List { limit: 5 });
     assert_eq!(
@@ -2651,10 +2658,20 @@ impl TestAgentAdapter for FakeOpenCodeAdapter {
 }
 
 fn fake_summary(id: &str, title: Option<&str>, updated_at: Option<i64>) -> AgentSessionSummary {
+    fake_summary_with_source(id, title, updated_at, Some("opencode"))
+}
+
+fn fake_summary_with_source(
+    id: &str,
+    title: Option<&str>,
+    updated_at: Option<i64>,
+    source: Option<&str>,
+) -> AgentSessionSummary {
     AgentSessionSummary {
         id: id.to_string(),
         title: title.map(str::to_string),
         updated_at,
+        source: source.map(str::to_string),
     }
 }
 
@@ -2737,7 +2754,7 @@ async fn resume_list_and_use_work_for_opencode_history() {
     assert!(!listed.reply.contains("ses_c"), "{}", listed.reply);
 
     let (page_one, page_buttons) =
-        super::admin::build_resume_page(&bridge.core, "oc_1", 2, 1).await;
+        super::admin::build_resume_page_filtered(&bridge.core, "oc_1", 2, 1, None).await;
     assert!(page_one.contains("ses_a"), "{page_one}");
     assert!(page_buttons.iter().any(|button| button.label == "下一页"));
     assert!(
@@ -2759,7 +2776,7 @@ async fn resume_list_and_use_work_for_opencode_history() {
     .await;
     assert_eq!(page_result.as_deref(), Some("已加载第 2 页"));
     let (page_two, page_two_buttons) =
-        super::admin::build_resume_page(&bridge.core, "oc_1", 2, 2).await;
+        super::admin::build_resume_page_filtered(&bridge.core, "oc_1", 2, 2, None).await;
     assert!(page_two.contains("ses_c"), "{page_two}");
     assert!(
         page_two_buttons
@@ -3220,6 +3237,8 @@ async fn persisted_task_group_is_loaded_and_interrupted_states_marked_failed() {
         task_ids: vec![TaskId("task-persisted-1".to_string())],
         created_at: "2026-01-01T00:00:00Z".to_string(),
         card_message_id: Some("om_card".to_string()),
+        profile_name: None,
+        superseded_by: None,
     };
     let state = AgentTaskState {
         id: TaskId("task-persisted-1".to_string()),
@@ -3271,5 +3290,295 @@ async fn persisted_task_group_is_loaded_and_interrupted_states_marked_failed() {
         outcome.reply
     );
     let states = durable.load_states(&group.id).unwrap();
+    assert_eq!(states[0].status, AgentTaskStatus::Failed);
+}
+
+#[tokio::test]
+async fn resume_catalog_merges_local_and_native_entries_with_search() {
+    let root = tempfile::tempdir().unwrap();
+    let bridge = test_bridge(root.path(), admin_profile());
+    let cwd = root.path().join("catalog-merged");
+    fs::create_dir_all(&cwd).unwrap();
+    let cwd_text = cwd.canonicalize().unwrap().to_string_lossy().to_string();
+    bridge
+        .scope_settings_store()
+        .lock()
+        .await
+        .set(
+            "oc_1",
+            ScopeSettings {
+                project_name: None,
+                cwd: Some(cwd_text.clone()),
+                agent_id: Some(AgentKind::Opencode),
+                model: None,
+                effort: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    bridge
+        .sessions
+        .lock()
+        .await
+        .set("oc_saved", "ses_a", &cwd_text)
+        .unwrap();
+    bridge
+        .agent_registry()
+        .register(Arc::new(FakeOpenCodeAdapter {
+            sessions: vec![
+                fake_summary_with_source("ses_a", Some("Alpha"), Some(2_000), Some("opencode")),
+                fake_summary_with_source("ses_b", Some("Beta"), Some(1_000), Some("opencode")),
+            ],
+            list_error: None,
+            snapshot: fake_runtime_snapshot(false),
+        }));
+
+    let listed = dispatch(&bridge, &p2p("/resume 5"), "/resume 5").await;
+    assert!(
+        listed.reply.contains("1. `ses_a` — Alpha"),
+        "{}",
+        listed.reply
+    );
+    assert!(
+        listed.reply.contains("[local+opencode]"),
+        "{}",
+        listed.reply
+    );
+    assert_eq!(
+        listed.reply.matches("ses_a").count(),
+        1,
+        "duplicate session must be merged: {}",
+        listed.reply
+    );
+    assert!(
+        listed.reply.contains("本地已保存会话目录：1 个"),
+        "{}",
+        listed.reply
+    );
+
+    let searched = dispatch(&bridge, &p2p("/resume search Beta"), "/resume search Beta").await;
+    assert!(
+        searched.reply.contains("搜索：`Beta`"),
+        "{}",
+        searched.reply
+    );
+    assert!(searched.reply.contains("ses_b"), "{}", searched.reply);
+    assert!(!searched.reply.contains("ses_a"), "{}", searched.reply);
+
+    let missing = dispatch(
+        &bridge,
+        &p2p("/resume search missing-session"),
+        "/resume search missing-session",
+    )
+    .await;
+    assert!(missing.reply.contains("没有匹配项"), "{}", missing.reply);
+}
+
+#[tokio::test]
+async fn task_retry_creates_new_persisted_group_and_rejects_stale_retry() {
+    use crate::SessionId;
+    use crate::application::chat_task::ChatTaskGroup;
+    use crate::ports::task::{AgentTaskState, AgentTaskStatus, ChatTaskRepository, TaskId};
+    use crate::test_support::{
+        FakeAgentRuntime, TestDurableStore, TestPlatform, build_runtime_harness_with_store,
+    };
+    use larkline_kernel::domain::ids::ProviderId;
+
+    let root = tempfile::tempdir().unwrap();
+    let profile = admin_profile();
+    let durable = Arc::new(TestDurableStore::default());
+    let cwd = root.path().join("repo");
+    fs::create_dir_all(&cwd).unwrap();
+    let group = ChatTaskGroup {
+        id: "task-old".to_string(),
+        scope: "oc_1".to_string(),
+        chat_id: "oc_1".to_string(),
+        source_message_id: Some("om_source".to_string()),
+        goal: "restore task".to_string(),
+        agent: AgentKind::Claude,
+        provider_id: ProviderId::new("claude"),
+        cwd: cwd.clone(),
+        worktree: false,
+        max_tasks: 1,
+        task_ids: vec![TaskId("task-old-1".to_string())],
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        card_message_id: Some("om_card".to_string()),
+        profile_name: Some("test".to_string()),
+        superseded_by: None,
+    };
+    let state = AgentTaskState {
+        id: TaskId("task-old-1".to_string()),
+        parent_session_id: SessionId::new("chat:oc_1"),
+        agent_session_id: None,
+        provider_id: ProviderId::new("claude"),
+        workspace: cwd,
+        status: AgentTaskStatus::Failed,
+        result_summary: None,
+        error: Some("task interrupted by bridge restart".to_string()),
+    };
+    durable.save_group(&group).unwrap();
+    durable
+        .save_states(&group.id, std::slice::from_ref(&state))
+        .unwrap();
+    let agent = Arc::new(FakeAgentRuntime::new(
+        profile.clone(),
+        root.path().join("fake"),
+    ));
+    let platform = Arc::new(TestPlatform::new());
+    let harness =
+        build_runtime_harness_with_store(root.path(), profile, agent, platform, durable.clone());
+    let outcome = super::handle(
+        &harness.core,
+        &p2p("/task retry task-old"),
+        "/task",
+        "retry task-old",
+    )
+    .await
+    .expect("retry handled");
+    assert!(
+        outcome.reply.contains("已重新提交任务组"),
+        "{}",
+        outcome.reply
+    );
+    let groups = durable.load_groups().unwrap();
+    assert_eq!(
+        groups.len(),
+        2,
+        "retry must keep old group and create a new one"
+    );
+    let old = groups
+        .iter()
+        .find(|candidate| candidate.id == "task-old")
+        .expect("old group");
+    let created_id = old
+        .superseded_by
+        .clone()
+        .expect("old group points to retry");
+    assert_ne!(created_id, "task-old");
+    let created = groups
+        .iter()
+        .find(|candidate| candidate.id == created_id)
+        .expect("new group");
+    assert_eq!(created.profile_name.as_deref(), Some("test"));
+    assert!(!created.task_ids.is_empty());
+
+    let stale = super::handle(
+        &harness.core,
+        &p2p("/task retry task-old"),
+        "/task",
+        "retry task-old",
+    )
+    .await
+    .expect("stale retry handled");
+    assert!(stale.reply.contains("已重试为"), "{}", stale.reply);
+    assert_eq!(durable.load_groups().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn task_groups_are_isolated_by_profile_and_cancel_persists_terminal_state() {
+    use crate::SessionId;
+    use crate::application::chat_task::ChatTaskGroup;
+    use crate::ports::task::{AgentTaskState, AgentTaskStatus, ChatTaskRepository, TaskId};
+    use crate::test_support::{
+        FakeAgentRuntime, TestDurableStore, TestPlatform, build_runtime_harness_with_store,
+    };
+    use larkline_kernel::domain::ids::ProviderId;
+
+    let root = tempfile::tempdir().unwrap();
+    let profile = admin_profile();
+    let durable = Arc::new(TestDurableStore::default());
+    let cwd = root.path().join("repo");
+    fs::create_dir_all(&cwd).unwrap();
+    let make_group = |id: &str, profile_name: Option<&str>| ChatTaskGroup {
+        id: id.to_string(),
+        scope: "oc_1".to_string(),
+        chat_id: "oc_1".to_string(),
+        source_message_id: Some("om_source".to_string()),
+        goal: "persisted task".to_string(),
+        agent: AgentKind::Claude,
+        provider_id: ProviderId::new("claude"),
+        cwd: cwd.clone(),
+        worktree: false,
+        max_tasks: 1,
+        task_ids: vec![TaskId(format!("{id}-task"))],
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        card_message_id: Some("om_card".to_string()),
+        profile_name: profile_name.map(str::to_string),
+        superseded_by: None,
+    };
+    let legacy = make_group("task-legacy", None);
+    let other = make_group("task-other", Some("other"));
+    for group in [&legacy, &other] {
+        durable.save_group(group).unwrap();
+        durable
+            .save_states(
+                &group.id,
+                &[AgentTaskState {
+                    id: group.task_ids[0].clone(),
+                    parent_session_id: SessionId::new("chat:oc_1"),
+                    agent_session_id: None,
+                    provider_id: ProviderId::new("claude"),
+                    workspace: cwd.clone(),
+                    status: AgentTaskStatus::Running,
+                    result_summary: None,
+                    error: None,
+                }],
+            )
+            .unwrap();
+    }
+    let agent = Arc::new(FakeAgentRuntime::new(
+        profile.clone(),
+        root.path().join("fake"),
+    ));
+    let platform = Arc::new(TestPlatform::new());
+    let harness =
+        build_runtime_harness_with_store(root.path(), profile, agent, platform, durable.clone());
+    assert!(
+        harness
+            .core
+            .task_groups
+            .lock()
+            .unwrap()
+            .contains_key(&legacy.id)
+    );
+    assert!(
+        !harness
+            .core
+            .task_groups
+            .lock()
+            .unwrap()
+            .contains_key(&other.id)
+    );
+
+    let hidden = super::handle(
+        &harness.core,
+        &p2p("/task show task-other"),
+        "/task",
+        "show task-other",
+    )
+    .await
+    .expect("show handled");
+    assert!(hidden.reply.contains("不存在"), "{}", hidden.reply);
+
+    let show = super::handle(
+        &harness.core,
+        &p2p("/task show task-legacy"),
+        "/task",
+        "show task-legacy",
+    )
+    .await
+    .expect("show handled");
+    assert!(show.reply.contains("failed"), "{}", show.reply);
+
+    let cancel = super::handle(
+        &harness.core,
+        &p2p("/task cancel task-legacy"),
+        "/task",
+        "cancel task-legacy",
+    )
+    .await
+    .expect("cancel handled");
+    assert!(cancel.reply.contains("已请求取消"), "{}", cancel.reply);
+    let states = durable.load_states(&legacy.id).unwrap();
     assert_eq!(states[0].status, AgentTaskStatus::Failed);
 }

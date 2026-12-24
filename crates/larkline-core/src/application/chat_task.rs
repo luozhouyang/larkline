@@ -24,6 +24,12 @@ pub struct ChatTaskGroup {
     pub task_ids: Vec<TaskId>,
     pub created_at: String,
     pub card_message_id: Option<String>,
+    /// Owning profile name; `None` for legacy rows loaded without isolation.
+    #[serde(default)]
+    pub profile_name: Option<String>,
+    /// Set when this group was retried and superseded by a new group.
+    #[serde(default)]
+    pub superseded_by: Option<String>,
 }
 
 impl ChatTaskGroup {

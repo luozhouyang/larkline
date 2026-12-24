@@ -378,6 +378,8 @@ pub enum ResumeCommand {
     List { limit: usize },
     /// List one page of the local catalog.
     Page { limit: usize, page: usize },
+    /// Search the merged session catalog by id, title, source, scope or cwd.
+    Search { query: String },
     /// Apply a known session id.
     Use { session_id: String },
 }
@@ -399,6 +401,15 @@ pub fn parse_resume(args: &str) -> ResumeCommand {
             .filter(|page| *page > 0)
             .unwrap_or(1);
         return ResumeCommand::Page { limit: 5, page };
+    }
+    if sub == "search" {
+        let query = rest.trim();
+        if query.is_empty() {
+            return ResumeCommand::List { limit: 5 };
+        }
+        return ResumeCommand::Search {
+            query: query.to_string(),
+        };
     }
     if sub == "use" {
         if !rest.trim().is_empty() {

@@ -2447,6 +2447,7 @@ pub struct RuntimeHarness {
     pub durable: Arc<TestDurableStore>,
     pub outbox_transport: Arc<TestOutboxTransport>,
     pub platform: Arc<TestPlatform>,
+    pub sessions: TestSessionHandle,
 }
 
 impl std::ops::Deref for RuntimeHarness {
@@ -2491,9 +2492,26 @@ pub fn build_runtime_harness_with_store(
     platform: Arc<TestPlatform>,
     durable_store: Arc<TestDurableStore>,
 ) -> Arc<RuntimeHarness> {
+    build_runtime_harness_with_store_and_sessions(
+        root,
+        profile,
+        agent_registry,
+        platform,
+        durable_store,
+        TestSessionHandle::new(),
+    )
+}
+
+pub fn build_runtime_harness_with_store_and_sessions(
+    root: &Path,
+    profile: ProfileConfig,
+    agent_registry: Arc<dyn AgentRuntime>,
+    platform: Arc<TestPlatform>,
+    durable_store: Arc<TestDurableStore>,
+    sessions: TestSessionHandle,
+) -> Arc<RuntimeHarness> {
     let paths = TestAppPaths::resolve(root, "test");
     let default_workspace_dir = root.join("workspace");
-    let sessions = TestSessionHandle::new();
     let workspaces = TestWorkspaceHandle::new(&default_workspace_dir);
     let projects = TestProjectHandle::new();
     let scope_settings = TestScopeSettingsHandle::new();
@@ -2550,6 +2568,7 @@ pub fn build_runtime_harness_with_store(
         durable: durable_store,
         outbox_transport,
         platform,
+        sessions,
     })
 }
 

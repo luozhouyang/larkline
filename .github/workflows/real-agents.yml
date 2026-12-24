@@ -15,6 +15,10 @@ on:
         description: "Also run CoreRuntime + fake Lark bridge smoke"
         type: boolean
         default: false
+      runtime_scenario:
+        description: "Runtime bridge scenarios: smoke | permission | cancel | resume | all"
+        default: "smoke"
+        required: true
 
 jobs:
   real-agents:
@@ -30,6 +34,7 @@ jobs:
       LARKLINE_REAL_TESTS: "1"
       LARKLINE_REAL_PROVIDER: ${{ matrix.provider }}
       LARKLINE_REAL_AGENT_SCENARIO: ${{ inputs.scenario }}
+      LARKLINE_REAL_RUNTIME_SCENARIO: ${{ inputs.runtime_scenario }}
       LARKLINE_REAL_CLAUDE_BIN: ${{ vars.LARKLINE_REAL_CLAUDE_BIN }}
       LARKLINE_REAL_CODEX_BIN: ${{ vars.LARKLINE_REAL_CODEX_BIN }}
       LARKLINE_REAL_OPENCODE_BIN: ${{ vars.LARKLINE_REAL_OPENCODE_BIN }}
@@ -53,16 +58,52 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Collect provider metadata
+        env:
+          PROVIDER: ${{ matrix.provider }}
+        run: |
+          set -euo pipefail
+          {
+            echo "provider=${PROVIDER}"
+            echo "driver_scenario=${{ inputs.scenario }}"
+            echo "runtime_scenario=${{ inputs.runtime_scenario }}"
+            upper="$(printf '%s' "${PROVIDER}" | tr '[:lower:]' '[:upper:]')"
+            bin_var="LARKLINE_REAL_${upper}_BIN"
+            model_var="LARKLINE_REAL_${upper}_MODEL"
+            echo "binary=${!bin_var:-${PROVIDER}}"
+            echo "model=${!model_var:-<provider-default>}"
+            case "${PROVIDER}" in
+              claude) command -v "${!bin_var:-claude}" >/dev/null 2>&1 && "${!bin_var:-claude}" --version || true ;;
+              codex) command -v "${!bin_var:-codex}" >/dev/null 2>&1 && "${!bin_var:-codex}" --version || true ;;
+              opencode) command -v "${!bin_var:-opencode}" >/dev/null 2>&1 && "${!bin_var:-opencode}" --version || true ;;
+              pi) command -v "${!bin_var:-pi}" >/dev/null 2>&1 && "${!bin_var:-pi}" --version || true ;;
+              omp) command -v "${!bin_var:-omp}" >/dev/null 2>&1 && "${!bin_var:-omp}" --version || true ;;
+            esac
+          } | tee real-agent-meta.txt
+
       - name: Run opt-in real provider driver scenarios
         if: >-
           ${{ contains(inputs.providers, matrix.provider) && inputs.scenario != 'runtime' }}
         run: |
+          set -o pipefail
           cargo test -p larkline-agent --test real_agents -- \
-            --ignored --test-threads=1 --nocapture
+            --ignored --test-threads=1 --nocapture 2>&1 | tee real-agent-driver.log
 
-      - name: Run CoreRuntime bridge smoke
+      - name: Run CoreRuntime bridge scenarios
         if: >-
           ${{ contains(inputs.providers, matrix.provider) && (inputs.run_runtime || inputs.scenario == 'runtime') }}
         run: |
+          set -o pipefail
           cargo test -p larkline-cli --test real_agent_runtime -- \
-            --ignored --test-threads=1 --nocapture
+            --ignored --test-threads=1 --nocapture 2>&1 | tee real-agent-runtime.log
+
+      - name: Upload real-agent smoke artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: real-${{ matrix.provider }}-${{ github.run_id }}
+          if-no-files-found: ignore
+          path: |
+            real-agent-meta.txt
+            real-agent-driver.log
+            real-agent-runtime.log

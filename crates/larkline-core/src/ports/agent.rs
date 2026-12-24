@@ -19,6 +19,8 @@ pub struct AgentSessionSummary {
     pub id: String,
     pub title: Option<String>,
     pub updated_at: Option<i64>,
+    /// Catalog source label, e.g. `native:claude`, `native:codex` or `opencode`.
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

@@ -719,6 +719,9 @@ pub(super) async fn handle_resume(
         ResumeCommand::Use { session_id } => apply_resume(bridge, message, &session_id).await,
         ResumeCommand::List { limit } => list_resume(bridge, message, limit, 1).await,
         ResumeCommand::Page { limit, page } => list_resume(bridge, message, limit, page).await,
+        ResumeCommand::Search { query } => {
+            list_resume_filtered(bridge, message, 5, 1, Some(query.as_str())).await
+        }
     }
 }
 
@@ -763,34 +766,129 @@ pub(super) async fn apply_resume(
     }
 }
 
-async fn local_catalog_page(
-    bridge: &Arc<CoreRuntime>,
-    limit: usize,
-    page: usize,
-) -> (Vec<String>, usize) {
+#[derive(Debug, Clone)]
+struct ResumeCatalogEntry {
+    id: String,
+    title: Option<String>,
+    updated_at: Option<i64>,
+    sources: Vec<String>,
+    scope: Option<String>,
+    cwd: Option<String>,
+}
+
+impl ResumeCatalogEntry {
+    fn new(id: String, title: Option<String>, updated_at: Option<i64>, source: &str) -> Self {
+        Self {
+            id,
+            title,
+            updated_at,
+            sources: vec![source.to_string()],
+            scope: None,
+            cwd: None,
+        }
+    }
+
+    fn with_scope(mut self, scope: String) -> Self {
+        self.scope = Some(scope);
+        self
+    }
+
+    fn with_cwd(mut self, cwd: String) -> Self {
+        self.cwd = Some(cwd);
+        self
+    }
+
+    fn merge(&mut self, other: ResumeCatalogEntry) {
+        if self
+            .title
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+            && other
+                .title
+                .as_deref()
+                .is_some_and(|title| !title.trim().is_empty())
+        {
+            self.title = other.title;
+        }
+        self.updated_at = match (self.updated_at, other.updated_at) {
+            (Some(left), Some(right)) => Some(left.max(right)),
+            (Some(left), None) => Some(left),
+            (None, Some(right)) => Some(right),
+            (None, None) => None,
+        };
+        for source in other.sources {
+            if !self.sources.iter().any(|existing| existing == &source) {
+                self.sources.push(source);
+            }
+        }
+        if self.scope.is_none() {
+            self.scope = other.scope;
+        }
+        if self.cwd.is_none() {
+            self.cwd = other.cwd;
+        }
+    }
+
+    fn source_label(&self) -> String {
+        if self.sources.is_empty() {
+            "unknown".to_string()
+        } else {
+            self.sources.join("+")
+        }
+    }
+
+    fn matches_query(&self, query: &str) -> bool {
+        let query = query.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            return true;
+        }
+        [
+            Some(self.id.as_str()),
+            self.title.as_deref(),
+            self.scope.as_deref(),
+            self.cwd.as_deref(),
+            Some(self.source_label().as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| value.to_ascii_lowercase().contains(&query))
+    }
+}
+
+async fn local_catalog_entries(bridge: &Arc<CoreRuntime>) -> Vec<ResumeCatalogEntry> {
     let entries = bridge.sessions.entries().await.unwrap_or_default();
-    let mut rows: Vec<(String, crate::domain::scope_session::SessionEntry)> = entries
+    entries
         .into_iter()
-        .filter(|(_, entry)| entry.session_id.is_some() && entry.cwd.is_some())
-        .collect();
-    rows.sort_by(|left, right| right.1.updated_at.cmp(&left.1.updated_at));
-    let total = rows.len();
-    let skip = page.saturating_sub(1).saturating_mul(limit);
-    let lines = rows
-        .into_iter()
-        .skip(skip)
-        .take(limit)
-        .map(|(scope, entry)| {
-            let agent = entry
-                .agent_id
-                .map(|agent| agent.display_name().to_string())
-                .unwrap_or_else(|| "unknown".to_string());
-            let session = entry.session_id.unwrap_or_default();
+        .filter_map(|(scope, entry)| {
+            let session_id = entry.session_id?;
             let cwd = entry.cwd.unwrap_or_default();
-            format!("- `{scope}` · {agent} · `{session}` · `{cwd}`")
+            Some(
+                ResumeCatalogEntry::new(
+                    session_id,
+                    None,
+                    Some(i64::try_from(entry.updated_at).unwrap_or(i64::MAX)),
+                    "local",
+                )
+                .with_scope(scope)
+                .with_cwd(cwd),
+            )
         })
-        .collect();
-    (lines, total)
+        .collect()
+}
+
+fn merge_catalog_entries(
+    catalog: &mut std::collections::BTreeMap<String, ResumeCatalogEntry>,
+    incoming: impl IntoIterator<Item = ResumeCatalogEntry>,
+) {
+    for entry in incoming {
+        match catalog.get_mut(&entry.id) {
+            Some(existing) => existing.merge(entry),
+            None => {
+                catalog.insert(entry.id.clone(), entry);
+            }
+        }
+    }
 }
 
 fn resume_callback_value(
@@ -819,30 +917,28 @@ fn resume_buttons(
     page: usize,
     has_next: bool,
     session_ids: &[String],
+    query: Option<&str>,
 ) -> Vec<crate::application::presentation::cards::PanelCardButton> {
     use crate::application::presentation::cards::PanelCardButton;
+    let page_extra = |page: usize| {
+        let mut value = serde_json::json!({ "page": page, "limit": 5 });
+        if let Some(query) = query.filter(|query| !query.trim().is_empty()) {
+            value["query"] = serde_json::Value::String(query.trim().to_string());
+        }
+        value
+    };
     let mut buttons = Vec::new();
     if page > 1 {
         buttons.push(PanelCardButton::new(
             "上一页",
-            resume_callback_value(
-                bridge,
-                scope,
-                "resume_page",
-                serde_json::json!({ "page": page - 1, "limit": 5 }),
-            ),
+            resume_callback_value(bridge, scope, "resume_page", page_extra(page - 1)),
             "default",
         ));
     }
     if has_next {
         buttons.push(PanelCardButton::new(
             "下一页",
-            resume_callback_value(
-                bridge,
-                scope,
-                "resume_page",
-                serde_json::json!({ "page": page + 1, "limit": 5 }),
-            ),
+            resume_callback_value(bridge, scope, "resume_page", page_extra(page + 1)),
             "default",
         ));
     }
@@ -880,11 +976,12 @@ fn render_resume_card(
         })
 }
 
-pub(super) async fn build_resume_page(
+pub(super) async fn build_resume_page_filtered(
     bridge: &Arc<CoreRuntime>,
     scope: &str,
     limit: usize,
     page: usize,
+    query: Option<&str>,
 ) -> (
     String,
     Vec<crate::application::presentation::cards::PanelCardButton>,
@@ -892,7 +989,30 @@ pub(super) async fn build_resume_page(
     let effective = bridge.resolve_effective_settings(scope, false).await;
     let agent = effective.agent;
     let cwd = effective.cwd.to_string_lossy().into_owned();
-    let (local_catalog, local_total) = local_catalog_page(bridge, limit, page).await;
+    let local_entries = local_catalog_entries(bridge).await;
+    let local_total = local_entries.len();
+    let mut merged = std::collections::BTreeMap::<String, ResumeCatalogEntry>::new();
+    merge_catalog_entries(&mut merged, local_entries);
+    let history_error = match bridge
+        .agent_registry()
+        .list_sessions(agent, Path::new(&cwd))
+        .await
+    {
+        Ok(candidates) => {
+            merge_catalog_entries(
+                &mut merged,
+                candidates.into_iter().map(|session| {
+                    let source = session
+                        .source
+                        .filter(|source| !source.trim().is_empty())
+                        .unwrap_or_else(|| "native".to_string());
+                    ResumeCatalogEntry::new(session.id, session.title, session.updated_at, &source)
+                }),
+            );
+            None
+        }
+        Err(err) => Some(err),
+    };
     let current = bridge
         .sessions
         .raw(scope)
@@ -911,67 +1031,74 @@ pub(super) async fn build_resume_page(
         format!("当前 cwd：`{cwd}`"),
         format!("当前 session：{current}"),
     ];
-    if !local_catalog.is_empty() {
-        lines.push("本地已保存会话目录：".to_string());
-        lines.extend(local_catalog);
+    if let Some(query) = query.filter(|query| !query.trim().is_empty()) {
+        lines.push(format!("搜索：`{}`", query.trim()));
     }
-
-    let mut history_total = 0usize;
+    let mut entries: Vec<ResumeCatalogEntry> = merged
+        .into_values()
+        .filter(|entry| query.is_none_or(|query| entry.matches_query(query)))
+        .collect();
+    entries.sort_by(|left, right| {
+        right
+            .updated_at
+            .cmp(&left.updated_at)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    let total = entries.len();
+    let skip = page.saturating_sub(1).saturating_mul(limit);
+    let page_items: Vec<_> = entries.into_iter().skip(skip).take(limit).collect();
     let mut page_session_ids = Vec::new();
-    match bridge
-        .agent_registry()
-        .list_sessions(agent, Path::new(&cwd))
-        .await
-    {
-        Ok(mut candidates) => {
-            candidates.sort_by(|left, right| match (left.updated_at, right.updated_at) {
-                (Some(a), Some(b)) => b.cmp(&a),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => left.id.cmp(&right.id),
-            });
-            history_total = candidates.len();
-            let skip = page.saturating_sub(1).saturating_mul(limit);
-            let page_items: Vec<_> = candidates.into_iter().skip(skip).take(limit).collect();
-            let shown = page_items.len();
-            if shown == 0 {
-                if page > 1 {
-                    lines.push("没有更多会话。".to_string());
-                } else {
-                    lines.push("没有找到该工作目录下的最近会话。".to_string());
-                }
-            } else {
-                lines.push(format!("最近 {shown} 个会话（第 {page} 页）："));
-                for (index, session) in page_items.into_iter().enumerate() {
-                    let title = session
-                        .title
-                        .as_deref()
-                        .map(sanitize_session_title)
-                        .filter(|title| !title.is_empty())
-                        .unwrap_or_else(|| "(无标题)".to_string());
-                    let updated = session
-                        .updated_at
-                        .map(format_session_time)
-                        .unwrap_or_else(|| "时间未知".to_string());
-                    lines.push(format!(
-                        "{}. `{}` — {title} · {updated}",
-                        index + 1,
-                        session.id
-                    ));
-                    page_session_ids.push(session.id);
-                }
+    if page_items.is_empty() {
+        if page > 1 {
+            lines.push("没有更多会话。".to_string());
+        } else if local_total > 0 {
+            lines.push("本地已保存会话目录：没有匹配项。".to_string());
+        } else {
+            lines.push("没有找到该工作目录下的最近会话。".to_string());
+        }
+    } else {
+        lines.push(format!(
+            "最近 {} 个会话（第 {page} 页）：",
+            page_items.len()
+        ));
+        for (index, session) in page_items.into_iter().enumerate() {
+            let title = session
+                .title
+                .as_deref()
+                .map(sanitize_session_title)
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| "(无标题)".to_string());
+            let updated = session
+                .updated_at
+                .map(format_session_time)
+                .unwrap_or_else(|| "时间未知".to_string());
+            let mut line = format!(
+                "{}. `{}` — {title} · {updated} · [{}]",
+                index + 1,
+                session.id,
+                session.source_label()
+            );
+            if let Some(scope_id) = session.scope.as_deref() {
+                line.push_str(&format!(" · `{scope_id}`"));
             }
+            lines.push(line);
+            page_session_ids.push(session.id);
         }
-        Err(err)
-            if err.kind == Some(larkline_kernel::domain::error::AgentErrorKind::Unsupported) =>
-        {
-            lines.push(format!("当前 provider 不支持原生历史列表：{err}"));
-        }
-        Err(err) => lines.push(format!("无法列出历史会话：{err}")),
     }
-    let has_next =
-        (page.saturating_mul(limit)) < history_total || (page.saturating_mul(limit)) < local_total;
-    let buttons = resume_buttons(bridge, scope, page, has_next, &page_session_ids);
+    if local_total > 0 {
+        lines.push(format!(
+            "本地已保存会话目录：{local_total} 个（已与历史列表合并去重）"
+        ));
+    }
+    if let Some(err) = history_error {
+        if err.kind == Some(larkline_kernel::domain::error::AgentErrorKind::Unsupported) {
+            lines.push(format!("当前 provider 不支持原生历史列表：{err}"));
+        } else {
+            lines.push(format!("无法列出历史会话：{err}"));
+        }
+    }
+    let has_next = page.saturating_mul(limit) < total;
+    let buttons = resume_buttons(bridge, scope, page, has_next, &page_session_ids, query);
     lines.push(format!(
         "第 {page} 页；用 `/resume page {}` 翻页，或点击按钮恢复会话。",
         page + 1
@@ -998,6 +1125,16 @@ pub(super) async fn list_resume(
     limit: usize,
     page: usize,
 ) -> CommandOutcome {
+    list_resume_filtered(bridge, message, limit, page, None).await
+}
+
+async fn list_resume_filtered(
+    bridge: &Arc<CoreRuntime>,
+    message: &InboundMessage,
+    limit: usize,
+    page: usize,
+    query: Option<&str>,
+) -> CommandOutcome {
     let scope = scope_key(message);
     let private_chat = message.chat_type == ChatType::P2p;
     if !private_chat {
@@ -1005,7 +1142,7 @@ pub(super) async fn list_resume(
             "群聊中不展示历史会话详情。请私聊 bot 使用 `/resume` 查看和选择历史会话。",
         );
     }
-    let (reply, buttons) = build_resume_page(bridge, &scope, limit, page).await;
+    let (reply, buttons) = build_resume_page_filtered(bridge, &scope, limit, page, query).await;
     resume_list_outcome(bridge, reply, private_chat, buttons)
 }
 
@@ -1028,7 +1165,9 @@ pub(crate) async fn handle_resume_card_action(
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(5)
                 .clamp(1, 20) as usize;
-            let (reply, buttons) = build_resume_page(bridge, scope, limit, page).await;
+            let query = value.get("query").and_then(serde_json::Value::as_str);
+            let (reply, buttons) =
+                build_resume_page_filtered(bridge, scope, limit, page, query).await;
             let card = render_resume_card(bridge, &reply, &buttons);
             let updated = if let Some(message_id) = card_context
                 .and_then(|context| context.open_message_id.as_deref())

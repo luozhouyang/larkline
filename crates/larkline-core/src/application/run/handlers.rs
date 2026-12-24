@@ -293,6 +293,19 @@ impl CoreRuntime {
         )
     }
 
+    /// Active run id for a scope (used by integration test harnesses to build
+    /// real permission card callbacks without scraping rendered cards).
+    #[doc(hidden)]
+    pub fn active_run_id_for_scope(&self, scope: &str) -> Option<u64> {
+        lock(&self.active).get(scope).map(|run| run.id)
+    }
+
+    /// Sign a bridge callback action for the given scope.
+    #[doc(hidden)]
+    pub fn callback_token_for(&self, scope: &str, action: &str) -> String {
+        self.tokens.sign(scope, action)
+    }
+
     /// Handle a click on a card button.
     ///
     /// Two contracts are served:

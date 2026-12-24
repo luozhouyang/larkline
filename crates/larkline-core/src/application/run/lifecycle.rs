@@ -95,6 +95,7 @@ impl CoreRuntime {
             crate::domain::ids::ProfileId::new(&deps.profile_name),
         ));
         let live_profile = deps.profile.clone();
+        let profile_name = deps.profile_name.clone();
         let persisted_task_groups = deps
             .chat_tasks
             .load_groups()
@@ -103,6 +104,12 @@ impl CoreRuntime {
                 Vec::new()
             })
             .into_iter()
+            .filter(|group| {
+                group
+                    .profile_name
+                    .as_deref()
+                    .is_none_or(|owner| owner == profile_name)
+            })
             .map(|group| (group.id.clone(), group))
             .collect::<HashMap<_, _>>();
         tracing::info!(

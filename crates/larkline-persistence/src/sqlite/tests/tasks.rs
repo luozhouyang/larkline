@@ -20,6 +20,8 @@ fn task_group() -> ChatTaskGroup {
         task_ids: vec![TaskId("task-1".to_string())],
         created_at: ts(1).to_rfc3339(),
         card_message_id: Some("om_card_1".to_string()),
+        profile_name: Some("test".to_string()),
+        superseded_by: None,
     }
 }
 

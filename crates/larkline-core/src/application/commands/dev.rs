@@ -200,6 +200,9 @@ fn task_card_markdown(group: &ChatTaskGroup, states: &[AgentTaskState]) -> Strin
         ),
         group.summary_status(states),
     ];
+    if let Some(next) = group.superseded_by.as_deref() {
+        lines.push(format!("已重试为：`{next}`"));
+    }
     for state in states.iter().take(12) {
         lines.push(format_task_state(state));
     }
@@ -357,6 +360,9 @@ async fn spawn_task_group(
         initial_states.push(state);
     }
     let mut group = group;
+    if group.profile_name.is_none() {
+        group.profile_name = Some(bridge.profile_name.clone());
+    }
     group.task_ids = task_ids;
     group.card_message_id = None;
     let _ = bridge.chat_tasks.save_group(&group);
@@ -516,17 +522,7 @@ async fn handle_task(
             let Some(group) = group else {
                 return CommandOutcome::reply(format!("任务组不存在：`{}`", id.trim()));
             };
-            let mut cancelled = 0usize;
-            for id in &group.task_ids {
-                if let Ok(state) = bridge.task_executor.cancel(id).await
-                    && matches!(
-                        state.status,
-                        AgentTaskStatus::Cancelled | AgentTaskStatus::Completed
-                    )
-                {
-                    cancelled += 1;
-                }
-            }
+            let cancelled = cancel_group_tasks(bridge, &group).await;
             CommandOutcome::reply(format!(
                 "已请求取消任务组 `{}`（{} 个子任务）。",
                 group.id, cancelled
@@ -543,7 +539,10 @@ async fn handle_task(
                 return CommandOutcome::reply(format!("任务组不存在：`{}`", id.trim()));
             };
             match retry_task_group(bridge, &group).await {
-                Ok(_) => CommandOutcome::reply(format!("已重新提交任务组 `{}`。", group.id)),
+                Ok(created) => CommandOutcome::reply(format!(
+                    "已重新提交任务组 `{}` 为 `{}`。",
+                    group.id, created.id
+                )),
                 Err(error) => CommandOutcome::reply(format!("重试任务失败：{error}")),
             }
         }
@@ -601,6 +600,8 @@ async fn handle_task(
                 task_ids: Vec::new(),
                 created_at: chrono::Utc::now().to_rfc3339(),
                 card_message_id: None,
+                profile_name: Some(bridge.profile_name.clone()),
+                superseded_by: None,
             };
             match spawn_task_group(bridge, group, specs).await {
                 Ok(group) => CommandOutcome::reply(format!(
@@ -1325,13 +1326,29 @@ async fn handle_ci(bridge: &Arc<CoreRuntime>, message: &InboundMessage) -> Comma
     }
 }
 
+async fn cancel_group_tasks(bridge: &Arc<CoreRuntime>, group: &ChatTaskGroup) -> usize {
+    let mut cancelled = 0usize;
+    for id in &group.task_ids {
+        if let Ok(state) = bridge.task_executor.cancel(id).await
+            && state.status == AgentTaskStatus::Cancelled
+        {
+            cancelled += 1;
+        }
+    }
+    // Persist the resulting states, including interrupted persisted tasks.
+    let states = task_states(bridge, group).await;
+    let _ = bridge.chat_tasks.save_states(&group.id, &states);
+    cancelled
+}
+
 async fn retry_task_group(
     bridge: &Arc<CoreRuntime>,
     group: &ChatTaskGroup,
 ) -> Result<ChatTaskGroup, String> {
-    for id in &group.task_ids {
-        let _ = bridge.task_executor.cancel(id).await;
+    if let Some(next) = group.superseded_by.as_deref() {
+        return Err(format!("任务组 `{}` 已重试为 `{next}`", group.id));
     }
+    cancel_group_tasks(bridge, group).await;
     let request = TaskPlanRequest {
         parent_session_id: SessionId::new(format!("chat:{}", group.scope)),
         parent_turn_id: None,
@@ -1346,12 +1363,24 @@ async fn retry_task_group(
     };
     let specs = planner.plan(&request).map_err(|error| error.to_string())?;
     let fresh = ChatTaskGroup {
+        id: format!("task-{}", &uuid::Uuid::new_v4().to_string()[..8]),
         task_ids: Vec::new(),
         card_message_id: None,
         created_at: chrono::Utc::now().to_rfc3339(),
+        profile_name: Some(bridge.profile_name.clone()),
+        superseded_by: None,
         ..group.clone()
     };
-    spawn_task_group(bridge, fresh, specs).await
+    let created = spawn_task_group(bridge, fresh, specs).await?;
+    let mut old = group.clone();
+    old.superseded_by = Some(created.id.clone());
+    let _ = bridge.chat_tasks.save_group(&old);
+    bridge
+        .task_groups
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(old.id.clone(), old);
+    Ok(created)
 }
 
 pub(crate) async fn handle_card_action(
@@ -1372,21 +1401,17 @@ pub(crate) async fn handle_card_action(
     }
     match action {
         "task_cancel" => {
-            let mut cancelled = 0usize;
-            for id in &group.task_ids {
-                if let Ok(state) = bridge.task_executor.cancel(id).await
-                    && matches!(state.status, AgentTaskStatus::Cancelled)
-                {
-                    cancelled += 1;
-                }
-            }
+            let cancelled = cancel_group_tasks(bridge, &group).await;
             Some(format!(
                 "已取消任务组 `{}`（{} 个子任务）。",
                 group.id, cancelled
             ))
         }
         "task_retry" => match retry_task_group(bridge, &group).await {
-            Ok(_) => Some(format!("已重新提交任务组 `{}`。", group.id)),
+            Ok(created) => Some(format!(
+                "已重新提交任务组 `{}` 为 `{}`。",
+                group.id, created.id
+            )),
             Err(error) => Some(format!("重试任务失败：{error}")),
         },
         "task_apply" => {

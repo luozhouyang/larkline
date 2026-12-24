@@ -41,6 +41,7 @@ fn history_cache() -> &'static Mutex<HashMap<PathBuf, CachedFile>> {
 fn list_sessions(
     root: &Path,
     cwd: &Path,
+    source: &str,
     session_id: impl Fn(&Value) -> Option<String>,
     cwd_of: impl Fn(&Value) -> Option<String>,
     title_of: impl Fn(&Value) -> Option<String>,
@@ -94,6 +95,7 @@ fn list_sessions(
             id: meta.id,
             title: meta.title,
             updated_at: Some(mtime_ms),
+            source: Some(source.to_string()),
         });
         if sessions.len() >= MAX_SESSIONS {
             break;
@@ -107,6 +109,7 @@ pub fn list_claude_sessions(home: &Path, cwd: &Path) -> Vec<AgentSessionSummary>
     list_sessions(
         &root,
         cwd,
+        "native:claude",
         |value| string_at(value, "/sessionId").or_else(|| string_at(value, "/session_id")),
         |value| string_at(value, "/cwd"),
         |value| {
@@ -123,6 +126,7 @@ pub fn list_codex_sessions(home: &Path, cwd: &Path) -> Vec<AgentSessionSummary> 
     list_sessions(
         &root,
         cwd,
+        "native:codex",
         |value| {
             value
                 .pointer("/payload/session_id")
