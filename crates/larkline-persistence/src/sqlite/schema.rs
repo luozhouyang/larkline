@@ -11,9 +11,9 @@ use rusqlite::{Connection, params};
 
 use super::codec::fmt_ts;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 4;
+pub const CURRENT_SCHEMA_VERSION: i64 = 5;
 
-pub const REQUIRED_TABLES: [&str; 14] = [
+pub const REQUIRED_TABLES: [&str; 17] = [
     "schema_migrations",
     "profiles",
     "conversations",
@@ -28,6 +28,9 @@ pub const REQUIRED_TABLES: [&str; 14] = [
     "inbound_messages",
     "turn_reconciliations",
     "turn_origins",
+    "turn_final_replies",
+    "maintenance_state",
+    "outbox_operations",
 ];
 
 struct Migration {
@@ -56,6 +59,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 4,
         description: "turn origin metadata for final reply reconstruction",
         sql: V4_TURN_ORIGINS,
+    },
+    Migration {
+        version: 5,
+        description: "structured unknown reasons and final reply snapshots",
+        sql: V5_REASON_AND_SNAPSHOT,
     },
 ];
 
@@ -93,6 +101,37 @@ CREATE TABLE IF NOT EXISTS turn_origins (
     reply_mode TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+"#;
+
+const V5_REASON_AND_SNAPSHOT: &str = r#"
+ALTER TABLE turns ADD COLUMN unknown_reason TEXT;
+
+CREATE TABLE IF NOT EXISTS turn_final_replies (
+    turn_id TEXT PRIMARY KEY,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS maintenance_state (
+    id TEXT PRIMARY KEY,
+    lease_owner TEXT,
+    lease_until TEXT,
+    last_run_at TEXT,
+    last_success INTEGER,
+    last_summary TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS outbox_operations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    outbox_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    operator TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_operations_outbox
+ON outbox_operations(outbox_id, created_at);
 "#;
 
 const V1_SCHEMA: &str = r#"

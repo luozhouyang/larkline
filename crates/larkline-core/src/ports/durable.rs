@@ -95,6 +95,45 @@ pub trait TurnRepository: Send + Sync {
         let _ = id;
         Ok(None)
     }
+
+    /// Persist the exact final reply payload snapshot for crash-window
+    /// reconstruction. Must be written before the deferred terminal event.
+    async fn save_final_reply(
+        &self,
+        id: &TurnId,
+        payload: &serde_json::Value,
+    ) -> Result<(), RepositoryError> {
+        let _ = (id, payload);
+        Ok(())
+    }
+
+    /// Load a persisted final reply snapshot.
+    async fn final_reply(&self, id: &TurnId) -> Result<Option<serde_json::Value>, RepositoryError> {
+        let _ = id;
+        Ok(None)
+    }
+
+    /// Update status and persist a structured reason when moving to Unknown.
+    async fn update_status_with_reason(
+        &self,
+        id: &TurnId,
+        expected: TurnStatus,
+        next: TurnStatus,
+        error: Option<&larkline_kernel::domain::AgentError>,
+        unknown_reason: Option<&str>,
+    ) -> Result<bool, RepositoryError> {
+        let _ = unknown_reason;
+        self.update_status(id, expected, next, error).await
+    }
+
+    /// Structured reasons for turns parked in Unknown, oldest first.
+    async fn unknown_reasons(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(TurnId, String)>, RepositoryError> {
+        let _ = limit;
+        Ok(Vec::new())
+    }
 }
 
 #[async_trait]
@@ -131,6 +170,25 @@ pub trait InteractionRepository: Send + Sync {
         id: &larkline_kernel::domain::InteractionId,
     ) -> Result<Option<PendingInteraction>, RepositoryError>;
     async fn list_pending(&self) -> Result<Vec<PendingInteraction>, RepositoryError>;
+
+    /// Interaction history filtered by status/since with offset pagination,
+    /// newest request first.
+    async fn list_filtered(
+        &self,
+        status: Option<larkline_kernel::domain::InteractionStatus>,
+        since: Option<chrono::DateTime<chrono::Utc>>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<PendingInteraction>, RepositoryError> {
+        let _ = (since, offset);
+        let all = self.list_pending().await?;
+        Ok(all
+            .into_iter()
+            .filter(|interaction| status.is_none_or(|status| interaction.status == status))
+            .take(limit)
+            .collect())
+    }
+
     async fn list_by_turn(
         &self,
         turn_id: &TurnId,
@@ -374,6 +432,9 @@ pub struct CleanupReport {
     pub interactions: usize,
     pub inbound_messages: usize,
     pub outbox: usize,
+    pub turn_origins: usize,
+    pub turn_reconciliations: usize,
+    pub turn_final_replies: usize,
     /// Session rows left intact because audit retention was requested.
     pub skipped_sessions: usize,
     /// Child audit rows referencing already-missing parent sessions that were
@@ -394,6 +455,9 @@ pub struct IntegrityReport {
     pub orphan_turns: usize,
     pub orphan_messages: usize,
     pub orphan_interactions: usize,
+    pub orphan_turn_origins: usize,
+    pub orphan_turn_reconciliations: usize,
+    pub orphan_turn_final_replies: usize,
 }
 
 impl Default for IntegrityReport {
@@ -409,6 +473,9 @@ impl Default for IntegrityReport {
             orphan_turns: 0,
             orphan_messages: 0,
             orphan_interactions: 0,
+            orphan_turn_origins: 0,
+            orphan_turn_reconciliations: 0,
+            orphan_turn_final_replies: 0,
         }
     }
 }
@@ -421,10 +488,19 @@ impl IntegrityReport {
             && self.orphan_turns == 0
             && self.orphan_messages == 0
             && self.orphan_interactions == 0
+            && self.orphan_turn_origins == 0
+            && self.orphan_turn_reconciliations == 0
+            && self.orphan_turn_final_replies == 0
     }
 
     pub fn orphan_total(&self) -> usize {
-        self.orphan_events + self.orphan_turns + self.orphan_messages + self.orphan_interactions
+        self.orphan_events
+            + self.orphan_turns
+            + self.orphan_messages
+            + self.orphan_interactions
+            + self.orphan_turn_origins
+            + self.orphan_turn_reconciliations
+            + self.orphan_turn_final_replies
     }
 }
 
@@ -448,5 +524,30 @@ pub trait DurableMaintenancePort: Send + Sync {
     /// Validate schema, SQLite quick_check and orphan audit references.
     async fn verify_integrity(&self) -> Result<IntegrityReport, RepositoryError> {
         Ok(IntegrityReport::default())
+    }
+
+    /// Best-effort maintenance lease so concurrent runtimes/CLI do not clean
+    /// the same store at once. Implementations without support allow the run.
+    async fn acquire_maintenance_lease(
+        &self,
+        owner: &str,
+        ttl_secs: u64,
+    ) -> Result<bool, RepositoryError> {
+        let _ = (owner, ttl_secs);
+        Ok(true)
+    }
+
+    async fn release_maintenance_lease(&self, owner: &str) -> Result<(), RepositoryError> {
+        let _ = owner;
+        Ok(())
+    }
+
+    async fn record_maintenance_result(
+        &self,
+        success: bool,
+        summary: &str,
+    ) -> Result<(), RepositoryError> {
+        let _ = (success, summary);
+        Ok(())
     }
 }

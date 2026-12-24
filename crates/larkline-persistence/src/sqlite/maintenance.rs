@@ -187,6 +187,34 @@ fn audit_counts_for_sessions(
     Ok((turns, events, interactions))
 }
 
+fn turn_child_counts_for_sessions(
+    conn: &Connection,
+    sessions: &[CandidateSession],
+) -> Result<(usize, usize, usize), RepositoryError> {
+    let mut origins = 0;
+    let mut reconciliations = 0;
+    let mut final_replies = 0;
+    for candidate in sessions {
+        let predicate = "turn_id IN (SELECT id FROM turns WHERE agent_session_id = ?1)";
+        origins += count_query(
+            conn,
+            &format!("SELECT COUNT(*) FROM turn_origins WHERE {predicate}"),
+            &candidate.agent_session_id,
+        )?;
+        reconciliations += count_query(
+            conn,
+            &format!("SELECT COUNT(*) FROM turn_reconciliations WHERE {predicate}"),
+            &candidate.agent_session_id,
+        )?;
+        final_replies += count_query(
+            conn,
+            &format!("SELECT COUNT(*) FROM turn_final_replies WHERE {predicate}"),
+            &candidate.agent_session_id,
+        )?;
+    }
+    Ok((origins, reconciliations, final_replies))
+}
+
 fn messages_count(
     conn: &Connection,
     logical_sessions: &[String],
@@ -233,6 +261,10 @@ fn orphan_counts(conn: &Connection) -> Result<usize, RepositoryError> {
         "SELECT COUNT(*) FROM events WHERE NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.id = events.agent_session_id)",
         "SELECT COUNT(*) FROM turns WHERE NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.id = turns.agent_session_id)",
         "SELECT COUNT(*) FROM pending_interactions WHERE NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.id = pending_interactions.agent_session_id)",
+        "SELECT COUNT(*) FROM messages WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = messages.session_id) AND NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.session_id = messages.session_id)",
+        "SELECT COUNT(*) FROM turn_origins WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_origins.turn_id)",
+        "SELECT COUNT(*) FROM turn_reconciliations WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_reconciliations.turn_id)",
+        "SELECT COUNT(*) FROM turn_final_replies WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_final_replies.turn_id)",
     ] {
         total += conn
             .query_row(sql, [], |row| row.get::<_, i64>(0))
@@ -248,6 +280,10 @@ fn delete_orphan_rows(tx: &rusqlite::Transaction<'_>) -> Result<usize, Repositor
         "DELETE FROM events WHERE NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.id = events.agent_session_id)",
         "DELETE FROM turns WHERE NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.id = turns.agent_session_id)",
         "DELETE FROM pending_interactions WHERE NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.id = pending_interactions.agent_session_id)",
+        "DELETE FROM messages WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = messages.session_id) AND NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.session_id = messages.session_id)",
+        "DELETE FROM turn_origins WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_origins.turn_id)",
+        "DELETE FROM turn_reconciliations WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_reconciliations.turn_id)",
+        "DELETE FROM turn_final_replies WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_final_replies.turn_id)",
     ] {
         total += tx
             .execute(sql, [])
@@ -300,6 +336,12 @@ pub(crate) fn cleanup_before(
     } else {
         0
     };
+    let (projected_turn_origins, projected_turn_reconciliations, projected_turn_final_replies) =
+        if delete_audit {
+            turn_child_counts_for_sessions(conn, &candidates)?
+        } else {
+            (0, 0, 0)
+        };
     let projected_orphans = if delete_audit {
         orphan_counts(conn)?
     } else {
@@ -325,6 +367,9 @@ pub(crate) fn cleanup_before(
             interactions: projected_interactions,
             inbound_messages: projected_inbound,
             outbox: projected_outbox,
+            turn_origins: projected_turn_origins,
+            turn_reconciliations: projected_turn_reconciliations,
+            turn_final_replies: projected_turn_final_replies,
             skipped_sessions,
             orphan_rows_removed: projected_orphans,
         });
@@ -340,6 +385,9 @@ pub(crate) fn cleanup_before(
     let mut deleted_sessions = 0;
     let mut deleted_top_sessions = 0;
     let mut deleted_orphans = 0;
+    let mut deleted_turn_origins = 0;
+    let mut deleted_turn_reconciliations = 0;
+    let mut deleted_turn_final_replies = 0;
     if delete_audit {
         for candidate in &candidates {
             deleted_events += tx
@@ -354,6 +402,24 @@ pub(crate) fn cleanup_before(
                     params![candidate.agent_session_id],
                 )
                 .map_err(|err| RepositoryError::new(format!("cleanup interactions: {err}")))?;
+            deleted_turn_origins += tx
+                .execute(
+                    "DELETE FROM turn_origins WHERE turn_id IN (SELECT id FROM turns WHERE agent_session_id = ?1)",
+                    params![candidate.agent_session_id],
+                )
+                .map_err(|err| RepositoryError::new(format!("cleanup turn origins: {err}")))?;
+            deleted_turn_reconciliations += tx
+                .execute(
+                    "DELETE FROM turn_reconciliations WHERE turn_id IN (SELECT id FROM turns WHERE agent_session_id = ?1)",
+                    params![candidate.agent_session_id],
+                )
+                .map_err(|err| RepositoryError::new(format!("cleanup turn reconciliations: {err}")))?;
+            deleted_turn_final_replies += tx
+                .execute(
+                    "DELETE FROM turn_final_replies WHERE turn_id IN (SELECT id FROM turns WHERE agent_session_id = ?1)",
+                    params![candidate.agent_session_id],
+                )
+                .map_err(|err| RepositoryError::new(format!("cleanup turn final replies: {err}")))?;
             deleted_turns += tx
                 .execute(
                     "DELETE FROM turns WHERE agent_session_id = ?1",
@@ -424,6 +490,9 @@ pub(crate) fn cleanup_before(
         interactions: deleted_interactions,
         inbound_messages: deleted_inbound,
         outbox: deleted_outbox,
+        turn_origins: deleted_turn_origins,
+        turn_reconciliations: deleted_turn_reconciliations,
+        turn_final_replies: deleted_turn_final_replies,
         skipped_sessions,
         orphan_rows_removed: deleted_orphans,
     })
@@ -461,7 +530,7 @@ pub fn verify_integrity(
         .query_row(
             "SELECT COUNT(*) FROM messages m \
              LEFT JOIN sessions s ON s.id = m.session_id \
-             WHERE s.id IS NULL",
+             WHERE s.id IS NULL AND NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.session_id = m.session_id)",
             [],
             |row| row.get(0),
         )
@@ -472,6 +541,30 @@ pub fn verify_integrity(
              LEFT JOIN turns t ON t.id = i.turn_id \
              LEFT JOIN agent_sessions a ON a.id = i.agent_session_id \
              WHERE t.id IS NULL OR a.id IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    let orphan_turn_origins: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM turn_origins o \
+             LEFT JOIN turns t ON t.id = o.turn_id WHERE t.id IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    let orphan_turn_reconciliations: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM turn_reconciliations r \
+             LEFT JOIN turns t ON t.id = r.turn_id WHERE t.id IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    let orphan_turn_final_replies: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM turn_final_replies f \
+             LEFT JOIN turns t ON t.id = f.turn_id WHERE t.id IS NULL",
             [],
             |row| row.get(0),
         )
@@ -487,9 +580,67 @@ pub fn verify_integrity(
         orphan_turns: orphan_turns.max(0) as usize,
         orphan_messages: orphan_messages.max(0) as usize,
         orphan_interactions: orphan_interactions.max(0) as usize,
+        orphan_turn_origins: orphan_turn_origins.max(0) as usize,
+        orphan_turn_reconciliations: orphan_turn_reconciliations.max(0) as usize,
+        orphan_turn_final_replies: orphan_turn_final_replies.max(0) as usize,
     })
 }
 
 fn sql_err(error: rusqlite::Error) -> RepositoryError {
     RepositoryError::new(error.to_string())
+}
+
+/// Result of a targeted orphan repair pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RepairReport {
+    pub dry_run: bool,
+    pub orphan_rows_removed: usize,
+    pub analyze_done: bool,
+}
+
+const ORPHAN_DELETE_ORDER: [&str; 9] = [
+    "DELETE FROM turn_origins WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_origins.turn_id)",
+    "DELETE FROM turn_reconciliations WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_reconciliations.turn_id)",
+    "DELETE FROM turn_final_replies WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_final_replies.turn_id)",
+    "DELETE FROM pending_interactions WHERE NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.id = pending_interactions.agent_session_id) OR NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = pending_interactions.turn_id)",
+    "DELETE FROM messages WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = messages.session_id) AND NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.session_id = messages.session_id)",
+    "DELETE FROM events WHERE NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.id = events.agent_session_id) OR (turn_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = events.turn_id))",
+    "DELETE FROM turns WHERE NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.id = turns.agent_session_id)",
+    "DELETE FROM agent_sessions WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = agent_sessions.session_id)",
+    "DELETE FROM outbox_operations WHERE NOT EXISTS (SELECT 1 FROM outbox o WHERE o.id = outbox_operations.outbox_id)",
+];
+
+fn count_orphan_rows(conn: &Connection) -> Result<usize, RepositoryError> {
+    let mut total = 0usize;
+    for sql in ORPHAN_DELETE_ORDER {
+        let count_sql = sql.replacen("DELETE FROM ", "SELECT COUNT(*) FROM ", 1);
+        total += conn
+            .query_row(&count_sql, [], |row| row.get::<_, i64>(0))
+            .map(|count| count.max(0) as usize)
+            .map_err(sql_err)?;
+    }
+    Ok(total)
+}
+
+/// Delete orphan rows referenced nowhere, then refresh query planner stats.
+pub fn repair_integrity(conn: &Connection, dry_run: bool) -> Result<RepairReport, RepositoryError> {
+    if dry_run {
+        return Ok(RepairReport {
+            dry_run: true,
+            orphan_rows_removed: count_orphan_rows(conn)?,
+            analyze_done: false,
+        });
+    }
+    let tx = conn.unchecked_transaction().map_err(sql_err)?;
+    let mut removed = 0usize;
+    for sql in ORPHAN_DELETE_ORDER {
+        removed += tx.execute(sql, []).map_err(sql_err)?;
+    }
+    tx.commit().map_err(sql_err)?;
+    conn.execute_batch("ANALYZE").map_err(sql_err)?;
+    Ok(RepairReport {
+        dry_run: false,
+        orphan_rows_removed: removed,
+        analyze_done: true,
+    })
 }

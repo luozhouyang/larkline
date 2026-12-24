@@ -39,7 +39,7 @@ use larkline_kernel::ports::Clock;
 
 use crate::application::permissions::{expiry_response_for, interaction_deadline};
 use crate::domain::durable::{
-    OutboxEntry, OutboxStatus, RecoverableTurn, RecoveryReport, StoredEvent,
+    OutboxEntry, OutboxStatus, RecoverableTurn, RecoveryReport, StoredEvent, UnknownTurnReason,
 };
 use crate::ports::durable::{
     AgentSessionRepository, DurableTransactionPort, EventRepository, InteractionRepository,
@@ -128,28 +128,32 @@ impl RecoveryFinalReplyReconstructor for DefaultFinalReplyReconstructor {
             return None;
         }
         let origin = turn.origin.as_ref()?;
-        if origin.reply_mode.eq_ignore_ascii_case("card") {
-            return None;
-        }
-        let body = final_assistant_text(events)?;
-        let payload = if origin.reply_mode.eq_ignore_ascii_case("text") {
-            serde_json::json!({
-                "kind": "text",
-                "scope": origin.scope,
-                "chat_id": origin.chat_id,
-                "source_message_id": origin.source_message_id,
-                "text": body,
-            })
-        } else if origin.reply_mode.eq_ignore_ascii_case("markdown") {
-            serde_json::json!({
-                "kind": "markdown",
-                "scope": origin.scope,
-                "chat_id": origin.chat_id,
-                "source_message_id": origin.source_message_id,
-                "markdown": body,
-            })
+        let payload = if let Some(snapshot) = turn.final_reply.clone() {
+            snapshot
         } else {
-            return None;
+            if origin.reply_mode.eq_ignore_ascii_case("card") {
+                return None;
+            }
+            let body = final_assistant_text(events)?;
+            if origin.reply_mode.eq_ignore_ascii_case("text") {
+                serde_json::json!({
+                    "kind": "text",
+                    "scope": origin.scope,
+                    "chat_id": origin.chat_id,
+                    "source_message_id": origin.source_message_id,
+                    "text": body,
+                })
+            } else if origin.reply_mode.eq_ignore_ascii_case("markdown") {
+                serde_json::json!({
+                    "kind": "markdown",
+                    "scope": origin.scope,
+                    "chat_id": origin.chat_id,
+                    "source_message_id": origin.source_message_id,
+                    "markdown": body,
+                })
+            } else {
+                return None;
+            }
         };
         Some(OutboxEntry {
             id: format!("outbox-final-{}", turn.turn.id.as_str()),
@@ -394,9 +398,31 @@ impl RecoveryManager {
                 }
             };
 
+            let unknown_reason = (next == TurnStatus::Unknown).then(|| {
+                if persisted_terminal.is_some() {
+                    if self.policy == RecoveryPolicy::MarkUnknown {
+                        UnknownTurnReason::TerminalEventBlocked
+                    } else if self.reconstructor.is_none() {
+                        UnknownTurnReason::ReconstructorUnavailable
+                    } else if recoverable_turn.origin.is_none() {
+                        UnknownTurnReason::MissingOrigin
+                    } else {
+                        UnknownTurnReason::ReplyNotReconstructable
+                    }
+                } else {
+                    UnknownTurnReason::ProviderUnconfirmed
+                }
+                .as_str()
+            });
             let changed = self
                 .turns
-                .update_status(&recoverable_turn.turn.id, current, next, Some(&error))
+                .update_status_with_reason(
+                    &recoverable_turn.turn.id,
+                    current,
+                    next,
+                    Some(&error),
+                    unknown_reason,
+                )
                 .await?;
             if !changed {
                 continue;
@@ -731,6 +757,7 @@ mod tests {
                     native_session_id: agent_session.native_session_id.clone(),
                     runtime_id: agent_session.runtime_id.clone(),
                     origin: None,
+                    final_reply: None,
                 });
             }
             Ok(result)

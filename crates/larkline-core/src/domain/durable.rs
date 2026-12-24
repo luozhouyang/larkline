@@ -82,6 +82,7 @@ pub enum UnknownTurnReason {
     TerminalEventBlocked,
     MissingOrigin,
     ReconstructorUnavailable,
+    ReplyNotReconstructable,
     Other,
 }
 
@@ -92,6 +93,7 @@ impl UnknownTurnReason {
             Self::TerminalEventBlocked => "terminal_event_blocked",
             Self::MissingOrigin => "missing_origin",
             Self::ReconstructorUnavailable => "reconstructor_unavailable",
+            Self::ReplyNotReconstructable => "reply_not_reconstructable",
             Self::Other => "other",
         }
     }
@@ -104,8 +106,23 @@ pub fn classify_unknown_turn(turn: &Turn) -> UnknownTurnReason {
     classify_unknown_reason(&error.message)
 }
 
+pub fn parse_unknown_reason(value: &str) -> Option<UnknownTurnReason> {
+    Some(match value {
+        "provider_unconfirmed" => UnknownTurnReason::ProviderUnconfirmed,
+        "terminal_event_blocked" => UnknownTurnReason::TerminalEventBlocked,
+        "missing_origin" => UnknownTurnReason::MissingOrigin,
+        "reconstructor_unavailable" => UnknownTurnReason::ReconstructorUnavailable,
+        "reply_not_reconstructable" => UnknownTurnReason::ReplyNotReconstructable,
+        "other" => UnknownTurnReason::Other,
+        _ => return None,
+    })
+}
+
 pub fn classify_unknown_reason(message: &str) -> UnknownTurnReason {
     let message = message.to_ascii_lowercase();
+    if message.contains("reply could not be reconstructed") {
+        return UnknownTurnReason::ReplyNotReconstructable;
+    }
     if message.contains("reconstructor unavailable") {
         UnknownTurnReason::ReconstructorUnavailable
     } else if message.contains("missing turn origin") || message.contains("missing origin") {
@@ -158,6 +175,10 @@ pub struct RecoverableTurn {
     pub runtime_id: Option<larkline_kernel::domain::RuntimeId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<TurnOrigin>,
+    /// Exact final reply payload snapshot persisted before the deferred
+    /// terminal event, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_reply: Option<Value>,
 }
 
 /// Persisted session aggregate used by session/agent-session repositories.

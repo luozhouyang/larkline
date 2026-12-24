@@ -37,7 +37,7 @@ pub enum Commands {
     /// Run the bridge in the foreground.
     Run(RunArgs),
     /// Check config, credentials, keystore and agent binaries.
-    Doctor,
+    Doctor(DoctorArgs),
     /// Create a profile by scanning a QR code (app registration device flow).
     Onboard(OnboardArgs),
     /// Manage profiles.
@@ -64,6 +64,13 @@ pub enum Commands {
     Ps,
     /// Kill a running bridge process by short id or list index.
     Kill { target: String },
+}
+
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Treat warnings as failures.
+    #[arg(long)]
+    pub strict: bool,
 }
 
 #[derive(Debug, Args)]
@@ -125,6 +132,12 @@ pub enum DbCommand {
     },
     /// Verify SQLite schema, quick_check and orphan audit references.
     Verify,
+    /// Repair orphan audit rows and refresh planner statistics.
+    Repair {
+        /// Count orphan rows without deleting them.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Inspect and reconcile durable turns, including parked Unknown turns.
     Turns {
         #[command(subcommand)]
@@ -180,17 +193,43 @@ pub enum OutboxCommand {
     /// Show one outbox entry with its payload.
     Show { id: String },
     /// Requeue one dead-letter entry for retry.
-    Retry { id: String },
+    Retry {
+        id: String,
+        #[arg(long, default_value = "cli")]
+        operator: String,
+        #[arg(long, default_value = "requeued dead-letter from CLI")]
+        reason: String,
+    },
     /// Delete one dead-letter entry, or all when no id is supplied.
-    Purge { id: Option<String> },
+    Purge {
+        id: Option<String>,
+        #[arg(long, default_value = "cli")]
+        operator: String,
+        #[arg(long, default_value = "purged dead-letter from CLI")]
+        reason: String,
+    },
+    /// Show operator audit rows for one outbox entry.
+    Audit { id: String },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum InteractionsCommand {
-    /// List pending interactions, oldest first.
+    /// List pending interactions (or history with --all/--status/--since).
     List {
         #[arg(long, default_value_t = 50)]
         limit: usize,
+        /// Include all statuses, newest request first.
+        #[arg(long)]
+        all: bool,
+        /// Filter: pending, resolving, responded, cancelled, expired.
+        #[arg(long)]
+        status: Option<String>,
+        /// Only interactions requested at/after this RFC3339 timestamp.
+        #[arg(long)]
+        since: Option<String>,
+        /// Skip this many matching rows.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
     },
     /// Show one interaction by id.
     Show { id: String },

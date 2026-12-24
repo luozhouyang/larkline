@@ -367,6 +367,11 @@ async fn db_outbox_commands_list_retry_and_purge_dead_letters() {
     assert!(stdout.contains("requeued"), "stdout:\n{stdout}");
     let listed_after = OutboxRepository::dead_letters(&store, 10).await.unwrap();
     assert!(listed_after.is_empty());
+    let audit = run_cli(&home, &["db", "outbox", "audit", "outbox-dead-1"]);
+    let stdout = String::from_utf8_lossy(&audit.stdout);
+    assert!(audit.status.success(), "stdout:\n{stdout}");
+    assert!(stdout.contains("action=retry"), "stdout:\n{stdout}");
+    assert!(stdout.contains("operator=cli"), "stdout:\n{stdout}");
 
     let another = OutboxEntry {
         id: "outbox-dead-2".into(),
@@ -418,7 +423,7 @@ fn db_cleanup_command_reports_dry_run_and_cleanup_counts() {
     );
     assert!(
         stdout.contains(
-            "dry-run: sessions=0 top_level_sessions=0 turns=0 events=0 messages=0 interactions=0 inbound=0 outbox=0 audit_deleted=false skipped_sessions=0 orphan_rows_removed=0"
+            "dry-run: sessions=0 top_level_sessions=0 turns=0 events=0 messages=0 interactions=0 inbound=0 outbox=0 turn_origins=0 turn_reconciliations=0 turn_final_replies=0 audit_deleted=false skipped_sessions=0 orphan_rows_removed=0"
         ),
         "stdout:\n{stdout}"
     );
@@ -432,7 +437,7 @@ fn db_cleanup_command_reports_dry_run_and_cleanup_counts() {
     );
     assert!(
         stdout.contains(
-            "cleaned: sessions=0 top_level_sessions=0 turns=0 events=0 messages=0 interactions=0 inbound=0 outbox=0 audit_deleted=true skipped_sessions=0 orphan_rows_removed=0"
+            "cleaned: sessions=0 top_level_sessions=0 turns=0 events=0 messages=0 interactions=0 inbound=0 outbox=0 turn_origins=0 turn_reconciliations=0 turn_final_replies=0 audit_deleted=true skipped_sessions=0 orphan_rows_removed=0"
         ),
         "stdout:\n{stdout}"
     );
@@ -789,4 +794,219 @@ async fn db_cleanup_all_profiles_prunes_each_store_and_verify_reports_ok() {
     );
     assert!(stdout.contains("verify: ok=true"), "stdout:\n{stdout}");
     assert!(stdout.contains("quick_check=ok"), "stdout:\n{stdout}");
+}
+
+#[tokio::test]
+async fn db_repair_dry_run_applies_and_verifies_orphans() {
+    use larkline_core::domain::durable::TurnOrigin;
+    use larkline_core::ports::durable::TurnRepository;
+    use larkline_kernel::domain::{ProfileId, TurnId};
+    use larkline_persistence::paths::AppPaths;
+    use larkline_persistence::sqlite::SqliteStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let config = serde_json::json!({
+        "schemaVersion": 2,
+        "activeProfile": "test",
+        "profiles": {"test": {"schemaVersion": 2, "agentKind": "claude"}}
+    });
+    fs::write(
+        home.join("config.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let paths = AppPaths::resolve(&home, "test").unwrap();
+    let store = SqliteStore::open(&paths.runtime_db_file).unwrap();
+    TurnRepository::save_origin(
+        &store,
+        &TurnId::new("turn-missing"),
+        &TurnOrigin {
+            profile_id: ProfileId::new("test"),
+            scope: "chat".into(),
+            chat_id: "chat".into(),
+            source_message_id: "om".into(),
+            reply_mode: "text".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let verify = run_cli(&home, &["db", "verify"]);
+    assert!(!verify.status.success(), "orphans must fail verify");
+    let preview = run_cli(&home, &["db", "repair", "--dry-run"]);
+    let stdout = String::from_utf8_lossy(&preview.stdout);
+    assert!(preview.status.success(), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("orphan_rows_removed=1"),
+        "stdout:\n{stdout}"
+    );
+    let repaired = run_cli(&home, &["db", "repair"]);
+    let stdout = String::from_utf8_lossy(&repaired.stdout);
+    assert!(repaired.status.success(), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("repair verify: ok=true"),
+        "stdout:\n{stdout}"
+    );
+    let verify = run_cli(&home, &["db", "verify"]);
+    assert!(verify.status.success());
+}
+
+#[tokio::test]
+async fn db_interactions_list_filters_history_and_paginates() {
+    use larkline_core::ports::durable::InteractionRepository;
+    use larkline_kernel::domain::{
+        AgentSessionRecordId, InteractionId, InteractionPayload, InteractionStatus,
+        PendingInteraction, ProviderId, QuestionRequest, SessionId, TurnId,
+    };
+    use larkline_persistence::paths::AppPaths;
+    use larkline_persistence::sqlite::SqliteStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let config = serde_json::json!({
+        "schemaVersion": 2,
+        "activeProfile": "test",
+        "profiles": {"test": {"schemaVersion": 2, "agentKind": "claude"}}
+    });
+    fs::write(
+        home.join("config.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let paths = AppPaths::resolve(&home, "test").unwrap();
+    let store = SqliteStore::open(&paths.runtime_db_file).unwrap();
+    let now = chrono::Utc::now();
+    for (id, status, age_secs) in [
+        ("int-history-pending", InteractionStatus::Pending, 0),
+        ("int-history-done", InteractionStatus::Responded, 60),
+    ] {
+        let requested = now - chrono::Duration::seconds(age_secs);
+        let question = |id: &str| QuestionRequest {
+            id: InteractionId::new(id),
+            session_id: SessionId::new("session-1"),
+            agent_session_id: AgentSessionRecordId::new("agent-1"),
+            turn_id: TurnId::new("turn-1"),
+            provider_id: ProviderId::new("claude"),
+            title: "Choose".into(),
+            questions: Vec::new(),
+            expires_at: None,
+        };
+        InteractionRepository::insert(
+            &store,
+            &PendingInteraction {
+                id: InteractionId::new(id),
+                session_id: SessionId::new("session-1"),
+                agent_session_id: AgentSessionRecordId::new("agent-1"),
+                turn_id: TurnId::new("turn-1"),
+                provider_id: ProviderId::new("claude"),
+                payload: InteractionPayload::Question(question(id)),
+                status,
+                requested_at: requested,
+                expires_at: None,
+                responded_at: (status != InteractionStatus::Pending).then_some(requested),
+                responder_user_id: None,
+                response: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let filtered = run_cli(
+        &home,
+        &[
+            "db",
+            "interactions",
+            "list",
+            "--all",
+            "--status",
+            "responded",
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&filtered.stdout);
+    assert!(filtered.status.success(), "stdout:\n{stdout}");
+    assert!(stdout.contains("int-history-done"), "stdout:\n{stdout}");
+    assert!(!stdout.contains("int-history-pending"), "stdout:\n{stdout}");
+    let page = run_cli(
+        &home,
+        &[
+            "db",
+            "interactions",
+            "list",
+            "--all",
+            "--offset",
+            "1",
+            "--limit",
+            "1",
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&page.stdout);
+    assert!(page.status.success(), "stdout:\n{stdout}");
+    assert!(stdout.contains("int-history-done"), "stdout:\n{stdout}");
+    assert!(!stdout.contains("int-history-pending"), "stdout:\n{stdout}");
+}
+
+#[tokio::test]
+async fn db_cleanup_all_profiles_discovers_sqlite_profile_configs() {
+    use chrono::Utc;
+    use larkline_core::domain::durable::{OutboxEntry, OutboxStatus};
+    use larkline_core::ports::durable::OutboxRepository;
+    use larkline_persistence::paths::AppPaths;
+    use larkline_persistence::sqlite::SqliteStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let config = serde_json::json!({
+        "schemaVersion": 2,
+        "activeProfile": "test",
+        "profiles": {"test": {"schemaVersion": 2, "agentKind": "claude"}}
+    });
+    fs::write(
+        home.join("config.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let paths = AppPaths::resolve(&home, "dbonly").unwrap();
+    let store = SqliteStore::open(&paths.runtime_db_file).unwrap();
+    store
+        .upsert_profile_config(
+            "dbonly",
+            "dbonly",
+            &serde_json::json!({
+                "schemaVersion": 2,
+                "agentKind": "claude",
+                "preferences": {"outboxAuditRetentionDays": 1}
+            }),
+        )
+        .unwrap();
+    let old = OutboxEntry {
+        id: "outbox-dbonly-old".into(),
+        profile_id: "dbonly".into(),
+        conversation_id: None,
+        aggregate_id: "agg-dbonly".into(),
+        aggregate_version: 1,
+        destination: "feishu:chat".into(),
+        payload: serde_json::json!({"kind":"text","text":"x"}),
+        status: OutboxStatus::Sent,
+        attempts: 1,
+        next_attempt_at: None,
+        last_error: None,
+        created_at: Utc::now() - chrono::Duration::days(3),
+        sent_at: Some(Utc::now() - chrono::Duration::days(3)),
+    };
+    OutboxRepository::enqueue(&store, &old).await.unwrap();
+    let cleanup = run_cli(&home, &["db", "cleanup", "--all-profiles", "--dry-run"]);
+    let stdout = String::from_utf8_lossy(&cleanup.stdout);
+    let stderr = String::from_utf8_lossy(&cleanup.stderr);
+    assert!(
+        cleanup.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("profile dbonly: dry-run"),
+        "stdout:\n{stdout}"
+    );
+    assert!(stdout.contains("outbox=1"), "stdout:\n{stdout}");
 }

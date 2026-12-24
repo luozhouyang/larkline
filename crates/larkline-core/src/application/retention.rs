@@ -129,6 +129,7 @@ pub enum CleanupSkipReason {
     Disabled,
     NoMaintenancePort,
     StartupDisabled,
+    LeaseHeld,
     BatchLimitExceeded { projected: usize, max: usize },
 }
 
@@ -138,6 +139,7 @@ impl std::fmt::Display for CleanupSkipReason {
             Self::Disabled => write!(f, "disabled"),
             Self::NoMaintenancePort => write!(f, "no maintenance port"),
             Self::StartupDisabled => write!(f, "startup cleanup disabled"),
+            Self::LeaseHeld => write!(f, "maintenance lease held by another process"),
             Self::BatchLimitExceeded { projected, max } => {
                 write!(f, "projected {projected} rows exceeds max batch {max}")
             }

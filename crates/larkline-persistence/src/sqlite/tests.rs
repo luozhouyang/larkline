@@ -2243,6 +2243,30 @@ async fn cleanup_prunes_expired_sessions_and_settled_outbox_with_audit_choice() 
     let mut old_turn = turn("turn-old", "key-old", 1, TurnStatus::Completed);
     old_turn.agent_session_id = AgentSessionRecordId::new("agent-old");
     TurnRepository::insert(&store, &old_turn).await.unwrap();
+    TurnRepository::save_origin(
+        &store,
+        &old_turn.id,
+        &larkline_core::domain::durable::TurnOrigin {
+            profile_id: ProfileId::new("claude"),
+            scope: "chat-1".to_string(),
+            chat_id: "chat-1".to_string(),
+            source_message_id: "om-old".to_string(),
+            reply_mode: "text".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    TurnRepository::save_final_reply(&store, &old_turn.id, &json!({"kind": "text"}))
+        .await
+        .unwrap();
+    store
+        .lock_conn()
+        .execute(
+            "INSERT INTO turn_reconciliations (turn_id, old_status, new_status, operator, reason, created_at) \
+             VALUES ('turn-old', 'unknown', 'completed', 'test', 'reconciled', ?1)",
+            [ts(0).to_rfc3339()],
+        )
+        .unwrap();
     let mut old_event = event_envelope("evt-old", 1, "old");
     old_event.agent_session_id = AgentSessionRecordId::new("agent-old");
     EventRepository::append(&store, &old_event, ts(0))
@@ -2337,6 +2361,9 @@ async fn cleanup_prunes_expired_sessions_and_settled_outbox_with_audit_choice() 
     assert_eq!(preview.turns, 1);
     assert_eq!(preview.events, 1);
     assert_eq!(preview.interactions, 1);
+    assert_eq!(preview.turn_origins, 1);
+    assert_eq!(preview.turn_reconciliations, 1);
+    assert_eq!(preview.turn_final_replies, 1);
     assert_eq!(preview.outbox, 2);
     assert!(
         AgentSessionRepository::get(&store, &AgentSessionRecordId::new("agent-old"))
@@ -2372,6 +2399,18 @@ async fn cleanup_prunes_expired_sessions_and_settled_outbox_with_audit_choice() 
     );
     assert!(
         EventRepository::get(&store, &EventId::new("evt-old"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        TurnRepository::final_reply(&store, &TurnId::new("turn-old"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        TurnRepository::origin(&store, &TurnId::new("turn-old"))
             .await
             .unwrap()
             .is_some()
@@ -2458,6 +2497,15 @@ async fn cleanup_prunes_expired_sessions_and_settled_outbox_with_audit_choice() 
     assert_eq!(deleted.turns, 2);
     assert_eq!(deleted.events, 2);
     assert_eq!(deleted.interactions, 2);
+    assert_eq!(deleted.turn_origins, 1);
+    assert_eq!(deleted.turn_reconciliations, 1);
+    assert_eq!(deleted.turn_final_replies, 1);
+    assert!(
+        TurnRepository::final_reply(&store, &TurnId::new("turn-old"))
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(
         AgentSessionRepository::get(&store, &AgentSessionRecordId::new("agent-audit"))
             .await
@@ -3409,6 +3457,24 @@ async fn verify_integrity_reports_schema_quick_check_and_orphans() {
             [ts(0).to_rfc3339()],
         )
         .unwrap();
+        conn.execute(
+            "INSERT INTO turn_origins (turn_id, profile_id, scope, chat_id, source_message_id, reply_mode, created_at) \
+             VALUES ('turn-missing','claude','chat','chat','om','text',?1)",
+            [ts(0).to_rfc3339()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO turn_reconciliations (turn_id, old_status, new_status, operator, reason, created_at) \
+             VALUES ('turn-missing','unknown','failed','op','missing',?1)",
+            [ts(0).to_rfc3339()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO turn_final_replies (turn_id, payload_json, created_at) \
+             VALUES ('turn-missing','{}',?1)",
+            [ts(0).to_rfc3339()],
+        )
+        .unwrap();
     }
     let dirty = store.verify_integrity().await.unwrap();
     assert!(!dirty.is_ok());
@@ -3418,4 +3484,240 @@ async fn verify_integrity_reports_schema_quick_check_and_orphans() {
     assert_eq!(dirty.orphan_messages, 1);
     assert_eq!(dirty.orphan_events, 1);
     assert_eq!(dirty.orphan_interactions, 1);
+    assert_eq!(dirty.orphan_turn_origins, 1);
+    assert_eq!(dirty.orphan_turn_reconciliations, 1);
+    assert_eq!(dirty.orphan_turn_final_replies, 1);
+}
+
+#[tokio::test]
+async fn recovery_prefers_persisted_snapshot_for_card_and_records_structured_reason() {
+    use larkline_core::application::recovery::{
+        DefaultFinalReplyReconstructor, RecoveryManager, UnknownProviderInspector,
+    };
+    use larkline_core::domain::durable::{TurnOrigin, UnknownTurnReason};
+    use larkline_core::ports::durable::{
+        AgentSessionRepository, EventRepository, OutboxRepository, TurnRepository,
+    };
+    use larkline_kernel::domain::ProfileId;
+    use larkline_kernel::domain::agent_event::AgentEvent;
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    AgentSessionRepository::upsert(
+        &store,
+        &agent_session("agent-card", AgentSessionStatus::Active),
+    )
+    .await
+    .unwrap();
+
+    let mut card_turn = turn("turn-card", "key-card", 1, TurnStatus::Running);
+    card_turn.agent_session_id = AgentSessionRecordId::new("agent-card");
+    TurnRepository::insert(&store, &card_turn).await.unwrap();
+    TurnRepository::save_origin(
+        &store,
+        &card_turn.id,
+        &TurnOrigin {
+            profile_id: ProfileId::new("claude"),
+            scope: "chat-card".to_string(),
+            chat_id: "chat-card".to_string(),
+            source_message_id: "om-card".to_string(),
+            reply_mode: "card".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    let snapshot = json!({
+        "kind": "card",
+        "scope": "chat-card",
+        "chat_id": "chat-card",
+        "source_message_id": "om-card",
+        "card": {"header": {"title": "Recovered card"}}
+    });
+    TurnRepository::save_final_reply(&store, &card_turn.id, &snapshot)
+        .await
+        .unwrap();
+    let mut completed = event_envelope("evt-card-done", 1, "completed");
+    completed.agent_session_id = AgentSessionRecordId::new("agent-card");
+    completed.turn_id = Some(card_turn.id.clone());
+    completed.event = AgentEvent::TurnCompleted;
+    EventRepository::append(&store, &completed, ts(0))
+        .await
+        .unwrap();
+
+    let mut unknown_turn = turn("turn-reason", "key-reason", 2, TurnStatus::Running);
+    unknown_turn.agent_session_id = AgentSessionRecordId::new("agent-card");
+    TurnRepository::insert(&store, &unknown_turn).await.unwrap();
+
+    let manager = RecoveryManager::new(
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+        Arc::new(UnknownProviderInspector),
+        Arc::new(larkline_kernel::ports::SystemClock),
+    )
+    .with_events(Arc::new(store.clone()))
+    .with_policy(larkline_kernel::config::RecoveryPolicy::Reconcile)
+    .with_transactions(Arc::new(store.clone()))
+    .with_reconstructor(Arc::new(DefaultFinalReplyReconstructor));
+    let report = manager.recover().await.unwrap();
+    assert_eq!(report.reconstructed_turns, 1);
+    assert_eq!(report.unknown_turns, 1);
+    assert_eq!(
+        OutboxRepository::get(&store, "outbox-final-turn-card")
+            .await
+            .unwrap()
+            .unwrap()
+            .payload,
+        snapshot
+    );
+    assert_eq!(
+        TurnRepository::unknown_reasons(&store, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(id, _)| id.as_str() == "turn-reason")
+            .map(|(_, reason)| reason),
+        Some(UnknownTurnReason::ProviderUnconfirmed.as_str().to_string())
+    );
+}
+
+#[tokio::test]
+async fn maintenance_lease_blocks_concurrent_owner_and_records_result() {
+    use larkline_core::ports::durable::AgentSessionRepository;
+    use larkline_core::ports::durable::DurableMaintenancePort;
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    assert!(
+        store
+            .acquire_maintenance_lease("owner-a", 60)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .acquire_maintenance_lease("owner-b", 60)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .acquire_maintenance_lease("owner-a", 60)
+            .await
+            .unwrap()
+    );
+    store
+        .record_maintenance_result(true, "deleted=3")
+        .await
+        .unwrap();
+    let diagnostics = store.diagnostics().unwrap();
+    assert_eq!(
+        diagnostics.maintenance_last_summary.as_deref(),
+        Some("deleted=3")
+    );
+    assert_eq!(diagnostics.maintenance_last_success, Some(true));
+    assert!(diagnostics.maintenance_last_at.is_some());
+    assert_eq!(diagnostics.journal_mode.to_ascii_lowercase(), "memory");
+    assert!(diagnostics.page_count > 0);
+    assert!(diagnostics.page_size > 0);
+    store.release_maintenance_lease("owner-a").await.unwrap();
+    assert!(
+        store
+            .acquire_maintenance_lease("owner-b", 60)
+            .await
+            .unwrap()
+    );
+    let _ = AgentSessionRepository::list_by_session(&store, &SessionId::new("session-missing"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn repair_integrity_removes_orphans_and_analyzes() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    {
+        let conn = store.lock_conn();
+        conn.execute(
+            "INSERT INTO turn_origins (turn_id, profile_id, scope, chat_id, source_message_id, reply_mode, created_at) \
+             VALUES ('turn-missing','p','s','c','m','text',?1)",
+            [ts(0).to_rfc3339()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO outbox_operations (outbox_id, action, operator, reason, created_at) \
+             VALUES ('outbox-missing','retry','op','r',?1)",
+            [ts(0).to_rfc3339()],
+        )
+        .unwrap();
+    }
+    let preview = store.repair_integrity_sync(true).unwrap();
+    assert!(preview.dry_run);
+    assert_eq!(preview.orphan_rows_removed, 2);
+    assert!(!preview.analyze_done);
+    let applied = store.repair_integrity_sync(false).unwrap();
+    assert_eq!(applied.orphan_rows_removed, 2);
+    assert!(applied.analyze_done);
+    assert!(store.verify_integrity_sync().unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn outbox_operations_audit_requires_operator_and_reason() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    assert!(
+        store
+            .record_outbox_operation("outbox-1", "retry", " ", "reason")
+            .is_err()
+    );
+    store
+        .record_outbox_operation("outbox-1", "retry", "alice", "transient fixed")
+        .unwrap();
+    let rows = store.outbox_operations("outbox-1").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].action, "retry");
+    assert_eq!(rows[0].operator, "alice");
+    assert_eq!(rows[0].reason, "transient fixed");
+}
+
+#[tokio::test]
+async fn interaction_history_filters_by_status_since_and_offset() {
+    use larkline_core::ports::durable::InteractionRepository;
+    use larkline_kernel::domain::InteractionStatus;
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    for (id, status, offset) in [
+        ("int-new", InteractionStatus::Pending, 20),
+        ("int-mid", InteractionStatus::Responded, 10),
+        ("int-old", InteractionStatus::Expired, 0),
+    ] {
+        let mut item = interaction(id, "turn-1", None);
+        item.status = status;
+        item.requested_at = ts(offset);
+        InteractionRepository::insert(&store, &item).await.unwrap();
+    }
+    let all = InteractionRepository::list_filtered(&store, None, None, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        all.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+        vec!["int-new", "int-mid", "int-old"]
+    );
+    let pending =
+        InteractionRepository::list_filtered(&store, Some(InteractionStatus::Pending), None, 10, 0)
+            .await
+            .unwrap();
+    assert_eq!(pending.len(), 1);
+    let since = InteractionRepository::list_filtered(&store, None, Some(ts(5)), 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        since
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["int-new", "int-mid"]
+    );
+    let page = InteractionRepository::list_filtered(&store, None, None, 1, 1)
+        .await
+        .unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].id.as_str(), "int-mid");
 }

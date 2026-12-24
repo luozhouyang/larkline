@@ -189,14 +189,23 @@ impl DurableRuntime {
             .map(|created_at| (now - created_at).num_seconds().max(0));
         let turns_unknown = self.turns.count_unknown().await?;
         let unknown_turn_id_values = self.turns.unknown_ids(5).await?;
+        let structured_reasons: std::collections::HashMap<_, _> = self
+            .turns
+            .unknown_reasons(usize::MAX)
+            .await?
+            .into_iter()
+            .collect();
         let unknown_turn_reasons = {
             let mut reasons = Vec::with_capacity(unknown_turn_id_values.len());
             for id in &unknown_turn_id_values {
-                let reason = match self.turns.get(id).await? {
-                    Some(turn) => crate::domain::durable::classify_unknown_turn(&turn)
-                        .as_str()
-                        .to_string(),
-                    None => "missing_turn".to_string(),
+                let reason = match structured_reasons.get(id) {
+                    Some(reason) => reason.clone(),
+                    None => match self.turns.get(id).await? {
+                        Some(turn) => crate::domain::durable::classify_unknown_turn(&turn)
+                            .as_str()
+                            .to_string(),
+                        None => "missing_turn".to_string(),
+                    },
                 };
                 reasons.push(format!("{}:{reason}", id.as_str()));
             }
@@ -433,6 +442,18 @@ impl DurableRun {
 
     pub fn interaction_timeout(&self) -> Duration {
         self.interaction_timeout
+    }
+
+    /// Persist the exact final reply payload before a deferred terminal event
+    /// so crash recovery can enqueue the identical platform effect.
+    pub async fn save_final_reply(
+        &self,
+        payload: &serde_json::Value,
+    ) -> Result<(), RepositoryError> {
+        self.runtime
+            .turns
+            .save_final_reply(&self.turn_id, payload)
+            .await
     }
 
     /// Synchronize the in-memory turn status after a transaction port updated

@@ -75,6 +75,23 @@ pub struct StoreDiagnostics {
     pub unknown_turn_ids: Vec<String>,
     pub unknown_turn_reasons: Vec<String>,
     pub dead_letter_recent: Vec<String>,
+    pub database_bytes: u64,
+    pub wal_bytes: u64,
+    pub page_count: i64,
+    pub page_size: i64,
+    pub journal_mode: String,
+    pub maintenance_last_at: Option<String>,
+    pub maintenance_last_success: Option<bool>,
+    pub maintenance_last_summary: Option<String>,
+}
+
+/// One operator action recorded against an outbox entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxOperation {
+    pub action: String,
+    pub operator: String,
+    pub reason: String,
+    pub created_at: DateTime<Utc>,
 }
 
 /// Collect synchronous diagnostics without taking async repository locks.
@@ -155,27 +172,39 @@ pub(crate) fn store_diagnostics(conn: &Connection) -> Result<StoreDiagnostics, R
     let unknown_rows = {
         let mut stmt = conn
             .prepare(
-                "SELECT id, error_json FROM turns WHERE status = 'unknown' ORDER BY created_at ASC LIMIT 5",
+                "SELECT id, error_json, unknown_reason FROM turns WHERE status = 'unknown' ORDER BY created_at ASC LIMIT 5",
             )
             .map_err(repo_err)?;
         stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
         })
         .map_err(repo_err)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(repo_err)?
     };
-    let unknown_turn_ids: Vec<String> = unknown_rows.iter().map(|(id, _)| id.clone()).collect();
+    let unknown_turn_ids: Vec<String> = unknown_rows.iter().map(|(id, _, _)| id.clone()).collect();
     let unknown_turn_reasons: Vec<String> = unknown_rows
         .iter()
-        .map(|(id, error_json)| {
-            let reason = error_json
+        .map(|(id, error_json, stored_reason)| {
+            let reason = stored_reason
                 .as_deref()
-                .and_then(|raw| serde_json::from_str::<AgentError>(raw).ok())
-                .map(|error| {
-                    larkline_core::domain::durable::classify_unknown_reason(&error.message).as_str()
+                .and_then(larkline_core::domain::durable::parse_unknown_reason)
+                .map(|reason| reason.as_str().to_string())
+                .or_else(|| {
+                    error_json
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<AgentError>(raw).ok())
+                        .map(|error| {
+                            larkline_core::domain::durable::classify_unknown_reason(&error.message)
+                                .as_str()
+                                .to_string()
+                        })
                 })
-                .unwrap_or("other");
+                .unwrap_or_else(|| "other".to_string());
             format!("{id}:{reason}")
         })
         .collect();
@@ -195,6 +224,55 @@ pub(crate) fn store_diagnostics(conn: &Connection) -> Result<StoreDiagnostics, R
         .map_err(repo_err)?
     };
 
+    let page_count: i64 = conn
+        .query_row("PRAGMA page_count", [], |row| row.get(0))
+        .map_err(repo_err)?;
+    let page_size: i64 = conn
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .map_err(repo_err)?;
+    let journal_mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .map_err(repo_err)?;
+    let database_path: Option<String> = conn
+        .query_row(
+            "SELECT file FROM pragma_database_list WHERE name = 'main'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(repo_err)?;
+    let (database_bytes, wal_bytes) = database_path
+        .as_deref()
+        .filter(|path| !path.is_empty() && *path != ":memory:")
+        .map(|path| {
+            let db = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let wal = std::fs::metadata(format!("{path}-wal"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            (db, wal)
+        })
+        .unwrap_or((0, 0));
+    let maintenance = conn
+        .query_row(
+            "SELECT last_run_at, last_success, last_summary FROM maintenance_state WHERE id = 'cleanup'",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(repo_err)?;
+    let (maintenance_last_at, maintenance_last_success, maintenance_last_summary) =
+        match maintenance {
+            Some((last_run_at, success, summary)) => {
+                (last_run_at, success.map(|value| value != 0), summary)
+            }
+            None => (None, None, None),
+        };
     Ok(StoreDiagnostics {
         schema_version,
         expected_schema_version: super::schema::CURRENT_SCHEMA_VERSION,
@@ -211,6 +289,14 @@ pub(crate) fn store_diagnostics(conn: &Connection) -> Result<StoreDiagnostics, R
         unknown_turn_ids,
         unknown_turn_reasons,
         dead_letter_recent,
+        database_bytes,
+        wal_bytes,
+        page_count,
+        page_size,
+        journal_mode,
+        maintenance_last_at,
+        maintenance_last_success,
+        maintenance_last_summary,
     })
 }
 
@@ -446,10 +532,12 @@ pub(crate) fn list_recoverable_turns(
             "SELECT t.id, t.session_id, t.agent_session_id, t.sequence, t.status, \
                     t.idempotency_key, t.started_at, t.completed_at, t.error_json, \
                     COALESCE(a.provider_id, 'unknown'), a.native_session_id, a.runtime_id, \
-                    o.profile_id, o.scope, o.chat_id, o.source_message_id, o.reply_mode \
+                    o.profile_id, o.scope, o.chat_id, o.source_message_id, o.reply_mode, \
+                    f.payload_json \
              FROM turns t \
              LEFT JOIN agent_sessions a ON a.id = t.agent_session_id \
              LEFT JOIN turn_origins o ON o.turn_id = t.id \
+             LEFT JOIN turn_final_replies f ON f.turn_id = t.id \
              WHERE t.status IN ('created','queued','starting','running', \
                                 'waiting_for_permission','waiting_for_user_input','cancelling') \
              ORDER BY t.created_at ASC, t.sequence ASC, t.id ASC",
@@ -466,6 +554,7 @@ pub(crate) fn list_recoverable_turns(
         Option<String>,
         Option<String>,
         String,
+        Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
@@ -494,6 +583,7 @@ pub(crate) fn list_recoverable_turns(
                 row.get(14)?,
                 row.get(15)?,
                 row.get(16)?,
+                row.get(17)?,
             ))
         })
         .map_err(repo_err)?
@@ -520,6 +610,7 @@ pub(crate) fn list_recoverable_turns(
             origin_chat_id,
             origin_source_message_id,
             origin_reply_mode,
+            final_reply_json,
         ) = row;
         let turn = parse_turn((
             id,
@@ -554,12 +645,16 @@ pub(crate) fn list_recoverable_turns(
             }),
             _ => None,
         };
+        let final_reply = final_reply_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok());
         result.push(RecoverableTurn {
             turn,
             provider_id: ProviderId::new(provider_id),
             native_session_id,
             runtime_id: runtime_id.map(RuntimeId::new),
             origin,
+            final_reply,
         });
     }
     Ok(result)
@@ -2007,6 +2102,97 @@ impl TurnRepository for SqliteStore {
         Ok(rows.into_iter().map(TurnId::new).collect())
     }
 
+    async fn unknown_reasons(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(TurnId, String)>, RepositoryError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, unknown_reason FROM turns \
+                 WHERE status = 'unknown' AND unknown_reason IS NOT NULL \
+                 ORDER BY created_at ASC LIMIT ?1",
+            )
+            .map_err(repo_err)?;
+        let rows = stmt
+            .query_map(params![limit as i64], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(repo_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(repo_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, reason)| (TurnId::new(id), reason))
+            .collect())
+    }
+
+    async fn update_status_with_reason(
+        &self,
+        id: &TurnId,
+        expected: TurnStatus,
+        next: TurnStatus,
+        error: Option<&AgentError>,
+        unknown_reason: Option<&str>,
+    ) -> Result<bool, RepositoryError> {
+        let conn = self.lock_conn();
+        let tx = conn.unchecked_transaction().map_err(repo_err)?;
+        let changed = update_turn_status(&tx, id, expected, next, error)?;
+        if changed {
+            tx.execute(
+                "UPDATE turns SET unknown_reason = ?1 WHERE id = ?2",
+                params![
+                    if next == TurnStatus::Unknown {
+                        unknown_reason
+                    } else {
+                        None
+                    },
+                    id.as_str()
+                ],
+            )
+            .map_err(repo_err)?;
+        }
+        tx.commit().map_err(repo_err)?;
+        Ok(changed)
+    }
+
+    async fn save_final_reply(
+        &self,
+        id: &TurnId,
+        payload: &serde_json::Value,
+    ) -> Result<(), RepositoryError> {
+        let conn = self.lock_conn();
+        let raw = serde_json::to_string(payload)
+            .map_err(|err| RepositoryError::new(format!("encode final reply: {err}")))?;
+        conn.execute(
+            "INSERT INTO turn_final_replies (turn_id, payload_json, created_at) \
+             VALUES (?1, ?2, ?3) \
+             ON CONFLICT(turn_id) DO UPDATE SET payload_json = excluded.payload_json, \
+                 created_at = excluded.created_at",
+            params![id.as_str(), raw, codec::fmt_ts(Utc::now())],
+        )
+        .map_err(repo_err)?;
+        Ok(())
+    }
+
+    async fn final_reply(&self, id: &TurnId) -> Result<Option<serde_json::Value>, RepositoryError> {
+        let conn = self.lock_conn();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM turn_final_replies WHERE turn_id = ?1",
+                params![id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(repo_err)?;
+        raw.as_deref()
+            .map(|value| {
+                serde_json::from_str(value)
+                    .map_err(|err| RepositoryError::new(format!("decode final reply: {err}")))
+            })
+            .transpose()
+    }
+
     async fn list_by_status(
         &self,
         status: TurnStatus,
@@ -2096,7 +2282,7 @@ impl TurnRepository for SqliteStore {
         let now = codec::fmt_ts(Utc::now());
         let changed = tx
             .execute(
-                "UPDATE turns SET status = ?1, error_json = ?2, completed_at = COALESCE(completed_at, ?3) WHERE id = ?4 AND status = 'unknown'",
+                "UPDATE turns SET status = ?1, error_json = ?2, completed_at = COALESCE(completed_at, ?3), unknown_reason = NULL WHERE id = ?4 AND status = 'unknown'",
                 params![codec::turn_status_str(next), error_json, now, id.as_str()],
             )
             .map_err(repo_err)?;
@@ -2297,6 +2483,41 @@ impl InteractionRepository for SqliteStore {
     async fn list_pending(&self) -> Result<Vec<PendingInteraction>, RepositoryError> {
         let conn = self.lock_conn();
         list_pending_interactions(&conn)
+    }
+
+    async fn list_filtered(
+        &self,
+        status: Option<InteractionStatus>,
+        since: Option<DateTime<Utc>>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<PendingInteraction>, RepositoryError> {
+        let conn = self.lock_conn();
+        let mut sql = format!("SELECT {INTERACTION_COLUMNS} FROM pending_interactions WHERE 1=1");
+        let mut values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        if let Some(status) = status {
+            values.push(Box::new(codec::interaction_status_str(status).to_string()));
+            sql.push_str(&format!(" AND status = ?{}", values.len()));
+        }
+        if let Some(since) = since {
+            values.push(Box::new(codec::fmt_ts(since)));
+            sql.push_str(&format!(" AND requested_at >= ?{}", values.len()));
+        }
+        values.push(Box::new(limit.min(i64::MAX as usize) as i64));
+        let limit_index = values.len();
+        values.push(Box::new(offset.min(i64::MAX as usize) as i64));
+        let offset_index = values.len();
+        sql.push_str(&format!(
+            " ORDER BY requested_at DESC, id DESC LIMIT ?{limit_index} OFFSET ?{offset_index}"
+        ));
+        let refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(|value| value.as_ref()).collect();
+        let mut stmt = conn.prepare(&sql).map_err(repo_err)?;
+        let rows = stmt
+            .query_map(refs.as_slice(), interaction_row_from_query)
+            .map_err(repo_err)?
+            .collect::<Result<Vec<InteractionRow>, _>>()
+            .map_err(repo_err)?;
+        rows.into_iter().map(parse_interaction).collect()
     }
 
     async fn list_by_turn(
@@ -2682,6 +2903,85 @@ impl SqliteStore {
         let conn = self.lock_conn();
         super::maintenance::verify_integrity(&conn)
     }
+
+    /// Apply repaired cleanup of orphan rows (`dry_run` only counts).
+    pub fn repair_integrity_sync(
+        &self,
+        dry_run: bool,
+    ) -> Result<super::maintenance::RepairReport, RepositoryError> {
+        let conn = self.lock_conn();
+        super::maintenance::repair_integrity(&conn, dry_run)
+    }
+
+    /// Checkpoint the WAL after a repair/cleanup pass. Best-effort.
+    pub fn wal_checkpoint_sync(&self) -> Result<(), RepositoryError> {
+        let conn = self.lock_conn();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|error| RepositoryError::new(format!("wal checkpoint: {error}")))
+    }
+
+    pub fn record_outbox_operation(
+        &self,
+        outbox_id: &str,
+        action: &str,
+        operator: &str,
+        reason: &str,
+    ) -> Result<(), RepositoryError> {
+        if operator.trim().is_empty() || reason.trim().is_empty() {
+            return Err(RepositoryError::new(
+                "outbox operation requires non-empty operator and reason",
+            ));
+        }
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO outbox_operations (outbox_id, action, operator, reason, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                outbox_id,
+                action,
+                operator,
+                reason,
+                codec::fmt_ts(Utc::now())
+            ],
+        )
+        .map_err(repo_err)?;
+        Ok(())
+    }
+
+    pub fn outbox_operations(
+        &self,
+        outbox_id: &str,
+    ) -> Result<Vec<OutboxOperation>, RepositoryError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT action, operator, reason, created_at FROM outbox_operations \
+                 WHERE outbox_id = ?1 ORDER BY id ASC",
+            )
+            .map_err(repo_err)?;
+        let rows = stmt
+            .query_map(params![outbox_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(repo_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(repo_err)?;
+        rows.into_iter()
+            .map(|(action, operator, reason, created_at)| {
+                Ok(OutboxOperation {
+                    action,
+                    operator,
+                    reason,
+                    created_at: codec::parse_ts(&created_at)?,
+                })
+            })
+            .collect()
+    }
 }
 
 #[async_trait]
@@ -2709,5 +3009,59 @@ impl larkline_core::ports::durable::DurableMaintenancePort for SqliteStore {
         &self,
     ) -> Result<larkline_core::ports::durable::IntegrityReport, RepositoryError> {
         self.verify_integrity_sync()
+    }
+
+    async fn acquire_maintenance_lease(
+        &self,
+        owner: &str,
+        ttl_secs: u64,
+    ) -> Result<bool, RepositoryError> {
+        let conn = self.lock_conn();
+        let now = Utc::now();
+        let until = now + chrono::Duration::seconds(ttl_secs.min(i64::MAX as u64) as i64);
+        conn.execute(
+            "INSERT OR IGNORE INTO maintenance_state (id, updated_at) VALUES ('cleanup', ?1)",
+            params![codec::fmt_ts(now)],
+        )
+        .map_err(repo_err)?;
+        let changed = conn
+            .execute(
+                "UPDATE maintenance_state SET lease_owner = ?1, lease_until = ?2, updated_at = ?3 \
+                 WHERE id = 'cleanup' \
+                   AND (lease_owner IS NULL OR lease_owner = ?1 OR lease_until IS NULL OR lease_until < ?3)",
+                params![owner, codec::fmt_ts(until), codec::fmt_ts(now)],
+            )
+            .map_err(repo_err)?;
+        Ok(changed == 1)
+    }
+
+    async fn release_maintenance_lease(&self, owner: &str) -> Result<(), RepositoryError> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE maintenance_state SET lease_owner = NULL, lease_until = NULL, updated_at = ?1 \
+             WHERE id = 'cleanup' AND lease_owner = ?2",
+            params![codec::fmt_ts(Utc::now()), owner],
+        )
+        .map_err(repo_err)?;
+        Ok(())
+    }
+
+    async fn record_maintenance_result(
+        &self,
+        success: bool,
+        summary: &str,
+    ) -> Result<(), RepositoryError> {
+        let conn = self.lock_conn();
+        let now = codec::fmt_ts(Utc::now());
+        conn.execute(
+            "INSERT INTO maintenance_state (id, last_run_at, last_success, last_summary, updated_at) \
+             VALUES ('cleanup', ?1, ?2, ?3, ?1) \
+             ON CONFLICT(id) DO UPDATE SET last_run_at = excluded.last_run_at, \
+                 last_success = excluded.last_success, last_summary = excluded.last_summary, \
+                 updated_at = excluded.updated_at",
+            params![now, i64::from(success), summary],
+        )
+        .map_err(repo_err)?;
+        Ok(())
     }
 }

@@ -504,16 +504,32 @@ impl CoreRuntime {
                             | AgentEvent::TurnCancelled
                     );
                     let record_result = if deferred_terminal {
+                        let _ = view.apply(&envelope);
+                        let snapshot = self.build_final_reply_payload(
+                            &profile,
+                            &scope,
+                            &chat_id,
+                            &last_message_id,
+                            message_id.as_deref(),
+                            &view,
+                            reply_mode,
+                            started,
+                            paused,
+                        );
+                        if let Err(error) = durable_run.save_final_reply(&snapshot).await {
+                            tracing::warn!(%error, "cannot persist final reply snapshot");
+                        }
                         durable_run.record_deferred_terminal(envelope.clone()).await
                     } else {
-                        durable_run.record(envelope.clone()).await
+                        let result = durable_run.record(envelope.clone()).await;
+                        let _ = view.apply(&envelope);
+                        result
                     };
                     if let Err(error) = record_result {
                         self.metrics.durable_event_failure();
                         tracing::warn!(%error, "durable event record failed");
                     }
                     watchdog.observe(&envelope.event, tokio::time::Instant::now());
-                    let _ = view.apply(&envelope);
                     if let Some(run) = cot.as_mut() {
                         run.observe(&envelope.event).await;
                     }
@@ -1196,6 +1212,80 @@ impl CoreRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn build_final_reply_payload(
+        &self,
+        profile: &ProfileConfig,
+        scope: &str,
+        chat_id: &str,
+        source_message_id: &str,
+        message_id: Option<&str>,
+        view: &ConversationView,
+        reply_mode: MessageReplyMode,
+        started: Instant,
+        paused: bool,
+    ) -> serde_json::Value {
+        match reply_mode {
+            MessageReplyMode::Text => serde_json::json!({
+                "kind": "text",
+                "scope": scope,
+                "chat_id": chat_id,
+                "source_message_id": source_message_id,
+                "text": text_final_body(profile, view),
+            }),
+            MessageReplyMode::Markdown => {
+                let body = markdown_final_body(profile, view);
+                if !paused && message_id.is_some() {
+                    serde_json::json!({
+                        "kind": "card_update",
+                        "scope": scope,
+                        "chat_id": chat_id,
+                        "source_message_id": source_message_id,
+                        "message_id": message_id.unwrap_or_default(),
+                        "card": self.cards.render_markdown_card(view),
+                    })
+                } else {
+                    serde_json::json!({
+                        "kind": "markdown",
+                        "scope": scope,
+                        "chat_id": chat_id,
+                        "source_message_id": source_message_id,
+                        "markdown": body,
+                    })
+                }
+            }
+            MessageReplyMode::Card => {
+                let card = self.conversation_card(
+                    profile,
+                    view,
+                    CardFormat::Rich,
+                    scope,
+                    started,
+                    None,
+                    false,
+                );
+                if !paused && message_id.is_some() {
+                    serde_json::json!({
+                        "kind": "card_update",
+                        "scope": scope,
+                        "chat_id": chat_id,
+                        "source_message_id": source_message_id,
+                        "message_id": message_id.unwrap_or_default(),
+                        "card": card,
+                    })
+                } else {
+                    serde_json::json!({
+                        "kind": "card",
+                        "scope": scope,
+                        "chat_id": chat_id,
+                        "source_message_id": source_message_id,
+                        "card": card,
+                    })
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn finalize_conversation(
         &self,
         scope: &str,
@@ -1215,69 +1305,16 @@ impl CoreRuntime {
         let mut profile = self.live_profile();
         profile.agent_kind = agent;
         let source_id = source_message_id.unwrap_or_default();
-        let payload = match reply_mode {
-            MessageReplyMode::Text => serde_json::json!({
-                "kind": "text",
-                "scope": scope,
-                "chat_id": chat_id,
-                "source_message_id": source_id,
-                "text": text_final_body(&profile, view),
-            }),
-            MessageReplyMode::Markdown => {
-                let body = markdown_final_body(&profile, view);
-                if !paused && message_id.is_some() {
-                    serde_json::json!({
-                        "kind": "card_update",
-                        "scope": scope,
-                        "chat_id": chat_id,
-                        "source_message_id": source_id,
-                        "message_id": message_id.unwrap_or_default(),
-                        "card": self.cards.render_markdown_card(view),
-                    })
-                } else {
-                    serde_json::json!({
-                        "kind": "markdown",
-                        "scope": scope,
-                        "chat_id": chat_id,
-                        "source_message_id": source_id,
-                        "markdown": body,
-                    })
-                }
-            }
-            MessageReplyMode::Card => {
-                let card = self.conversation_card(
-                    &profile,
-                    view,
-                    CardFormat::Rich,
-                    scope,
-                    started,
-                    None,
-                    false,
-                );
-                if !paused && message_id.is_some() {
-                    serde_json::json!({
-                        "kind": "card_update",
-                        "scope": scope,
-                        "chat_id": chat_id,
-                        "source_message_id": source_id,
-                        "message_id": message_id.unwrap_or_default(),
-                        "card": card,
-                    })
-                } else {
-                    serde_json::json!({
-                        "kind": "card",
-                        "scope": scope,
-                        "chat_id": chat_id,
-                        "source_message_id": source_id,
-                        "card": card,
-                    })
-                }
-            }
-        };
+        let payload = self.build_final_reply_payload(
+            &profile, scope, chat_id, source_id, message_id, view, reply_mode, started, paused,
+        );
         if let Some(handle) = streaming.as_mut() {
             let _ = handle.finish("").await;
         }
         if let Some(run) = durable_run {
+            if let Err(error) = run.save_final_reply(&payload).await {
+                tracing::warn!(%error, "cannot persist final reply snapshot");
+            }
             match run
                 .finalize_with_outbox(
                     &self.profile_name,
@@ -2605,6 +2642,15 @@ mod tests {
                 .is_some_and(|text| text.contains("hello unified")),
             "{:?}",
             deliveries[0].payload
+        );
+        let snapshots = bridge.durable.final_replies();
+        assert_eq!(snapshots.len(), 1, "final reply snapshot must be persisted");
+        assert!(
+            snapshots[0].1["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("hello unified")),
+            "{:?}",
+            snapshots[0].1
         );
         let session = bridge
             .durable

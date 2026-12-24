@@ -1355,6 +1355,8 @@ impl AgentRuntime for FakeAgentRuntime {
 struct TestDurableData {
     turns: Vec<Turn>,
     turn_origins: HashMap<TurnId, TurnOrigin>,
+    final_replies: HashMap<TurnId, serde_json::Value>,
+    unknown_reasons: HashMap<TurnId, String>,
     events: Vec<StoredEvent>,
     interactions: HashMap<InteractionId, PendingInteraction>,
     outbox: Vec<OutboxEntry>,
@@ -1386,6 +1388,14 @@ impl TestDurableStore {
 
     pub fn agent_session(&self, id: &AgentSessionRecordId) -> Option<AgentSession> {
         self.lock().agent_sessions.get(id).cloned()
+    }
+
+    pub fn final_replies(&self) -> Vec<(TurnId, serde_json::Value)> {
+        self.lock()
+            .final_replies
+            .iter()
+            .map(|(id, payload)| (id.clone(), payload.clone()))
+            .collect()
     }
 }
 
@@ -1477,7 +1487,54 @@ impl TurnRepository for TestDurableStore {
                     .and_then(|session| session.native_session_id.clone()),
                 runtime_id: None,
                 origin: data.turn_origins.get(&turn.id).cloned(),
+                final_reply: data.final_replies.get(&turn.id).cloned(),
             })
+            .collect())
+    }
+    async fn update_status_with_reason(
+        &self,
+        id: &TurnId,
+        expected: TurnStatus,
+        next: TurnStatus,
+        error: Option<&KernelAgentError>,
+        unknown_reason: Option<&str>,
+    ) -> Result<bool, RepositoryError> {
+        let changed = self.update_status(id, expected, next, error).await?;
+        if changed {
+            let mut data = self.lock();
+            if next == TurnStatus::Unknown {
+                if let Some(reason) = unknown_reason {
+                    data.unknown_reasons.insert(id.clone(), reason.to_string());
+                }
+            } else {
+                data.unknown_reasons.remove(id);
+            }
+        }
+        Ok(changed)
+    }
+    async fn save_final_reply(
+        &self,
+        id: &TurnId,
+        payload: &serde_json::Value,
+    ) -> Result<(), RepositoryError> {
+        self.lock()
+            .final_replies
+            .insert(id.clone(), payload.clone());
+        Ok(())
+    }
+    async fn final_reply(&self, id: &TurnId) -> Result<Option<serde_json::Value>, RepositoryError> {
+        Ok(self.lock().final_replies.get(id).cloned())
+    }
+    async fn unknown_reasons(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(TurnId, String)>, RepositoryError> {
+        Ok(self
+            .lock()
+            .unknown_reasons
+            .iter()
+            .take(limit)
+            .map(|(id, reason)| (id.clone(), reason.clone()))
             .collect())
     }
     async fn save_origin(&self, id: &TurnId, origin: &TurnOrigin) -> Result<(), RepositoryError> {

@@ -318,9 +318,19 @@ impl CoreRuntime {
             }
             return Ok(None);
         };
+        let lease_owner = format!("runtime-{}", std::process::id());
+        if !dry_run
+            && !maintenance
+                .acquire_maintenance_lease(&lease_owner, 300)
+                .await?
+        {
+            lock(&self.retention_status).last_cleanup_skip = Some(CleanupSkipReason::LeaseHeld);
+            self.metrics.cleanup_skipped_lease();
+            return Ok(None);
+        }
         let (session_cutoff, outbox_cutoff, inbound_cutoff) = policy.cutoffs(chrono::Utc::now());
         if !dry_run && policy.max_batch > 0 {
-            let preview = maintenance
+            let preview = match maintenance
                 .cleanup_before(
                     session_cutoff,
                     outbox_cutoff,
@@ -328,7 +338,14 @@ impl CoreRuntime {
                     delete_audit,
                     true,
                 )
-                .await?;
+                .await
+            {
+                Ok(preview) => preview,
+                Err(error) => {
+                    let _ = maintenance.release_maintenance_lease(&lease_owner).await;
+                    return Err(error);
+                }
+            };
             let projected = cleanup_report_total(&preview);
             if projected > policy.max_batch {
                 {
@@ -340,6 +357,13 @@ impl CoreRuntime {
                     status.last_cleanup_error = None;
                 }
                 self.metrics.cleanup_skipped_large_batch();
+                let _ = maintenance.release_maintenance_lease(&lease_owner).await;
+                let _ = maintenance
+                    .record_maintenance_result(
+                        true,
+                        &format!("skipped: projected {projected} rows exceeds max batch"),
+                    )
+                    .await;
                 return Ok(None);
             }
         }
@@ -353,6 +377,22 @@ impl CoreRuntime {
             )
             .await;
         if !dry_run {
+            let _ = maintenance.release_maintenance_lease(&lease_owner).await;
+            let summary = match &result {
+                Ok(report) => format!(
+                    "deleted={} sessions={} turns={} events={} messages={} outbox={}",
+                    cleanup_report_total(report),
+                    report.sessions,
+                    report.turns,
+                    report.events,
+                    report.messages,
+                    report.outbox
+                ),
+                Err(error) => format!("failed: {error}"),
+            };
+            let _ = maintenance
+                .record_maintenance_result(result.is_ok(), &summary)
+                .await;
             let mut status = lock(&self.retention_status);
             match &result {
                 Ok(report) => {

@@ -52,7 +52,7 @@ impl Check {
     }
 }
 
-pub fn execute(ctx: &AppContext) -> anyhow::Result<()> {
+pub fn execute(ctx: &AppContext, strict: bool) -> anyhow::Result<()> {
     let mut checks = Vec::new();
     checks.push(check_home(&ctx.root_dir));
 
@@ -132,8 +132,9 @@ pub fn execute(ctx: &AppContext) -> anyhow::Result<()> {
     checks.push(check_runtime_store(ctx));
     checks.push(check_process_registry(ctx));
 
-    let failures = checks.iter().filter(|c| c.status == Status::Fail).count();
+    let failures = failure_count(&checks, strict);
     let warnings = checks.iter().filter(|c| c.status == Status::Warn).count();
+    let ok = checks.iter().filter(|c| c.status == Status::Ok).count();
 
     println!("larkline doctor\n");
     for check in &checks {
@@ -147,7 +148,7 @@ pub fn execute(ctx: &AppContext) -> anyhow::Result<()> {
     println!(
         "\n{} check(s): {} ok, {} warning, {} failure",
         checks.len(),
-        checks.len() - failures - warnings,
+        ok,
         warnings,
         failures
     );
@@ -489,17 +490,39 @@ fn check_runtime_store(ctx: &AppContext) -> Check {
     } else {
         diagnostics.dead_letter_recent.join(" | ")
     };
-    let verify_label = match store.verify_integrity_sync() {
-        Ok(report) => format!(
-            "ok={} quick_check={} orphans={}",
+    let (verify_label, verify_ok) = match store.verify_integrity_sync() {
+        Ok(report) => (
+            format!(
+                "ok={} quick_check={} orphans={}",
+                report.is_ok(),
+                report.quick_check,
+                report.orphan_total()
+            ),
             report.is_ok(),
-            report.quick_check,
-            report.orphan_total()
         ),
-        Err(error) => format!("error({error})"),
+        Err(error) => (format!("error({error})"), false),
+    };
+    let size_label = format!(
+        "db={}B wal={}B pages={}x{} mode={}",
+        diagnostics.database_bytes,
+        diagnostics.wal_bytes,
+        diagnostics.page_count,
+        diagnostics.page_size,
+        diagnostics.journal_mode
+    );
+    let maintenance_label = match &diagnostics.maintenance_last_at {
+        Some(at) => format!(
+            "at={at} ok={} summary={}",
+            diagnostics.maintenance_last_success.unwrap_or(false),
+            diagnostics
+                .maintenance_last_summary
+                .as_deref()
+                .unwrap_or("-")
+        ),
+        None => "never".to_string(),
     };
     let detail = format!(
-        "SQLite: {} · schema {}/{} · verify={} · outbox pending={} retry={} sending={} dead_letter={} oldest={} · interactions pending={} oldest={} · unknown turns={} ids={} · dead_letter_recent={} · event retention={} · cleanup={}",
+        "SQLite: {} · schema {}/{} · verify={} · {size_label} · maintenance={maintenance_label} · outbox pending={} retry={} sending={} dead_letter={} oldest={} · interactions pending={} oldest={} · unknown turns={} ids={} · dead_letter_recent={} · event retention={} · cleanup={}",
         path.display(),
         diagnostics.schema_version,
         diagnostics.expected_schema_version,
@@ -517,7 +540,7 @@ fn check_runtime_store(ctx: &AppContext) -> Check {
         retention_label,
         cleanup_label
     );
-    if diagnostics.schema_version != diagnostics.expected_schema_version {
+    if diagnostics.schema_version != diagnostics.expected_schema_version || !verify_ok {
         return Check::fail("runtime store", detail);
     }
     Check::ok("runtime store", detail)
@@ -906,5 +929,28 @@ exit 2
             check.detail
         );
         assert!(check.detail.contains("1 stale"), "{}", check.detail);
+    }
+}
+
+fn failure_count(checks: &[Check], strict: bool) -> usize {
+    checks
+        .iter()
+        .filter(|c| c.status == Status::Fail || (strict && c.status == Status::Warn))
+        .count()
+}
+
+#[cfg(test)]
+mod strict_tests {
+    use super::*;
+
+    #[test]
+    fn strict_counts_warnings_as_failures() {
+        let checks = vec![
+            Check::ok("one", "ok"),
+            Check::warn("two", "warn"),
+            Check::fail("three", "fail"),
+        ];
+        assert_eq!(failure_count(&checks, false), 1);
+        assert_eq!(failure_count(&checks, true), 2);
     }
 }
