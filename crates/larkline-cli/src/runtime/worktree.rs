@@ -134,6 +134,12 @@ impl WorktreeManager for GitWorktreeManager {
 mod tests {
     use super::*;
 
+    fn same_path(left: &Path, right: &Path) -> bool {
+        let normalize =
+            |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        normalize(left) == normalize(right)
+    }
+
     async fn git(dir: &Path, args: &[&str]) {
         let status = tokio::process::Command::new("git")
             .args(args)
@@ -170,10 +176,10 @@ mod tests {
         assert_eq!(info.path, worktree);
         assert!(worktree.join("README.md").exists());
         let listed = manager.list(&repo).await.unwrap();
-        assert!(listed.iter().any(|item| item.path == worktree));
+        assert!(listed.iter().any(|item| same_path(&item.path, &worktree)));
         manager.remove(&worktree).await.unwrap();
         assert!(!worktree.exists());
         let listed = manager.list(&repo).await.unwrap();
-        assert!(!listed.iter().any(|item| item.path == worktree));
+        assert!(!listed.iter().any(|item| same_path(&item.path, &worktree)));
     }
 }

@@ -47,9 +47,27 @@ case "$(uname -m)" in
 esac
 
 case "$os" in
-  darwin) arch=universal; ext=zip ;;
-  linux) ext=tar.gz ;;
-  windows) ext=zip ;;
+  darwin)
+    arch=universal
+    ext=zip
+    binary_name=larkline
+    ;;
+  linux)
+    case "$arch" in
+      x86_64|aarch64) ;;
+      *) echo "larkline: unsupported Linux architecture: $(uname -m)" >&2; exit 1 ;;
+    esac
+    ext=tar.gz
+    binary_name=larkline
+    ;;
+  windows)
+    if [ "$arch" != "x86_64" ]; then
+      echo "larkline: unsupported Windows architecture: $(uname -m)" >&2
+      exit 1
+    fi
+    ext=zip
+    binary_name=larkline.exe
+    ;;
 esac
 
 asset="larkline-${os}-${arch}.${ext}"
@@ -83,7 +101,16 @@ fi
 echo "larkline: extracting"
 case "$ext" in
   tar.gz) tar -xzf "$tmp/$asset" -C "$tmp" ;;
-  zip) unzip -q "$tmp/$asset" -d "$tmp" ;;
+  zip)
+    if command -v unzip >/dev/null 2>&1; then
+      unzip -q "$tmp/$asset" -d "$tmp"
+    elif command -v tar >/dev/null 2>&1 && tar -xf "$tmp/$asset" -C "$tmp" 2>/dev/null; then
+      :
+    else
+      echo "larkline: need unzip or zip-capable tar to extract $asset" >&2
+      exit 1
+    fi
+    ;;
 esac
 
 binary="$(find "$tmp" -maxdepth 3 -type f -name 'larkline*' ! -name '*.zip' ! -name '*.tar.gz' | head -n 1)"
@@ -95,16 +122,16 @@ fi
 mkdir -p "$INSTALL_DIR"
 # Write beside the destination, then rename: a running daemon keeps the old
 # inode and finishes its work, and the next start picks up the new binary.
-cp "$binary" "$INSTALL_DIR/larkline.new"
-chmod 755 "$INSTALL_DIR/larkline.new"
-mv -f "$INSTALL_DIR/larkline.new" "$INSTALL_DIR/larkline"
+cp "$binary" "$INSTALL_DIR/$binary_name.new"
+chmod 755 "$INSTALL_DIR/$binary_name.new"
+mv -f "$INSTALL_DIR/$binary_name.new" "$INSTALL_DIR/$binary_name"
 
-echo "larkline: installed to $INSTALL_DIR/larkline"
+echo "larkline: installed to $INSTALL_DIR/$binary_name"
 case ":${PATH:-}:" in
   *":${INSTALL_DIR}:"*) ;;
   *) echo "larkline: add it to PATH:  export PATH=\"$INSTALL_DIR:\$PATH\"" ;;
 esac
 
-"$INSTALL_DIR/larkline" --version
+"$INSTALL_DIR/$binary_name" --version
 echo
 echo "next: larkline doctor"
