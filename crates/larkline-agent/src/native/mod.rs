@@ -13,6 +13,7 @@
 pub mod claude;
 pub mod codex;
 pub mod omp;
+pub mod pi;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};

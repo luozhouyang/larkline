@@ -606,8 +606,8 @@ done
 }
 
 #[tokio::test]
-async fn acp_process_contract_roundtrips_permission_for_opencode_and_pi() {
-    for kind in [AgentKind::Opencode, AgentKind::Pi, AgentKind::Omp] {
+async fn acp_process_contract_roundtrips_permission_for_opencode_and_omp() {
+    for kind in [AgentKind::Opencode, AgentKind::Omp] {
         let temp = tempfile::tempdir().unwrap();
         let binary = script_binary(
             temp.path(),
@@ -923,5 +923,93 @@ printf '{"id":%s,"result":{"session_id":"omp-sess-resume","ok":true}}\n' "$promp
             .any(|pair| pair == ["--resume", "omp-sess-resume"]),
         "resume args missing: {args:?}"
     );
+    driver.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn pi_rpc_process_contract_streams_text_and_resumes() {
+    let temp = tempfile::tempdir().unwrap();
+    let body = r#"#!/bin/sh
+printf '%s\n' "$@" > pi-args.log
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  type=$(printf '%s' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
+  case "$type" in
+    get_state)
+      printf '{"id":"%s","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-session-1","model":{"provider":"mock"}}}\n' "$id"
+      ;;
+    prompt)
+      printf '{"id":"%s","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}\n' "$id"
+      printf '%s\n' '{"type":"agent_start"}'
+      printf '%s\n' '{"type":"message_start","message":{"role":"assistant","content":[]}}'
+      printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"rpc "}}'
+      printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"OK"}}'
+      printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"rpc OK"}]}}'
+      printf '%s\n' '{"type":"agent_settled","aborted":false}'
+      ;;
+  esac
+done
+"#;
+    let binary = script_binary(temp.path(), "fake-pi", body);
+    let runtime = runtime_with(
+        profile_for(&[AgentKind::Pi], None),
+        [(AgentKind::Pi, binary)],
+    );
+    let driver = runtime
+        .driver(AgentKind::Pi, Some(temp.path()))
+        .await
+        .expect("Pi RPC driver");
+    let sink = Arc::new(RecordingEventSink::default());
+    let handle = driver
+        .start_session(larkline_core::ports::agent_driver::StartSessionRequest {
+            context: context("session-pi", temp.path()),
+            agent_session_id: AgentSessionRecordId::new("agent-pi"),
+            cwd: temp.path().to_path_buf(),
+            model: Some("mock/mock-model".to_string()),
+            effort: None,
+            permissions: permissions_workspace(),
+            event_sink: sink.clone(),
+        })
+        .await
+        .expect("start Pi RPC session");
+    assert_eq!(handle.native_session_id.as_deref(), Some("pi-session-1"));
+    assert_eq!(
+        handle.transport,
+        larkline_kernel::domain::AgentTransport::NativeJsonRpc
+    );
+    driver
+        .send_message(&handle, send_request("turn-pi", "hello"))
+        .await
+        .expect("send Pi prompt");
+    wait_for_event(
+        &sink,
+        "Pi text",
+        |event| matches!(event, AgentEvent::TextDelta { text, .. } if text == "rpc "),
+    )
+    .await;
+    wait_for_event(&sink, "Pi completed", |event| {
+        matches!(event, AgentEvent::TurnCompleted)
+    })
+    .await;
+    let resumed = driver
+        .resume_session(larkline_core::ports::agent_driver::ResumeSessionRequest {
+            context: context("session-pi-resumed", temp.path()),
+            agent_session_id: AgentSessionRecordId::new("agent-pi-resumed"),
+            native_session_id: "pi-session-1".to_string(),
+            cwd: temp.path().to_path_buf(),
+            model: None,
+            effort: None,
+            permissions: permissions_workspace(),
+            event_sink: sink.clone(),
+        })
+        .await
+        .expect("resume Pi RPC session");
+    assert_eq!(resumed.native_session_id.as_deref(), Some("pi-session-1"));
+    driver.end_session(&handle).await.unwrap();
+    let _ = driver.end_session(&resumed).await;
+    wait_for_event(&sink, "Pi session ended", |event| {
+        matches!(event, AgentEvent::SessionEnded)
+    })
+    .await;
     driver.shutdown().await.unwrap();
 }

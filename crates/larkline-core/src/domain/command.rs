@@ -679,7 +679,7 @@ mod tests {
         );
         assert_eq!(
             agent_transport(&profile, AgentKind::Pi),
-            AgentTransport::AcpStdio
+            AgentTransport::NativeJsonRpc
         );
         assert_eq!(
             agent_transport(&profile, AgentKind::Omp),
@@ -739,7 +739,7 @@ mod tests {
         };
         assert_eq!(
             agent_transport(&invalid, AgentKind::Pi),
-            AgentTransport::AcpStdio
+            AgentTransport::NativeJsonRpc
         );
         assert!(!agent_transport_is_configured(&invalid, AgentKind::Pi));
     }

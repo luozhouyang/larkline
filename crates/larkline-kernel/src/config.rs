@@ -92,14 +92,15 @@ impl AgentKind {
         }
     }
 
-    /// Default transport for this provider. Claude and Codex keep their
-    /// native paths; OpenCode, Pi and OMP use ACP (OMP can still opt into its
+    /// Default transport for this provider. Claude, Codex and Pi use native
+    /// transports; OpenCode and OMP use ACP (OMP can still opt into its
     /// legacy native transport via provider config).
     pub fn default_transport(self) -> crate::domain::runtime::AgentTransport {
         use crate::domain::runtime::AgentTransport;
         match self {
             AgentKind::Claude | AgentKind::Codex => AgentTransport::NativeStdio,
-            AgentKind::Opencode | AgentKind::Pi | AgentKind::Omp => AgentTransport::AcpStdio,
+            AgentKind::Opencode | AgentKind::Omp => AgentTransport::AcpStdio,
+            AgentKind::Pi => AgentTransport::NativeJsonRpc,
         }
     }
 }

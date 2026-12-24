@@ -186,6 +186,30 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
     write_script(dir, "fake-codex", &body)
 }
 
+fn write_fake_pi_rpc_provider(dir: &Path, name: &str, answer: &str) -> PathBuf {
+    let body = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  type=$(printf '%s' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
+  case "$type" in
+    get_state)
+      printf '{"id":"%s","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-session-1","model":{"provider":"mock"}}}\n' "$id"
+      ;;
+    prompt)
+      printf '{"id":"%s","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}\n' "$id"
+      printf '%s\n' '{"type":"agent_start"}'
+      printf '%s\n' '{"type":"message_start","message":{"role":"assistant","content":[]}}'
+      printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"__ANSWER__"}}'
+      printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"__ANSWER__"}]}}'
+      printf '%s\n' '{"type":"agent_settled","aborted":false}'
+      ;;
+  esac
+done
+"#
+    .replace("__ANSWER__", answer);
+    write_script(dir, name, &body)
+}
+
 fn write_fake_acp_provider(dir: &Path, name: &str, answer: &str) -> PathBuf {
     let body = r#"#!/bin/sh
 while IFS= read -r line; do
@@ -218,7 +242,7 @@ fn task_command_supports_all_five_provider_protocols() {
     let claude = write_fake_claude(dir.path(), "answer-claude");
     let codex = write_fake_codex(dir.path(), "answer-codex");
     let opencode = write_fake_acp_provider(dir.path(), "fake-opencode", "answer-opencode");
-    let pi = write_fake_acp_provider(dir.path(), "fake-pi", "answer-pi");
+    let pi = write_fake_pi_rpc_provider(dir.path(), "fake-pi", "answer-pi");
     let omp = write_fake_acp_provider(dir.path(), "fake-omp", "answer-omp");
     write_home_with_binaries(
         &home,

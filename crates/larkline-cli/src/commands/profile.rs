@@ -286,7 +286,7 @@ mod tests {
         );
         assert_eq!(
             larkline_core::AgentKind::Pi.default_transport(),
-            larkline_core::AgentTransport::AcpStdio
+            larkline_core::AgentTransport::NativeJsonRpc
         );
         assert_eq!(
             larkline_core::AgentKind::Omp.default_transport(),

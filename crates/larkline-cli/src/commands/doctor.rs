@@ -389,7 +389,7 @@ fn capability_summary(capabilities: &larkline_core::AgentCapabilities) -> String
 /// OpenCode (whose preflight already performs the same probe).
 fn probe_acp(kind: AgentKind, binary: &Path, timeout: Duration) -> Result<(), String> {
     let args: &[&str] = match kind {
-        AgentKind::Opencode | AgentKind::Pi => &["acp", "--help"],
+        AgentKind::Opencode => &["acp", "--help"],
         AgentKind::Omp => &["--help"],
         _ => &["--help"],
     };
@@ -828,7 +828,7 @@ exit 2
     }
 
     #[test]
-    fn doctor_checks_pi_transport_and_acp_capabilities() {
+    fn doctor_checks_pi_native_rpc_transport_and_capabilities() {
         let dir = tempfile::tempdir().unwrap();
         let pi = crate::context::write_executable_script(
             dir.path(),
@@ -857,12 +857,14 @@ exit 2
             checks[0].detail
         );
         assert!(
-            checks[0].detail.contains("transport=acp_stdio (default)"),
+            checks[0]
+                .detail
+                .contains("transport=native_json_rpc (default)"),
             "{}",
             checks[0].detail
         );
         assert!(
-            checks[0].detail.contains("ACP supported"),
+            checks[0].detail.contains("native transport supported"),
             "{}",
             checks[0].detail
         );
@@ -879,19 +881,19 @@ exit 2
     }
 
     #[test]
-    fn doctor_fails_acp_provider_without_acp_and_allows_native_override() {
+    fn doctor_fails_acp_provider_without_acp_and_supports_pi_native_rpc() {
         let dir = tempfile::tempdir().unwrap();
         let no_acp = crate::context::write_executable_script(
             dir.path(),
-            "pi-no-acp",
+            "opencode-no-acp",
             r#"
-if [ "$1" = "--version" ]; then echo "pi 0.4.0"; exit 0; fi
+if [ "$1" = "--version" ]; then echo "opencode 1.0.0"; exit 0; fi
 echo "acp: unknown command" >&2
 exit 1
 "#,
         );
         let timeout = Duration::from_secs(10);
-        let profile = profile_with(AgentKind::Pi, vec![AgentKind::Pi]);
+        let profile = profile_with(AgentKind::Opencode, vec![AgentKind::Opencode]);
         let checks = collect_agent_checks(&profile, |kind| {
             crate::context::preflight_binary(kind, &no_acp, timeout)
         });
@@ -902,22 +904,23 @@ exit 1
             checks[0].detail
         );
 
-        let mut native = profile_with(AgentKind::Pi, vec![AgentKind::Pi]);
-        native.agents.as_mut().unwrap().providers = Some(std::collections::BTreeMap::from([(
-            AgentKind::Pi,
-            larkline_core::config::ProviderConfig {
-                transport: Some("native".to_string()),
-                ..Default::default()
-            },
-        )]));
-        let checks = collect_agent_checks(&native, |kind| {
-            crate::context::preflight_binary(kind, &no_acp, timeout)
+        let pi = crate::context::write_executable_script(
+            dir.path(),
+            "pi-native",
+            r#"
+if [ "$1" = "--version" ]; then echo "pi 1.11.0"; exit 0; fi
+exit 0
+"#,
+        );
+        let profile = profile_with(AgentKind::Pi, vec![AgentKind::Pi]);
+        let checks = collect_agent_checks(&profile, |kind| {
+            crate::context::preflight_binary(kind, &pi, timeout)
         });
         assert_eq!(checks[0].status, Status::Ok, "{checks:?}");
         assert!(
             checks[0]
                 .detail
-                .contains("transport=native_stdio (configured)"),
+                .contains("transport=native_json_rpc (default)"),
             "{}",
             checks[0].detail
         );

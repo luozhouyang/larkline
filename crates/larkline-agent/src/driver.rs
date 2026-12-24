@@ -637,7 +637,7 @@ mod tests {
         );
         assert_eq!(
             select_provider_transport(&profile, AgentKind::Pi).unwrap(),
-            AgentTransport::AcpStdio
+            AgentTransport::NativeJsonRpc
         );
         assert_eq!(
             select_provider_transport(&profile, AgentKind::Omp).unwrap(),

@@ -79,9 +79,8 @@ fn acp_args(request: &DriverBuildRequest, default_args: &[String]) -> Vec<String
 
 /// Register the built-in provider drivers (Claude, Codex, OpenCode, Pi, OMP).
 ///
-/// Claude and Codex retain their stable native transports. OpenCode and Pi
-/// share the ACP runtime. Oh My Pi is registered only as an independent
-/// native provider.
+/// Claude and Codex retain their stable native transports. OpenCode and Oh
+/// My Pi use ACP, while Pi Coding Agent uses its native JSONL RPC transport.
 pub fn register_default_providers(registry: &DriverRegistry) {
     register_claude(registry);
     register_codex(registry);
@@ -130,16 +129,22 @@ pub fn builtin_provider_factories() -> Vec<Arc<dyn ProviderFactory>> {
         },
     )));
 
-    factories.push(Arc::new(FnProviderFactory::new(
-        ProviderId::PI,
-        AgentTransport::AcpStdio,
-        |request: DriverBuildRequest| -> Result<Arc<dyn AgentDriver>, AgentError> {
-            let defaults = pi::PiProviderConfig::default();
-            let args = acp_args(&request, &defaults.args);
-            let config = defaults.binary(request.binary).args(args);
-            Ok(Arc::new(pi::driver(config)))
-        },
-    )));
+    for transport in [AgentTransport::NativeJsonRpc, AgentTransport::NativeStdio] {
+        factories.push(Arc::new(FnProviderFactory::new(
+            ProviderId::PI,
+            transport,
+            |request: DriverBuildRequest| -> Result<Arc<dyn AgentDriver>, AgentError> {
+                let defaults = pi::PiProviderConfig::default();
+                let args = if request.launch_args.is_empty() {
+                    defaults.args.clone()
+                } else {
+                    request.launch_args.clone()
+                };
+                let config = defaults.binary(request.binary).args(args);
+                Ok(Arc::new(pi::driver(config)))
+            },
+        )));
+    }
 
     factories.push(Arc::new(FnProviderFactory::new(
         ProviderId::OMP,
@@ -205,17 +210,23 @@ fn register_opencode(registry: &DriverRegistry) {
 }
 
 fn register_pi(registry: &DriverRegistry) {
-    registry.register_factory(Arc::new(FnProviderFactory::new(
-        ProviderId::PI,
-        AgentTransport::AcpStdio,
-        |request: DriverBuildRequest| -> Result<Arc<dyn AgentDriver>, AgentError> {
-            let defaults = pi::PiProviderConfig::default();
-            let args = acp_args(&request, &defaults.args);
-            Ok(Arc::new(pi::driver(
-                defaults.binary(request.binary).args(args),
-            )))
-        },
-    )));
+    for transport in [AgentTransport::NativeJsonRpc, AgentTransport::NativeStdio] {
+        registry.register_factory(Arc::new(FnProviderFactory::new(
+            ProviderId::PI,
+            transport,
+            |request: DriverBuildRequest| -> Result<Arc<dyn AgentDriver>, AgentError> {
+                let defaults = pi::PiProviderConfig::default();
+                let args = if request.launch_args.is_empty() {
+                    defaults.args.clone()
+                } else {
+                    request.launch_args.clone()
+                };
+                Ok(Arc::new(pi::driver(
+                    defaults.binary(request.binary).args(args),
+                )))
+            },
+        )));
+    }
 }
 
 fn register_omp(registry: &DriverRegistry) {
@@ -278,7 +289,14 @@ mod tests {
             &ProviderId::new(ProviderId::OPENCODE),
             AgentTransport::AcpStdio
         ));
-        assert!(registry.has_factory(&ProviderId::new(ProviderId::PI), AgentTransport::AcpStdio));
+        assert!(registry.has_factory(
+            &ProviderId::new(ProviderId::PI),
+            AgentTransport::NativeJsonRpc
+        ));
+        assert!(registry.has_factory(
+            &ProviderId::new(ProviderId::PI),
+            AgentTransport::NativeStdio
+        ));
         assert!(registry.has_factory(&ProviderId::new(ProviderId::OMP), AgentTransport::AcpStdio));
         assert!(registry.has_factory(
             &ProviderId::new(ProviderId::OMP),
@@ -288,8 +306,11 @@ mod tests {
     }
 
     #[test]
-    fn pi_and_omp_are_separate_acp_providers_by_default() {
-        assert_eq!(AgentKind::Pi.default_transport(), AgentTransport::AcpStdio);
+    fn pi_uses_rpc_and_omp_uses_acp_by_default() {
+        assert_eq!(
+            AgentKind::Pi.default_transport(),
+            AgentTransport::NativeJsonRpc
+        );
         assert_eq!(AgentKind::Omp.default_transport(), AgentTransport::AcpStdio);
         assert_ne!(provider_id(AgentKind::Pi), provider_id(AgentKind::Omp));
     }

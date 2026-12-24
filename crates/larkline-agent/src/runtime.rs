@@ -769,7 +769,11 @@ pub fn supported_transport(kind: AgentKind, transport: AgentTransport) -> Result
             transport,
             AgentTransport::NativeStdio | AgentTransport::NativeJsonRpc
         ),
-        AgentKind::Opencode | AgentKind::Pi => transport == AgentTransport::AcpStdio,
+        AgentKind::Opencode => transport == AgentTransport::AcpStdio,
+        AgentKind::Pi => matches!(
+            transport,
+            AgentTransport::NativeJsonRpc | AgentTransport::NativeStdio
+        ),
         AgentKind::Omp => matches!(
             transport,
             AgentTransport::AcpStdio | AgentTransport::NativeStdio
