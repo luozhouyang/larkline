@@ -286,7 +286,10 @@ async fn dispatch_channel_event(
             if let Some(status) = status.as_deref() {
                 tracing::info!(%status, "card action handled");
             }
-            let followup = runtime.core.followup_card_for_form_submit(&action).await;
+            let followup = runtime
+                .core
+                .followup_card_for_wizard_callback(&action)
+                .await;
             let mut response = CardActionResponse::new();
             if let Some(status) = status {
                 response =

@@ -2090,6 +2090,90 @@ async fn at_bot_new_sends_wizard_card() {
 }
 
 #[tokio::test]
+async fn new_session_wizard_agent_callback_switches_agent_and_returns_updated_card() {
+    use crate::domain::action::{
+        CardActionContext, CardActionEvent, CardActionOperator, CardActionPayload,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let claude_binary = root.path().join("claude-fake");
+    let codex_binary = root.path().join("codex-fake");
+    fake_executable(&claude_binary);
+    fake_executable(&codex_binary);
+    let mut profile = plain_profile();
+    profile.agents = Some(crate::config::AgentsConfig {
+        enabled: Some(vec![AgentKind::Claude, AgentKind::Codex]),
+        binaries: Some(BTreeMap::from([
+            (
+                AgentKind::Claude,
+                claude_binary.to_string_lossy().to_string(),
+            ),
+            (AgentKind::Codex, codex_binary.to_string_lossy().to_string()),
+        ])),
+        ..Default::default()
+    });
+    let bridge = test_bridge(root.path(), profile);
+    let mentioned = with_mentions(group("@Larkline /new"), &[("ou_bot", "Larkline", true)]);
+    let scope = crate::application::run::scope_key(&mentioned);
+    let context = crate::application::new_session::new_session_context_from_message(&mentioned);
+    let opened = bridge
+        .core
+        .open_new_session_wizard(context)
+        .await
+        .expect("wizard opens");
+    let action_name = crate::application::new_session::WizardAction::SelectAgent {
+        request_id: opened.request_id.clone(),
+        value: "codex".to_string(),
+    }
+    .encode();
+    let token = bridge.callback_token_for(&scope, &action_name);
+    let value = json!({
+        "__bridge_cb": true,
+        "action": action_name,
+        "scope": scope,
+        "operator": "ou_admin",
+        "request_id": opened.request_id,
+        "token": token,
+    });
+    let action = CardActionEvent {
+        operator: CardActionOperator {
+            open_id: Some("ou_admin".into()),
+            ..CardActionOperator::default()
+        },
+        action: CardActionPayload {
+            value,
+            form_value: None,
+            raw: json!({}),
+        },
+        card_context: Some(CardActionContext {
+            open_chat_id: Some("oc_1".into()),
+            open_message_id: Some(opened.message_id.clone()),
+            ..CardActionContext::default()
+        }),
+        raw: json!({}),
+    };
+    let status = bridge.core.handle_card_action(&action).await;
+    assert!(
+        status.as_deref().is_some_and(|text| text.contains("Codex")),
+        "unexpected status: {status:?}"
+    );
+    let wizard = bridge
+        .core
+        .new_session_broker()
+        .get(&opened.request_id)
+        .expect("wizard remains tracked");
+    assert_eq!(wizard.selected_agent, AgentKind::Codex);
+    assert!(
+        bridge
+            .core
+            .followup_card_for_wizard_callback(&action)
+            .await
+            .is_some(),
+        "callback ack must carry the updated step 1 card"
+    );
+}
+
+#[tokio::test]
 async fn at_bot_slash_command_is_dispatched_instead_of_agent_prompt() {
     let root = tempfile::tempdir().unwrap();
     let bridge = test_bridge(root.path(), plain_profile());

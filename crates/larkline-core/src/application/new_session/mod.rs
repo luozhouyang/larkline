@@ -570,15 +570,19 @@ impl CoreRuntime {
     }
 
     /// Render the current wizard card to attach to the immediate callback
-    /// response. CardKit form submits require the next card in the callback ack
-    /// for the clicker's client to replace the submitted form; a PATCH alone
-    /// does not refresh it.
-    pub async fn followup_card_for_form_submit(
+    /// response. CardKit callbacks happen before the ACK; a PATCH issued while
+    /// handling the callback can be ignored or reverted by the client, so the
+    /// updated card must travel in the callback response. This applies to form
+    /// submits and every `/new` wizard action (project/agent/model/effort/back).
+    pub async fn followup_card_for_wizard_callback(
         &self,
         action: &crate::domain::action::CardActionEvent,
     ) -> Option<RenderedCard> {
-        let name = action.action.raw.get("name").and_then(Value::as_str)?;
-        if name != NEW_SESSION_FORM_NEXT_BUTTON {
+        let raw_name = action.action.raw.get("name").and_then(Value::as_str);
+        let value_action = action.action.value.get("action").and_then(Value::as_str);
+        let is_form_next = raw_name == Some(NEW_SESSION_FORM_NEXT_BUTTON);
+        let is_wizard_action = value_action.is_some_and(is_new_session_action);
+        if !is_form_next && !is_wizard_action {
             return None;
         }
         let operator = action.operator.open_id.as_deref()?;
@@ -589,9 +593,17 @@ impl CoreRuntime {
             .new_session_broker()
             .find_pending_by_card(message_id, operator, chat_id)?;
         match snapshot.step {
+            WizardStep::Step1 => self.render_wizard_step1_card(&snapshot, None).await.ok(),
             WizardStep::Step2 => self.render_wizard_step2_card(&snapshot, None).await.ok(),
-            WizardStep::Step1 => None,
         }
+    }
+
+    /// Backwards-compatible helper for the form-submit callback path.
+    pub async fn followup_card_for_form_submit(
+        &self,
+        action: &crate::domain::action::CardActionEvent,
+    ) -> Option<RenderedCard> {
+        self.followup_card_for_wizard_callback(action).await
     }
 
     async fn effective_defaults(&self, scope: &str) -> EffectiveDefaults {
