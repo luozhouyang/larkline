@@ -8,21 +8,42 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${repo_root}"
 
-missing=0
+missing_items=()
+mark_missing() {
+  missing_items+=("$1")
+  printf 'MISS %-14s %s\n' "$2" "$1"
+}
 check_command() {
   local name="$1"
   if command -v "${name}" >/dev/null 2>&1; then
     printf 'OK   %-14s %s\n' "${name}" "$(command -v "${name}")"
   else
-    printf 'MISS %-14s required for staging\n' "${name}"
-    missing=1
+    mark_missing "${name} is required for staging" "${name}"
   fi
 }
 
 echo "== Lark staging prerequisites =="
 check_command cargo
 check_command lark-cli
-check_command larkline 2>/dev/null || true
+
+if [ -n "${LARKLINE_BIN:-}" ]; then
+  if [ -x "${LARKLINE_BIN}" ]; then
+    LARKLINE=("${LARKLINE_BIN}")
+    printf 'OK   %-14s %s (LARKLINE_BIN)\n' larkline "${LARKLINE_BIN}"
+  else
+    mark_missing "LARKLINE_BIN is not executable: ${LARKLINE_BIN}" larkline
+    LARKLINE=()
+  fi
+elif command -v larkline >/dev/null 2>&1; then
+  LARKLINE=("$(command -v larkline)")
+  printf 'OK   %-14s %s\n' larkline "${LARKLINE[0]}"
+elif command -v cargo >/dev/null 2>&1; then
+  LARKLINE=(cargo run -q -p larkline-cli --)
+  printf 'OK   %-14s %s\n' larkline "cargo run -q -p larkline-cli --"
+else
+  mark_missing "larkline binary or cargo is required for staging" larkline
+  LARKLINE=()
+fi
 
 for provider in claude codex opencode pi omp; do
   if command -v "${provider}" >/dev/null 2>&1; then
@@ -34,23 +55,33 @@ done
 
 echo
 echo "== Local pre-flight (larkline doctor) =="
-if cargo run -q -p larkline-cli -- doctor; then
-  echo "doctor: ok"
+if [ "${#LARKLINE[@]}" -eq 0 ]; then
+  echo "doctor: skipped (larkline unavailable)"
 else
-  echo "doctor: failed; fix the warnings above before staging"
-  missing=1
+  if "${LARKLINE[@]}" doctor; then
+    echo "doctor: ok"
+  else
+    echo "doctor: failed; fix the errors above before staging"
+    mark_missing "larkline doctor failed; resolve its errors before staging" doctor
+  fi
 fi
 
-if [ "${missing}" -ne 0 ]; then
-  cat <<'EOF'
-
-Blockers:
-- Install/login `lark-cli` (used by Lark user identity/group tooling) or ensure it is on PATH.
-- Configure a dedicated test bot/group and a temporary larkline profile.
-- Re-run this script after the pre-flight passes.
-EOF
+if [ "${#missing_items[@]}" -ne 0 ]; then
+  echo
+  echo "Blockers:"
+  for item in "${missing_items[@]}"; do
+    printf ' - %s\n' "${item}"
+  done
+  echo " - Re-run this script after the pre-flight passes."
   exit 1
 fi
+
+cat <<'EOF'
+
+Next manual steps (not automated):
+- Confirm `lark-cli` is logged in with access to the dedicated test bot/group.
+- Configure a temporary larkline profile for staging; do not point staging at personal groups.
+EOF
 
 cat <<'EOF'
 
