@@ -184,4 +184,4 @@ cargo test --workspace
 
 [MIT](./LICENSE)
 
-<img src="./assets/feedback-group-qr.png" alt="飞书反馈群二维码" width="360">
+<img src="./assets/larkline-group.jpg" alt="飞书反馈群二维码" width="360">

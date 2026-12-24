@@ -184,4 +184,4 @@ Rust 1.88 or newer is required. CI runs tests on macOS, Ubuntu, and Windows; for
 
 [MIT](./LICENSE)
 
-<img src="./assets/feedback-group-qr.png" alt="Feedback group QR code" width="360">
+<img src="./assets/larkline-group.jpg" alt="Feedback group QR code" width="360">
