@@ -107,7 +107,7 @@ detect_app_id() {
   if command -v larkline >/dev/null 2>&1; then
     doctor_output="$(larkline doctor 2>/dev/null || true)"
   elif command -v cargo >/dev/null 2>&1; then
-    doctor_output="$(cargo run -q -p larkline-cli -- doctor 2>/dev/null || true)"
+    doctor_output="$(cargo run -q --bin larkline -- doctor 2>/dev/null || true)"
   fi
   printf '%s\n' "${doctor_output}" |
     sed -nE 's/.*app id[[:space:]]+([A-Za-z0-9_]+).*/\1/p' |
@@ -250,7 +250,7 @@ cat <<EOF
 
 Next:
   1. Use a dedicated staging larkline profile (not a personal production profile).
-  2. Start the bridge: cargo run -q -p larkline-cli -- --profile staging run
+  2. Start the bridge: cargo run -q --bin larkline -- --profile staging run
   3. In the group: @<bot-name> Reply with STAGING-OK
   4. Run the manual checklist printed by scripts/lark-staging-check.sh.
 EOF

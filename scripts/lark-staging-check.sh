@@ -38,8 +38,8 @@ elif command -v larkline >/dev/null 2>&1; then
   LARKLINE=("$(command -v larkline)")
   printf 'OK   %-14s %s\n' larkline "${LARKLINE[0]}"
 elif command -v cargo >/dev/null 2>&1; then
-  LARKLINE=(cargo run -q -p larkline-cli --)
-  printf 'OK   %-14s %s\n' larkline "cargo run -q -p larkline-cli --"
+  LARKLINE=(cargo run -q --bin larkline --)
+  printf 'OK   %-14s %s\n' larkline "cargo run -q --bin larkline --"
 else
   mark_missing "larkline binary or cargo is required for staging" larkline
   LARKLINE=()
