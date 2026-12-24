@@ -4,7 +4,7 @@ larkline is a single static Rust binary that connects Feishu / Lark chats with l
 
 [Full documentation](https://luozhouyang.com/en/larkline/) · [中文文档](https://luozhouyang.com/larkline/) · [中文 README](./README.zh.md) · [Product walkthrough](https://larkcommunity.feishu.cn/docx/OaRIdFIRFoLM3xxTmKwcetHqn5e)
 
-![larkline architecture: Feishu / Lark, the bridge, local agents and the working directory](https://luozhouyang.com/larkline/images/architecture.png)
+![larkline architecture: Feishu / Lark, the bridge, local agents and the working directory](assets/architecture.png)
 
 *The bridge is the only long-running process. Agents are local child processes; durable state lives under `~/.larkline`.*
 
