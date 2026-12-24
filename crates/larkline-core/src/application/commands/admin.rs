@@ -717,7 +717,8 @@ pub(super) async fn handle_resume(
 ) -> CommandOutcome {
     match parse_resume(args) {
         ResumeCommand::Use { session_id } => apply_resume(bridge, message, &session_id).await,
-        ResumeCommand::List { limit } => list_resume(bridge, message, limit).await,
+        ResumeCommand::List { limit } => list_resume(bridge, message, limit, 1).await,
+        ResumeCommand::Page { limit, page } => list_resume(bridge, message, limit, page).await,
     }
 }
 
@@ -772,14 +773,16 @@ pub(super) async fn apply_resume(
     )
 }
 
-async fn local_catalog_lines(bridge: &Arc<CoreRuntime>, limit: usize) -> Vec<String> {
+async fn local_catalog_lines(bridge: &Arc<CoreRuntime>, limit: usize, page: usize) -> Vec<String> {
     let entries = bridge.sessions.entries().await.unwrap_or_default();
     let mut rows: Vec<(String, crate::domain::scope_session::SessionEntry)> = entries
         .into_iter()
         .filter(|(_, entry)| entry.session_id.is_some() && entry.cwd.is_some())
         .collect();
     rows.sort_by(|left, right| right.1.updated_at.cmp(&left.1.updated_at));
+    let skip = page.saturating_sub(1).saturating_mul(limit);
     rows.into_iter()
+        .skip(skip)
         .take(limit)
         .map(|(scope, entry)| {
             let agent = entry
@@ -793,22 +796,42 @@ async fn local_catalog_lines(bridge: &Arc<CoreRuntime>, limit: usize) -> Vec<Str
         .collect()
 }
 
+fn resume_list_outcome(
+    bridge: &Arc<CoreRuntime>,
+    reply: String,
+    private_chat: bool,
+) -> CommandOutcome {
+    if !private_chat {
+        return CommandOutcome::reply(reply);
+    }
+    let card = bridge
+        .cards
+        .panel_card(&crate::application::presentation::cards::PanelCardInput {
+            title: "历史会话",
+            markdown: &reply,
+            buttons: &[],
+        });
+    CommandOutcome::reply(reply).with_card(card)
+}
+
 pub(super) async fn list_resume(
     bridge: &Arc<CoreRuntime>,
     message: &InboundMessage,
     limit: usize,
+    page: usize,
 ) -> CommandOutcome {
     let scope = scope_key(message);
+    let private_chat = message.chat_type == ChatType::P2p;
     let effective = bridge.resolve_effective_settings(&scope, false).await;
     let agent = effective.agent;
     let cwd = effective.cwd.to_string_lossy().into_owned();
-    if message.chat_type != ChatType::P2p {
+    if !private_chat {
         return CommandOutcome::reply(
             "群聊中不展示历史会话详情。请私聊 bot 使用 `/resume` 查看和选择历史会话。",
         );
     }
 
-    let local_catalog = local_catalog_lines(bridge, limit).await;
+    let local_catalog = local_catalog_lines(bridge, limit, page).await;
     if agent == AgentKind::Codex {
         let mut reply = "⚠️ 本构建未实现 Codex thread 历史与恢复（会话目录未移植）。\n\
 请直接发送消息开始新的 Codex 会话。"
@@ -817,7 +840,7 @@ pub(super) async fn list_resume(
             reply.push_str("\n\n📚 本地已保存会话目录\n");
             reply.push_str(&local_catalog.join("\n"));
         }
-        return CommandOutcome::reply(reply);
+        return resume_list_outcome(bridge, reply, private_chat);
     }
     if agent == AgentKind::Opencode {
         let current = bridge
@@ -853,12 +876,18 @@ pub(super) async fn list_resume(
                     (None, Some(_)) => std::cmp::Ordering::Greater,
                     (None, None) => left.id.cmp(&right.id),
                 });
-                let shown = candidates.len().min(limit);
+                let skip = page.saturating_sub(1).saturating_mul(limit);
+                let page_items: Vec<_> = candidates.into_iter().skip(skip).take(limit).collect();
+                let shown = page_items.len();
                 if shown == 0 {
-                    lines.push("没有找到该工作目录下的最近会话。".to_string());
+                    if page > 1 {
+                        lines.push("没有更多会话。".to_string());
+                    } else {
+                        lines.push("没有找到该工作目录下的最近会话。".to_string());
+                    }
                 } else {
-                    lines.push(format!("最近 {shown} 个会话："));
-                    for (index, session) in candidates.into_iter().take(limit).enumerate() {
+                    lines.push(format!("最近 {shown} 个会话（第 {page} 页）："));
+                    for (index, session) in page_items.into_iter().enumerate() {
                         let title = session
                             .title
                             .as_deref()
@@ -879,7 +908,10 @@ pub(super) async fn list_resume(
             }
             Err(err) => lines.push(format!("无法列出历史会话：{err}")),
         }
-        lines.push("用 `/resume use <session-id>` 恢复已知会话。".to_string());
+        lines.push(format!(
+            "第 {page} 页；用 `/resume page {}` 翻页，或 `/resume use <session-id>` 恢复已知会话。",
+            page + 1
+        ));
         return CommandOutcome::reply(lines.join("\n"));
     }
 
@@ -908,7 +940,10 @@ pub(super) async fn list_resume(
     lines.push(format!(
         "本构建没有移植历史会话读取，无法列出最近 {limit} 个会话。"
     ));
-    lines.push("用 `/resume use <session-id>` 恢复已知会话。".to_string());
+    lines.push(format!(
+        "第 {page} 页；用 `/resume page {}` 翻页，或 `/resume use <session-id>` 恢复已知会话。",
+        page + 1
+    ));
     CommandOutcome::reply(lines.join("\n"))
 }
 

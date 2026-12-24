@@ -144,6 +144,10 @@ fn parsers_match_the_typescript_shapes() {
     assert_eq!(parse_ws("nope"), WsCommand::Usage);
 
     assert_eq!(parse_resume(""), ResumeCommand::List { limit: 5 });
+    assert_eq!(
+        parse_resume("page 2"),
+        ResumeCommand::Page { limit: 5, page: 2 }
+    );
     assert_eq!(parse_resume("3"), ResumeCommand::List { limit: 3 });
     assert_eq!(parse_resume("99"), ResumeCommand::List { limit: 5 });
     assert_eq!(

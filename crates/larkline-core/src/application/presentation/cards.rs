@@ -67,10 +67,37 @@ pub struct QuestionCardInput<'a> {
     pub submit_token: &'a str,
     pub timeout_minutes: u64,
 }
+/// One callback button on a generic panel card.
+#[derive(Debug, Clone)]
+pub struct PanelCardButton {
+    pub label: String,
+    /// Callback value including `__bridge_cb`, action, scope and token.
+    pub value: serde_json::Value,
+    /// `primary`, `danger`, `default`.
+    pub kind: String,
+    pub disabled: bool,
+}
+
+impl PanelCardButton {
+    pub fn new(
+        label: impl Into<String>,
+        value: serde_json::Value,
+        kind: impl Into<String>,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            value,
+            kind: kind.into(),
+            disabled: false,
+        }
+    }
+}
+
 /// Generic read-only/coding panel card (task list, diff summary, project context).
 pub struct PanelCardInput<'a> {
     pub title: &'a str,
     pub markdown: &'a str,
+    pub buttons: &'a [PanelCardButton],
 }
 
 /// One selectable option/button on a [/new] wizard card.

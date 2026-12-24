@@ -22,6 +22,7 @@ pub struct ChatTaskGroup {
     pub max_tasks: usize,
     pub task_ids: Vec<TaskId>,
     pub created_at: String,
+    pub card_message_id: Option<String>,
 }
 
 impl ChatTaskGroup {

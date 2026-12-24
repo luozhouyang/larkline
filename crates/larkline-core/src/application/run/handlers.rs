@@ -373,6 +373,10 @@ impl CoreRuntime {
                     "当前没有正在运行的任务。".to_string()
                 })
             }
+            name if name.starts_with("task_") || name == "tool_stop" => {
+                crate::application::commands::dev::handle_card_action(self, scope, name, value)
+                    .await
+            }
             name if larkline_kernel::domain::interaction::is_permission_action(name) => {
                 let clicker = action.operator.open_id.as_deref().unwrap_or_default();
                 self.handle_permission_action(scope, name, value, clicker)

@@ -376,6 +376,8 @@ pub enum ResumeCommand {
     /// List recent sessions. The port cannot list history, but the limit is
     /// still parsed so `/resume 3` behaves like the TS list form.
     List { limit: usize },
+    /// List one page of the local catalog.
+    Page { limit: usize, page: usize },
     /// Apply a known session id.
     Use { session_id: String },
 }
@@ -389,6 +391,15 @@ pub fn parse_resume(args: &str) -> ResumeCommand {
     let mut parts = args.split_whitespace();
     let sub = parts.next().unwrap_or_default();
     let rest = parts.collect::<Vec<_>>().join(" ");
+    if sub == "page" {
+        let page = rest
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|page| *page > 0)
+            .unwrap_or(1);
+        return ResumeCommand::Page { limit: 5, page };
+    }
     if sub == "use" {
         if !rest.trim().is_empty() {
             return ResumeCommand::Use {

@@ -819,13 +819,26 @@ pub fn new_session_cancelled_card(message: &str) -> Value {
 
 pub fn panel_card(input: &PanelCardInput<'_>) -> Value {
     let content = truncate_chars(&mask_sensitive(input.markdown), 12_000);
-    card_value(
-        mask_sensitive(input.title),
-        vec![json!({
-            "tag": "markdown",
-            "content": content,
-        })],
-    )
+    let mut elements = vec![json!({
+        "tag": "markdown",
+        "content": content,
+    })];
+    for button in input.buttons {
+        let mut value = json!({
+            "tag": "button",
+            "text": { "tag": "plain_text", "content": mask_sensitive(&button.label) },
+            "type": if button.kind.is_empty() { "default" } else { button.kind.as_str() },
+            "behaviors": [{
+                "type": "callback",
+                "value": button.value.clone(),
+            }],
+        });
+        if button.disabled {
+            value["disabled"] = json!(true);
+        }
+        elements.push(value);
+    }
+    card_value(mask_sensitive(input.title), elements)
 }
 
 /// CardKit JSON renderer adapter implementing the core `CardRenderer` port.

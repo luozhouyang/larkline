@@ -7,12 +7,17 @@
 //! work, through the explicit subagent task API.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use tokio::io::AsyncReadExt;
+use tokio::process::Command as TokioCommand;
 
 use super::*;
 use crate::application::chat_task::ChatTaskGroup;
-use crate::application::presentation::cards::PanelCardInput;
+use crate::application::presentation::cards::{PanelCardButton, PanelCardInput};
 use crate::application::task::SequentialTaskPlanner;
 use crate::ports::task::{
     AgentTaskRunner, AgentTaskState, AgentTaskStatus, TaskPlanRequest, TaskPlanner,
@@ -144,6 +149,178 @@ async fn task_states(bridge: &CoreRuntime, group: &ChatTaskGroup) -> Vec<AgentTa
     states
 }
 
+fn callback_value(
+    bridge: &CoreRuntime,
+    scope: &str,
+    action: &str,
+    group_id: &str,
+    task_id: Option<&str>,
+) -> serde_json::Value {
+    let token = bridge.tokens.sign(scope, action);
+    let mut value = serde_json::json!({
+        "__bridge_cb": true,
+        "action": action,
+        "scope": scope,
+        "token": token,
+        "group_id": group_id,
+    });
+    if let Some(task_id) = task_id {
+        value["task_id"] = serde_json::Value::String(task_id.to_string());
+    }
+    value
+}
+
+fn task_card_markdown(group: &ChatTaskGroup, states: &[AgentTaskState]) -> String {
+    let mut lines = vec![
+        format!("**任务组** `{}` · {}", group.id, group.agent.display_name()),
+        format!("目标：{}", group.goal),
+        format!(
+            "cwd：`{}` · worktree: {}",
+            group.cwd.display(),
+            if group.worktree { "yes" } else { "no" }
+        ),
+        group.summary_status(states),
+    ];
+    for state in states.iter().take(12) {
+        lines.push(format_task_state(state));
+    }
+    lines.join("\n")
+}
+
+fn render_task_card(
+    bridge: &CoreRuntime,
+    group: &ChatTaskGroup,
+    states: &[AgentTaskState],
+) -> crate::domain::card::RenderedCard {
+    let mut buttons = vec![
+        PanelCardButton::new(
+            "取消任务",
+            callback_value(bridge, &group.scope, "task_cancel", &group.id, None),
+            "danger",
+        ),
+        PanelCardButton::new(
+            "重试",
+            callback_value(bridge, &group.scope, "task_retry", &group.id, None),
+            "primary",
+        ),
+    ];
+    for state in states
+        .iter()
+        .filter(|state| state.status == AgentTaskStatus::Completed)
+        .take(4)
+    {
+        buttons.push(PanelCardButton::new(
+            format!("应用 {}", state.id),
+            callback_value(
+                bridge,
+                &group.scope,
+                "task_apply",
+                &group.id,
+                Some(state.id.0.as_str()),
+            ),
+            "primary",
+        ));
+        buttons.push(PanelCardButton::new(
+            format!("丢弃 {}", state.id),
+            callback_value(
+                bridge,
+                &group.scope,
+                "task_revert",
+                &group.id,
+                Some(state.id.0.as_str()),
+            ),
+            "default",
+        ));
+    }
+    let markdown = task_card_markdown(group, states);
+    bridge.cards.panel_card(&PanelCardInput {
+        title: "任务进度",
+        markdown: &markdown,
+        buttons: &buttons,
+    })
+}
+
+fn render_task_card_with(
+    cards: &Arc<dyn crate::ports::cards::CardRenderer>,
+    tokens: &Arc<dyn crate::ports::callback::CallbackTokenPort>,
+    group: &ChatTaskGroup,
+    states: &[AgentTaskState],
+) -> crate::domain::card::RenderedCard {
+    let mut buttons = vec![
+        PanelCardButton::new(
+            "取消任务",
+            serde_json::json!({
+                "__bridge_cb": true,
+                "action": "task_cancel",
+                "scope": group.scope,
+                "token": tokens.sign(&group.scope, "task_cancel"),
+                "group_id": group.id,
+            }),
+            "danger",
+        ),
+        PanelCardButton::new(
+            "重试",
+            serde_json::json!({
+                "__bridge_cb": true,
+                "action": "task_retry",
+                "scope": group.scope,
+                "token": tokens.sign(&group.scope, "task_retry"),
+                "group_id": group.id,
+            }),
+            "primary",
+        ),
+    ];
+    for state in states
+        .iter()
+        .filter(|state| state.status == AgentTaskStatus::Completed)
+        .take(4)
+    {
+        buttons.push(PanelCardButton::new(
+            format!("应用 {}", state.id),
+            serde_json::json!({
+                "__bridge_cb": true,
+                "action": "task_apply",
+                "scope": group.scope,
+                "token": tokens.sign(&group.scope, "task_apply"),
+                "group_id": group.id,
+                "task_id": state.id.0,
+            }),
+            "primary",
+        ));
+        buttons.push(PanelCardButton::new(
+            format!("丢弃 {}", state.id),
+            serde_json::json!({
+                "__bridge_cb": true,
+                "action": "task_revert",
+                "scope": group.scope,
+                "token": tokens.sign(&group.scope, "task_revert"),
+                "group_id": group.id,
+                "task_id": state.id.0,
+            }),
+            "default",
+        ));
+    }
+    let markdown = task_card_markdown(group, states);
+    cards.panel_card(&PanelCardInput {
+        title: "任务进度",
+        markdown: &markdown,
+        buttons: &buttons,
+    })
+}
+
+async fn task_states_for(
+    executor: &Arc<crate::application::task::DriverTaskExecutor>,
+    ids: &[crate::ports::task::TaskId],
+) -> Vec<AgentTaskState> {
+    let mut states = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Ok(state) = executor.status(id).await {
+            states.push(state);
+        }
+    }
+    states
+}
+
 async fn spawn_task_group(
     bridge: &Arc<CoreRuntime>,
     group: ChatTaskGroup,
@@ -160,6 +337,19 @@ async fn spawn_task_group(
     }
     let mut group = group;
     group.task_ids = task_ids;
+    group.card_message_id = None;
+    let initial = render_task_card(bridge, &group, &[]);
+    let sent = crate::application::reply::send_card(
+        &*bridge.transport,
+        &group.scope,
+        &group.chat_id,
+        group.source_message_id.as_deref(),
+        &initial,
+    )
+    .await
+    .ok();
+    let message_id = sent.as_ref().map(|id| id.0.clone());
+    group.card_message_id = message_id.clone();
     bridge
         .task_groups
         .lock()
@@ -168,62 +358,49 @@ async fn spawn_task_group(
 
     let executor = Arc::clone(&bridge.task_executor);
     let transport = Arc::clone(&bridge.transport);
+    let cards = Arc::clone(&bridge.cards);
+    let tokens = Arc::clone(&bridge.tokens);
     let scope = group.scope.clone();
     let chat_id = group.chat_id.clone();
     let source = group.source_message_id.clone();
-    let group_id = group.id.clone();
-    let ids = group.task_ids.clone();
+    let monitor_group = group.clone();
     tokio::spawn(async move {
-        let mut states = Vec::with_capacity(ids.len());
-        for id in ids {
-            let state = executor
-                .wait(&id)
-                .await
-                .unwrap_or_else(|error| AgentTaskState {
-                    id: id.clone(),
-                    parent_session_id: SessionId::new("unknown"),
-                    agent_session_id: None,
-                    provider_id: ProviderId::new("unknown"),
-                    workspace: PathBuf::new(),
-                    status: AgentTaskStatus::Failed,
-                    result_summary: None,
-                    error: Some(error.to_string()),
-                });
-            states.push(state);
+        let mut last_update = std::time::Instant::now();
+        let mut card_id = message_id;
+        loop {
+            let states = task_states_for(&executor, &monitor_group.task_ids).await;
+            let terminal =
+                !states.is_empty() && states.iter().all(|state| state.status.is_terminal());
+            if last_update.elapsed() >= Duration::from_millis(700) || terminal {
+                let card = render_task_card_with(&cards, &tokens, &monitor_group, &states);
+                let updated = match card_id.as_deref() {
+                    Some(id) => transport.update_card_message(id, &card).await.is_ok(),
+                    None => false,
+                };
+                if !updated
+                    && let Ok(id) = crate::application::reply::send_card(
+                        &*transport,
+                        &scope,
+                        &chat_id,
+                        source.as_deref(),
+                        &card,
+                    )
+                    .await
+                {
+                    card_id = Some(id.0);
+                }
+                last_update = std::time::Instant::now();
+            }
+            if terminal {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        let completed = states
-            .iter()
-            .filter(|state| state.status == AgentTaskStatus::Completed)
-            .count();
-        let failed = states
-            .iter()
-            .filter(|state| state.status == AgentTaskStatus::Failed)
-            .count();
-        let cancelled = states
-            .iter()
-            .filter(|state| state.status == AgentTaskStatus::Cancelled)
-            .count();
-        let header = if failed == 0 && cancelled == 0 {
-            format!("✅ 任务 {group_id} 完成：{completed}/{}", states.len())
-        } else {
-            format!(
-                "⚠️ 任务 {group_id} 结束：完成 {completed}，失败 {failed}，取消 {cancelled}，共 {}",
-                states.len()
-            )
-        };
-        let mut text = header;
-        for state in states.iter().take(12) {
-            text.push('\n');
-            text.push_str(&format_task_state(state));
+        // Keep the group's card id current for later actions.
+        if let Some(id) = card_id {
+            // No reference to the map here; the next list/show card is rebuilt.
+            tracing::debug!(task_group = %monitor_group.id, card = %id, "task group finished");
         }
-        let _ = crate::application::reply::send_text(
-            &*transport,
-            &scope,
-            &chat_id,
-            source.as_deref(),
-            text,
-        )
-        .await;
     });
     Ok(group)
 }
@@ -266,6 +443,7 @@ async fn handle_task(
             let card = bridge.cards.panel_card(&PanelCardInput {
                 title: "后台任务",
                 markdown: &reply,
+                buttons: &[],
             });
             CommandOutcome::reply(reply).with_card(card)
         }
@@ -295,6 +473,7 @@ async fn handle_task(
             let card = bridge.cards.panel_card(&PanelCardInput {
                 title: "任务详情",
                 markdown: &reply,
+                buttons: &[],
             });
             CommandOutcome::reply(reply).with_card(card)
         }
@@ -334,41 +513,8 @@ async fn handle_task(
             let Some(group) = group else {
                 return CommandOutcome::reply(format!("任务组不存在：`{}`", id.trim()));
             };
-            let request = TaskPlanRequest {
-                parent_session_id: SessionId::new(format!("chat:{scope}")),
-                parent_turn_id: None,
-                provider_id: group.provider_id.clone(),
-                workspace: group.cwd.clone(),
-                goal: group.goal.clone(),
-                worktree_isolated: group.worktree,
-                max_tasks: group.max_tasks,
-            };
-            let planner = SequentialTaskPlanner {
-                max_tasks: group.max_tasks,
-            };
-            let specs = match planner.plan(&request) {
-                Ok(specs) => specs,
-                Err(error) => return CommandOutcome::reply(format!("重试规划失败：{error}")),
-            };
-            let mut fresh = ChatTaskGroup {
-                task_ids: Vec::new(),
-                created_at: chrono::Utc::now().to_rfc3339(),
-                scope: scope.clone(),
-                chat_id: message.chat_id.0.clone(),
-                source_message_id: Some(message.message_id.0.clone()),
-                ..group
-            };
-            match spawn_task_group(bridge, fresh.clone(), specs).await {
-                Ok(_) => {
-                    fresh.task_ids = bridge
-                        .task_groups
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .get(&fresh.id)
-                        .map(|group| group.task_ids.clone())
-                        .unwrap_or_default();
-                    CommandOutcome::reply(format!("已重新提交任务组 `{}`。", fresh.id))
-                }
+            match retry_task_group(bridge, &group).await {
+                Ok(_) => CommandOutcome::reply(format!("已重新提交任务组 `{}`。", group.id)),
                 Err(error) => CommandOutcome::reply(format!("重试任务失败：{error}")),
             }
         }
@@ -425,6 +571,7 @@ async fn handle_task(
                 max_tasks,
                 task_ids: Vec::new(),
                 created_at: chrono::Utc::now().to_rfc3339(),
+                card_message_id: None,
             };
             match spawn_task_group(bridge, group, specs).await {
                 Ok(group) => CommandOutcome::reply(format!(
@@ -510,6 +657,7 @@ async fn handle_project(bridge: &Arc<CoreRuntime>, message: &InboundMessage) -> 
     let card = bridge.cards.panel_card(&PanelCardInput {
         title: "项目上下文",
         markdown: &reply,
+        buttons: &[],
     });
     CommandOutcome::reply(reply).with_card(card)
 }
@@ -571,6 +719,7 @@ async fn handle_diff(bridge: &Arc<CoreRuntime>, message: &InboundMessage) -> Com
     let card = bridge.cards.panel_card(&PanelCardInput {
         title: "Diff review",
         markdown: &reply,
+        buttons: &[],
     });
     CommandOutcome::reply(reply).with_card(card)
 }
@@ -649,12 +798,91 @@ async fn detect_tool_command(kind: &str, cwd: &Path) -> Option<(String, Vec<Stri
     None
 }
 
+fn tool_stop_button(
+    tokens: &Arc<dyn crate::ports::callback::CallbackTokenPort>,
+    scope: &str,
+) -> PanelCardButton {
+    PanelCardButton::new(
+        "停止",
+        serde_json::json!({
+            "__bridge_cb": true,
+            "action": "tool_stop",
+            "scope": scope,
+            "token": tokens.sign(scope, "tool_stop"),
+        }),
+        "danger",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_tool_card(
+    cards: &Arc<dyn crate::ports::cards::CardRenderer>,
+    tokens: &Arc<dyn crate::ports::callback::CallbackTokenPort>,
+    scope: &str,
+    kind: &str,
+    display: &str,
+    status: &str,
+    body: &str,
+    running: bool,
+) -> crate::domain::card::RenderedCard {
+    let mut markdown = format!("**{kind}** `{display}`\n状态：{status}\n");
+    if !body.trim().is_empty() {
+        markdown.push_str("```\n");
+        markdown.push_str(body.trim());
+        markdown.push_str("\n```");
+    }
+    let buttons = if running {
+        vec![tool_stop_button(tokens, scope)]
+    } else {
+        Vec::new()
+    };
+    let title = format!("{kind} · {display}");
+    cards.panel_card(&PanelCardInput {
+        title: &title,
+        markdown: &markdown,
+        buttons: &buttons,
+    })
+}
+
+async fn read_tool_pipe<R: AsyncReadExt + Unpin>(mut reader: R, buffer: Arc<StdMutex<String>>) {
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(count) => {
+                let text = String::from_utf8_lossy(&chunk[..count]);
+                let mut guard = buffer.lock().unwrap_or_else(|error| error.into_inner());
+                guard.push_str(&text);
+                if guard.chars().count() > OUTPUT_LIMIT * 3 {
+                    let tail: String = guard
+                        .chars()
+                        .rev()
+                        .take(OUTPUT_LIMIT * 2)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                    *guard = tail;
+                }
+            }
+        }
+    }
+}
+
 async fn handle_tool_command(
     bridge: &Arc<CoreRuntime>,
     message: &InboundMessage,
     kind: &str,
 ) -> CommandOutcome {
     let scope = scope_key(message);
+    if bridge
+        .tool_runs
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .contains_key(&scope)
+    {
+        return CommandOutcome::reply("当前会话已有本地命令运行中，请先点击停止或等待完成。");
+    }
     let effective = bridge.resolve_effective_settings(&scope, false).await;
     let cwd = effective.cwd;
     let Some((program, args)) = detect_tool_command(kind, &cwd).await else {
@@ -666,61 +894,254 @@ async fn handle_tool_command(
     };
     let display = format!("{program} {}", args.join(" ")).trim().to_string();
     let transport = Arc::clone(&bridge.transport);
+    let cards = Arc::clone(&bridge.cards);
+    let tokens: Arc<dyn crate::ports::callback::CallbackTokenPort> = Arc::clone(&bridge.tokens);
     let scope_clone = scope.clone();
     let chat_id = message.chat_id.0.clone();
     let source = message.message_id.0.clone();
     let kind = kind.to_string();
+    let initial = render_tool_card(&cards, &tokens, &scope, &kind, &display, "运行中", "", true);
+    let initial_id = crate::application::reply::send_card(
+        &*transport,
+        &scope,
+        &chat_id,
+        Some(&source),
+        &initial,
+    )
+    .await
+    .ok()
+    .map(|id| id.0);
+    let tool_runs = Arc::clone(&bridge.tool_runs);
+    let finished = Arc::new(AtomicBool::new(false));
+    let finished_for_task = Arc::clone(&finished);
     let kind_for_task = kind.clone();
     let display_for_task = display.clone();
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let kind = kind_for_task;
         let display = display_for_task;
-        let result = tokio::time::timeout(
-            COMMAND_TIMEOUT,
-            tokio::process::Command::new(&program)
-                .args(&args)
-                .current_dir(&cwd)
-                .output(),
-        )
-        .await;
-        let text = match result {
-            Ok(Ok(output)) => {
-                let mut body = String::new();
-                if !output.stdout.is_empty() {
-                    body.push_str(&String::from_utf8_lossy(&output.stdout));
-                }
-                if !output.stderr.is_empty() {
-                    if !body.is_empty() {
-                        body.push('\n');
-                    }
-                    body.push_str(&String::from_utf8_lossy(&output.stderr));
-                }
-                let (shown, truncated) = truncate_output(body.trim(), OUTPUT_LIMIT);
-                let status = if output.status.success() {
-                    "✅".to_string()
+        let mut message_id = initial_id;
+        let mut child = match TokioCommand::new(&program)
+            .args(&args)
+            .current_dir(&cwd)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) => {
+                let markdown = format!("启动失败：{error}");
+                let card = render_tool_card(
+                    &cards,
+                    &tokens,
+                    &scope_clone,
+                    &kind,
+                    &display,
+                    "失败",
+                    &markdown,
+                    false,
+                );
+                if let Some(id) = message_id.as_deref() {
+                    let _ = transport.update_card_message(id, &card).await;
                 } else {
-                    format!("❌ exit {status}", status = output.status)
-                };
-                let mut text = format!("{status} {kind} `{display}`\n```\n{shown}\n```");
-                if truncated {
-                    text.push_str("\n（输出较长，已截断。）");
+                    let _ = crate::application::reply::send_card(
+                        &*transport,
+                        &scope_clone,
+                        &chat_id,
+                        Some(&source),
+                        &card,
+                    )
+                    .await;
                 }
-                text
+                finished_for_task.store(true, Ordering::SeqCst);
+                tool_runs
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(&scope_clone);
+                return;
             }
-            Ok(Err(error)) => format!("❌ {kind} `{display}` 启动失败：{error}"),
-            Err(_) => format!("⚠️ {kind} `{display}` 超时（10 分钟）。"),
         };
-        let _ = crate::application::reply::send_text(
-            &*transport,
+        let stdout_buf = Arc::new(StdMutex::new(String::new()));
+        let stderr_buf = Arc::new(StdMutex::new(String::new()));
+        let stdout_reader = child
+            .stdout
+            .take()
+            .map(|pipe| tokio::spawn(read_tool_pipe(pipe, stdout_buf.clone())));
+        let stderr_reader = child
+            .stderr
+            .take()
+            .map(|pipe| tokio::spawn(read_tool_pipe(pipe, stderr_buf.clone())));
+        let started = Instant::now();
+        let mut last_update = Instant::now();
+        let final_status;
+        let mut timed_out = false;
+        loop {
+            let status = child.try_wait().ok().flatten();
+            if last_update.elapsed() >= Duration::from_millis(700) || status.is_some() {
+                let output = {
+                    let stdout = stdout_buf
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .clone();
+                    let stderr = stderr_buf
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .clone();
+                    if stderr.trim().is_empty() {
+                        stdout
+                    } else if stdout.trim().is_empty() {
+                        stderr
+                    } else {
+                        format!("{stdout}\n{stderr}")
+                    }
+                };
+                let (shown, _) = truncate_output(output.trim(), OUTPUT_LIMIT);
+                let status_label = if status.is_some() {
+                    "结束"
+                } else if timed_out {
+                    "超时"
+                } else {
+                    "运行中"
+                };
+                let card = render_tool_card(
+                    &cards,
+                    &tokens,
+                    &scope_clone,
+                    &kind,
+                    &display,
+                    status_label,
+                    &shown,
+                    status.is_none() && !timed_out,
+                );
+                if let Some(id) = message_id.as_deref() {
+                    if transport.update_card_message(id, &card).await.is_err()
+                        && let Ok(id) = crate::application::reply::send_card(
+                            &*transport,
+                            &scope_clone,
+                            &chat_id,
+                            Some(&source),
+                            &card,
+                        )
+                        .await
+                    {
+                        message_id = Some(id.0);
+                    }
+                } else if let Ok(id) = crate::application::reply::send_card(
+                    &*transport,
+                    &scope_clone,
+                    &chat_id,
+                    Some(&source),
+                    &card,
+                )
+                .await
+                {
+                    message_id = Some(id.0);
+                }
+                last_update = Instant::now();
+            }
+            if let Some(status) = status {
+                final_status = Some(status);
+                break;
+            }
+            if started.elapsed() > COMMAND_TIMEOUT {
+                let _ = child.kill().await;
+                timed_out = true;
+                final_status = child.try_wait().ok().flatten();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        if let Some(reader) = stdout_reader {
+            let _ = tokio::time::timeout(Duration::from_secs(2), reader).await;
+        }
+        if let Some(reader) = stderr_reader {
+            let _ = tokio::time::timeout(Duration::from_secs(2), reader).await;
+        }
+        let output = {
+            let stdout = stdout_buf
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            let stderr = stderr_buf
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            if stderr.trim().is_empty() {
+                stdout
+            } else if stdout.trim().is_empty() {
+                stderr
+            } else {
+                format!("{stdout}\n{stderr}")
+            }
+        };
+        if !output.trim().is_empty() {
+            let _ = transport
+                .send_file(
+                    &chat_id,
+                    format!("larkline-{kind}.log"),
+                    output.clone().into_bytes(),
+                )
+                .await;
+        }
+        let (shown, truncated) = truncate_output(output.trim(), OUTPUT_LIMIT);
+        let (summary_status, label) = if timed_out {
+            ("超时（10 分钟）", "⚠️")
+        } else if final_status.as_ref().is_some_and(|status| status.success()) {
+            ("完成", "✅")
+        } else {
+            ("失败", "❌")
+        };
+        let body = if truncated {
+            format!("{shown}\n（输出较长，已截断；完整日志见附件。）")
+        } else {
+            shown
+        };
+        let status_line = final_status
+            .as_ref()
+            .map(|status| format!("{label} {summary_status} · {status}"))
+            .unwrap_or_else(|| format!("{label} {summary_status}"));
+        let card = render_tool_card(
+            &cards,
+            &tokens,
             &scope_clone,
-            &chat_id,
-            Some(&source),
-            text,
-        )
-        .await;
+            &kind,
+            &display,
+            &status_line,
+            &body,
+            false,
+        );
+        if let Some(id) = message_id.as_deref() {
+            let _ = transport.update_card_message(id, &card).await;
+        } else {
+            let _ = crate::application::reply::send_card(
+                &*transport,
+                &scope_clone,
+                &chat_id,
+                Some(&source),
+                &card,
+            )
+            .await;
+        }
+        finished_for_task.store(true, Ordering::SeqCst);
+        tool_runs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&scope_clone);
     });
+    bridge
+        .tool_runs
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(scope.clone(), handle.abort_handle());
+    if finished.load(Ordering::SeqCst) {
+        bridge
+            .tool_runs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&scope);
+    }
     CommandOutcome::reply(format!(
-        "已提交 {kind}：`{display}`（完成后在会话中通知）。"
+        "已提交 {kind}：`{display}`（日志卡片实时更新，完成后通知）。"
     ))
 }
 
@@ -872,6 +1293,185 @@ async fn handle_ci(bridge: &Arc<CoreRuntime>, message: &InboundMessage) -> Comma
         }
         Ok(Err(error)) => CommandOutcome::reply(format!("CI 查询启动失败：{error}")),
         Err(_) => CommandOutcome::reply("CI 查询超时。"),
+    }
+}
+
+async fn retry_task_group(
+    bridge: &Arc<CoreRuntime>,
+    group: &ChatTaskGroup,
+) -> Result<ChatTaskGroup, String> {
+    for id in &group.task_ids {
+        let _ = bridge.task_executor.cancel(id).await;
+    }
+    let request = TaskPlanRequest {
+        parent_session_id: SessionId::new(format!("chat:{}", group.scope)),
+        parent_turn_id: None,
+        provider_id: group.provider_id.clone(),
+        workspace: group.cwd.clone(),
+        goal: group.goal.clone(),
+        worktree_isolated: group.worktree,
+        max_tasks: group.max_tasks,
+    };
+    let planner = SequentialTaskPlanner {
+        max_tasks: group.max_tasks,
+    };
+    let specs = planner.plan(&request).map_err(|error| error.to_string())?;
+    let fresh = ChatTaskGroup {
+        task_ids: Vec::new(),
+        card_message_id: None,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        ..group.clone()
+    };
+    spawn_task_group(bridge, fresh, specs).await
+}
+
+pub(crate) async fn handle_card_action(
+    bridge: &Arc<CoreRuntime>,
+    scope: &str,
+    action: &str,
+    value: &serde_json::Map<String, serde_json::Value>,
+) -> Option<String> {
+    let group_id = value.get("group_id").and_then(serde_json::Value::as_str)?;
+    let group = bridge
+        .task_groups
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(group_id)
+        .cloned()?;
+    if group.scope != scope {
+        return Some("任务组不属于当前会话。".to_string());
+    }
+    match action {
+        "task_cancel" => {
+            let mut cancelled = 0usize;
+            for id in &group.task_ids {
+                if let Ok(state) = bridge.task_executor.cancel(id).await
+                    && matches!(state.status, AgentTaskStatus::Cancelled)
+                {
+                    cancelled += 1;
+                }
+            }
+            Some(format!(
+                "已取消任务组 `{}`（{} 个子任务）。",
+                group.id, cancelled
+            ))
+        }
+        "task_retry" => match retry_task_group(bridge, &group).await {
+            Ok(_) => Some(format!("已重新提交任务组 `{}`。", group.id)),
+            Err(error) => Some(format!("重试任务失败：{error}")),
+        },
+        "task_apply" => {
+            let task_id = value
+                .get("task_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let transport = Arc::clone(&bridge.transport);
+            let executor = Arc::clone(&bridge.task_executor);
+            let group_clone = group.clone();
+            let task_id_for_task = task_id.clone();
+            tokio::spawn(async move {
+                let result = apply_task_result(&executor, &group_clone, &task_id_for_task).await;
+                let _ = crate::application::reply::send_text(
+                    &*transport,
+                    &group_clone.scope,
+                    &group_clone.chat_id,
+                    group_clone.source_message_id.as_deref(),
+                    result,
+                )
+                .await;
+            });
+            Some(format!("已提交应用任务 `{task_id}`。"))
+        }
+        "task_revert" => {
+            let task_id = value
+                .get("task_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let transport = Arc::clone(&bridge.transport);
+            let executor = Arc::clone(&bridge.task_executor);
+            let group_clone = group.clone();
+            let task_id_for_task = task_id.clone();
+            tokio::spawn(async move {
+                let result = revert_task_result(&executor, &group_clone, &task_id_for_task).await;
+                let _ = crate::application::reply::send_text(
+                    &*transport,
+                    &group_clone.scope,
+                    &group_clone.chat_id,
+                    group_clone.source_message_id.as_deref(),
+                    result,
+                )
+                .await;
+            });
+            Some(format!("已提交丢弃任务 `{task_id}`。"))
+        }
+        _ => None,
+    }
+}
+
+async fn apply_task_result(
+    executor: &Arc<crate::application::task::DriverTaskExecutor>,
+    group: &ChatTaskGroup,
+    task_id: &str,
+) -> String {
+    let state = match executor
+        .status(&crate::ports::task::TaskId(task_id.to_string()))
+        .await
+    {
+        Ok(state) => state,
+        Err(error) => return format!("无法应用 `{task_id}`：{error}"),
+    };
+    if state.status != AgentTaskStatus::Completed {
+        return format!(
+            "任务 `{task_id}` 尚未完成，当前状态：{}",
+            task_status_label(state.status)
+        );
+    }
+    if !group.worktree {
+        return format!(
+            "任务 `{task_id}` 未使用 worktree，结果已在工作区 `{}`。",
+            group.cwd.display()
+        );
+    }
+    let branch = format!("larkline/{task_id}");
+    match git_output(&group.cwd, &["merge", "--no-edit", branch.as_str()]).await {
+        Ok(output) => {
+            if output.is_empty() {
+                format!("已应用任务 `{task_id}`（分支 `{branch}`）。")
+            } else {
+                format!("已应用任务 `{task_id}`：\n{output}")
+            }
+        }
+        Err(error) => format!("应用任务 `{task_id}` 失败：{error}"),
+    }
+}
+
+async fn revert_task_result(
+    executor: &Arc<crate::application::task::DriverTaskExecutor>,
+    group: &ChatTaskGroup,
+    task_id: &str,
+) -> String {
+    let state = match executor
+        .status(&crate::ports::task::TaskId(task_id.to_string()))
+        .await
+    {
+        Ok(state) => state,
+        Err(error) => return format!("无法丢弃 `{task_id}`：{error}"),
+    };
+    if !group.worktree {
+        return format!("任务 `{task_id}` 未使用 worktree，不做自动删除。");
+    }
+    let workspace = state.workspace.to_string_lossy().into_owned();
+    let _ = git_output(
+        &group.cwd,
+        &["worktree", "remove", "--force", workspace.as_str()],
+    )
+    .await;
+    let branch = format!("larkline/{task_id}");
+    match git_output(&group.cwd, &["branch", "-D", branch.as_str()]).await {
+        Ok(_) => format!("已丢弃任务 `{task_id}`（移除 worktree 与分支 `{branch}`）。"),
+        Err(error) => format!("已移除 worktree，但删除分支失败：{error}"),
     }
 }
 

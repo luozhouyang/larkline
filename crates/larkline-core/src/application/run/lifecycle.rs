@@ -122,6 +122,7 @@ impl CoreRuntime {
             agent_registry: deps.agent_registry,
             task_executor,
             task_groups: StdMutex::new(std::collections::HashMap::new()),
+            tool_runs: Arc::new(StdMutex::new(std::collections::HashMap::new())),
             chat_provisioner: deps.chat_provisioner,
             new_session_wizards: Arc::new(
                 crate::application::new_session::NewSessionBroker::default(),
@@ -1454,7 +1455,16 @@ impl CoreRuntime {
         // Holding the pending lock makes stop atomic with respect to a driver
         // that is registering a new batch (same lock order as `start_due_batch`).
         let mut pending = lock(&self.pending);
-        let (stopped, cooperative) = self.request_stop(scope);
+        let (mut stopped, cooperative) = self.request_stop(scope);
+        if let Some(handle) = self
+            .tool_runs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(scope)
+        {
+            handle.abort();
+            stopped = true;
+        }
         let dropped = pending.cancel(scope).len();
         // A cooperative run keeps the scope blocked until its `finalize` ends
         // (`RunGuard::finish_run` unblocks it). Unblocking here would let a new

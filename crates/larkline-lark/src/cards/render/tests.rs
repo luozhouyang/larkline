@@ -526,3 +526,33 @@ fn new_session_and_interaction_cards_mask_email_addresses() {
             .contains("bob@example.org")
     );
 }
+
+#[test]
+fn panel_card_renders_markdown_and_callback_buttons() {
+    use larkline_core::application::presentation::cards::PanelCardButton;
+    let buttons = vec![PanelCardButton::new(
+        "取消任务",
+        json!({
+            "__bridge_cb": true,
+            "action": "task_cancel",
+            "scope": "oc_1",
+            "token": "tok",
+            "group_id": "task-1",
+        }),
+        "danger",
+    )];
+    let card = panel_card(&PanelCardInput {
+        title: "任务进度",
+        markdown: "**task-1** · running",
+        buttons: &buttons,
+    });
+    let elements = elements(&card);
+    assert_eq!(elements[0]["tag"], "markdown");
+    assert_eq!(elements[0]["content"], "**task-1** · running");
+    assert_eq!(elements[1]["tag"], "button");
+    assert_eq!(elements[1]["type"], "danger");
+    assert_eq!(
+        elements[1]["behaviors"][0]["value"]["action"],
+        "task_cancel"
+    );
+}
