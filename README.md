@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/larkline-logo-dark.png">
+    <img src="assets/larkline-logo-light.png" alt="Larkline logo — a lark pulling a tether line" width="520">
+  </picture>
+</p>
+
 # larkline
 
 larkline is a single static Rust binary that connects Feishu / Lark chats with local coding agents. Start the bridge, bind a PersonalAgent app by QR code, and talk to Claude Code, Codex, OpenCode, Pi Coding Agent, or Oh My Pi from a DM, group chat, topic, or document comment. larkline spawns your existing CLI; it does not bundle a model runtime, Node.js, or npm.

@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     viewBox="0 0 512 512"
+     width="512"
+     height="512">
+
+  <defs>
+    <linearGradient id="lineGradient" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#F47736"/>
+      <stop offset="100%" stop-color="#FFB43D"/>
+    </linearGradient>
+
+    <linearGradient id="wingGradient" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFC04D"/>
+      <stop offset="100%" stop-color="#FF9636"/>
+    </linearGradient>
+
+    <linearGradient id="bodyGradient" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFF9E9"/>
+      <stop offset="100%" stop-color="#F5DDAA"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="512" height="512" rx="116" fill="#FFFFFF"/>
+
+  <g transform="translate(-523.28 1.6) scale(0.96)">
+    <!-- Larkline: One continuous line -->
+    <path
+      d="M 590 430
+         C 650 446, 706 420, 740 380
+         C 774 340, 800 292, 850 255"
+      fill="none"
+      stroke="url(#lineGradient)"
+      stroke-width="13"
+      stroke-linecap="round"
+      stroke-linejoin="round"/>
+
+    <!-- Tail -->
+    <path d="M 760 290 L 820 250 L 800 305 L 850 285 L 815 330 Z" fill="#FFAA3D"/>
+
+    <!-- Bird body -->
+    <path
+      d="M 790 225
+         C 800 180, 840 145, 890 155
+         C 930 125, 985 150, 1000 195
+         C 1015 240, 980 280, 935 288
+         C 885 300, 820 280, 790 245
+         Z"
+      fill="url(#bodyGradient)"/>
+
+    <!-- Lower body paper layer -->
+    <path
+      d="M 790 225
+         C 835 245, 870 250, 920 240
+         C 950 235, 975 215, 995 190
+         C 1000 250, 970 280, 935 288
+         C 880 300, 820 280, 790 245 Z"
+      fill="#F9E8C7"/>
+
+    <!-- Upper wing -->
+    <path
+      d="M 900 205
+         C 860 145, 815 125, 755 90
+         C 748 155, 765 220, 820 255
+         C 845 270, 875 270, 900 260
+         Z"
+      fill="url(#wingGradient)"/>
+
+    <!-- Inner wing paper layer -->
+    <path
+      d="M 765 155
+         C 820 165, 860 180, 900 205
+         L 820 255
+         C 785 230, 765 195, 765 155 Z"
+      fill="#FF7735"/>
+
+    <!-- Rear wing -->
+    <path
+      d="M 765 155
+         C 740 175, 745 220, 785 245
+         C 810 260, 840 267, 860 265
+         C 825 240, 800 195, 765 155 Z"
+      fill="#FFAC40"/>
+
+    <!-- Beak -->
+    <path d="M 985 175 L 1040 180 L 995 215 Z" fill="#F58A35"/>
+
+    <!-- Eye -->
+    <circle cx="970" cy="190" r="9" fill="#34343A"/>
+  </g>
+
+</svg>

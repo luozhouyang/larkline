@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/larkline-logo-dark.png">
+    <img src="assets/larkline-logo-light.png" alt="Larkline 标志 — 一只被牵引线牵着的小云雀" width="520">
+  </picture>
+</p>
+
 # larkline
 
 larkline 是一个单个静态 Rust 二进制，用来把飞书 / Lark 聊天和本机编程 agent 打通。启动 bridge，扫码绑定 PersonalAgent 应用，就可以在私聊、群聊、话题或云文档评论里与 Claude Code、Codex、OpenCode、Pi Coding Agent 或 Oh My Pi 对话。larkline 只负责启动本机已有的 CLI，不内置模型运行时，也不需要 Node.js 或 npm。
