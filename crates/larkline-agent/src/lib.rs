@@ -18,6 +18,7 @@ pub mod driver;
 pub mod event_context;
 pub mod fake_driver;
 pub mod native;
+pub mod native_history;
 pub mod process;
 pub mod prompt;
 pub mod provider;

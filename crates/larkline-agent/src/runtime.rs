@@ -633,10 +633,25 @@ impl AgentRuntime for DriverAgentRuntime {
         if !self.is_enabled(kind) {
             return Err(self.disabled_reason(kind));
         }
-        Err(AgentError::unsupported(format!(
-            "{} does not support session listing",
-            kind.display_name()
-        )))
+        let Some(home) = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+        else {
+            return Ok(Vec::new());
+        };
+        let sessions = match kind {
+            AgentKind::Claude => crate::native_history::list_claude_sessions(&home, _cwd),
+            AgentKind::Codex => crate::native_history::list_codex_sessions(&home, _cwd),
+            _ => {
+                return Err(AgentError::unsupported(format!(
+                    "{} does not support session listing",
+                    kind.display_name()
+                )));
+            }
+        };
+        let mut sessions = sessions;
+        sessions.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+        Ok(sessions)
     }
 
     async fn apply_session_config(

@@ -269,6 +269,12 @@ impl TestSessionStore {
 #[derive(Clone)]
 pub struct TestSessionHandle(Arc<StdMutex<TestSessionStore>>);
 
+impl Default for TestSessionHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TestSessionHandle {
     pub fn new() -> Self {
         Self(Arc::new(StdMutex::new(TestSessionStore::default())))
@@ -580,6 +586,12 @@ impl TestProjectStore {
 #[derive(Clone)]
 pub struct TestProjectHandle(Arc<StdMutex<TestProjectStore>>);
 
+impl Default for TestProjectHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TestProjectHandle {
     pub fn new() -> Self {
         Self(Arc::new(StdMutex::new(TestProjectStore::default())))
@@ -678,6 +690,12 @@ impl TestScopeSettingsStore {
 
 #[derive(Clone)]
 pub struct TestScopeSettingsHandle(Arc<StdMutex<TestScopeSettingsStore>>);
+
+impl Default for TestScopeSettingsHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl TestScopeSettingsHandle {
     pub fn new() -> Self {
@@ -2156,13 +2174,13 @@ impl InboundMessageRepository for TestDurableStore {
 }
 
 #[derive(Default)]
-pub(crate) struct TestOutboxTransport {
+pub struct TestOutboxTransport {
     deliveries: StdMutex<Vec<OutboxEntry>>,
     failures: std::sync::atomic::AtomicUsize,
 }
 
 impl TestOutboxTransport {
-    pub(crate) fn fail_next(&self, count: usize) {
+    pub fn fail_next(&self, count: usize) {
         self.failures
             .store(count, std::sync::atomic::Ordering::SeqCst);
     }
@@ -2413,4 +2431,105 @@ impl DurableMaintenancePort for TestDurableStore {
             ..CleanupReport::default()
         })
     }
+}
+
+// ---------------------------------------------------------------------------
+// Real-provider harness: same fake platform/cards/durable fakes as TestBridge,
+// but with an injected AgentRuntime.
+// ---------------------------------------------------------------------------
+
+/// Minimal bridge-shaped harness for tests that inject a real AgentRuntime.
+pub struct RuntimeHarness {
+    pub core: Arc<CoreRuntime>,
+    pub durable: Arc<TestDurableStore>,
+    pub outbox_transport: Arc<TestOutboxTransport>,
+    pub platform: Arc<TestPlatform>,
+}
+
+impl std::ops::Deref for RuntimeHarness {
+    type Target = Arc<CoreRuntime>;
+
+    fn deref(&self) -> &Arc<CoreRuntime> {
+        &self.core
+    }
+}
+
+impl RuntimeHarness {
+    pub fn delivered_outbox(&self) -> Vec<OutboxEntry> {
+        self.outbox_transport
+            .deliveries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+}
+
+/// Build a CoreRuntime wired to fake platform/cards/storage but the supplied
+/// real or custom `AgentRuntime`.
+pub fn build_runtime_harness(
+    root: &Path,
+    profile: ProfileConfig,
+    agent_registry: Arc<dyn AgentRuntime>,
+    platform: Arc<TestPlatform>,
+) -> Arc<RuntimeHarness> {
+    let paths = TestAppPaths::resolve(root, "test");
+    let default_workspace_dir = root.join("workspace");
+    let sessions = TestSessionHandle::new();
+    let workspaces = TestWorkspaceHandle::new(&default_workspace_dir);
+    let projects = TestProjectHandle::new();
+    let scope_settings = TestScopeSettingsHandle::new();
+    let profile_repo = Arc::new(TestProfileRepository::new(
+        "test",
+        profile.clone(),
+        default_workspace_dir.clone(),
+        root,
+    ));
+    register_profile_state(root, profile_repo.state.clone(), "test");
+    let run_limit = Arc::new(RunLimiter::new(profile.max_concurrent_runs()));
+    let durable_store = Arc::new(TestDurableStore::default());
+    let outbox_transport = Arc::new(TestOutboxTransport::default());
+    let durable = DurableRuntime::with_transactions(
+        durable_store.clone(),
+        durable_store.clone(),
+        durable_store.clone(),
+        durable_store.clone(),
+        durable_store.clone(),
+        durable_store.clone(),
+        durable_store.clone(),
+    )
+    .with_maintenance(durable_store.clone());
+    let core = Arc::new(CoreRuntime::new(CoreRuntimeDeps {
+        transport: platform.clone(),
+        cards: Arc::new(TestCards),
+        reaction_transport: Arc::new(TestReaction),
+        cot_transport: Arc::new(TestCot),
+        profile: profile.clone(),
+        profile_repo,
+        profile_name: "test".to_string(),
+        default_workspace_dir,
+        agent_binary: root.join("real-agent-binary"),
+        bot_open_id: None,
+        bot_name: None,
+        tokens: Arc::new(TestTokens),
+        callback_auth: None,
+        run_limit,
+        owner: OwnerGate::new(Arc::new(FailingOwnerDirectory::failure("offline test"))),
+        sessions: Arc::new(TestSessionRepository(sessions.clone())),
+        workspaces: Arc::new(TestWorkspaceRepository(workspaces.clone())),
+        projects: Arc::new(TestProjectRepository(projects.clone())),
+        scope_settings: Arc::new(TestScopeSettingsRepository(scope_settings.clone())),
+        agent_registry,
+        worktrees: Arc::new(TestWorktrees),
+        chat_provisioner: Arc::new(TestChatProvisioner),
+        media: Arc::new(TestMedia),
+        pending_store: Arc::new(TestPendingStore::new(paths.pending_file.clone())),
+        durable,
+        outbox_transport: outbox_transport.clone(),
+    }));
+    Arc::new(RuntimeHarness {
+        core,
+        durable: durable_store,
+        outbox_transport,
+        platform,
+    })
 }

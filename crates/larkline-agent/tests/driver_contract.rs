@@ -284,11 +284,11 @@ async fn runtime_reports_disabled_providers_and_cached_session_config() {
     );
     assert!(snapshot.runtime_started.is_none());
 
-    let error = runtime
+    let sessions = runtime
         .list_sessions(AgentKind::Claude, temp.path())
         .await
-        .expect_err("session listing is unsupported");
-    assert!(error.message.contains("does not support session listing"));
+        .expect("Claude history listing is supported");
+    assert!(sessions.iter().all(|session| !session.id.is_empty()));
 }
 
 #[cfg(unix)]
