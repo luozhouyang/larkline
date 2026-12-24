@@ -550,10 +550,17 @@ pub fn prompt_response_value(response: &PromptResponse) -> Result<Value, AcpErro
 
 fn error_from_exit_info(info: AcpExitInfo) -> AcpError {
     if info.graceful {
-        AcpError::Closed("ACP connection closed".to_string())
-    } else if looks_like_spawn_error(&info.description) {
+        return AcpError::Closed("ACP connection closed".to_string());
+    }
+    let stderr = info.stderr_summary.trim();
+    let detail = if stderr.is_empty() {
+        info.description.clone()
+    } else {
+        format!("{}: {stderr}", info.description)
+    };
+    if looks_like_spawn_error(&detail) {
         AcpError::Spawn(crate::process::redact_for_log(
-            &info.description,
+            &detail,
             ERROR_MESSAGE_MAX_CHARS,
         ))
     } else {
@@ -2473,6 +2480,15 @@ mod tests {
             "Internal error: The system cannot find the path specified. (os error 3)"
         ));
         assert!(!looks_like_spawn_error("connection reset by peer"));
+    }
+
+    #[test]
+    fn spawn_error_detection_uses_stderr_for_macos_env_failures() {
+        let error = error_from_exit_info(AcpExitInfo::new(
+            "Incoming transport closed: initialize",
+            "env: /definitely/not/a/real/opencode-binary: No such file or directory",
+        ));
+        assert!(matches!(error, AcpError::Spawn(_)), "{error:?}");
     }
 
     #[tokio::test(flavor = "current_thread")]

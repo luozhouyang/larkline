@@ -38,6 +38,14 @@ impl Stores {
         }
     }
 
+    fn path(&self, name: &str) -> PathBuf {
+        self._dir.path().join(name)
+    }
+
+    fn text(&self, name: &str) -> String {
+        self.path(name).to_string_lossy().into_owned()
+    }
+
     fn sources<'a>(
         &'a self,
         profile: &'a ProfileConfig,
@@ -84,10 +92,14 @@ fn scope_override_wins_over_profile_defaults_and_legacy_workspace() {
         model: Some("gpt-5-codex".into()),
         ..Default::default()
     });
-    stores.workspaces.set("oc_1", "/legacy/ws").unwrap();
+    let legacy_ws = stores.text("legacy-ws");
+    let project_path = stores.text("paths-app");
+    let project_real = stores.text("real-app");
+    let scope_cwd = stores.text("scope-cwd");
+    stores.workspaces.set("oc_1", &legacy_ws).unwrap();
     stores
         .projects
-        .upsert("app", "/paths/app", "/real/app", 1)
+        .upsert("app", &project_path, &project_real, 1)
         .unwrap();
     stores
         .scopes
@@ -95,7 +107,7 @@ fn scope_override_wins_over_profile_defaults_and_legacy_workspace() {
             "oc_1",
             ScopeSettings {
                 project_name: Some("app".into()),
-                cwd: Some("/scope/cwd".into()),
+                cwd: Some(scope_cwd.clone()),
                 agent_id: Some(AgentKind::Claude),
                 model: Some("claude-sonnet-5".into()),
                 effort: Some("max".into()),
@@ -104,7 +116,7 @@ fn scope_override_wins_over_profile_defaults_and_legacy_workspace() {
         )
         .unwrap();
 
-    let default_ws = PathBuf::from("/cli/default");
+    let default_ws = stores.path("cli-default");
     let settings = stores.sources(&profile, &default_ws).resolve(
         "oc_1",
         false,
@@ -113,7 +125,7 @@ fn scope_override_wins_over_profile_defaults_and_legacy_workspace() {
     assert_eq!(settings.agent, AgentKind::Claude);
     assert_eq!(settings.model.as_deref(), Some("claude-sonnet-5"));
     assert_eq!(settings.effort.as_deref(), Some("max"));
-    assert_eq!(settings.cwd, PathBuf::from("/scope/cwd"));
+    assert_eq!(settings.cwd, PathBuf::from(&scope_cwd));
     assert_eq!(settings.project_name.as_deref(), Some("app"));
     assert!(!settings.headless);
     assert!(settings.notices.is_empty(), "{:?}", settings.notices);
@@ -122,7 +134,8 @@ fn scope_override_wins_over_profile_defaults_and_legacy_workspace() {
 #[test]
 fn profile_defaults_apply_and_legacy_agent_model_fill_gaps() {
     let mut stores = Stores::new();
-    stores.workspaces.set("oc_legacy", "/legacy/ws").unwrap();
+    let legacy_ws = stores.text("legacy-ws");
+    stores.workspaces.set("oc_legacy", &legacy_ws).unwrap();
 
     // New defaults take precedence over legacy preferences.model.
     let mut profile =
@@ -132,7 +145,7 @@ fn profile_defaults_apply_and_legacy_agent_model_fill_gaps() {
         model: Some("gpt-5".into()),
         ..Default::default()
     });
-    let default_ws = PathBuf::from("/cli/default");
+    let default_ws = stores.path("cli-default");
     let settings = stores.sources(&profile, &default_ws).resolve(
         "oc_legacy",
         false,
@@ -141,7 +154,7 @@ fn profile_defaults_apply_and_legacy_agent_model_fill_gaps() {
     assert_eq!(settings.agent, AgentKind::Codex);
     assert_eq!(settings.model.as_deref(), Some("gpt-5-codex"));
     assert_eq!(settings.effort.as_deref(), Some("high"));
-    assert_eq!(settings.cwd, PathBuf::from("/legacy/ws"));
+    assert_eq!(settings.cwd, PathBuf::from(&legacy_ws));
 
     // Legacy profile with no defaults: agent_kind and preferences.model.
     let legacy = ProfileConfig {
@@ -160,7 +173,7 @@ fn profile_defaults_apply_and_legacy_agent_model_fill_gaps() {
     assert_eq!(settings.agent, AgentKind::Codex);
     assert_eq!(settings.model.as_deref(), Some("gpt-5"));
     assert_eq!(settings.effort, None);
-    assert_eq!(settings.cwd, PathBuf::from("/legacy/ws"));
+    assert_eq!(settings.cwd, PathBuf::from(&legacy_ws));
 }
 
 #[test]
@@ -200,9 +213,12 @@ fn disabled_scope_agent_falls_back_to_profile_default_with_notice() {
 #[test]
 fn project_name_resolves_realpath_and_missing_project_falls_back() {
     let mut stores = Stores::new();
+    let project_path = stores.text("paths-app");
+    let project_real = stores.text("real-app");
+    let legacy_fallback = stores.text("legacy-fallback");
     stores
         .projects
-        .upsert("app", "/paths/app", "/real/app", 1)
+        .upsert("app", &project_path, &project_real, 1)
         .unwrap();
     stores
         .scopes
@@ -216,7 +232,7 @@ fn project_name_resolves_realpath_and_missing_project_falls_back() {
         .unwrap();
     stores
         .workspaces
-        .set("oc_missing", "/legacy/fallback")
+        .set("oc_missing", &legacy_fallback)
         .unwrap();
     stores
         .scopes
@@ -230,16 +246,16 @@ fn project_name_resolves_realpath_and_missing_project_falls_back() {
         .unwrap();
 
     let profile = base_profile();
-    let default_ws = PathBuf::from("/cli/default");
+    let default_ws = stores.path("cli-default");
     let sources = stores.sources(&profile, &default_ws);
 
     let settings = sources.resolve("oc_project", false, None);
-    assert_eq!(settings.cwd, PathBuf::from("/real/app"));
+    assert_eq!(settings.cwd, PathBuf::from(&project_real));
     assert_eq!(settings.project_name.as_deref(), Some("app"));
     assert!(settings.notices.is_empty(), "{:?}", settings.notices);
 
     let settings = sources.resolve("oc_missing", false, None);
-    assert_eq!(settings.cwd, PathBuf::from("/legacy/fallback"));
+    assert_eq!(settings.cwd, PathBuf::from(&legacy_fallback));
     assert_eq!(settings.project_name, None);
     assert!(
         settings
@@ -252,14 +268,17 @@ fn project_name_resolves_realpath_and_missing_project_falls_back() {
 #[test]
 fn default_project_is_used_and_bad_cwd_falls_back_with_notice() {
     let mut stores = Stores::new();
+    let project_path = stores.text("paths-app");
+    let project_real = stores.text("real-app");
+    let profile_ws = stores.text("profile-ws");
     stores
         .projects
-        .upsert("app", "/paths/app", "/real/app", 1)
+        .upsert("app", &project_path, &project_real, 1)
         .unwrap();
     let mut profile = profile_with_defaults(AgentKind::Claude, Some("app"), None, None);
     profile.extra.insert(
         "workspaces".into(),
-        serde_json::json!({ "default": "/profile/ws" }),
+        serde_json::json!({ "default": profile_ws }),
     );
     stores
         .scopes
@@ -272,17 +291,17 @@ fn default_project_is_used_and_bad_cwd_falls_back_with_notice() {
         )
         .unwrap();
 
-    let default_ws = PathBuf::from("/cli/default");
+    let default_ws = stores.path("cli-default");
     let sources = stores.sources(&profile, &default_ws);
 
     // No scope settings: robot default project wins over workspace defaults.
     let settings = sources.resolve("oc_other", false, None);
-    assert_eq!(settings.cwd, PathBuf::from("/real/app"));
+    assert_eq!(settings.cwd, PathBuf::from(&project_real));
     assert_eq!(settings.project_name.as_deref(), Some("app"));
 
     // Invalid scope cwd falls back to the same chain and records a notice.
     let settings = sources.resolve("oc_bad", false, None);
-    assert_eq!(settings.cwd, PathBuf::from("/real/app"));
+    assert_eq!(settings.cwd, PathBuf::from(&project_real));
     assert!(
         settings
             .notices
@@ -295,8 +314,11 @@ fn default_project_is_used_and_bad_cwd_falls_back_with_notice() {
 fn workspace_fallback_chain_and_bad_cwd_without_default_project() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
+    let store_default = root.join("store-default");
+    let store_default_text = store_default.to_string_lossy().into_owned();
     let workspaces =
-        WorkspaceStore::load_with_default(root.join("workspaces.json"), "/store/default").unwrap();
+        WorkspaceStore::load_with_default(root.join("workspaces.json"), store_default_text)
+            .unwrap();
     let projects = ProjectStore::load(root.join("projects.json")).unwrap();
     let mut scopes = ScopeSettingsStore::load(root.join("scope-settings.json")).unwrap();
     scopes
@@ -309,31 +331,34 @@ fn workspace_fallback_chain_and_bad_cwd_without_default_project() {
         )
         .unwrap();
     let profile = base_profile();
-    let default_ws = PathBuf::from("/cli/default");
+    let default_ws = root.join("cli-default");
     let sources = SettingsSources::new(&profile, &workspaces, &projects, &scopes, &default_ws);
 
     // Store default is used after a bad scope cwd, with a notice.
     let settings = sources.resolve("oc_bad", false, None);
-    assert_eq!(settings.cwd, PathBuf::from("/store/default"));
+    assert_eq!(settings.cwd, store_default);
     assert!(settings.has_notices());
 
     // A chat override in the legacy workspace store wins over its default.
     let mut workspaces = workspaces;
-    workspaces.set("oc_chat", "/legacy/chat").unwrap();
+    let legacy_chat = root.join("legacy-chat");
+    let legacy_chat_text = legacy_chat.to_string_lossy().into_owned();
+    workspaces.set("oc_chat", legacy_chat_text).unwrap();
     let sources = SettingsSources::new(&profile, &workspaces, &projects, &scopes, &default_ws);
     let settings = sources.resolve("oc_chat", false, None);
-    assert_eq!(settings.cwd, PathBuf::from("/legacy/chat"));
+    assert_eq!(settings.cwd, legacy_chat);
 
     // Store without a default: profile workspaces.default, then CLI fallback.
     let mut profile = base_profile();
+    let profile_ws = root.join("profile-ws");
     profile.extra.insert(
         "workspaces".into(),
-        serde_json::json!({ "default": "/profile/ws" }),
+        serde_json::json!({ "default": profile_ws.to_string_lossy() }),
     );
     let empty_ws = WorkspaceStore::load(root.join("empty-workspaces.json")).unwrap();
     let sources = SettingsSources::new(&profile, &empty_ws, &projects, &scopes, &default_ws);
     let settings = sources.resolve("oc_fallback", false, None);
-    assert_eq!(settings.cwd, PathBuf::from("/profile/ws"));
+    assert_eq!(settings.cwd, profile_ws);
 
     let no_default_profile = base_profile();
     let sources = SettingsSources::new(
@@ -344,19 +369,23 @@ fn workspace_fallback_chain_and_bad_cwd_without_default_project() {
         &default_ws,
     );
     let settings = sources.resolve("oc_fallback", false, None);
-    assert_eq!(settings.cwd, PathBuf::from("/cli/default"));
+    assert_eq!(settings.cwd, default_ws);
 }
 
 #[test]
 fn headless_ignores_interactive_scope_and_uses_robot_defaults() {
     let mut stores = Stores::new();
+    let interactive_path = stores.text("paths-i");
+    let interactive_real = stores.text("real-interactive");
+    let doc_workspace = stores.text("doc-workspace");
+    let interactive_cwd = stores.text("interactive-cwd");
     stores
         .projects
-        .upsert("interactive", "/paths/i", "/real/interactive", 1)
+        .upsert("interactive", &interactive_path, &interactive_real, 1)
         .unwrap();
     stores
         .workspaces
-        .set("comment:abc", "/doc/workspace")
+        .set("comment:abc", &doc_workspace)
         .unwrap();
     stores
         .scopes
@@ -364,7 +393,7 @@ fn headless_ignores_interactive_scope_and_uses_robot_defaults() {
             "comment:abc",
             ScopeSettings {
                 project_name: Some("interactive".into()),
-                cwd: Some("/interactive/cwd".into()),
+                cwd: Some(interactive_cwd),
                 agent_id: Some(AgentKind::Claude),
                 model: Some("claude-sonnet-5".into()),
                 effort: Some("max".into()),
@@ -389,7 +418,7 @@ fn headless_ignores_interactive_scope_and_uses_robot_defaults() {
         ..Default::default()
     });
 
-    let default_ws = PathBuf::from("/cli/default");
+    let default_ws = stores.path("cli-default");
     let sources = stores.sources(&profile, &default_ws);
     let settings = sources.resolve(
         "comment:abc",
@@ -400,7 +429,7 @@ fn headless_ignores_interactive_scope_and_uses_robot_defaults() {
     assert_eq!(settings.agent, AgentKind::Codex);
     assert_eq!(settings.model.as_deref(), Some("gpt-5"));
     assert_eq!(settings.effort.as_deref(), Some("high"));
-    assert_eq!(settings.cwd, PathBuf::from("/doc/workspace"));
+    assert_eq!(settings.cwd, PathBuf::from(&doc_workspace));
     assert_eq!(settings.project_name, None);
     assert!(settings.notices.is_empty(), "{:?}", settings.notices);
 
