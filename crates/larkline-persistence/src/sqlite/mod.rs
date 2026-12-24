@@ -47,7 +47,7 @@ pub use legacy::{
     LegacyImportPlan, LegacyImportReport, LegacyImportValidation, import_legacy_state,
     plan_legacy_import, validate_legacy_import,
 };
-pub use repositories::{ProfileRecord, StoreDiagnostics};
+pub use repositories::{InteractionOperation, OutboxOperation, ProfileRecord, StoreDiagnostics};
 pub use schema::{
     CURRENT_SCHEMA_VERSION, REQUIRED_TABLES, SchemaValidation, validate as validate_connection,
 };
@@ -147,8 +147,11 @@ impl SqliteStore {
             return Ok(());
         }
         Err(CoreError::Message(format!(
-            "sqlite schema validation failed: version {}/{}, missing tables: {:?}",
-            validation.version, validation.expected_version, validation.missing_tables
+            "sqlite schema validation failed: version {}/{}, missing tables: {:?}, missing indexes: {:?}",
+            validation.version,
+            validation.expected_version,
+            validation.missing_tables,
+            validation.missing_indexes
         )))
     }
 

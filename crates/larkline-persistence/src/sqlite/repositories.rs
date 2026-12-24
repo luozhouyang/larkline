@@ -83,6 +83,8 @@ pub struct StoreDiagnostics {
     pub maintenance_last_at: Option<String>,
     pub maintenance_last_success: Option<bool>,
     pub maintenance_last_summary: Option<String>,
+    pub maintenance_lease_owner: Option<String>,
+    pub maintenance_lease_until: Option<String>,
 }
 
 /// One operator action recorded against an outbox entry.
@@ -91,6 +93,17 @@ pub struct OutboxOperation {
     pub action: String,
     pub operator: String,
     pub reason: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// One operator action recorded against an interaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InteractionOperation {
+    pub action: String,
+    pub operator: String,
+    pub reason: String,
+    pub old_status: Option<String>,
+    pub new_status: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -254,25 +267,37 @@ pub(crate) fn store_diagnostics(conn: &Connection) -> Result<StoreDiagnostics, R
         .unwrap_or((0, 0));
     let maintenance = conn
         .query_row(
-            "SELECT last_run_at, last_success, last_summary FROM maintenance_state WHERE id = 'cleanup'",
+            "SELECT last_run_at, last_success, last_summary, lease_owner, lease_until \
+             FROM maintenance_state WHERE id = 'cleanup'",
             [],
             |row| {
                 Ok((
                     row.get::<_, Option<String>>(0)?,
                     row.get::<_, Option<i64>>(1)?,
                     row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             },
         )
         .optional()
         .map_err(repo_err)?;
-    let (maintenance_last_at, maintenance_last_success, maintenance_last_summary) =
-        match maintenance {
-            Some((last_run_at, success, summary)) => {
-                (last_run_at, success.map(|value| value != 0), summary)
-            }
-            None => (None, None, None),
-        };
+    let (
+        maintenance_last_at,
+        maintenance_last_success,
+        maintenance_last_summary,
+        maintenance_lease_owner,
+        maintenance_lease_until,
+    ) = match maintenance {
+        Some((last_run_at, success, summary, lease_owner, lease_until)) => (
+            last_run_at,
+            success.map(|value| value != 0),
+            summary,
+            lease_owner,
+            lease_until,
+        ),
+        None => (None, None, None, None, None),
+    };
     Ok(StoreDiagnostics {
         schema_version,
         expected_schema_version: super::schema::CURRENT_SCHEMA_VERSION,
@@ -297,6 +322,72 @@ pub(crate) fn store_diagnostics(conn: &Connection) -> Result<StoreDiagnostics, R
         maintenance_last_at,
         maintenance_last_success,
         maintenance_last_summary,
+        maintenance_lease_owner,
+        maintenance_lease_until,
+    })
+}
+
+/// Storage-level maintenance diagnostics for in-chat doctor.
+pub(crate) fn maintenance_diagnostics(
+    conn: &Connection,
+) -> Result<larkline_core::ports::durable::MaintenanceDiagnostics, RepositoryError> {
+    let journal_mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .map_err(repo_err)?;
+    let page_count: i64 = conn
+        .query_row("PRAGMA page_count", [], |row| row.get(0))
+        .map_err(repo_err)?;
+    let page_size: i64 = conn
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .map_err(repo_err)?;
+    let database_path: Option<String> = conn
+        .query_row(
+            "SELECT file FROM pragma_database_list WHERE name = 'main'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(repo_err)?;
+    let (database_bytes, wal_bytes) = database_path
+        .as_deref()
+        .filter(|path| !path.is_empty() && *path != ":memory:")
+        .map(|path| {
+            let db = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let wal = std::fs::metadata(format!("{path}-wal"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            (db, wal)
+        })
+        .unwrap_or((0, 0));
+    let row = conn
+        .query_row(
+            "SELECT lease_owner, lease_until, last_run_at, last_success, last_summary \
+             FROM maintenance_state WHERE id = 'cleanup'",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(repo_err)?
+        .unwrap_or((None, None, None, None, None));
+    Ok(larkline_core::ports::durable::MaintenanceDiagnostics {
+        database_bytes,
+        wal_bytes,
+        page_count,
+        page_size,
+        journal_mode,
+        lease_owner: row.0,
+        lease_until: row.1,
+        last_run_at: row.2,
+        last_success: row.3.map(|value| value != 0),
+        last_summary: row.4,
     })
 }
 
@@ -2920,6 +3011,20 @@ impl SqliteStore {
             .map_err(|error| RepositoryError::new(format!("wal checkpoint: {error}")))
     }
 
+    /// Non-blocking periodic WAL checkpoint.
+    pub fn wal_checkpoint_passive_sync(&self) -> Result<(), RepositoryError> {
+        let conn = self.lock_conn();
+        conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+            .map_err(|error| RepositoryError::new(format!("wal passive checkpoint: {error}")))
+    }
+
+    /// Reclaim free pages when explicitly requested by an operator.
+    pub fn vacuum_sync(&self) -> Result<(), RepositoryError> {
+        let conn = self.lock_conn();
+        conn.execute_batch("VACUUM;")
+            .map_err(|error| RepositoryError::new(format!("sqlite vacuum: {error}")))
+    }
+
     pub fn record_outbox_operation(
         &self,
         outbox_id: &str,
@@ -2946,6 +3051,80 @@ impl SqliteStore {
         )
         .map_err(repo_err)?;
         Ok(())
+    }
+
+    pub fn record_interaction_operation(
+        &self,
+        interaction_id: &str,
+        action: &str,
+        operator: &str,
+        reason: &str,
+        old_status: Option<&str>,
+        new_status: Option<&str>,
+    ) -> Result<(), RepositoryError> {
+        if operator.trim().is_empty() || reason.trim().is_empty() {
+            return Err(RepositoryError::new(
+                "interaction operation requires non-empty operator and reason",
+            ));
+        }
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO interaction_operations \
+             (interaction_id, action, operator, reason, old_status, new_status, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                interaction_id,
+                action,
+                operator.trim(),
+                reason.trim(),
+                old_status,
+                new_status,
+                codec::fmt_ts(Utc::now())
+            ],
+        )
+        .map_err(repo_err)?;
+        Ok(())
+    }
+
+    pub fn interaction_operations(
+        &self,
+        interaction_id: &str,
+    ) -> Result<Vec<InteractionOperation>, RepositoryError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT action, operator, reason, old_status, new_status, created_at \
+                 FROM interaction_operations WHERE interaction_id = ?1 ORDER BY id ASC",
+            )
+            .map_err(repo_err)?;
+        let rows = stmt
+            .query_map(params![interaction_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(repo_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(repo_err)?;
+        rows.into_iter()
+            .map(
+                |(action, operator, reason, old_status, new_status, created_at)| {
+                    Ok(InteractionOperation {
+                        action,
+                        operator,
+                        reason,
+                        old_status,
+                        new_status,
+                        created_at: codec::parse_ts(&created_at)?,
+                    })
+                },
+            )
+            .collect()
     }
 
     pub fn outbox_operations(
@@ -3009,6 +3188,17 @@ impl larkline_core::ports::durable::DurableMaintenancePort for SqliteStore {
         &self,
     ) -> Result<larkline_core::ports::durable::IntegrityReport, RepositoryError> {
         self.verify_integrity_sync()
+    }
+
+    async fn diagnostics(
+        &self,
+    ) -> Result<larkline_core::ports::durable::MaintenanceDiagnostics, RepositoryError> {
+        let conn = self.lock_conn();
+        maintenance_diagnostics(&conn)
+    }
+
+    async fn checkpoint_wal_passive(&self) -> Result<(), RepositoryError> {
+        self.wal_checkpoint_passive_sync()
     }
 
     async fn acquire_maintenance_lease(

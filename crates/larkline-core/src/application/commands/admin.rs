@@ -107,8 +107,25 @@ pub(super) async fn handle_doctor(
                 .oldest_interaction_age_secs
                 .map(|age| format!("{age}s"))
                 .unwrap_or_else(|| "-".to_string());
+            let maintenance = &diagnostics.maintenance;
+            let maintenance_label = match maintenance.last_run_at.as_deref() {
+                Some(at) => format!(
+                    "at={at} ok={} summary={}",
+                    maintenance.last_success.unwrap_or(false),
+                    maintenance.last_summary.as_deref().unwrap_or("-")
+                ),
+                None => "never".to_string(),
+            };
+            let lease_label = match (
+                maintenance.lease_owner.as_deref(),
+                maintenance.lease_until.as_deref(),
+            ) {
+                (Some(owner), Some(until)) => format!(" lease={owner}@{until}"),
+                (Some(owner), None) => format!(" lease={owner}"),
+                _ => String::new(),
+            };
             format!(
-                "durable: outbox pending={} · dead_letter={} · interactions pending={} · unknown turns={} · oldest_outbox={} · oldest_interaction={} · dead_letter_recent={} · unknown_ids={}",
+                "durable: outbox pending={} · dead_letter={} · interactions pending={} · unknown turns={} · oldest_outbox={} · oldest_interaction={} · dead_letter_recent={} · unknown_ids={} · maintenance={maintenance_label} · storage=db={}B wal={}B pages={}x{} mode={}{lease_label}",
                 diagnostics.outbox_pending,
                 diagnostics.outbox_dead_letters,
                 diagnostics.interactions_pending,
@@ -116,7 +133,12 @@ pub(super) async fn handle_doctor(
                 outbox_age,
                 interaction_age,
                 dead_recent,
-                unknown_ids
+                unknown_ids,
+                maintenance.database_bytes,
+                maintenance.wal_bytes,
+                maintenance.page_count,
+                maintenance.page_size,
+                maintenance.journal_mode
             )
         }
         Err(error) => format!("durable: diagnostics unavailable ({error})"),
@@ -168,7 +190,7 @@ pub(super) async fn handle_doctor(
         )
     } else if let Some(report) = retention_status.last_cleanup {
         format!(
-            "cleanup: policy={cleanup_policy_label} · last_at={cleanup_last_at} · sessions={} top={} turns={} events={} messages={} interactions={} inbound={} outbox={} skipped_sessions={} orphans_removed={}",
+            "cleanup: policy={cleanup_policy_label} · last_at={cleanup_last_at} · sessions={} top={} turns={} events={} messages={} interactions={} inbound={} outbox={} outbox_ops={} skipped_sessions={} orphans_removed={}",
             report.sessions,
             report.top_level_sessions,
             report.turns,
@@ -177,6 +199,7 @@ pub(super) async fn handle_doctor(
             report.interactions,
             report.inbound_messages,
             report.outbox,
+            report.outbox_operations,
             report.skipped_sessions,
             report.orphan_rows_removed
         )

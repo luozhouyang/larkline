@@ -79,6 +79,7 @@ pub struct DurableDiagnostics {
     pub unknown_turn_ids: Vec<String>,
     pub unknown_turn_reasons: Vec<String>,
     pub dead_letter_recent: Vec<String>,
+    pub maintenance: crate::ports::durable::MaintenanceDiagnostics,
 }
 
 impl DurableRuntime {
@@ -228,6 +229,10 @@ impl DurableRuntime {
                 )
             })
             .collect();
+        let maintenance = match self.maintenance.as_ref() {
+            Some(maintenance) => maintenance.diagnostics().await?,
+            None => crate::ports::durable::MaintenanceDiagnostics::default(),
+        };
         Ok(DurableDiagnostics {
             outbox_pending,
             outbox_dead_letters,
@@ -238,6 +243,7 @@ impl DurableRuntime {
             unknown_turn_ids,
             unknown_turn_reasons,
             dead_letter_recent,
+            maintenance,
         })
     }
 

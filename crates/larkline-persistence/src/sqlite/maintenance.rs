@@ -245,6 +245,19 @@ fn settled_outbox_count(
     .map_err(|err| RepositoryError::new(format!("cleanup outbox count: {err}")))
 }
 
+fn outbox_operations_count(
+    conn: &Connection,
+    cutoff: DateTime<Utc>,
+) -> Result<usize, RepositoryError> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM outbox_operations WHERE created_at < ?1",
+        params![codec::fmt_ts(cutoff)],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|count| count.max(0) as usize)
+    .map_err(|err| RepositoryError::new(format!("cleanup outbox operations count: {err}")))
+}
+
 fn inbound_count(conn: &Connection, cutoff: DateTime<Utc>) -> Result<usize, RepositoryError> {
     conn.query_row(
         "SELECT COUNT(*) FROM inbound_messages WHERE received_at < ?1",
@@ -265,6 +278,8 @@ fn orphan_counts(conn: &Connection) -> Result<usize, RepositoryError> {
         "SELECT COUNT(*) FROM turn_origins WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_origins.turn_id)",
         "SELECT COUNT(*) FROM turn_reconciliations WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_reconciliations.turn_id)",
         "SELECT COUNT(*) FROM turn_final_replies WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_final_replies.turn_id)",
+        "SELECT COUNT(*) FROM outbox_operations WHERE NOT EXISTS (SELECT 1 FROM outbox o WHERE o.id = outbox_operations.outbox_id)",
+        "SELECT COUNT(*) FROM interaction_operations WHERE NOT EXISTS (SELECT 1 FROM pending_interactions i WHERE i.id = interaction_operations.interaction_id)",
     ] {
         total += conn
             .query_row(sql, [], |row| row.get::<_, i64>(0))
@@ -284,6 +299,8 @@ fn delete_orphan_rows(tx: &rusqlite::Transaction<'_>) -> Result<usize, Repositor
         "DELETE FROM turn_origins WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_origins.turn_id)",
         "DELETE FROM turn_reconciliations WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_reconciliations.turn_id)",
         "DELETE FROM turn_final_replies WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_final_replies.turn_id)",
+        "DELETE FROM outbox_operations WHERE NOT EXISTS (SELECT 1 FROM outbox o WHERE o.id = outbox_operations.outbox_id)",
+        "DELETE FROM interaction_operations WHERE NOT EXISTS (SELECT 1 FROM pending_interactions i WHERE i.id = interaction_operations.interaction_id)",
     ] {
         total += tx
             .execute(sql, [])
@@ -351,6 +368,10 @@ pub(crate) fn cleanup_before(
         Some(cutoff) => settled_outbox_count(conn, cutoff)?,
         None => 0,
     };
+    let projected_outbox_operations = match outbox_cutoff {
+        Some(cutoff) => outbox_operations_count(conn, cutoff)?,
+        None => 0,
+    };
     let projected_inbound = match inbound_cutoff {
         Some(cutoff) => inbound_count(conn, cutoff)?,
         None => 0,
@@ -367,6 +388,7 @@ pub(crate) fn cleanup_before(
             interactions: projected_interactions,
             inbound_messages: projected_inbound,
             outbox: projected_outbox,
+            outbox_operations: projected_outbox_operations,
             turn_origins: projected_turn_origins,
             turn_reconciliations: projected_turn_reconciliations,
             turn_final_replies: projected_turn_final_replies,
@@ -468,6 +490,15 @@ pub(crate) fn cleanup_before(
             .map_err(|err| RepositoryError::new(format!("cleanup outbox: {err}")))?,
         None => 0,
     };
+    let deleted_outbox_operations = match outbox_cutoff {
+        Some(cutoff) => tx
+            .execute(
+                "DELETE FROM outbox_operations WHERE created_at < ?1",
+                params![codec::fmt_ts(cutoff)],
+            )
+            .map_err(|err| RepositoryError::new(format!("cleanup outbox operations: {err}")))?,
+        None => 0,
+    };
     let deleted_inbound = match inbound_cutoff {
         Some(cutoff) => tx
             .execute(
@@ -490,6 +521,7 @@ pub(crate) fn cleanup_before(
         interactions: deleted_interactions,
         inbound_messages: deleted_inbound,
         outbox: deleted_outbox,
+        outbox_operations: deleted_outbox_operations,
         turn_origins: deleted_turn_origins,
         turn_reconciliations: deleted_turn_reconciliations,
         turn_final_replies: deleted_turn_final_replies,
@@ -569,11 +601,28 @@ pub fn verify_integrity(
             |row| row.get(0),
         )
         .map_err(sql_err)?;
+    let orphan_outbox_operations: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM outbox_operations o \
+             LEFT JOIN outbox b ON b.id = o.outbox_id WHERE b.id IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    let orphan_interaction_operations: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM interaction_operations o \
+             LEFT JOIN pending_interactions i ON i.id = o.interaction_id WHERE i.id IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
     Ok(larkline_core::ports::durable::IntegrityReport {
         schema_ok: validation.is_ok(),
         schema_version: validation.version,
         expected_schema_version: validation.expected_version,
         missing_tables: validation.missing_tables,
+        missing_indexes: validation.missing_indexes,
         quick_check_ok: quick_check == "ok",
         quick_check,
         orphan_events: orphan_events.max(0) as usize,
@@ -583,6 +632,8 @@ pub fn verify_integrity(
         orphan_turn_origins: orphan_turn_origins.max(0) as usize,
         orphan_turn_reconciliations: orphan_turn_reconciliations.max(0) as usize,
         orphan_turn_final_replies: orphan_turn_final_replies.max(0) as usize,
+        orphan_outbox_operations: orphan_outbox_operations.max(0) as usize,
+        orphan_interaction_operations: orphan_interaction_operations.max(0) as usize,
     })
 }
 
@@ -595,10 +646,11 @@ fn sql_err(error: rusqlite::Error) -> RepositoryError {
 pub struct RepairReport {
     pub dry_run: bool,
     pub orphan_rows_removed: usize,
+    pub indexes_restored: usize,
     pub analyze_done: bool,
 }
 
-const ORPHAN_DELETE_ORDER: [&str; 9] = [
+const ORPHAN_DELETE_ORDER: [&str; 10] = [
     "DELETE FROM turn_origins WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_origins.turn_id)",
     "DELETE FROM turn_reconciliations WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_reconciliations.turn_id)",
     "DELETE FROM turn_final_replies WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_final_replies.turn_id)",
@@ -608,6 +660,7 @@ const ORPHAN_DELETE_ORDER: [&str; 9] = [
     "DELETE FROM turns WHERE NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.id = turns.agent_session_id)",
     "DELETE FROM agent_sessions WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = agent_sessions.session_id)",
     "DELETE FROM outbox_operations WHERE NOT EXISTS (SELECT 1 FROM outbox o WHERE o.id = outbox_operations.outbox_id)",
+    "DELETE FROM interaction_operations WHERE NOT EXISTS (SELECT 1 FROM pending_interactions i WHERE i.id = interaction_operations.interaction_id)",
 ];
 
 fn count_orphan_rows(conn: &Connection) -> Result<usize, RepositoryError> {
@@ -624,13 +677,19 @@ fn count_orphan_rows(conn: &Connection) -> Result<usize, RepositoryError> {
 
 /// Delete orphan rows referenced nowhere, then refresh query planner stats.
 pub fn repair_integrity(conn: &Connection, dry_run: bool) -> Result<RepairReport, RepositoryError> {
+    let missing_indexes = super::schema::validate(conn)
+        .map_err(RepositoryError::new)?
+        .missing_indexes
+        .len();
     if dry_run {
         return Ok(RepairReport {
             dry_run: true,
             orphan_rows_removed: count_orphan_rows(conn)?,
+            indexes_restored: missing_indexes,
             analyze_done: false,
         });
     }
+    let indexes_restored = super::schema::ensure_indexes(conn).map_err(RepositoryError::new)?;
     let tx = conn.unchecked_transaction().map_err(sql_err)?;
     let mut removed = 0usize;
     for sql in ORPHAN_DELETE_ORDER {
@@ -641,6 +700,7 @@ pub fn repair_integrity(conn: &Connection, dry_run: bool) -> Result<RepairReport
     Ok(RepairReport {
         dry_run: false,
         orphan_rows_removed: removed,
+        indexes_restored,
         analyze_done: true,
     })
 }

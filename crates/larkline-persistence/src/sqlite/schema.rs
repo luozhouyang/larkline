@@ -11,9 +11,9 @@ use rusqlite::{Connection, params};
 
 use super::codec::fmt_ts;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 5;
+pub const CURRENT_SCHEMA_VERSION: i64 = 6;
 
-pub const REQUIRED_TABLES: [&str; 17] = [
+pub const REQUIRED_TABLES: [&str; 18] = [
     "schema_migrations",
     "profiles",
     "conversations",
@@ -31,6 +31,88 @@ pub const REQUIRED_TABLES: [&str; 17] = [
     "turn_final_replies",
     "maintenance_state",
     "outbox_operations",
+    "interaction_operations",
+];
+
+/// Indexes created by migrations. They are checked separately from tables so
+/// accidental drops or partial manual schema edits are detectable and
+/// repairable without rerunning table migrations.
+pub const REQUIRED_INDEXES: [&str; 12] = [
+    "idx_conversations_scope_unique",
+    "idx_agent_sessions_session",
+    "idx_turns_status",
+    "idx_messages_session",
+    "idx_events_turn",
+    "idx_events_session",
+    "idx_interactions_pending",
+    "idx_outbox_pending",
+    "idx_inbound_messages_received",
+    "idx_turn_reconciliations_turn",
+    "idx_outbox_operations_outbox",
+    "idx_interaction_operations_interaction",
+];
+
+const REQUIRED_INDEX_DDL: [(&str, &str); 12] = [
+    (
+        "idx_conversations_scope_unique",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_scope_unique \
+         ON conversations(profile_id, chat_id, COALESCE(thread_id, ''))",
+    ),
+    (
+        "idx_agent_sessions_session",
+        "CREATE INDEX IF NOT EXISTS idx_agent_sessions_session \
+         ON agent_sessions(session_id, created_at)",
+    ),
+    (
+        "idx_turns_status",
+        "CREATE INDEX IF NOT EXISTS idx_turns_status \
+         ON turns(status, created_at)",
+    ),
+    (
+        "idx_messages_session",
+        "CREATE INDEX IF NOT EXISTS idx_messages_session \
+         ON messages(session_id, created_at)",
+    ),
+    (
+        "idx_events_turn",
+        "CREATE INDEX IF NOT EXISTS idx_events_turn \
+         ON events(turn_id, sequence)",
+    ),
+    (
+        "idx_events_session",
+        "CREATE INDEX IF NOT EXISTS idx_events_session \
+         ON events(session_id, sequence)",
+    ),
+    (
+        "idx_interactions_pending",
+        "CREATE INDEX IF NOT EXISTS idx_interactions_pending \
+         ON pending_interactions(status, expires_at)",
+    ),
+    (
+        "idx_outbox_pending",
+        "CREATE INDEX IF NOT EXISTS idx_outbox_pending \
+         ON outbox(status, next_attempt_at, created_at)",
+    ),
+    (
+        "idx_inbound_messages_received",
+        "CREATE INDEX IF NOT EXISTS idx_inbound_messages_received \
+         ON inbound_messages(received_at)",
+    ),
+    (
+        "idx_turn_reconciliations_turn",
+        "CREATE INDEX IF NOT EXISTS idx_turn_reconciliations_turn \
+         ON turn_reconciliations(turn_id, created_at)",
+    ),
+    (
+        "idx_outbox_operations_outbox",
+        "CREATE INDEX IF NOT EXISTS idx_outbox_operations_outbox \
+         ON outbox_operations(outbox_id, created_at)",
+    ),
+    (
+        "idx_interaction_operations_interaction",
+        "CREATE INDEX IF NOT EXISTS idx_interaction_operations_interaction \
+         ON interaction_operations(interaction_id, created_at)",
+    ),
 ];
 
 struct Migration {
@@ -64,6 +146,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 5,
         description: "structured unknown reasons and final reply snapshots",
         sql: V5_REASON_AND_SNAPSHOT,
+    },
+    Migration {
+        version: 6,
+        description: "interaction operator audit",
+        sql: V6_INTERACTION_OPERATIONS,
     },
 ];
 
@@ -132,6 +219,21 @@ CREATE TABLE IF NOT EXISTS outbox_operations (
 );
 CREATE INDEX IF NOT EXISTS idx_outbox_operations_outbox
 ON outbox_operations(outbox_id, created_at);
+"#;
+
+const V6_INTERACTION_OPERATIONS: &str = r#"
+CREATE TABLE IF NOT EXISTS interaction_operations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    interaction_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    operator TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    old_status TEXT,
+    new_status TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_interaction_operations_interaction
+ON interaction_operations(interaction_id, created_at);
 "#;
 
 const V1_SCHEMA: &str = r#"
@@ -348,11 +450,14 @@ pub struct SchemaValidation {
     pub version: i64,
     pub expected_version: i64,
     pub missing_tables: Vec<String>,
+    pub missing_indexes: Vec<String>,
 }
 
 impl SchemaValidation {
     pub fn is_ok(&self) -> bool {
-        self.version == self.expected_version && self.missing_tables.is_empty()
+        self.version == self.expected_version
+            && self.missing_tables.is_empty()
+            && self.missing_indexes.is_empty()
     }
 }
 
@@ -371,11 +476,35 @@ pub fn validate(conn: &Connection) -> Result<SchemaValidation, String> {
             missing_tables.push(table.to_string());
         }
     }
+    let mut missing_indexes = Vec::new();
+    for index in REQUIRED_INDEXES {
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                params![index],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_err)?;
+        if exists == 0 {
+            missing_indexes.push(index.to_string());
+        }
+    }
     Ok(SchemaValidation {
         version,
         expected_version: CURRENT_SCHEMA_VERSION,
         missing_tables,
+        missing_indexes,
     })
+}
+
+/// Idempotently recreate every required index. Returns the number of indexes
+/// that were missing before the repair.
+pub fn ensure_indexes(conn: &Connection) -> Result<usize, String> {
+    let before = validate(conn)?.missing_indexes.len();
+    for (_, ddl) in REQUIRED_INDEX_DDL {
+        conn.execute_batch(ddl).map_err(sqlite_err)?;
+    }
+    Ok(before)
 }
 
 fn sqlite_err(error: rusqlite::Error) -> String {

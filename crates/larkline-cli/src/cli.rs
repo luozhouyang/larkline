@@ -132,11 +132,14 @@ pub enum DbCommand {
     },
     /// Verify SQLite schema, quick_check and orphan audit references.
     Verify,
-    /// Repair orphan audit rows and refresh planner statistics.
+    /// Repair missing indexes and orphan audit rows, then refresh planner statistics.
     Repair {
-        /// Count orphan rows without deleting them.
+        /// Count repairs without mutating the database.
         #[arg(long)]
         dry_run: bool,
+        /// Run VACUUM after a successful repair to reclaim free pages.
+        #[arg(long)]
+        vacuum: bool,
     },
     /// Inspect and reconcile durable turns, including parked Unknown turns.
     Turns {
@@ -241,6 +244,8 @@ pub enum InteractionsCommand {
         #[arg(long)]
         reason: String,
     },
+    /// Show operator audit rows for one interaction.
+    Audit { id: String },
 }
 
 #[derive(Debug, Args)]

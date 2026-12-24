@@ -432,6 +432,7 @@ pub struct CleanupReport {
     pub interactions: usize,
     pub inbound_messages: usize,
     pub outbox: usize,
+    pub outbox_operations: usize,
     pub turn_origins: usize,
     pub turn_reconciliations: usize,
     pub turn_final_replies: usize,
@@ -449,6 +450,7 @@ pub struct IntegrityReport {
     pub schema_version: i64,
     pub expected_schema_version: i64,
     pub missing_tables: Vec<String>,
+    pub missing_indexes: Vec<String>,
     pub quick_check_ok: bool,
     pub quick_check: String,
     pub orphan_events: usize,
@@ -458,6 +460,8 @@ pub struct IntegrityReport {
     pub orphan_turn_origins: usize,
     pub orphan_turn_reconciliations: usize,
     pub orphan_turn_final_replies: usize,
+    pub orphan_outbox_operations: usize,
+    pub orphan_interaction_operations: usize,
 }
 
 impl Default for IntegrityReport {
@@ -467,6 +471,7 @@ impl Default for IntegrityReport {
             schema_version: 0,
             expected_schema_version: 0,
             missing_tables: Vec::new(),
+            missing_indexes: Vec::new(),
             quick_check_ok: true,
             quick_check: "not checked".to_string(),
             orphan_events: 0,
@@ -476,6 +481,8 @@ impl Default for IntegrityReport {
             orphan_turn_origins: 0,
             orphan_turn_reconciliations: 0,
             orphan_turn_final_replies: 0,
+            orphan_outbox_operations: 0,
+            orphan_interaction_operations: 0,
         }
     }
 }
@@ -483,6 +490,7 @@ impl Default for IntegrityReport {
 impl IntegrityReport {
     pub fn is_ok(&self) -> bool {
         self.schema_ok
+            && self.missing_indexes.is_empty()
             && self.quick_check_ok
             && self.orphan_events == 0
             && self.orphan_turns == 0
@@ -491,6 +499,8 @@ impl IntegrityReport {
             && self.orphan_turn_origins == 0
             && self.orphan_turn_reconciliations == 0
             && self.orphan_turn_final_replies == 0
+            && self.orphan_outbox_operations == 0
+            && self.orphan_interaction_operations == 0
     }
 
     pub fn orphan_total(&self) -> usize {
@@ -501,7 +511,24 @@ impl IntegrityReport {
             + self.orphan_turn_origins
             + self.orphan_turn_reconciliations
             + self.orphan_turn_final_replies
+            + self.orphan_outbox_operations
+            + self.orphan_interaction_operations
     }
+}
+
+/// Read-only storage-level maintenance diagnostics surfaced by in-chat doctor.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MaintenanceDiagnostics {
+    pub database_bytes: u64,
+    pub wal_bytes: u64,
+    pub page_count: i64,
+    pub page_size: i64,
+    pub journal_mode: String,
+    pub lease_owner: Option<String>,
+    pub lease_until: Option<String>,
+    pub last_run_at: Option<String>,
+    pub last_success: Option<bool>,
+    pub last_summary: Option<String>,
 }
 
 #[async_trait]
@@ -524,6 +551,17 @@ pub trait DurableMaintenancePort: Send + Sync {
     /// Validate schema, SQLite quick_check and orphan audit references.
     async fn verify_integrity(&self) -> Result<IntegrityReport, RepositoryError> {
         Ok(IntegrityReport::default())
+    }
+
+    /// Storage/maintenance diagnostics. Implementations without a backing
+    /// store return defaults.
+    async fn diagnostics(&self) -> Result<MaintenanceDiagnostics, RepositoryError> {
+        Ok(MaintenanceDiagnostics::default())
+    }
+
+    /// Best-effort periodic WAL checkpoint; non-blocking relative to readers.
+    async fn checkpoint_wal_passive(&self) -> Result<(), RepositoryError> {
+        Ok(())
     }
 
     /// Best-effort maintenance lease so concurrent runtimes/CLI do not clean

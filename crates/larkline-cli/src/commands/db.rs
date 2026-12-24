@@ -333,10 +333,41 @@ pub async fn execute(cli: &Cli, command: &DbCommand) -> anyhow::Result<()> {
                     if !result.changed {
                         anyhow::bail!("interaction `{id}` could not be cancelled");
                     }
+                    let old_status = format!("{:?}", interaction.status).to_lowercase();
+                    store
+                        .record_interaction_operation(
+                            id,
+                            "cancel",
+                            operator,
+                            reason,
+                            Some(&old_status),
+                            Some("cancelled"),
+                        )
+                        .context("record interaction cancel audit")?;
                     println!(
                         "cancelled interaction `{id}` (operator={operator}, turn_updated={})",
                         result.turn_updated
                     );
+                }
+                InteractionsCommand::Audit { id } => {
+                    let rows = store
+                        .interaction_operations(id)
+                        .context("list interaction operations")?;
+                    if rows.is_empty() {
+                        println!("interaction `{id}` has no operator audit rows");
+                    } else {
+                        for row in rows {
+                            println!(
+                                "interaction={id} action={} operator={} reason={} old={} new={} at={}",
+                                row.action,
+                                row.operator,
+                                row.reason,
+                                row.old_status.as_deref().unwrap_or("-"),
+                                row.new_status.as_deref().unwrap_or("-"),
+                                row.created_at
+                            );
+                        }
+                    }
                 }
             }
             Ok(())
@@ -386,8 +417,12 @@ pub async fn execute(cli: &Cli, command: &DbCommand) -> anyhow::Result<()> {
                         println!("profile {profile}: cleanup disabled");
                         continue;
                     }
-                    let report = cleanup_store(&store, &policy, *delete_audit, *dry_run).await?;
-                    print_cleanup(Some(&profile), &report);
+                    match cleanup_store(&store, &policy, *delete_audit, *dry_run).await? {
+                        Some(report) => print_cleanup(Some(&profile), &report),
+                        None => {
+                            println!("profile {profile}: skipped (maintenance lease held)")
+                        }
+                    }
                 }
                 return Ok(());
             }
@@ -403,8 +438,10 @@ pub async fn execute(cli: &Cli, command: &DbCommand) -> anyhow::Result<()> {
             }
             let store = SqliteStore::open(&ctx.paths.runtime_db_file)
                 .with_context(|| format!("open {}", ctx.paths.runtime_db_file.display()))?;
-            let report = cleanup_store(&store, &policy, *delete_audit, *dry_run).await?;
-            print_cleanup(None, &report);
+            match cleanup_store(&store, &policy, *delete_audit, *dry_run).await? {
+                Some(report) => print_cleanup(None, &report),
+                None => println!("cleanup skipped: maintenance lease held"),
+            }
             Ok(())
         }
         DbCommand::Verify => {
@@ -415,7 +452,7 @@ pub async fn execute(cli: &Cli, command: &DbCommand) -> anyhow::Result<()> {
                 .verify_integrity_sync()
                 .context("verify durable store")?;
             println!(
-                "verify: ok={} schema_ok={} schema={}/{} missing={} quick_check_ok={} quick_check={} orphan_events={} orphan_turns={} orphan_messages={} orphan_interactions={} orphan_turn_origins={} orphan_turn_reconciliations={} orphan_turn_final_replies={}",
+                "verify: ok={} schema_ok={} schema={}/{} missing={} missing_indexes={} quick_check_ok={} quick_check={} orphan_events={} orphan_turns={} orphan_messages={} orphan_interactions={} orphan_turn_origins={} orphan_turn_reconciliations={} orphan_turn_final_replies={} orphan_outbox_operations={} orphan_interaction_operations={}",
                 report.is_ok(),
                 report.schema_ok,
                 report.schema_version,
@@ -425,6 +462,11 @@ pub async fn execute(cli: &Cli, command: &DbCommand) -> anyhow::Result<()> {
                 } else {
                     report.missing_tables.join(",")
                 },
+                if report.missing_indexes.is_empty() {
+                    "-".to_string()
+                } else {
+                    report.missing_indexes.join(",")
+                },
                 report.quick_check_ok,
                 report.quick_check,
                 report.orphan_events,
@@ -433,48 +475,85 @@ pub async fn execute(cli: &Cli, command: &DbCommand) -> anyhow::Result<()> {
                 report.orphan_interactions,
                 report.orphan_turn_origins,
                 report.orphan_turn_reconciliations,
-                report.orphan_turn_final_replies
+                report.orphan_turn_final_replies,
+                report.orphan_outbox_operations,
+                report.orphan_interaction_operations
             );
             if !report.is_ok() {
                 anyhow::bail!("durable store integrity check failed");
             }
             Ok(())
         }
-        DbCommand::Repair { dry_run } => {
+        DbCommand::Repair { dry_run, vacuum } => {
             let ctx = AppContext::load(cli)?;
             let store = SqliteStore::open(&ctx.paths.runtime_db_file)
                 .with_context(|| format!("open {}", ctx.paths.runtime_db_file.display()))?;
-            let before = store
-                .verify_integrity_sync()
-                .context("verify durable store")?;
-            let report = store
-                .repair_integrity_sync(*dry_run)
-                .context("repair durable store")?;
-            println!(
-                "repair: dry_run={} orphan_rows_removed={} analyze_done={} orphans_before={}",
-                report.dry_run,
-                report.orphan_rows_removed,
-                report.analyze_done,
-                before.orphan_total()
-            );
-            if !dry_run {
-                let checkpoint = store
-                    .wal_checkpoint_sync()
-                    .context("checkpoint durable store WAL");
-                let after = store
-                    .verify_integrity_sync()
-                    .context("verify repaired durable store")?;
-                println!(
-                    "repair verify: ok={} orphans={} wal_checkpoint={}",
-                    after.is_ok(),
-                    after.orphan_total(),
-                    if checkpoint.is_ok() { "ok" } else { "error" }
-                );
-                if !after.is_ok() {
-                    anyhow::bail!("durable store still fails integrity check after repair");
+            let owner = format!("cli-repair-{}", std::process::id());
+            let leased = if *dry_run {
+                false
+            } else {
+                if !store
+                    .acquire_maintenance_lease(&owner, 300)
+                    .await
+                    .context("acquire maintenance lease")?
+                {
+                    anyhow::bail!("maintenance lease is held by another process/task");
                 }
+                true
+            };
+            let outcome = (|| -> anyhow::Result<()> {
+                let before = store
+                    .verify_integrity_sync()
+                    .context("verify durable store")?;
+                let report = store
+                    .repair_integrity_sync(*dry_run)
+                    .context("repair durable store")?;
+                println!(
+                    "repair: dry_run={} orphan_rows_removed={} indexes_restored={} analyze_done={} orphans_before={} missing_indexes_before={}",
+                    report.dry_run,
+                    report.orphan_rows_removed,
+                    report.indexes_restored,
+                    report.analyze_done,
+                    before.orphan_total(),
+                    before.missing_indexes.len()
+                );
+                if !dry_run {
+                    let checkpoint = store
+                        .wal_checkpoint_sync()
+                        .context("checkpoint durable store WAL");
+                    let vacuum_result = if *vacuum {
+                        Some(store.vacuum_sync().context("vacuum durable store"))
+                    } else {
+                        None
+                    };
+                    let after = store
+                        .verify_integrity_sync()
+                        .context("verify repaired durable store")?;
+                    println!(
+                        "repair verify: ok={} orphans={} missing_indexes={} wal_checkpoint={} vacuum={}",
+                        after.is_ok(),
+                        after.orphan_total(),
+                        after.missing_indexes.len(),
+                        if checkpoint.is_ok() { "ok" } else { "error" },
+                        match &vacuum_result {
+                            Some(Ok(())) => "ok",
+                            Some(Err(_)) => "error",
+                            None => "skipped",
+                        }
+                    );
+                    if let Some(result) = vacuum_result {
+                        result?;
+                    }
+                    if !after.is_ok() {
+                        anyhow::bail!("durable store still fails integrity check after repair");
+                    }
+                }
+                Ok(())
+            })();
+            if leased {
+                let _ = store.release_maintenance_lease(&owner).await;
             }
-            Ok(())
+            outcome
         }
         DbCommand::Turns { command } => {
             let ctx = AppContext::load(cli)?;
@@ -635,7 +714,7 @@ async fn cleanup_store(
     policy: &DurableCleanupPolicy,
     delete_audit: bool,
     dry_run: bool,
-) -> anyhow::Result<CleanupReport> {
+) -> anyhow::Result<Option<CleanupReport>> {
     let owner = format!("cli-{}", std::process::id());
     if !dry_run
         && !store
@@ -643,7 +722,7 @@ async fn cleanup_store(
             .await
             .context("acquire maintenance lease")?
     {
-        anyhow::bail!("maintenance lease is held by another process/task");
+        return Ok(None);
     }
     let (session_cutoff, outbox_cutoff, inbound_cutoff) = policy.cutoffs(chrono::Utc::now());
     let result = store
@@ -668,6 +747,7 @@ async fn cleanup_store(
                     + report.interactions
                     + report.inbound_messages
                     + report.outbox
+                    + report.outbox_operations
                     + report.turn_origins
                     + report.turn_reconciliations
                     + report.turn_final_replies
@@ -684,7 +764,7 @@ async fn cleanup_store(
             .record_maintenance_result(result.is_ok(), &summary)
             .await;
     }
-    result.context("durable cleanup")
+    result.map(Some).context("durable cleanup")
 }
 
 fn print_cleanup(profile: Option<&str>, report: &CleanupReport) {
@@ -693,7 +773,7 @@ fn print_cleanup(profile: Option<&str>, report: &CleanupReport) {
         .map(|profile| format!("profile {profile}: "))
         .unwrap_or_default();
     println!(
-        "{label}{prefix}: sessions={} top_level_sessions={} turns={} events={} messages={} interactions={} inbound={} outbox={} turn_origins={} turn_reconciliations={} turn_final_replies={} audit_deleted={} skipped_sessions={} orphan_rows_removed={}",
+        "{label}{prefix}: sessions={} top_level_sessions={} turns={} events={} messages={} interactions={} inbound={} outbox={} outbox_operations={} turn_origins={} turn_reconciliations={} turn_final_replies={} audit_deleted={} skipped_sessions={} orphan_rows_removed={}",
         report.sessions,
         report.top_level_sessions,
         report.turns,
@@ -702,6 +782,7 @@ fn print_cleanup(profile: Option<&str>, report: &CleanupReport) {
         report.interactions,
         report.inbound_messages,
         report.outbox,
+        report.outbox_operations,
         report.turn_origins,
         report.turn_reconciliations,
         report.turn_final_replies,

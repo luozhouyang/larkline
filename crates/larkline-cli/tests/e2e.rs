@@ -423,7 +423,7 @@ fn db_cleanup_command_reports_dry_run_and_cleanup_counts() {
     );
     assert!(
         stdout.contains(
-            "dry-run: sessions=0 top_level_sessions=0 turns=0 events=0 messages=0 interactions=0 inbound=0 outbox=0 turn_origins=0 turn_reconciliations=0 turn_final_replies=0 audit_deleted=false skipped_sessions=0 orphan_rows_removed=0"
+            "dry-run: sessions=0 top_level_sessions=0 turns=0 events=0 messages=0 interactions=0 inbound=0 outbox=0 outbox_operations=0 turn_origins=0 turn_reconciliations=0 turn_final_replies=0 audit_deleted=false skipped_sessions=0 orphan_rows_removed=0"
         ),
         "stdout:\n{stdout}"
     );
@@ -437,7 +437,7 @@ fn db_cleanup_command_reports_dry_run_and_cleanup_counts() {
     );
     assert!(
         stdout.contains(
-            "cleaned: sessions=0 top_level_sessions=0 turns=0 events=0 messages=0 interactions=0 inbound=0 outbox=0 turn_origins=0 turn_reconciliations=0 turn_final_replies=0 audit_deleted=true skipped_sessions=0 orphan_rows_removed=0"
+            "cleaned: sessions=0 top_level_sessions=0 turns=0 events=0 messages=0 interactions=0 inbound=0 outbox=0 outbox_operations=0 turn_origins=0 turn_reconciliations=0 turn_final_replies=0 audit_deleted=true skipped_sessions=0 orphan_rows_removed=0"
         ),
         "stdout:\n{stdout}"
     );
@@ -663,6 +663,17 @@ async fn db_interactions_commands_list_show_and_cancel_waiting_turn() {
         stdout.contains("cancelled interaction") && stdout.contains("turn_updated=true"),
         "stdout:\n{stdout}"
     );
+    let audit = run_cli(&home, &["db", "interactions", "audit", "interaction-cli"]);
+    let stdout = String::from_utf8_lossy(&audit.stdout);
+    assert!(audit.status.success(), "stdout:\n{stdout}");
+    assert!(stdout.contains("action=cancel"), "stdout:\n{stdout}");
+    assert!(stdout.contains("operator=operator-1"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("reason=no longer needed"),
+        "stdout:\n{stdout}"
+    );
+    assert!(stdout.contains("old=pending"), "stdout:\n{stdout}");
+    assert!(stdout.contains("new=cancelled"), "stdout:\n{stdout}");
     let stored = InteractionRepository::get(&store, &pending.id)
         .await
         .unwrap()
@@ -850,6 +861,15 @@ async fn db_repair_dry_run_applies_and_verifies_orphans() {
     );
     let verify = run_cli(&home, &["db", "verify"]);
     assert!(verify.status.success());
+    let vacuum = run_cli(&home, &["db", "repair", "--vacuum"]);
+    let stdout = String::from_utf8_lossy(&vacuum.stdout);
+    let stderr = String::from_utf8_lossy(&vacuum.stderr);
+    assert!(
+        vacuum.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("vacuum=ok"), "stdout:\n{stdout}");
+    assert!(stdout.contains("indexes_restored=0"), "stdout:\n{stdout}");
 }
 
 #[tokio::test]
@@ -1009,4 +1029,137 @@ async fn db_cleanup_all_profiles_discovers_sqlite_profile_configs() {
         "stdout:\n{stdout}"
     );
     assert!(stdout.contains("outbox=1"), "stdout:\n{stdout}");
+}
+
+#[tokio::test]
+async fn db_repair_requires_maintenance_lease_and_all_profiles_skips_locked_profile() {
+    use chrono::{Duration, Utc};
+    use larkline_core::domain::durable::{OutboxEntry, OutboxStatus};
+    use larkline_core::ports::durable::{DurableMaintenancePort, OutboxRepository};
+    use larkline_persistence::AppPaths;
+    use larkline_persistence::sqlite::SqliteStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let config = serde_json::json!({
+        "schemaVersion": 2,
+        "activeProfile": "test",
+        "profiles": {
+            "test": {
+                "schemaVersion": 2,
+                "agentKind": "claude",
+                "preferences": {"outboxAuditRetentionDays": 1}
+            },
+            "beta": {
+                "schemaVersion": 2,
+                "agentKind": "codex",
+                "preferences": {"outboxAuditRetentionDays": 1}
+            }
+        }
+    });
+    fs::write(
+        home.join("config.json"),
+        serde_json::to_vec_pretty(&config).unwrap(),
+    )
+    .unwrap();
+    let old = Utc::now() - Duration::days(2);
+    let mut holder = None;
+    for profile in ["test", "beta"] {
+        let paths = AppPaths::resolve(home.clone(), profile).unwrap();
+        let store = SqliteStore::open(&paths.runtime_db_file).unwrap();
+        OutboxRepository::enqueue(
+            &store,
+            &OutboxEntry {
+                id: format!("outbox-leased-{profile}"),
+                profile_id: profile.into(),
+                conversation_id: None,
+                aggregate_id: format!("agg-leased-{profile}"),
+                aggregate_version: 1,
+                destination: "feishu:chat".into(),
+                payload: serde_json::json!({"kind": "text", "text": "old"}),
+                status: OutboxStatus::Sent,
+                attempts: 1,
+                next_attempt_at: None,
+                last_error: None,
+                created_at: old,
+                sent_at: Some(old),
+            },
+        )
+        .await
+        .unwrap();
+        if profile == "test" {
+            assert!(
+                store
+                    .acquire_maintenance_lease("test-holder", 300)
+                    .await
+                    .unwrap()
+            );
+            holder = Some(store);
+        }
+    }
+    let cleanup = run_cli(&home, &["db", "cleanup", "--all-profiles"]);
+    let stdout = String::from_utf8_lossy(&cleanup.stdout);
+    let stderr = String::from_utf8_lossy(&cleanup.stderr);
+    assert!(
+        cleanup.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("profile test: skipped (maintenance lease held)"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("profile beta: cleaned:"),
+        "stdout:\n{stdout}"
+    );
+    let beta_paths = AppPaths::resolve(home.clone(), "beta").unwrap();
+    let beta_store = SqliteStore::open(&beta_paths.runtime_db_file).unwrap();
+    assert!(
+        OutboxRepository::get(&beta_store, "outbox-leased-beta")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let test_paths = AppPaths::resolve(home.clone(), "test").unwrap();
+    let test_store = SqliteStore::open(&test_paths.runtime_db_file).unwrap();
+    assert!(
+        OutboxRepository::get(&test_store, "outbox-leased-test")
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let held_diag =
+        DurableMaintenancePort::diagnostics(holder.as_ref().expect("lease holder store"))
+            .await
+            .unwrap();
+    assert_eq!(
+        held_diag.lease_owner.as_deref(),
+        Some("test-holder"),
+        "lease must still be held before repair: {held_diag:?}"
+    );
+    let blocked = run_cli(&home, &["db", "repair"]);
+    let stdout = String::from_utf8_lossy(&blocked.stdout);
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        !blocked.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("maintenance lease is held"),
+        "stderr:\n{stderr}"
+    );
+    let holder = holder.take().expect("lease holder");
+    holder
+        .release_maintenance_lease("test-holder")
+        .await
+        .unwrap();
+    let repaired = run_cli(&home, &["db", "repair"]);
+    assert!(
+        repaired.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&repaired.stdout),
+        String::from_utf8_lossy(&repaired.stderr)
+    );
 }

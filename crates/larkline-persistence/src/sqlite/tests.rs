@@ -3721,3 +3721,298 @@ async fn interaction_history_filters_by_status_since_and_offset() {
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].id.as_str(), "int-mid");
 }
+
+#[tokio::test]
+async fn cleanup_prunes_old_outbox_operations_and_verify_detects_operation_orphans() {
+    use larkline_core::ports::durable::{DurableMaintenancePort, OutboxRepository};
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    OutboxRepository::enqueue(
+        &store,
+        &OutboxEntry {
+            id: "out-live".into(),
+            profile_id: ProfileId::new("claude"),
+            conversation_id: None,
+            aggregate_id: "agg-live".into(),
+            aggregate_version: 1,
+            destination: "feishu:chat".into(),
+            payload: json!({"kind": "text", "text": "live"}),
+            status: OutboxStatus::Pending,
+            attempts: 0,
+            next_attempt_at: None,
+            last_error: None,
+            created_at: Utc::now(),
+            sent_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    let old = Utc::now() - Duration::days(3);
+    let recent = Utc::now();
+    {
+        let conn = store.lock_conn();
+        for (action, created_at) in [("old", old), ("recent", recent)] {
+            conn.execute(
+                "INSERT INTO outbox_operations (outbox_id, action, operator, reason, created_at) \
+                 VALUES ('out-live', ?1, 'op', 'reason', ?2)",
+                rusqlite::params![action, super::codec::fmt_ts(created_at)],
+            )
+            .unwrap();
+        }
+    }
+    let cutoff = Utc::now() - Duration::days(1);
+    let preview = store
+        .cleanup_before(None, Some(cutoff), None, false, true)
+        .await
+        .unwrap();
+    assert_eq!(preview.outbox_operations, 1);
+    let cleaned = store
+        .cleanup_before(None, Some(cutoff), None, false, false)
+        .await
+        .unwrap();
+    assert_eq!(cleaned.outbox_operations, 1);
+    let remaining: i64 = store
+        .lock_conn()
+        .query_row("SELECT COUNT(*) FROM outbox_operations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(remaining, 1);
+
+    {
+        let conn = store.lock_conn();
+        conn.execute(
+            "INSERT INTO outbox_operations (outbox_id, action, operator, reason, created_at) \
+             VALUES ('missing-outbox', 'retry', 'op', 'reason', ?1)",
+            [super::codec::fmt_ts(recent)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO interaction_operations \
+             (interaction_id, action, operator, reason, old_status, new_status, created_at) \
+             VALUES ('missing-interaction', 'cancel', 'op', 'reason', 'pending', 'cancelled', ?1)",
+            [super::codec::fmt_ts(recent)],
+        )
+        .unwrap();
+    }
+    let dirty = store.verify_integrity().await.unwrap();
+    assert!(!dirty.is_ok());
+    assert_eq!(dirty.orphan_outbox_operations, 1);
+    assert_eq!(dirty.orphan_interaction_operations, 1);
+    let repaired = store.repair_integrity_sync(false).unwrap();
+    assert_eq!(repaired.orphan_rows_removed, 2);
+    let after = store.verify_integrity().await.unwrap();
+    assert!(after.is_ok(), "{after:?}");
+}
+
+#[tokio::test]
+async fn verify_detects_missing_indexes_and_repair_restores_them() {
+    use larkline_core::ports::durable::DurableMaintenancePort;
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    {
+        let conn = store.lock_conn();
+        conn.execute_batch("DROP INDEX idx_turns_status;").unwrap();
+    }
+    let dirty = store.verify_integrity().await.unwrap();
+    assert!(!dirty.is_ok());
+    assert_eq!(dirty.missing_indexes, vec!["idx_turns_status"]);
+    let preview = store.repair_integrity_sync(true).unwrap();
+    assert!(preview.dry_run);
+    assert_eq!(preview.indexes_restored, 1);
+    assert_eq!(
+        store
+            .verify_integrity()
+            .await
+            .unwrap()
+            .missing_indexes
+            .len(),
+        1
+    );
+    let repaired = store.repair_integrity_sync(false).unwrap();
+    assert_eq!(repaired.indexes_restored, 1);
+    assert!(repaired.analyze_done);
+    let clean = store.verify_integrity().await.unwrap();
+    assert!(clean.is_ok(), "{clean:?}");
+    assert!(clean.missing_indexes.is_empty());
+}
+
+#[tokio::test]
+async fn maintenance_lease_is_exclusive_and_diagnostics_report_lease_and_storage() {
+    use larkline_core::ports::durable::DurableMaintenancePort;
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    assert!(
+        store
+            .acquire_maintenance_lease("owner-a", 300)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .acquire_maintenance_lease("owner-b", 300)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .acquire_maintenance_lease("owner-a", 300)
+            .await
+            .unwrap()
+    );
+    let diagnostics = DurableMaintenancePort::diagnostics(&store).await.unwrap();
+    assert_eq!(diagnostics.lease_owner.as_deref(), Some("owner-a"));
+    assert!(diagnostics.lease_until.is_some());
+    assert_eq!(diagnostics.journal_mode, "memory");
+    store.release_maintenance_lease("owner-a").await.unwrap();
+    assert!(
+        store
+            .acquire_maintenance_lease("owner-b", 300)
+            .await
+            .unwrap()
+    );
+    store.checkpoint_wal_passive().await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_rejects_corrupt_snapshot_and_accepts_valid_card_update_snapshot() {
+    use larkline_core::application::recovery::{
+        DefaultFinalReplyReconstructor, UnknownProviderInspector,
+    };
+    use larkline_core::domain::durable::{TurnOrigin, UnknownTurnReason};
+    use larkline_core::ports::durable::{
+        AgentSessionRepository, EventRepository, OutboxRepository, TurnRepository,
+    };
+    use larkline_kernel::domain::ProfileId;
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    AgentSessionRepository::upsert(
+        &store,
+        &agent_session("agent-snapshot", AgentSessionStatus::Active),
+    )
+    .await
+    .unwrap();
+
+    let mut corrupt = turn("turn-corrupt", "key-corrupt", 1, TurnStatus::Running);
+    corrupt.agent_session_id = AgentSessionRecordId::new("agent-snapshot");
+    TurnRepository::insert(&store, &corrupt).await.unwrap();
+    TurnRepository::save_origin(
+        &store,
+        &corrupt.id,
+        &TurnOrigin {
+            profile_id: ProfileId::new("claude"),
+            scope: "scope-corrupt".into(),
+            chat_id: "chat-corrupt".into(),
+            source_message_id: "om-corrupt".into(),
+            reply_mode: "text".into(),
+        },
+    )
+    .await
+    .unwrap();
+    TurnRepository::save_final_reply(
+        &store,
+        &corrupt.id,
+        &json!({
+            "kind": "text",
+            "scope": "scope-other",
+            "chat_id": "chat-other",
+            "source_message_id": "om-other",
+            "text": "must not be replayed"
+        }),
+    )
+    .await
+    .unwrap();
+    let mut corrupt_event = event_envelope("evt-corrupt-done", 1, "done");
+    corrupt_event.agent_session_id = AgentSessionRecordId::new("agent-snapshot");
+    corrupt_event.turn_id = Some(corrupt.id.clone());
+    corrupt_event.event = AgentEvent::TurnCompleted;
+    EventRepository::append(&store, &corrupt_event, ts(0))
+        .await
+        .unwrap();
+
+    let mut valid_card = turn(
+        "turn-card-update",
+        "key-card-update",
+        2,
+        TurnStatus::Running,
+    );
+    valid_card.agent_session_id = AgentSessionRecordId::new("agent-snapshot");
+    TurnRepository::insert(&store, &valid_card).await.unwrap();
+    TurnRepository::save_origin(
+        &store,
+        &valid_card.id,
+        &TurnOrigin {
+            profile_id: ProfileId::new("claude"),
+            scope: "scope-card".into(),
+            chat_id: "chat-card".into(),
+            source_message_id: "om-card".into(),
+            reply_mode: "card".into(),
+        },
+    )
+    .await
+    .unwrap();
+    TurnRepository::save_final_reply(
+        &store,
+        &valid_card.id,
+        &json!({
+            "kind": "card_update",
+            "scope": "scope-card",
+            "chat_id": "chat-card",
+            "source_message_id": "om-card",
+            "message_id": "om-message-1",
+            "card": {"header": {"title": "Recovered update"}}
+        }),
+    )
+    .await
+    .unwrap();
+    let mut card_event = event_envelope("evt-card-update-done", 2, "done");
+    card_event.agent_session_id = AgentSessionRecordId::new("agent-snapshot");
+    card_event.turn_id = Some(valid_card.id.clone());
+    card_event.event = AgentEvent::TurnCompleted;
+    EventRepository::append(&store, &card_event, ts(0))
+        .await
+        .unwrap();
+
+    let manager = RecoveryManager::new(
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+        Arc::new(UnknownProviderInspector),
+        Arc::new(larkline_kernel::ports::SystemClock),
+    )
+    .with_events(Arc::new(store.clone()))
+    .with_policy(larkline_kernel::config::RecoveryPolicy::Reconcile)
+    .with_transactions(Arc::new(store.clone()))
+    .with_reconstructor(Arc::new(DefaultFinalReplyReconstructor));
+    let report = manager.recover().await.unwrap();
+    assert_eq!(report.reconstructed_turns, 1);
+    assert_eq!(report.unknown_turns, 1);
+    assert_eq!(
+        TurnRepository::get(&store, &corrupt.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Unknown
+    );
+    let reasons = TurnRepository::unknown_reasons(&store, 10).await.unwrap();
+    assert!(
+        reasons.iter().any(|(id, reason)| {
+            id == &corrupt.id && reason == UnknownTurnReason::ReplyNotReconstructable.as_str()
+        }),
+        "{reasons:?}"
+    );
+    assert!(
+        OutboxRepository::get(&store, "outbox-final-turn-corrupt")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let recovered = OutboxRepository::get(&store, "outbox-final-turn-card-update")
+        .await
+        .unwrap()
+        .expect("card_update final outbox");
+    assert_eq!(recovered.payload["kind"], "card_update");
+    assert_eq!(recovered.payload["message_id"], "om-message-1");
+}

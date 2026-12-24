@@ -139,18 +139,27 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
         Ok(Some(report))
             if report.sessions
                 + report.top_level_sessions
+                + report.turns
+                + report.events
                 + report.outbox
+                + report.outbox_operations
                 + report.inbound_messages
                 + report.messages
+                + report.interactions
+                + report.orphan_rows_removed
                 > 0 =>
         {
             println!(
-                "cleanup: sessions={} top_sessions={} messages={} inbound={} outbox={} skipped_sessions={} orphans_removed={}",
+                "cleanup: sessions={} top_sessions={} turns={} events={} messages={} interactions={} inbound={} outbox={} outbox_ops={} skipped_sessions={} orphans_removed={}",
                 report.sessions,
                 report.top_level_sessions,
+                report.turns,
+                report.events,
                 report.messages,
+                report.interactions,
                 report.inbound_messages,
                 report.outbox,
+                report.outbox_operations,
                 report.skipped_sessions,
                 report.orphan_rows_removed
             );

@@ -12,6 +12,13 @@ use larkline_persistence::sqlite::SqliteStore;
 
 use crate::context::{AgentPreflight, AppContext, PreflightError};
 
+/// Warn when the SQLite WAL grows beyond this size.
+const WAL_WARN_BYTES: u64 = 64 * 1024 * 1024;
+
+fn wal_warning_threshold_exceeded(wal_bytes: u64) -> bool {
+    wal_bytes >= WAL_WARN_BYTES
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
     Ok,
@@ -464,11 +471,12 @@ fn check_runtime_store(ctx: &AppContext) -> Check {
         );
         match store.cleanup_preview(session_cutoff, outbox_cutoff, inbound_cutoff, false) {
             Ok(report) => format!(
-                "policy={} sessions={} top_sessions={} outbox={} inbound={} messages={} skipped_sessions={}",
+                "policy={} sessions={} top_sessions={} outbox={} outbox_ops={} inbound={} messages={} skipped_sessions={}",
                 policy,
                 report.sessions,
                 report.top_level_sessions,
                 report.outbox,
+                report.outbox_operations,
                 report.inbound_messages,
                 report.messages,
                 report.skipped_sessions
@@ -493,10 +501,11 @@ fn check_runtime_store(ctx: &AppContext) -> Check {
     let (verify_label, verify_ok) = match store.verify_integrity_sync() {
         Ok(report) => (
             format!(
-                "ok={} quick_check={} orphans={}",
+                "ok={} quick_check={} orphans={} missing_indexes={}",
                 report.is_ok(),
                 report.quick_check,
-                report.orphan_total()
+                report.orphan_total(),
+                report.missing_indexes.len()
             ),
             report.is_ok(),
         ),
@@ -510,7 +519,7 @@ fn check_runtime_store(ctx: &AppContext) -> Check {
         diagnostics.page_size,
         diagnostics.journal_mode
     );
-    let maintenance_label = match &diagnostics.maintenance_last_at {
+    let mut maintenance_label = match &diagnostics.maintenance_last_at {
         Some(at) => format!(
             "at={at} ok={} summary={}",
             diagnostics.maintenance_last_success.unwrap_or(false),
@@ -521,6 +530,20 @@ fn check_runtime_store(ctx: &AppContext) -> Check {
         ),
         None => "never".to_string(),
     };
+    if let Some(owner) = diagnostics.maintenance_lease_owner.as_deref() {
+        maintenance_label.push_str(&format!(
+            " lease={}@{}",
+            owner,
+            diagnostics
+                .maintenance_lease_until
+                .as_deref()
+                .unwrap_or("-")
+        ));
+    }
+    let wal_warning = wal_warning_threshold_exceeded(diagnostics.wal_bytes);
+    if wal_warning {
+        maintenance_label.push_str(&format!(" WAL>{}B", WAL_WARN_BYTES));
+    }
     let detail = format!(
         "SQLite: {} · schema {}/{} · verify={} · {size_label} · maintenance={maintenance_label} · outbox pending={} retry={} sending={} dead_letter={} oldest={} · interactions pending={} oldest={} · unknown turns={} ids={} · dead_letter_recent={} · event retention={} · cleanup={}",
         path.display(),
@@ -542,6 +565,9 @@ fn check_runtime_store(ctx: &AppContext) -> Check {
     );
     if diagnostics.schema_version != diagnostics.expected_schema_version || !verify_ok {
         return Check::fail("runtime store", detail);
+    }
+    if wal_warning {
+        return Check::warn("runtime store", detail);
     }
     Check::ok("runtime store", detail)
 }
@@ -942,6 +968,12 @@ fn failure_count(checks: &[Check], strict: bool) -> usize {
 #[cfg(test)]
 mod strict_tests {
     use super::*;
+
+    #[test]
+    fn wal_warning_threshold_is_boundary_inclusive() {
+        assert!(!wal_warning_threshold_exceeded(WAL_WARN_BYTES - 1));
+        assert!(wal_warning_threshold_exceeded(WAL_WARN_BYTES));
+    }
 
     #[test]
     fn strict_counts_warnings_as_failures() {

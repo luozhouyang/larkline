@@ -128,8 +128,8 @@ impl RecoveryFinalReplyReconstructor for DefaultFinalReplyReconstructor {
             return None;
         }
         let origin = turn.origin.as_ref()?;
-        let payload = if let Some(snapshot) = turn.final_reply.clone() {
-            snapshot
+        let payload = if let Some(snapshot) = turn.final_reply.as_ref() {
+            validated_snapshot(snapshot, origin)?
         } else {
             if origin.reply_mode.eq_ignore_ascii_case("card") {
                 return None;
@@ -171,6 +171,59 @@ impl RecoveryFinalReplyReconstructor for DefaultFinalReplyReconstructor {
             sent_at: None,
         })
     }
+}
+
+/// Validate a persisted final reply snapshot before it can be replayed from
+/// recovery. The snapshot must target the same scope/chat/source and match the
+/// persisted reply mode; corrupt or mismatched snapshots are ignored so the
+/// turn is parked in `Unknown` instead of fabricating a reply.
+fn validated_snapshot(
+    snapshot: &serde_json::Value,
+    origin: &crate::domain::durable::TurnOrigin,
+) -> Option<serde_json::Value> {
+    let obj = snapshot.as_object()?;
+    let kind = obj.get("kind")?.as_str()?;
+    let scope = obj.get("scope")?.as_str()?;
+    let chat_id = obj.get("chat_id")?.as_str()?;
+    let source_message_id = obj
+        .get("source_message_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if scope != origin.scope
+        || chat_id != origin.chat_id
+        || source_message_id != origin.source_message_id
+    {
+        return None;
+    }
+    let mode_ok = match origin.reply_mode.to_ascii_lowercase().as_str() {
+        "text" => kind == "text",
+        "markdown" => matches!(kind, "markdown" | "card_update"),
+        "card" => matches!(kind, "card" | "card_update"),
+        _ => false,
+    };
+    if !mode_ok {
+        return None;
+    }
+    let body_ok = match kind {
+        "text" => obj
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .is_some(),
+        "markdown" => obj
+            .get("markdown")
+            .and_then(serde_json::Value::as_str)
+            .is_some(),
+        "card" => obj.get("card").is_some_and(serde_json::Value::is_object),
+        "card_update" => {
+            obj.get("card").is_some_and(serde_json::Value::is_object)
+                && obj
+                    .get("message_id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some()
+        }
+        _ => false,
+    };
+    body_ok.then(|| snapshot.clone())
 }
 
 /// Return the last non-empty assistant message text found in the persisted

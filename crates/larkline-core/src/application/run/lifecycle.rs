@@ -412,6 +412,16 @@ impl CoreRuntime {
         result.map(Some)
     }
 
+    /// Run one non-blocking WAL checkpoint through the maintenance port.
+    pub async fn checkpoint_wal_passive(
+        &self,
+    ) -> Result<Option<()>, crate::ports::repositories::RepositoryError> {
+        let Some(maintenance) = self.durable.maintenance() else {
+            return Ok(None);
+        };
+        maintenance.checkpoint_wal_passive().await.map(Some)
+    }
+
     /// Verify durable storage integrity through the maintenance port.
     pub async fn verify_durable_integrity(
         &self,
@@ -458,6 +468,7 @@ impl CoreRuntime {
             }
             Ok(None)
         };
+        let _ = self.checkpoint_wal_passive().await;
         (events, cleanup)
     }
 
@@ -476,6 +487,7 @@ impl CoreRuntime {
     ) {
         let events = self.prune_expired_events().await;
         let cleanup = self.cleanup_durable(false, false).await;
+        let _ = self.checkpoint_wal_passive().await;
         (events, cleanup)
     }
 
@@ -1434,5 +1446,9 @@ fn cleanup_report_total(report: &crate::ports::durable::CleanupReport) -> usize 
         + report.interactions
         + report.inbound_messages
         + report.outbox
+        + report.outbox_operations
+        + report.turn_origins
+        + report.turn_reconciliations
+        + report.turn_final_replies
         + report.orphan_rows_removed
 }
