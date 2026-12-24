@@ -854,8 +854,12 @@ impl larkline_core::ports::cards::CardRenderer for LarkCardRenderer {
         crate::view_model::render_conversation_card(view, options)
     }
 
-    fn render_markdown_card(&self, view: &ConversationView) -> RenderedCard {
-        crate::view_model::render_markdown_card(view)
+    fn render_markdown_card(
+        &self,
+        view: &ConversationView,
+        options: &CardRenderOptions,
+    ) -> RenderedCard {
+        crate::view_model::render_markdown_card(view, options)
     }
 
     fn permission_card(&self, input: &PermissionCardInput<'_>) -> RenderedCard {

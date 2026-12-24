@@ -405,7 +405,8 @@ impl RunInterrupt {
 enum CardFormat {
     /// Full interactive card: answer, tool panel, footer and stop button.
     Rich,
-    /// Lightweight streaming markdown card: one markdown element, no controls.
+    /// Lightweight streaming markdown card: collapsible process panels plus a
+    /// streamable answer element, without the rich card's interactive controls.
     Markdown,
 }
 

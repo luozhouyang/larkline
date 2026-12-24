@@ -9,7 +9,7 @@ use larkline_core::application::presentation::{
     CARD_MAX_BYTES, CardRenderOptions, MAX_CARD_TEXT_CHARS, conversation_summary,
 };
 use larkline_core::domain::redaction::redact_sensitive_text;
-use larkline_core::domain::text::{TextRenderOptions, mask_emails, render_conversation_text};
+use larkline_core::domain::text::mask_emails;
 use larkline_core::domain::view_model::{
     ConversationStatus, ConversationView, InteractionView, MessagePart, ToolView, ToolViewStatus,
     UsageView,
@@ -18,8 +18,6 @@ use larkline_kernel::domain::card::RenderedCard;
 use larkline_kernel::domain::interaction::{InteractionPayload, InteractionStatus};
 use larkline_kernel::domain::{ContentBlock, MessageRole};
 use serde_json::{Value, json};
-
-use crate::streaming::STREAMING_ELEMENT_ID;
 
 const MAX_INPUT_CHARS: usize = 800;
 const MAX_OUTPUT_CHARS: usize = 1_200;
@@ -75,6 +73,10 @@ pub fn render_conversation_card(
     view: &ConversationView,
     options: &CardRenderOptions,
 ) -> RenderedCard {
+    render_adaptive_card(view, options)
+}
+
+fn render_adaptive_card(view: &ConversationView, options: &CardRenderOptions) -> RenderedCard {
     let cap = if options.max_bytes == 0 {
         CARD_MAX_BYTES
     } else {
@@ -97,31 +99,19 @@ pub fn render_conversation_card(
     into_rendered_card(trim_answer_text(last, cap))
 }
 
-/// Render a markdown reply card for `MessageReplyMode::Markdown`.
+/// Render the lightweight markdown reply card for `MessageReplyMode::Markdown`.
 ///
-/// Unlike the rich card this is a single markdown element carrying the
-/// view's text/markdown body and no interactive controls.
-pub fn render_markdown_card(view: &ConversationView) -> RenderedCard {
-    let rendered = render_conversation_text(view, &TextRenderOptions::default());
-    let content = if rendered.trim().is_empty() {
-        "（没有输出）".to_string()
-    } else {
-        mask_sensitive(&rendered)
+/// It keeps the same collapsible thinking/tool panels as the rich card so long
+/// tool traces never bury or flood the answer, but drops interactive controls,
+/// metadata notes, and trailing notes.
+pub fn render_markdown_card(view: &ConversationView, options: &CardRenderOptions) -> RenderedCard {
+    let options = CardRenderOptions {
+        metadata_note: None,
+        stop_value: None,
+        trailing_note: None,
+        ..options.clone()
     };
-    let element = json!({
-        "tag": "markdown",
-        "element_id": STREAMING_ELEMENT_ID,
-        "content": content,
-    });
-    into_rendered_card(json!({
-        "schema": "2.0",
-        "config": {
-            "update_multi": true,
-            "streaming_mode": false,
-            "summary": { "content": conversation_title(view) }
-        },
-        "body": { "elements": [element] }
-    }))
+    render_adaptive_card(view, &options)
 }
 
 fn build_card(
@@ -751,6 +741,7 @@ pub fn has_visible_sections(view: &ConversationView) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::streaming::STREAMING_ELEMENT_ID;
     use larkline_core::domain::view_model::{
         ConversationStatus, ConversationView, MessageStatus, MessageView, ToolView, ToolViewStatus,
         UsageView,
@@ -1021,17 +1012,54 @@ mod tests {
     }
 
     #[test]
-    fn markdown_card_is_single_masked_element_without_controls() {
-        let view = rich_view();
-        let card = render_markdown_card(&view);
+    fn markdown_card_folds_process_panels_without_controls() {
+        let mut view = rich_view();
+        let options = CardRenderOptions {
+            answer_element_id: Some(STREAMING_ELEMENT_ID.into()),
+            stop_value: Some(json!({"action": "stop"})),
+            ..CardRenderOptions::default()
+        };
+        let card = render_markdown_card(&view, &options);
         let elements = card.as_value()["body"]["elements"].as_array().unwrap();
-        assert_eq!(elements.len(), 1, "{:?}", card.as_value());
-        assert_eq!(elements[0]["tag"], "markdown");
-        assert_eq!(elements[0]["element_id"], STREAMING_ELEMENT_ID);
+        let thinking = elements
+            .iter()
+            .find(|element| element["header"]["title"]["content"] == "💭 思考过程")
+            .expect("thinking panel");
+        assert_eq!(thinking["tag"], "collapsible_panel");
+        assert_eq!(thinking["expanded"], true);
+        let tools = elements
+            .iter()
+            .find(|element| {
+                element["header"]["title"]["content"]
+                    .as_str()
+                    .is_some_and(|title| title.starts_with("🔧 工具调用"))
+            })
+            .expect("tools panel");
+        assert_eq!(tools["tag"], "collapsible_panel");
+        assert_eq!(tools["expanded"], true);
+        let answer = elements
+            .iter()
+            .find(|element| element["element_id"] == STREAMING_ELEMENT_ID)
+            .expect("streaming answer element");
+        assert_eq!(answer["tag"], "markdown");
         let text = serde_json::to_string(card.as_value()).unwrap();
         assert!(text.contains("final answer"), "{text}");
         assert!(!text.contains("alice@example.com"), "{text}");
         assert!(!text.contains("__bridge_cb"), "{text}");
+        assert!(!text.contains("\"tag\":\"button\""), "{text}");
+
+        view.status = ConversationStatus::Completed;
+        let finished = render_markdown_card(&view, &CardRenderOptions::default());
+        let finished_elements = finished.as_value()["body"]["elements"].as_array().unwrap();
+        let tools = finished_elements
+            .iter()
+            .find(|element| {
+                element["header"]["title"]["content"]
+                    .as_str()
+                    .is_some_and(|title| title.starts_with("🔧 工具调用"))
+            })
+            .expect("finished tools panel");
+        assert_eq!(tools["expanded"], false);
     }
 
     #[test]

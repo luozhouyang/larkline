@@ -16,7 +16,11 @@ pub trait CardRenderer: Send + Sync {
         view: &ConversationView,
         options: &CardRenderOptions,
     ) -> RenderedCard;
-    fn render_markdown_card(&self, view: &ConversationView) -> RenderedCard;
+    fn render_markdown_card(
+        &self,
+        view: &ConversationView,
+        options: &CardRenderOptions,
+    ) -> RenderedCard;
     fn permission_card(&self, input: &PermissionCardInput<'_>) -> RenderedCard;
     fn permission_decided_card(&self, title: &str, status: &str) -> RenderedCard;
     fn question_card(&self, input: &QuestionCardInput<'_>) -> RenderedCard;

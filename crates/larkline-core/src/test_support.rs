@@ -1121,6 +1121,7 @@ impl CardRenderer for TestCards {
     fn render_markdown_card(
         &self,
         _view: &crate::domain::view_model::ConversationView,
+        _options: &CardRenderOptions,
     ) -> CoreRenderedCard {
         empty_card()
     }

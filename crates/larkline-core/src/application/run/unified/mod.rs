@@ -1138,6 +1138,15 @@ impl CoreRuntime {
         Ok(())
     }
 
+    fn markdown_card_options(profile: &ProfileConfig) -> CardRenderOptions {
+        CardRenderOptions {
+            show_reasoning: card_reasoning(profile),
+            show_tools: profile.show_tool_calls(),
+            answer_element_id: Some(STREAMING_ELEMENT_ID.to_string()),
+            ..CardRenderOptions::default()
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn conversation_card(
         &self,
@@ -1150,7 +1159,9 @@ impl CoreRuntime {
         paused: bool,
     ) -> RenderedCard {
         match format {
-            CardFormat::Markdown => self.cards.render_markdown_card(view),
+            CardFormat::Markdown => self
+                .cards
+                .render_markdown_card(view, &Self::markdown_card_options(profile)),
             CardFormat::Rich => {
                 let note = format!(
                     "{} · 运行中 · {:.1}s",
@@ -1241,7 +1252,10 @@ impl CoreRuntime {
                         "chat_id": chat_id,
                         "source_message_id": source_message_id,
                         "message_id": message_id.unwrap_or_default(),
-                        "card": self.cards.render_markdown_card(view),
+                        "card": self.cards.render_markdown_card(
+                            view,
+                            &Self::markdown_card_options(profile),
+                        ),
                     })
                 } else {
                     serde_json::json!({
