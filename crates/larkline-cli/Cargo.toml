@@ -13,7 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 larkline-core.workspace = true
-larkline-kernel.workspace = true
+ larkline-kernel.workspace = true
+larkline-i18n.workspace = true
 larkline-persistence.workspace = true
 larkline-lark.workspace = true
 larkline-agent.workspace = true

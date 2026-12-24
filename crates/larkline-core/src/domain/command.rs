@@ -39,6 +39,7 @@ pub fn is_owned_command(command: &str) -> bool {
             | "/project"
             | "/pr"
             | "/ci"
+            | "/lang"
     )
 }
 
@@ -62,6 +63,7 @@ pub fn is_admin_command(command: &str) -> bool {
 pub fn canonical_command(command: &str) -> &str {
     match command {
         "/work" => "/ws",
+        "/language" => "/lang",
         other => other,
     }
 }
@@ -161,6 +163,7 @@ pub fn preserves_pending(command: &str, args: &str) -> bool {
                 || trimmed.starts_with("retry ")
         }
         "/test" | "/build" | "/lint" => true,
+        "/lang" | "/language" => true,
         _ => false,
     }
 }
@@ -569,6 +572,7 @@ pub const CONFIG_USAGE: &str = "用法：\n\
      /config set messageReply <card|markdown|text>\n\
      /config set showToolCalls <true|false>\n\
      /config set maxConcurrentRuns <1-50>\n\
+     /config set displayLocale <zh|en>\n\
      （修改需管理员）";
 
 /// One preference that `/config set` may persist.
@@ -577,6 +581,7 @@ pub enum PreferenceEdit {
     MessageReply(MessageReplyMode),
     ShowToolCalls(bool),
     MaxConcurrentRuns(u32),
+    DisplayLocale(larkline_i18n::DisplayLocale),
 }
 
 /// Validate a `/config set <key> <value>` pair.
@@ -606,6 +611,12 @@ pub fn parse_config_set(key: &str, value: &str) -> Result<PreferenceEdit, String
                 "showToolCalls 只接受 true|false，收到 `{value}`。\n\n{CONFIG_USAGE}"
             )),
         },
+        "displayLocale" => {
+            let locale = larkline_i18n::DisplayLocale::parse(value).ok_or_else(|| {
+                format!("displayLocale 只接受 zh|en，收到 `{value}`。\n\n{CONFIG_USAGE}")
+            })?;
+            Ok(PreferenceEdit::DisplayLocale(locale))
+        }
         "maxConcurrentRuns" => {
             // Match the TypeScript config card: numbers are floored and
             // clamped to 1..=50. A non-number is a typo, not a clamp target.
@@ -765,5 +776,19 @@ mod tests {
         assert!(preserves_pending("/agent", "bogus"));
         assert!(is_owned_command("/agent"));
         assert!(!is_admin_command("/agent"));
+    }
+
+    #[test]
+    fn display_locale_is_a_valid_config_preference() {
+        assert_eq!(
+            parse_config_set("displayLocale", "en").unwrap(),
+            PreferenceEdit::DisplayLocale(larkline_i18n::DisplayLocale::En)
+        );
+        assert_eq!(
+            parse_config_set("displayLocale", "中文").unwrap(),
+            PreferenceEdit::DisplayLocale(larkline_i18n::DisplayLocale::Zh)
+        );
+        assert!(parse_config_set("displayLocale", "fr").is_err());
+        assert!(CONFIG_USAGE.contains("displayLocale <zh|en>"));
     }
 }

@@ -1,5 +1,6 @@
 //! Semantic card renderer port implemented by platform adapters.
 
+use larkline_i18n::DisplayLocale;
 use larkline_kernel::domain::card::RenderedCard;
 
 use crate::application::presentation::cards::{
@@ -22,9 +23,19 @@ pub trait CardRenderer: Send + Sync {
         options: &CardRenderOptions,
     ) -> RenderedCard;
     fn permission_card(&self, input: &PermissionCardInput<'_>) -> RenderedCard;
-    fn permission_decided_card(&self, title: &str, status: &str) -> RenderedCard;
+    fn permission_decided_card(
+        &self,
+        locale: DisplayLocale,
+        title: &str,
+        status: &str,
+    ) -> RenderedCard;
     fn question_card(&self, input: &QuestionCardInput<'_>) -> RenderedCard;
-    fn question_decided_card(&self, status: &str, answers: &[(String, String)]) -> RenderedCard;
+    fn question_decided_card(
+        &self,
+        locale: DisplayLocale,
+        status: &str,
+        answers: &[(String, String)],
+    ) -> RenderedCard;
     fn new_session_step1_card(&self, input: &NewSessionStep1CardInput<'_>) -> RenderedCard;
     fn new_session_step2_card(&self, input: &NewSessionStep2CardInput<'_>) -> RenderedCard;
     fn new_session_error_card(&self, input: &NewSessionErrorCardInput<'_>) -> RenderedCard;
@@ -35,7 +46,7 @@ pub trait CardRenderer: Send + Sync {
         error: &str,
     ) -> RenderedCard;
     fn new_session_welcome_card(&self, input: &NewSessionSummaryCardInput<'_>) -> RenderedCard;
-    fn new_session_cancelled_card(&self, message: &str) -> RenderedCard;
+    fn new_session_cancelled_card(&self, locale: DisplayLocale, message: &str) -> RenderedCard;
     fn panel_card(&self, input: &PanelCardInput<'_>) -> RenderedCard;
 
     /// Render an ordinary command reply as a consistent result card.
@@ -46,7 +57,9 @@ pub trait CardRenderer: Send + Sync {
             input.title.to_string()
         };
         let markdown = format!("**`{}`**\n\n{}", input.command, input.body);
+        let _ = input.locale;
         self.panel_card(&PanelCardInput {
+            locale: input.locale,
             title: &title,
             markdown: &markdown,
             buttons: &[],
@@ -79,6 +92,7 @@ pub trait CardRenderer: Send + Sync {
             }
         }
         self.panel_card(&PanelCardInput {
+            locale: input.locale,
             title: &input.title,
             markdown: &markdown,
             buttons: &[],

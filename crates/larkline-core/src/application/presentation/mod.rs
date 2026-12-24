@@ -8,6 +8,7 @@ pub use prompt::{
     PromptContext, PromptMention, build_agent_prompt, build_agent_prompt_with_attachments,
 };
 
+use larkline_i18n::{DisplayLocale, localize_text};
 use larkline_kernel::domain::permission::PermissionOptionKind;
 
 use crate::domain::view_model::{ConversationStatus, ConversationView};
@@ -33,12 +34,16 @@ pub fn conversation_status(view: &ConversationView) -> &'static str {
 }
 
 /// User-facing label for a permission option kind.
-pub fn permission_option_label(kind: PermissionOptionKind, name: &str) -> Option<String> {
+pub fn permission_option_label(
+    kind: PermissionOptionKind,
+    name: &str,
+    locale: DisplayLocale,
+) -> Option<String> {
     match kind {
-        PermissionOptionKind::AllowOnce => Some("允许一次".to_string()),
-        PermissionOptionKind::AllowAlways => Some("始终允许".to_string()),
-        PermissionOptionKind::RejectOnce => Some("拒绝".to_string()),
-        PermissionOptionKind::RejectAlways => Some("始终拒绝".to_string()),
+        PermissionOptionKind::AllowOnce => Some(localize_text(locale, "允许一次")),
+        PermissionOptionKind::AllowAlways => Some(localize_text(locale, "始终允许")),
+        PermissionOptionKind::RejectOnce => Some(localize_text(locale, "拒绝一次")),
+        PermissionOptionKind::RejectAlways => Some(localize_text(locale, "始终拒绝")),
         PermissionOptionKind::Other => {
             let name = name.trim();
             (!name.is_empty()).then(|| name.to_string())

@@ -165,6 +165,7 @@ mod tests {
             effort: Some("high".into()),
             created_at: Some(1_700_000_000_000),
             created_by: Some("ou_admin".into()),
+            display_locale: None,
         }
     }
 
@@ -350,5 +351,21 @@ mod tests {
             serde_json::to_value(ScopeSettings::default()).unwrap(),
             json!({})
         );
+    }
+
+    #[test]
+    fn serializes_and_reads_scope_display_locale() {
+        let settings: ScopeSettings =
+            serde_json::from_value(json!({"displayLocale": "en"})).unwrap();
+        assert_eq!(
+            settings.display_locale.map(|locale| locale.code()),
+            Some("en")
+        );
+        assert_eq!(
+            serde_json::to_value(settings).unwrap(),
+            json!({"displayLocale": "en"})
+        );
+        let empty = ScopeSettings::default();
+        assert_eq!(serde_json::to_value(empty).unwrap(), json!({}));
     }
 }

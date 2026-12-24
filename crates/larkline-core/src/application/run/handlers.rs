@@ -76,7 +76,8 @@ impl CoreRuntime {
                 self.handle_config(message, args).await,
             )),
             "/help" => {
-                let input = crate::application::commands::help::help_card_input();
+                let locale = self.display_locale_for_scope(&scope).await;
+                let input = crate::application::commands::help::help_card_input(locale);
                 let card = self.cards.help_card(&input);
                 Some(
                     crate::application::commands::CommandOutcome::reply(
@@ -257,12 +258,14 @@ impl CoreRuntime {
             "⚙️ 当前配置（profile: {}）\n\
              messageReply: {}\n\
              showToolCalls: {}\n\
-             maxConcurrentRuns: {}\n\n\
+             maxConcurrentRuns: {}\n\
+             displayLocale: {}\n\n\
              {CONFIG_USAGE}",
             self.profile_name,
             reply_mode_label(profile.message_reply()),
             profile.show_tool_calls(),
             profile.max_concurrent_runs(),
+            profile.display_locale().code(),
         )
     }
 
@@ -296,6 +299,28 @@ impl CoreRuntime {
     /// itself; `None` for forwarded callbacks (the agent replies) and for
     /// foreign clicks.
     pub async fn handle_card_action(self: &Arc<Self>, action: &CardActionEvent) -> Option<String> {
+        let scope = action
+            .action
+            .value
+            .get("scope")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                action
+                    .card_context
+                    .as_ref()
+                    .and_then(|context| context.open_chat_id.as_deref())
+                    .map(str::to_string)
+            });
+        let status = self.handle_card_action_impl(action).await?;
+        let locale = match scope.as_deref() {
+            Some(scope) if !scope.is_empty() => self.display_locale_for_scope(scope).await,
+            _ => self.profile_display_locale(),
+        };
+        Some(larkline_i18n::localize_text(locale, &status))
+    }
+
+    async fn handle_card_action_impl(self: &Arc<Self>, action: &CardActionEvent) -> Option<String> {
         let raw_name = action.action.raw.get("name").and_then(Value::as_str);
         if raw_name == Some(crate::application::new_session::NEW_SESSION_FORM_NEXT_BUTTON)
             && action
@@ -377,6 +402,15 @@ impl CoreRuntime {
                 } else {
                     "当前没有正在运行的任务。".to_string()
                 })
+            }
+            name if name.starts_with("lang:") => {
+                crate::application::commands::language::handle_card_action(
+                    self,
+                    scope,
+                    name,
+                    action.card_context.as_ref(),
+                )
+                .await
             }
             name if name.starts_with("task_") || name == "tool_stop" => {
                 crate::application::commands::dev::handle_card_action(self, scope, name, value)

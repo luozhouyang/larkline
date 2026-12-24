@@ -11,7 +11,8 @@ repository.workspace = true
 larkline-core.workspace = true
 larkline-meeting.workspace = true
 larkline-comments.workspace = true
-larkline-kernel.workspace = true
+ larkline-kernel.workspace = true
+larkline-i18n.workspace = true
 lark-channel = { version = "0.6", features = ["websocket"] }
 tokio.workspace = true
 serde.workspace = true

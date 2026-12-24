@@ -27,7 +27,12 @@ use crate::runtime::connection::{
 
 pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
     let ctx = AppContext::load(cli)?;
+    let locale = ctx.display_locale(cli)?;
     let mut profile = ctx.require_profile()?.clone();
+    profile
+        .preferences
+        .get_or_insert_with(Default::default)
+        .display_locale = Some(locale);
     // Capture the persisted default agent before the transient `--agent`
     // override is applied to the in-memory profile. Legacy session migration
     // must bind old sessions to the profile's own default, not this process's
@@ -235,7 +240,13 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
         channel.rest().base_url().to_string(),
     )));
 
-    println!("\nconnecting to the Feishu long connection… (ctrl-c to stop)");
+    let connecting = match locale {
+        larkline_i18n::DisplayLocale::Zh => "正在连接飞书长连接…（Ctrl-C 停止）",
+        larkline_i18n::DisplayLocale::En => {
+            "connecting to the Feishu long connection… (ctrl-c to stop)"
+        }
+    };
+    println!("\n{connecting}");
     let handler = {
         let runtime = Arc::clone(&runtime);
         move |event: lark_channel::event::ReceivedEvent| {

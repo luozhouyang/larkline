@@ -42,6 +42,7 @@ fn permission_card_maps_unified_options_masks_and_builds_callbacks() {
         "z".repeat(PERMISSION_PREVIEW_MAX_CHARS + 10)
     );
     let card = permission_card(&PermissionCardInput {
+        locale: larkline_i18n::DisplayLocale::Zh,
         scope: "oc_chat",
         operator: "ou_1",
         run_id: 7,
@@ -103,6 +104,7 @@ fn permission_card_maps_unified_options_masks_and_builds_callbacks() {
 #[test]
 fn permission_decided_card_masks_text_and_has_no_controls() {
     let card = permission_decided_card(
+        larkline_i18n::DisplayLocale::Zh,
         "Run command for alice@example.com",
         "已选择：允许一次 · 操作人：ou_1",
     );
@@ -121,6 +123,7 @@ fn question_input_fixture<'a>(
     option_actions: &'a [Vec<(String, String)>],
 ) -> QuestionCardInput<'a> {
     QuestionCardInput {
+        locale: larkline_i18n::DisplayLocale::Zh,
         scope: "oc_chat",
         operator: "ou_1",
         run_id: 7,
@@ -286,6 +289,7 @@ fn question_card_puts_free_text_and_other_inputs_in_a_form() {
 #[test]
 fn question_decided_card_masks_answers_and_has_no_buttons() {
     let card = question_decided_card(
+        larkline_i18n::DisplayLocale::Zh,
         "✅ 已回答",
         &[(
             "Mail alice@example.com?".into(),
@@ -333,6 +337,7 @@ fn step1_card_carries_signed_actions_forms_and_disabled_agents() {
         ),
     ];
     let card = new_session_step1_card(&NewSessionStep1CardInput {
+        locale: larkline_i18n::DisplayLocale::Zh,
         scope: "oc_1",
         operator: "ou_1",
         request_id: "ns1",
@@ -404,6 +409,7 @@ fn step1_card_marks_the_selected_agent_from_input() {
         button("Codex", "new_session:select_agent:ns1:codex", true, false),
     ];
     let card = new_session_step1_card(&NewSessionStep1CardInput {
+        locale: larkline_i18n::DisplayLocale::Zh,
         scope: "oc_1",
         operator: "ou_1",
         request_id: "ns1",
@@ -455,6 +461,7 @@ fn step2_card_renders_model_effort_and_confirm_back_cancel() {
         button("High", "new_session:select_effort:ns1:high", false, false),
     ];
     let card = new_session_step2_card(&NewSessionStep2CardInput {
+        locale: larkline_i18n::DisplayLocale::Zh,
         scope: "oc_1",
         operator: "ou_1",
         request_id: "ns1",
@@ -490,6 +497,7 @@ fn step2_card_renders_model_effort_and_confirm_back_cancel() {
 #[test]
 fn error_created_welcome_and_cancelled_cards_have_expected_fields() {
     let error = new_session_error_card(&NewSessionErrorCardInput {
+        locale: larkline_i18n::DisplayLocale::Zh,
         scope: "oc_1",
         operator: "ou_1",
         request_id: "ns1",
@@ -508,6 +516,7 @@ fn error_created_welcome_and_cancelled_cards_have_expected_fields() {
     assert!(text.contains("__bridge_cb"), "{text}");
 
     let summary = NewSessionSummaryCardInput {
+        locale: larkline_i18n::DisplayLocale::Zh,
         group_name: "repo-claude",
         chat_id: "oc_new",
         project: "repo",
@@ -539,7 +548,7 @@ fn error_created_welcome_and_cancelled_cards_have_expected_fields() {
     let welcome_text = serde_json::to_string(&welcome).unwrap();
     assert!(welcome_text.contains("欢迎使用新会话"), "{welcome_text}");
     assert!(welcome_text.contains("/session show"), "{welcome_text}");
-    let cancelled = new_session_cancelled_card("向导已取消。");
+    let cancelled = new_session_cancelled_card(larkline_i18n::DisplayLocale::Zh, "向导已取消。");
     assert_eq!(cancelled["schema"], "2.0");
     assert!(
         serde_json::to_string(&cancelled)
@@ -551,6 +560,7 @@ fn error_created_welcome_and_cancelled_cards_have_expected_fields() {
 #[test]
 fn new_session_and_interaction_cards_mask_email_addresses() {
     let summary = NewSessionSummaryCardInput {
+        locale: larkline_i18n::DisplayLocale::Zh,
         group_name: "ops",
         chat_id: "oc_new",
         project: "alice@example.com",
@@ -563,7 +573,11 @@ fn new_session_and_interaction_cards_mask_email_addresses() {
     assert!(!text.contains("alice@example.com"), "{text}");
     assert!(text.contains("[at]example.com"), "{text}");
 
-    let card = permission_decided_card("title", "mail bob@example.org");
+    let card = permission_decided_card(
+        larkline_i18n::DisplayLocale::Zh,
+        "title",
+        "mail bob@example.org",
+    );
     assert!(
         !serde_json::to_string(&card)
             .unwrap()
@@ -586,6 +600,7 @@ fn panel_card_renders_markdown_and_callback_buttons() {
         "danger",
     )];
     let card = panel_card(&PanelCardInput {
+        locale: larkline_i18n::DisplayLocale::Zh,
         title: "任务进度",
         markdown: "**task-1** · running",
         buttons: &buttons,
@@ -608,6 +623,7 @@ fn help_card_renders_collapsible_sections_and_concise_entries() {
     };
 
     let input = HelpCardInput {
+        locale: larkline_i18n::DisplayLocale::Zh,
         title: "Larkline 命令帮助".into(),
         subtitle: "点击分类展开或收起。".into(),
         sections: vec![
@@ -673,6 +689,7 @@ fn command_card_formats_command_header_and_bullet_lists() {
     use larkline_core::application::presentation::cards::CommandCardInput;
 
     let card = command_card(&CommandCardInput {
+        locale: larkline_i18n::DisplayLocale::Zh,
         command: "/status",
         title: "📊 当前状态",
         body: "profile: test\nagent: Claude Code\ncwd: /work\n当前没有正在运行的任务。",
@@ -690,6 +707,7 @@ fn command_card_formats_command_header_and_bullet_lists() {
     assert_eq!(card["config"]["summary"]["content"], "📊 当前状态");
 
     let short = command_card(&CommandCardInput {
+        locale: larkline_i18n::DisplayLocale::Zh,
         command: "/stop",
         title: "⏹️ 停止任务",
         body: "已停止当前任务。",
@@ -699,4 +717,103 @@ fn command_card_formats_command_header_and_bullet_lists() {
         "已停止当前任务。",
         "single-line replies should stay concise"
     );
+}
+
+#[test]
+fn english_permission_question_and_wizard_labels_are_localized() {
+    use larkline_i18n::DisplayLocale;
+
+    let options = permission_options();
+    let permission = permission_card(&PermissionCardInput {
+        locale: DisplayLocale::En,
+        scope: "oc_chat",
+        operator: "ou_1",
+        run_id: 7,
+        request_id: "req-1",
+        tool_title: "Run command",
+        tool_kind: Some("execute"),
+        preview: "echo hi",
+        context: Some("Claude Code · /work/repo"),
+        options: &options,
+        timeout_minutes: 5,
+    });
+    let text = serde_json::to_string(&permission).unwrap();
+    assert!(text.contains("Permission required"), "{text}");
+    assert!(text.contains("Tool type"), "{text}");
+    assert!(text.contains("Allow once"), "{text}");
+    assert!(text.contains("Always deny"), "{text}");
+    assert!(text.contains("Waiting for approval"), "{text}");
+
+    let questions = vec![UserQuestion {
+        id: "q0".into(),
+        header: Some("Choice".into()),
+        question: "Pick one".into(),
+        options: vec![QuestionOption {
+            label: "Alpha".into(),
+            description: Some("first".into()),
+        }],
+        multi_select: false,
+        is_other: false,
+        is_secret: false,
+    }];
+    let actions = vec![vec![(
+        "answer:req-1:0:0:ou_1:7".to_string(),
+        "tok".to_string(),
+    )]];
+    let selected = vec![vec![0usize]];
+    let mut input = question_input_fixture(&questions, &selected, &actions);
+    input.locale = DisplayLocale::En;
+    let question = question_card(&input);
+    let text = serde_json::to_string(&question).unwrap();
+    assert!(text.contains("Submit answer"), "{text}");
+    assert!(text.contains("Waiting for your"), "{text}");
+}
+
+#[test]
+fn english_session_wizard_buttons_and_summary_are_localized() {
+    use larkline_i18n::DisplayLocale;
+    let agents = vec![button(
+        "Claude Code",
+        "new_session:select_agent:ns1:claude",
+        true,
+        false,
+    )];
+    let step1 = new_session_step1_card(&NewSessionStep1CardInput {
+        locale: DisplayLocale::En,
+        scope: "oc_1",
+        operator: "ou_1",
+        request_id: "ns1",
+        group_name: "",
+        group_name_placeholder: "repo-claude",
+        selected_project: Some("repo"),
+        selected_cwd: Some("/work/repo"),
+        projects: &[],
+        agents: &agents,
+        next_action: "new_session:next:ns1",
+        next_token: "tok-next",
+        cancel_action: "new_session:cancel:ns1",
+        cancel_token: "tok-cancel",
+        error: None,
+    });
+    let text = serde_json::to_string(&step1).unwrap();
+    assert!(text.contains("New session · Step 1"), "{text}");
+    assert!(text.contains("Next →"), "{text}");
+    assert!(text.contains("Cancel"), "{text}");
+    assert!(!text.contains("取消"), "{text}");
+
+    let summary = NewSessionSummaryCardInput {
+        locale: DisplayLocale::En,
+        group_name: "repo-claude",
+        chat_id: "oc_new",
+        project: "repo",
+        cwd: "/work/repo",
+        agent: "Claude Code",
+        model: "default",
+        effort: "High",
+    };
+    let welcome = new_session_welcome_card(&summary);
+    let text = serde_json::to_string(&welcome).unwrap();
+    assert!(text.contains("Welcome to the new session"), "{text}");
+    assert!(text.contains("Group name"), "{text}");
+    assert!(!text.contains("群名"), "{text}");
 }

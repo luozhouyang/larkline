@@ -30,12 +30,13 @@ fn dependencies(name: &str) -> BTreeSet<String> {
 }
 
 #[test]
-fn final_workspace_has_eight_crates_and_no_bridge() {
+fn final_workspace_has_expected_crates_and_no_bridge() {
     let expected = [
         "larkline-agent",
         "larkline-cli",
         "larkline-comments",
         "larkline-core",
+        "larkline-i18n",
         "larkline-kernel",
         "larkline-lark",
         "larkline-meeting",
@@ -51,7 +52,7 @@ fn final_workspace_has_eight_crates_and_no_bridge() {
     actual.sort();
     assert_eq!(
         actual, expected,
-        "workspace must contain exactly the 8 crates"
+        "workspace must contain exactly the expected crates"
     );
     for name in expected {
         assert!(

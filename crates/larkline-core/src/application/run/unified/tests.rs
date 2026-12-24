@@ -1195,7 +1195,8 @@ fn card_metadata_note_includes_agent_elapsed_model_effort_and_output_tokens() {
     view.usage.output_tokens = Some(1234);
 
     let started = std::time::Instant::now() - std::time::Duration::from_millis(2500);
-    let note = CoreRuntime::card_metadata_note(&profile, &view, started);
+    let note =
+        CoreRuntime::card_metadata_note(&profile, &view, started, larkline_i18n::DisplayLocale::Zh);
     assert!(note.contains("Claude Code"), "{note}");
     assert!(note.contains("✅ 已完成"), "{note}");
     assert!(note.contains("2.5s"), "{note}");
@@ -1222,7 +1223,36 @@ fn card_metadata_note_includes_agent_elapsed_model_effort_and_output_tokens() {
             choices: Vec::new(),
         },
     ];
-    let fallback = CoreRuntime::card_metadata_note(&profile, &view, started);
+    let fallback =
+        CoreRuntime::card_metadata_note(&profile, &view, started, larkline_i18n::DisplayLocale::Zh);
     assert!(fallback.contains("模型：configured-model"), "{fallback}");
     assert!(fallback.contains("effort：medium"), "{fallback}");
+}
+
+#[test]
+fn english_card_metadata_note_is_localized() {
+    let profile = ProfileConfig {
+        agent_kind: AgentKind::Claude,
+        ..ProfileConfig::default()
+    };
+    let mut view = crate::domain::view_model::ConversationView::new(
+        SessionId::new("sess-meta-en"),
+        AgentSessionRecordId::new("agent-meta-en"),
+    );
+    view.status = crate::domain::view_model::ConversationStatus::Completed;
+    view.model = Some("deepseek-v4.1-flash".into());
+    view.effort = Some("high".into());
+    view.usage.output_tokens = Some(1234);
+    let started = std::time::Instant::now() - std::time::Duration::from_millis(2500);
+    let note =
+        CoreRuntime::card_metadata_note(&profile, &view, started, larkline_i18n::DisplayLocale::En);
+    assert!(note.contains("Claude Code"), "{note}");
+    assert!(note.contains("Completed"), "{note}");
+    assert!(note.contains("Model: deepseek-v4.1-flash"), "{note}");
+    assert!(note.contains("effort: high"), "{note}");
+    assert!(note.contains("Output: 1234 tokens"), "{note}");
+    assert!(
+        !note.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+        "{note}"
+    );
 }

@@ -231,6 +231,11 @@ pub enum CommandEffect {
         allowed_chats: Vec<String>,
         admins: Vec<String>,
     },
+    /// `/lang` changed the display language for one scope.
+    LanguageChanged {
+        scope: String,
+        locale: larkline_i18n::DisplayLocale,
+    },
 }
 
 /// Dispatch one command owned by this module.
@@ -283,6 +288,7 @@ pub async fn handle(
         "/resume" => handle_resume(bridge, message, args).await,
         "/session" => handle_session(bridge, message, args).await,
         "/timeout" => handle_timeout(bridge, message, args).await,
+        "/lang" => language::handle(bridge, message, args).await,
         "/ws" => handle_ws(bridge, message, invoked, args).await,
         _ => return None,
     };
@@ -322,6 +328,7 @@ pub(crate) fn command_card_title(command: &str) -> &'static str {
         "/invite" | "/remove" => "👥 访问名单",
         "/stop" => "⏹️ 停止任务",
         "/meeting" => "📝 会议",
+        "/lang" | "/language" => "🌐 展示语言",
         _ => "✨ 命令结果",
     }
 }
@@ -528,6 +535,7 @@ async fn context_status(bridge: &CoreRuntime, scope: &str, agent: AgentKind, cwd
 
 mod admin;
 mod agent;
+pub(crate) mod language;
 mod session;
 
 pub use crate::domain::command::{

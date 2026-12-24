@@ -164,15 +164,17 @@ impl CoreRuntime {
         let pause_deadline =
             card_format.map(|_| tokio::time::Instant::from_std(started + self.card_safe_age));
         if let Some(format) = card_format {
-            let card = self.conversation_card(
-                &profile,
-                &view,
-                format,
-                &scope,
-                started,
-                Some((&scope, &self.tokens.sign(&scope, "stop"))),
-                false,
-            );
+            let card = self
+                .conversation_card(
+                    &profile,
+                    &view,
+                    format,
+                    &scope,
+                    started,
+                    Some((&scope, &self.tokens.sign(&scope, "stop"))),
+                    false,
+                )
+                .await;
             match reply::start_streaming_card(
                 &*self.transport,
                 &scope,
@@ -471,9 +473,11 @@ impl CoreRuntime {
                             let stop_token = self.tokens.sign(&scope, "stop");
                             let stop = (!view.status.is_terminal())
                                 .then_some((scope.as_str(), stop_token.as_str()));
-                            let card = self.conversation_card(
-                                &profile, &view, format, &scope, started, stop, false,
-                            );
+                            let card = self
+                                .conversation_card(
+                                    &profile, &view, format, &scope, started, stop, false,
+                                )
+                                .await;
                             let _ = reply::send_card(
                                 &*self.transport,
                                 &scope,
@@ -507,17 +511,19 @@ impl CoreRuntime {
                     );
                     let record_result = if deferred_terminal {
                         let _ = view.apply(&envelope);
-                        let snapshot = self.build_final_reply_payload(
-                            &profile,
-                            &scope,
-                            &chat_id,
-                            &last_message_id,
-                            message_id.as_deref(),
-                            &view,
-                            reply_mode,
-                            started,
-                            paused,
-                        );
+                        let snapshot = self
+                            .build_final_reply_payload(
+                                &profile,
+                                &scope,
+                                &chat_id,
+                                &last_message_id,
+                                message_id.as_deref(),
+                                &view,
+                                reply_mode,
+                                started,
+                                paused,
+                            )
+                            .await;
                         if let Err(error) = durable_run.save_final_reply(&snapshot).await {
                             tracing::warn!(%error, "cannot persist final reply snapshot");
                         }
@@ -814,7 +820,9 @@ impl CoreRuntime {
             profile.agent_kind.display_name(),
             cwd_display(cwd)
         );
+        let locale = self.display_locale_for_scope(scope).await;
         let card = self.cards.permission_card(&PermissionCardInput {
+            locale,
             scope,
             operator,
             run_id,
@@ -890,9 +898,9 @@ impl CoreRuntime {
         let label = selected
             .map(|option| option.label.as_str())
             .unwrap_or("拒绝");
-        let card = self
-            .cards
-            .permission_decided_card(&request.title, &format!("已选择：{label}"));
+        let card =
+            self.cards
+                .permission_decided_card(locale, &request.title, &format!("已选择：{label}"));
         let _ = self.transport.update_card_message(&message_id, &card).await;
         let _ = view.resolve_interaction(
             &request.id,
@@ -951,6 +959,7 @@ impl CoreRuntime {
             return Err(anyhow::anyhow!("{error}"));
         }
         durable_run.set_tracked_status(TurnStatus::WaitingForUserInput);
+        let locale = self.display_locale_for_scope(scope).await;
         let mut selected: Vec<Vec<usize>> = vec![Vec::new(); request.questions.len()];
         let option_actions: Vec<Vec<(String, String)>> = request
             .questions
@@ -990,6 +999,7 @@ impl CoreRuntime {
         let mut answered = false;
         while !answered {
             let card = self.cards.question_card(&QuestionCardInput {
+                locale,
                 scope,
                 operator,
                 run_id,
@@ -1044,7 +1054,9 @@ impl CoreRuntime {
             else {
                 let _ = self.permissions.expire_due().await;
                 let _ = driver.decline_interaction(session, &request_id).await;
-                let decided = self.cards.question_decided_card("⌛ 超时/中断", &[]);
+                let decided = self
+                    .cards
+                    .question_decided_card(locale, "⌛ 超时/中断", &[]);
                 let _ = self.transport.update_card_message(&card_id, &decided).await;
                 break;
             };
@@ -1116,7 +1128,9 @@ impl CoreRuntime {
                         (question.question.clone(), answer.answers.join("、"))
                     })
                     .collect();
-                let decided = self.cards.question_decided_card("✅ 已回答", &pairs);
+                let decided = self
+                    .cards
+                    .question_decided_card(locale, "✅ 已回答", &pairs);
                 let _ = self.transport.update_card_message(&card_id, &decided).await;
                 answered = true;
             }
@@ -1166,6 +1180,7 @@ impl CoreRuntime {
         profile: &ProfileConfig,
         view: &ConversationView,
         started: Instant,
+        locale: larkline_i18n::DisplayLocale,
     ) -> String {
         let status = match view.status {
             crate::domain::view_model::ConversationStatus::Running => "⏳ 正在生成",
@@ -1201,7 +1216,7 @@ impl CoreRuntime {
         if let Some(output_tokens) = view.usage.output_tokens {
             parts.push(format!("输出：{output_tokens} tokens"));
         }
-        parts.join(" · ")
+        larkline_i18n::localize_text(locale, &parts.join(" · "))
     }
 
     fn markdown_card_options(
@@ -1209,11 +1224,13 @@ impl CoreRuntime {
         view: &ConversationView,
         started: Instant,
         stop: Option<(&str, &str)>,
+        locale: larkline_i18n::DisplayLocale,
     ) -> CardRenderOptions {
         CardRenderOptions {
             show_reasoning: card_reasoning(profile),
             show_tools: profile.show_tool_calls(),
-            metadata_note: Some(Self::card_metadata_note(profile, view, started)),
+            locale,
+            metadata_note: Some(Self::card_metadata_note(profile, view, started, locale)),
             stop_value: stop.map(Self::stop_callback_value),
             answer_element_id: Some(STREAMING_ELEMENT_ID.to_string()),
             ..CardRenderOptions::default()
@@ -1230,7 +1247,7 @@ impl CoreRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn conversation_card(
+    async fn conversation_card(
         &self,
         profile: &ProfileConfig,
         view: &ConversationView,
@@ -1240,22 +1257,26 @@ impl CoreRuntime {
         stop: Option<(&str, &str)>,
         paused: bool,
     ) -> RenderedCard {
+        let locale = self.display_locale_for_scope(scope).await;
         match format {
             CardFormat::Markdown => self.cards.render_markdown_card(
                 view,
-                &Self::markdown_card_options(profile, view, started, stop),
+                &Self::markdown_card_options(profile, view, started, stop, locale),
             ),
             CardFormat::Rich => {
-                let note = Self::card_metadata_note(profile, view, started);
+                let note = Self::card_metadata_note(profile, view, started, locale);
                 let options = CardRenderOptions {
                     show_reasoning: card_reasoning(profile),
                     show_tools: profile.show_tool_calls(),
+                    locale,
                     metadata_note: Some(note),
                     stop_value: stop.map(Self::stop_callback_value),
                     answer_element_id: Some(STREAMING_ELEMENT_ID.to_string()),
                     max_bytes: 0,
-                    summary_override: paused.then_some("已暂停更新".to_string()),
-                    trailing_note: paused.then(|| STREAM_PAUSED_NOTE.to_string()),
+                    summary_override: paused
+                        .then_some(larkline_i18n::localize_text(locale, "已暂停更新")),
+                    trailing_note: paused
+                        .then(|| larkline_i18n::localize_text(locale, STREAM_PAUSED_NOTE)),
                 };
                 let _ = scope;
                 self.cards.render_conversation_card(view, &options)
@@ -1275,7 +1296,9 @@ impl CoreRuntime {
         started: Instant,
         stop: Option<(&str, &str)>,
     ) {
-        let card = self.conversation_card(profile, view, format, scope, started, stop, false);
+        let card = self
+            .conversation_card(profile, view, format, scope, started, stop, false)
+            .await;
         if let Some(handle) = streaming.as_mut()
             && handle.is_live()
         {
@@ -1295,7 +1318,7 @@ impl CoreRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_final_reply_payload(
+    async fn build_final_reply_payload(
         &self,
         profile: &ProfileConfig,
         scope: &str,
@@ -1307,25 +1330,28 @@ impl CoreRuntime {
         started: Instant,
         paused: bool,
     ) -> serde_json::Value {
+        let locale = self.display_locale_for_scope(scope).await;
         match reply_mode {
             MessageReplyMode::Text => serde_json::json!({
                 "kind": "text",
                 "scope": scope,
                 "chat_id": chat_id,
                 "source_message_id": source_message_id,
-                "text": text_final_body(profile, view),
+                "text": text_final_body(profile, view, locale),
             }),
             MessageReplyMode::Markdown => {
                 if !paused && message_id.is_some() {
-                    let card = self.conversation_card(
-                        profile,
-                        view,
-                        CardFormat::Markdown,
-                        scope,
-                        started,
-                        None,
-                        false,
-                    );
+                    let card = self
+                        .conversation_card(
+                            profile,
+                            view,
+                            CardFormat::Markdown,
+                            scope,
+                            started,
+                            None,
+                            false,
+                        )
+                        .await;
                     serde_json::json!({
                         "kind": "card_update",
                         "scope": scope,
@@ -1340,20 +1366,14 @@ impl CoreRuntime {
                         "scope": scope,
                         "chat_id": chat_id,
                         "source_message_id": source_message_id,
-                        "markdown": markdown_final_body(profile, view),
+                        "markdown": markdown_final_body(profile, view, locale),
                     })
                 }
             }
             MessageReplyMode::Card => {
-                let card = self.conversation_card(
-                    profile,
-                    view,
-                    CardFormat::Rich,
-                    scope,
-                    started,
-                    None,
-                    false,
-                );
+                let card = self
+                    .conversation_card(profile, view, CardFormat::Rich, scope, started, None, false)
+                    .await;
                 if !paused && message_id.is_some() {
                     serde_json::json!({
                         "kind": "card_update",
@@ -1396,9 +1416,11 @@ impl CoreRuntime {
         let mut profile = self.live_profile();
         profile.agent_kind = agent;
         let source_id = source_message_id.unwrap_or_default();
-        let payload = self.build_final_reply_payload(
-            &profile, scope, chat_id, source_id, message_id, view, reply_mode, started, paused,
-        );
+        let payload = self
+            .build_final_reply_payload(
+                &profile, scope, chat_id, source_id, message_id, view, reply_mode, started, paused,
+            )
+            .await;
         if let Some(handle) = streaming.as_mut() {
             let _ = handle.finish("").await;
         }
@@ -1457,13 +1479,14 @@ impl CoreRuntime {
             }
         }
         // Fallback to direct delivery only if durable enqueue failed.
+        let locale = self.display_locale_for_scope(scope).await;
         match reply_mode {
             MessageReplyMode::Text => reply::send_text(
                 &*self.transport,
                 scope,
                 chat_id,
                 source_message_id,
-                text_final_body(&profile, view),
+                text_final_body(&profile, view, locale),
             )
             .await
             .is_ok(),
@@ -1472,20 +1495,22 @@ impl CoreRuntime {
                 scope,
                 chat_id,
                 source_message_id,
-                markdown_final_body(&profile, view),
+                markdown_final_body(&profile, view, locale),
             )
             .await
             .is_ok(),
             MessageReplyMode::Card => {
-                let card = self.conversation_card(
-                    &profile,
-                    view,
-                    CardFormat::Rich,
-                    scope,
-                    started,
-                    None,
-                    false,
-                );
+                let card = self
+                    .conversation_card(
+                        &profile,
+                        view,
+                        CardFormat::Rich,
+                        scope,
+                        started,
+                        None,
+                        false,
+                    )
+                    .await;
                 reply::send_card(&*self.transport, scope, chat_id, source_message_id, &card)
                     .await
                     .is_ok()

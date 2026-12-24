@@ -9,6 +9,7 @@ members = [
   "crates/larkline-meeting",
   "crates/larkline-comments",
   "crates/larkline-cli",
+  "crates/larkline-i18n",
 ]
 
 [workspace.package]
@@ -25,7 +26,8 @@ larkline-persistence = { path = "crates/larkline-persistence" }
 larkline-lark = { path = "crates/larkline-lark" }
 larkline-agent = { path = "crates/larkline-agent" }
 larkline-meeting = { path = "crates/larkline-meeting" }
-larkline-comments = { path = "crates/larkline-comments" }
+ larkline-comments = { path = "crates/larkline-comments" }
+larkline-i18n = { path = "crates/larkline-i18n" }
 agent-client-protocol = { version = "5.9", features = ["process", "unstable_end_turn_token_usage"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 

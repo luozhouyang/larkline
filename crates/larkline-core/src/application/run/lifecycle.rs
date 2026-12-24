@@ -720,6 +720,49 @@ impl CoreRuntime {
         lock(&self.live_profile).clone()
     }
 
+    /// Display language configured as the profile default.
+    pub fn profile_display_locale(&self) -> larkline_i18n::DisplayLocale {
+        self.live_profile().display_locale()
+    }
+
+    /// Effective display language for one scope: the scope override wins over
+    /// the profile default, which in turn defaults to Chinese.
+    pub async fn display_locale_for_scope(&self, scope: &str) -> larkline_i18n::DisplayLocale {
+        match self.scope_settings_store().get(scope).await {
+            Ok(Some(settings)) => settings
+                .display_locale
+                .unwrap_or_else(|| self.profile_display_locale()),
+            Ok(None) => self.profile_display_locale(),
+            Err(error) => {
+                tracing::warn!(%error, scope, "cannot load display locale; using profile default");
+                self.profile_display_locale()
+            }
+        }
+    }
+
+    /// Where the effective display language for `scope` came from.
+    pub async fn display_locale_source(
+        &self,
+        scope: &str,
+    ) -> (
+        larkline_i18n::DisplayLocale,
+        larkline_i18n::DisplayLocale,
+        &'static str,
+    ) {
+        let profile_default = self.profile_display_locale();
+        match self.scope_settings_store().get(scope).await {
+            Ok(Some(settings)) => {
+                if let Some(locale) = settings.display_locale {
+                    (locale, profile_default, "scope")
+                } else {
+                    (profile_default, profile_default, "profile")
+                }
+            }
+            Ok(None) => (profile_default, profile_default, "profile"),
+            Err(_) => (profile_default, profile_default, "profile"),
+        }
+    }
+
     /// Idle watchdog for a run scope, in minutes.
     ///
     /// The per-scope `/timeout` override (persisted in `sessions.json`) wins
@@ -816,6 +859,9 @@ impl CoreRuntime {
                     PreferenceEdit::ShowToolCalls(show) => preferences.show_tool_calls = Some(show),
                     PreferenceEdit::MaxConcurrentRuns(cap) => {
                         preferences.max_concurrent_runs = Some(cap);
+                    }
+                    PreferenceEdit::DisplayLocale(locale) => {
+                        preferences.display_locale = Some(locale);
                     }
                 }
                 Ok(())
@@ -949,6 +995,8 @@ impl CoreRuntime {
         }
 
         if let Some(outcome) = self.handle_command(&message, &text).await {
+            let locale = self.display_locale_for_scope(&scope).await;
+            let localized_reply = larkline_i18n::localize_text(locale, &outcome.reply);
             // Boundary/location commands bypass the debounce queue and drop
             // anything waiting for this scope (TS: `pending.cancel(scope)`).
             // Non-interrupting `/session show|model|effort` keep queued
@@ -974,11 +1022,16 @@ impl CoreRuntime {
                 // `/new` has its own wizard/result cards; its direct-argument
                 // validation errors stay plain text so the caller sees the
                 // parser error immediately.
-                None if command != "/new" && !outcome.reply.trim().is_empty() => {
+                None if command != "/new" && !localized_reply.trim().is_empty() => {
+                    let title = larkline_i18n::localize_text(
+                        locale,
+                        crate::application::commands::command_card_title(command),
+                    );
                     let input = crate::application::presentation::cards::CommandCardInput {
                         command,
-                        title: crate::application::commands::command_card_title(command),
-                        body: &outcome.reply,
+                        title: &title,
+                        body: &localized_reply,
+                        locale,
                     };
                     Some(self.cards.command_card(&input))
                 }
@@ -1001,14 +1054,14 @@ impl CoreRuntime {
                             &scope,
                             &message.chat_id.0,
                             Some(message.message_id.0.as_str()),
-                            outcome.reply,
+                            localized_reply.clone(),
                         )
                         .await;
                     }
                 }
                 return;
             }
-            let reply = outcome.reply;
+            let reply = localized_reply;
             if reply.is_empty() {
                 return;
             }

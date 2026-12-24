@@ -28,6 +28,10 @@ pub struct Cli {
     #[arg(short, long, global = true, action = ArgAction::Count)]
     pub verbose: u8,
 
+    /// Display language (zh or en); overrides the profile setting.
+    #[arg(long, global = true, value_name = "LOCALE")]
+    pub lang: Option<String>,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -527,5 +531,15 @@ mod tests {
     #[test]
     fn unknown_agent_is_rejected() {
         assert!(Cli::try_parse_from(["larkline", "run", "--agent", "unknown"]).is_err());
+    }
+
+    #[test]
+    fn global_language_flag_parses_before_or_after_subcommand() {
+        let before =
+            Cli::try_parse_from(["larkline", "--lang", "en", "doctor"]).expect("lang before");
+        assert_eq!(before.lang.as_deref(), Some("en"));
+        let after =
+            Cli::try_parse_from(["larkline", "doctor", "--lang", "zh"]).expect("lang after");
+        assert_eq!(after.lang.as_deref(), Some("zh"));
     }
 }

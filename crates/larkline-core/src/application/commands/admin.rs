@@ -966,12 +966,15 @@ fn render_resume_card(
     bridge: &Arc<CoreRuntime>,
     reply: &str,
     buttons: &[crate::application::presentation::cards::PanelCardButton],
+    locale: larkline_i18n::DisplayLocale,
 ) -> crate::domain::card::RenderedCard {
+    let localized = larkline_i18n::localize_text(locale, reply);
     bridge
         .cards
         .panel_card(&crate::application::presentation::cards::PanelCardInput {
+            locale,
             title: "历史会话",
-            markdown: reply,
+            markdown: &localized,
             buttons,
         })
 }
@@ -1111,11 +1114,12 @@ fn resume_list_outcome(
     reply: String,
     private_chat: bool,
     buttons: Vec<crate::application::presentation::cards::PanelCardButton>,
+    locale: larkline_i18n::DisplayLocale,
 ) -> CommandOutcome {
     if !private_chat {
         return CommandOutcome::reply(reply);
     }
-    let card = render_resume_card(bridge, &reply, &buttons);
+    let card = render_resume_card(bridge, &reply, &buttons, locale);
     CommandOutcome::reply(reply).with_card(card)
 }
 
@@ -1142,8 +1146,9 @@ async fn list_resume_filtered(
             "群聊中不展示历史会话详情。请私聊 bot 使用 `/resume` 查看和选择历史会话。",
         );
     }
+    let locale = bridge.display_locale_for_scope(&scope).await;
     let (reply, buttons) = build_resume_page_filtered(bridge, &scope, limit, page, query).await;
-    resume_list_outcome(bridge, reply, private_chat, buttons)
+    resume_list_outcome(bridge, reply, private_chat, buttons, locale)
 }
 
 pub(crate) async fn handle_resume_card_action(
@@ -1166,9 +1171,10 @@ pub(crate) async fn handle_resume_card_action(
                 .unwrap_or(5)
                 .clamp(1, 20) as usize;
             let query = value.get("query").and_then(serde_json::Value::as_str);
+            let locale = bridge.display_locale_for_scope(scope).await;
             let (reply, buttons) =
                 build_resume_page_filtered(bridge, scope, limit, page, query).await;
-            let card = render_resume_card(bridge, &reply, &buttons);
+            let card = render_resume_card(bridge, &reply, &buttons, locale);
             let updated = if let Some(message_id) = card_context
                 .and_then(|context| context.open_message_id.as_deref())
                 .filter(|id| !id.is_empty())

@@ -6,6 +6,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use larkline_core::RootConfig;
+use larkline_i18n::DisplayLocale;
 use larkline_persistence::CoreError;
 use larkline_persistence::keystore::Keystore;
 use larkline_persistence::paths::AppPaths;
@@ -59,6 +60,19 @@ impl AppContext {
 
     pub fn keystore(&self) -> Keystore {
         Keystore::new(&self.paths.secrets_file, &self.paths.keystore_salt_file)
+    }
+
+    /// Effective CLI display language: `--lang` wins over the profile default.
+    pub fn display_locale(&self, cli: &Cli) -> anyhow::Result<DisplayLocale> {
+        if let Some(raw) = cli.lang.as_deref() {
+            return DisplayLocale::parse(raw).ok_or_else(|| {
+                anyhow::anyhow!("unsupported display language `{raw}`; use zh or en")
+            });
+        }
+        Ok(self
+            .profile()
+            .map(|profile| profile.display_locale())
+            .unwrap_or_default())
     }
 
     /// Resolve the profile's App Secret to plaintext.

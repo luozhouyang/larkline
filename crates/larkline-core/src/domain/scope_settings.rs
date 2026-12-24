@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use larkline_i18n::DisplayLocale;
 use larkline_kernel::config::AgentKind;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -21,6 +22,9 @@ pub struct ScopeSettings {
     pub created_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
+    /// Per-scope display-language override. Falls back to the profile value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_locale: Option<DisplayLocale>,
 }
 
 impl ScopeSettings {
@@ -34,5 +38,6 @@ impl ScopeSettings {
             && self.effort.is_none()
             && self.created_at.is_none()
             && self.created_by.is_none()
+            && self.display_locale.is_none()
     }
 }

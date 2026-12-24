@@ -213,6 +213,7 @@ fn render_task_card(
     bridge: &CoreRuntime,
     group: &ChatTaskGroup,
     states: &[AgentTaskState],
+    locale: larkline_i18n::DisplayLocale,
 ) -> crate::domain::card::RenderedCard {
     let mut buttons = vec![
         PanelCardButton::new(
@@ -254,8 +255,9 @@ fn render_task_card(
             "default",
         ));
     }
-    let markdown = task_card_markdown(group, states);
+    let markdown = larkline_i18n::localize_text(locale, &task_card_markdown(group, states));
     bridge.cards.panel_card(&PanelCardInput {
+        locale,
         title: "任务进度",
         markdown: &markdown,
         buttons: &buttons,
@@ -267,6 +269,7 @@ fn render_task_card_with(
     tokens: &Arc<dyn crate::ports::callback::CallbackTokenPort>,
     group: &ChatTaskGroup,
     states: &[AgentTaskState],
+    locale: larkline_i18n::DisplayLocale,
 ) -> crate::domain::card::RenderedCard {
     let mut buttons = vec![
         PanelCardButton::new(
@@ -322,8 +325,9 @@ fn render_task_card_with(
             "default",
         ));
     }
-    let markdown = task_card_markdown(group, states);
+    let markdown = larkline_i18n::localize_text(locale, &task_card_markdown(group, states));
     cards.panel_card(&PanelCardInput {
+        locale,
         title: "任务进度",
         markdown: &markdown,
         buttons: &buttons,
@@ -367,7 +371,8 @@ async fn spawn_task_group(
     group.card_message_id = None;
     let _ = bridge.chat_tasks.save_group(&group);
     let _ = bridge.chat_tasks.save_states(&group.id, &initial_states);
-    let initial = render_task_card(bridge, &group, &[]);
+    let locale = bridge.display_locale_for_scope(&group.scope).await;
+    let initial = render_task_card(bridge, &group, &[], locale);
     let sent = crate::application::reply::send_card(
         &*bridge.transport,
         &group.scope,
@@ -395,6 +400,7 @@ async fn spawn_task_group(
     let chat_id = group.chat_id.clone();
     let source = group.source_message_id.clone();
     let mut monitor_group = group.clone();
+    let monitor_locale = locale;
     tokio::spawn(async move {
         let mut last_update = std::time::Instant::now();
         let mut card_id = message_id;
@@ -404,7 +410,8 @@ async fn spawn_task_group(
                 !states.is_empty() && states.iter().all(|state| state.status.is_terminal());
             let _ = chat_tasks.save_states(&monitor_group.id, &states);
             if last_update.elapsed() >= Duration::from_millis(700) || terminal {
-                let card = render_task_card_with(&cards, &tokens, &monitor_group, &states);
+                let card =
+                    render_task_card_with(&cards, &tokens, &monitor_group, &states, monitor_locale);
                 let updated = match card_id.as_deref() {
                     Some(id) => transport.update_card_message(id, &card).await.is_ok(),
                     None => false,
@@ -475,9 +482,12 @@ async fn handle_task(
                 ));
             }
             let reply = lines.join("\n");
+            let locale = bridge.display_locale_for_scope(&scope).await;
+            let localized = larkline_i18n::localize_text(locale, &reply);
             let card = bridge.cards.panel_card(&PanelCardInput {
+                locale,
                 title: "后台任务",
-                markdown: &reply,
+                markdown: &localized,
                 buttons: &[],
             });
             CommandOutcome::reply(reply).with_card(card)
@@ -505,9 +515,12 @@ async fn handle_task(
                 lines.push(format_task_state(&state));
             }
             let reply = lines.join("\n");
+            let locale = bridge.display_locale_for_scope(&scope).await;
+            let localized = larkline_i18n::localize_text(locale, &reply);
             let card = bridge.cards.panel_card(&PanelCardInput {
+                locale,
                 title: "任务详情",
-                markdown: &reply,
+                markdown: &localized,
                 buttons: &[],
             });
             CommandOutcome::reply(reply).with_card(card)
@@ -684,9 +697,12 @@ async fn handle_project(bridge: &Arc<CoreRuntime>, message: &InboundMessage) -> 
     let mut lines = vec![format!("📁 项目上下文：`{}`", effective.cwd.display())];
     lines.extend(project_status_lines(&effective.cwd).await);
     let reply = lines.join("\n");
+    let locale = bridge.display_locale_for_scope(&scope).await;
+    let localized = larkline_i18n::localize_text(locale, &reply);
     let card = bridge.cards.panel_card(&PanelCardInput {
+        locale,
         title: "项目上下文",
-        markdown: &reply,
+        markdown: &localized,
         buttons: &[],
     });
     CommandOutcome::reply(reply).with_card(card)
@@ -694,6 +710,7 @@ async fn handle_project(bridge: &Arc<CoreRuntime>, message: &InboundMessage) -> 
 
 async fn handle_diff(bridge: &Arc<CoreRuntime>, message: &InboundMessage) -> CommandOutcome {
     let scope = scope_key(message);
+    let locale = bridge.display_locale_for_scope(&scope).await;
     let effective = bridge.resolve_effective_settings(&scope, false).await;
     let cwd = effective.cwd;
     let branch = git_output(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
@@ -726,13 +743,16 @@ async fn handle_diff(bridge: &Arc<CoreRuntime>, message: &InboundMessage) -> Com
         lines.push(format!("```\n{cached}\n```"));
     }
     if diff.trim().is_empty() {
-        lines.push("没有未暂存的 diff。".to_string());
+        lines.push(larkline_i18n::localize_text(locale, "没有未暂存的 diff。"));
     } else {
         let (shown, truncated) = truncate_output(&diff, DIFF_LIMIT);
         lines.push("diff:".to_string());
         lines.push(format!("```diff\n{shown}\n```"));
         if truncated {
-            lines.push("（diff 较长，已截断；完整内容请在工作机运行 `git diff`。）".to_string());
+            lines.push(larkline_i18n::localize_text(
+                locale,
+                "（diff 较长，已截断；完整内容请在工作机运行 `git diff`。）",
+            ));
         }
     }
     if !diff.trim().is_empty() {
@@ -747,6 +767,7 @@ async fn handle_diff(bridge: &Arc<CoreRuntime>, message: &InboundMessage) -> Com
     }
     let reply = lines.join("\n");
     let card = bridge.cards.panel_card(&PanelCardInput {
+        locale,
         title: "Diff review",
         markdown: &reply,
         buttons: &[],
@@ -854,8 +875,13 @@ fn render_tool_card(
     status: &str,
     body: &str,
     running: bool,
+    locale: larkline_i18n::DisplayLocale,
 ) -> crate::domain::card::RenderedCard {
-    let mut markdown = format!("**{kind}** `{display}`\n状态：{status}\n");
+    let status = larkline_i18n::localize_text(locale, status);
+    let mut markdown = format!(
+        "**{kind}** `{display}`\n{}：{status}\n",
+        larkline_i18n::localize_text(locale, "状态")
+    );
     if !body.trim().is_empty() {
         markdown.push_str("```\n");
         markdown.push_str(body.trim());
@@ -868,6 +894,7 @@ fn render_tool_card(
     };
     let title = format!("{kind} · {display}");
     cards.panel_card(&PanelCardInput {
+        locale,
         title: &title,
         markdown: &markdown,
         buttons: &buttons,
@@ -930,7 +957,18 @@ async fn handle_tool_command(
     let chat_id = message.chat_id.0.clone();
     let source = message.message_id.0.clone();
     let kind = kind.to_string();
-    let initial = render_tool_card(&cards, &tokens, &scope, &kind, &display, "运行中", "", true);
+    let locale = bridge.display_locale_for_scope(&scope).await;
+    let initial = render_tool_card(
+        &cards,
+        &tokens,
+        &scope,
+        &kind,
+        &display,
+        "运行中",
+        "",
+        true,
+        locale,
+    );
     let initial_id = crate::application::reply::send_card(
         &*transport,
         &scope,
@@ -949,6 +987,7 @@ async fn handle_tool_command(
     let handle = tokio::spawn(async move {
         let kind = kind_for_task;
         let display = display_for_task;
+        let locale = locale;
         let mut message_id = initial_id;
         let mut child = match TokioCommand::new(&program)
             .args(&args)
@@ -970,6 +1009,7 @@ async fn handle_tool_command(
                     "失败",
                     &markdown,
                     false,
+                    locale,
                 );
                 if let Some(id) = message_id.as_deref() {
                     let _ = transport.update_card_message(id, &card).await;
@@ -1042,6 +1082,7 @@ async fn handle_tool_command(
                     status_label,
                     &shown,
                     status.is_none() && !timed_out,
+                    locale,
                 );
                 if let Some(id) = message_id.as_deref() {
                     if transport.update_card_message(id, &card).await.is_err()
@@ -1139,6 +1180,7 @@ async fn handle_tool_command(
             &status_line,
             &body,
             false,
+            locale,
         );
         if let Some(id) = message_id.as_deref() {
             let _ = transport.update_card_message(id, &card).await;
@@ -1389,6 +1431,8 @@ pub(crate) async fn handle_card_action(
     action: &str,
     value: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<String> {
+    let locale = bridge.display_locale_for_scope(scope).await;
+    let l = |s: String| larkline_i18n::localize_text(locale, &s);
     let group_id = value.get("group_id").and_then(serde_json::Value::as_str)?;
     let group = bridge
         .task_groups
@@ -1397,22 +1441,22 @@ pub(crate) async fn handle_card_action(
         .get(group_id)
         .cloned()?;
     if group.scope != scope {
-        return Some("任务组不属于当前会话。".to_string());
+        return Some(l("任务组不属于当前会话。".to_string()));
     }
     match action {
         "task_cancel" => {
             let cancelled = cancel_group_tasks(bridge, &group).await;
-            Some(format!(
+            Some(l(format!(
                 "已取消任务组 `{}`（{} 个子任务）。",
                 group.id, cancelled
-            ))
+            )))
         }
         "task_retry" => match retry_task_group(bridge, &group).await {
-            Ok(created) => Some(format!(
+            Ok(created) => Some(l(format!(
                 "已重新提交任务组 `{}` 为 `{}`。",
                 group.id, created.id
-            )),
-            Err(error) => Some(format!("重试任务失败：{error}")),
+            ))),
+            Err(error) => Some(l(format!("重试任务失败：{error}"))),
         },
         "task_apply" => {
             let task_id = value
@@ -1431,11 +1475,11 @@ pub(crate) async fn handle_card_action(
                     &group_clone.scope,
                     &group_clone.chat_id,
                     group_clone.source_message_id.as_deref(),
-                    result,
+                    larkline_i18n::localize_text(locale, &result),
                 )
                 .await;
             });
-            Some(format!("已提交应用任务 `{task_id}`。"))
+            Some(l(format!("已提交应用任务 `{task_id}`。")))
         }
         "task_revert" => {
             let task_id = value
@@ -1454,11 +1498,11 @@ pub(crate) async fn handle_card_action(
                     &group_clone.scope,
                     &group_clone.chat_id,
                     group_clone.source_message_id.as_deref(),
-                    result,
+                    larkline_i18n::localize_text(locale, &result),
                 )
                 .await;
             });
-            Some(format!("已提交丢弃任务 `{task_id}`。"))
+            Some(l(format!("已提交丢弃任务 `{task_id}`。")))
         }
         _ => None,
     }

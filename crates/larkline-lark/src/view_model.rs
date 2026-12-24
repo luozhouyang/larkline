@@ -14,6 +14,7 @@ use larkline_core::domain::view_model::{
     ConversationStatus, ConversationView, InteractionView, MessagePart, ToolView, ToolViewStatus,
     UsageView,
 };
+use larkline_i18n::{DisplayLocale, localize_text};
 use larkline_kernel::domain::card::RenderedCard;
 use larkline_kernel::domain::interaction::{InteractionPayload, InteractionStatus};
 use larkline_kernel::domain::{ContentBlock, MessageRole};
@@ -86,7 +87,8 @@ fn render_adaptive_card(
     } else {
         options.max_bytes
     };
-    let title = conversation_title(view);
+    let locale = options.locale;
+    let title = localize_text(locale, &conversation_title(view));
     let summary = options.summary_override.as_deref().unwrap_or(&title);
 
     let mut last = Value::Null;
@@ -100,7 +102,7 @@ fn render_adaptive_card(
         }
         last = card;
     }
-    into_rendered_card(trim_answer_text(last, cap))
+    into_rendered_card(trim_answer_text(last, cap, options.locale))
 }
 
 /// Render the lightweight markdown reply card for `MessageReplyMode::Markdown`.
@@ -220,6 +222,7 @@ fn build_elements(
     markdown_mode: bool,
 ) -> Vec<Value> {
     let mut elements = Vec::new();
+    let locale = options.locale;
     let expanded = view.status.is_active();
 
     if options.show_reasoning
@@ -237,9 +240,13 @@ fn build_elements(
         }
         if !thinking.is_empty() {
             elements.push(collapsible_panel(
-                "💭 思考过程",
+                localize_text(locale, "💭 思考过程"),
                 expanded,
-                vec![markdown(truncate_section(&thinking.join("\n\n"), limit))],
+                vec![markdown(truncate_section(
+                    &thinking.join("\n\n"),
+                    limit,
+                    locale,
+                ))],
             ));
         }
     }
@@ -248,10 +255,11 @@ fn build_elements(
         let compact = policy.tools_mode == ToolsMode::Compact;
         let mut lines = Vec::with_capacity(view.tools.len());
         for tool in &view.tools {
-            lines.push(render_tool(tool, compact));
+            lines.push(render_tool(tool, compact, locale));
         }
+        let count = view.tools.len().to_string();
         elements.push(collapsible_panel(
-            format!("🔧 工具调用（{}）", view.tools.len()),
+            larkline_i18n::t(locale, "card.tool_calls", &[("count", &count)]),
             expanded,
             vec![markdown(lines.join("\n\n"))],
         ));
@@ -262,13 +270,13 @@ fn build_elements(
         for part in &message.parts {
             match part {
                 MessagePart::Text { text } if !text.trim().is_empty() => {
-                    answers.push(with_role(message.role, text));
+                    answers.push(with_role(message.role, text, locale));
                 }
                 MessagePart::Content { block } => {
-                    if let Some(rendered) = content_block_text(block)
+                    if let Some(rendered) = content_block_text(block, locale)
                         && !rendered.trim().is_empty()
                     {
-                        answers.push(with_role(message.role, &rendered));
+                        answers.push(with_role(message.role, &rendered, locale));
                     }
                 }
                 _ => {}
@@ -280,7 +288,7 @@ fn build_elements(
         let content = if markdown_mode {
             joined
         } else {
-            format!("**回答**\n{joined}")
+            format!("{}\n{joined}", localize_text(locale, "**回答**"))
         };
         let mut element = markdown(truncate_chars(&content, MAX_CARD_TEXT_CHARS));
         if let Some(id) = options
@@ -294,9 +302,9 @@ fn build_elements(
     }
 
     if let Some(plan) = &view.plan {
-        let mut lines = vec!["**计划**".to_string()];
+        let mut lines = vec![localize_text(locale, "**计划**")];
         if plan.steps.is_empty() {
-            lines.push("（暂无步骤）".to_string());
+            lines.push(localize_text(locale, "（暂无步骤）"));
         }
         for step in &plan.steps {
             let marker = match step.status.as_str() {
@@ -312,9 +320,9 @@ fn build_elements(
     }
 
     if let Some(diff) = &view.diff {
-        let mut lines = vec!["**变更**".to_string()];
+        let mut lines = vec![localize_text(locale, "**变更**")];
         if diff.files.is_empty() {
-            lines.push("（无文件变更）".to_string());
+            lines.push(localize_text(locale, "（无文件变更）"));
         }
         for file in &diff.files {
             let added = file.new_text.lines().count();
@@ -332,19 +340,23 @@ fn build_elements(
     }
 
     if !markdown_mode && view.usage.has_data() {
-        elements.push(markdown(format!("**用量**\n{}", render_usage(&view.usage))));
+        elements.push(markdown(format!(
+            "{}\n{}",
+            localize_text(locale, "**用量**"),
+            render_usage(&view.usage, locale)
+        )));
     }
 
     if !view.interactions.is_empty() {
-        let mut lines = vec!["**交互**".to_string()];
+        let mut lines = vec![localize_text(locale, "**交互**")];
         for interaction in &view.interactions {
-            lines.push(render_interaction(interaction));
+            lines.push(render_interaction(interaction, locale));
         }
         elements.push(markdown(lines.join("\n")));
     }
 
     if !view.notices.is_empty() {
-        let mut lines = vec!["**提示**".to_string()];
+        let mut lines = vec![localize_text(locale, "**提示**")];
         for notice in &view.notices {
             lines.push(format!("- {notice}"));
         }
@@ -352,11 +364,15 @@ fn build_elements(
     }
 
     if let Some(error) = &view.error {
-        elements.push(markdown(format!("**错误**\n{}", error.message)));
+        elements.push(markdown(format!(
+            "{}\n{}",
+            localize_text(locale, "**错误**"),
+            error.message
+        )));
     }
 
     if view.is_empty() {
-        elements.push(notation(empty_state_text(view.status).to_string()));
+        elements.push(notation(empty_state_text(view.status, locale)));
     }
 
     let metadata_note = policy
@@ -369,10 +385,10 @@ fn build_elements(
 
     if view.status.is_active() {
         if policy.shows_streaming_footer && !metadata_carries_status {
-            elements.push(notation(streaming_state_text(view.status).to_string()));
+            elements.push(notation(streaming_state_text(view.status, locale)));
         }
     } else if view.status.is_terminal() && !metadata_carries_status {
-        let footer = terminal_state_text(view.status);
+        let footer = terminal_state_text(view.status, locale);
         elements.push(notation(if markdown_mode {
             footer.to_string()
         } else {
@@ -388,7 +404,7 @@ fn build_elements(
     if view.status.is_active()
         && let Some(value) = &options.stop_value
     {
-        elements.push(stop_button(value.clone()));
+        elements.push(stop_button(value.clone(), locale));
     }
 
     if let Some(note) = options.trailing_note.as_deref() {
@@ -400,7 +416,7 @@ fn build_elements(
     }
 
     if elements.is_empty() {
-        elements.push(notation("（暂无内容）"));
+        elements.push(notation(localize_text(locale, "（暂无内容）")));
     }
     elements
 }
@@ -431,56 +447,59 @@ fn notation(content: impl Into<String>) -> Value {
     })
 }
 
-fn stop_button(value: Value) -> Value {
+fn stop_button(value: Value, locale: DisplayLocale) -> Value {
     json!({
         "tag": "button",
-        "text": { "tag": "plain_text", "content": "⏹ 终止" },
+        "text": { "tag": "plain_text", "content": localize_text(locale, "⏹ 终止") },
         "type": "danger",
         "behaviors": [{ "type": "callback", "value": value }]
     })
 }
 
-fn empty_state_text(status: ConversationStatus) -> &'static str {
-    match status {
+fn empty_state_text(status: ConversationStatus, locale: DisplayLocale) -> String {
+    let text = match status {
         ConversationStatus::Running => "⏳ 正在等待模型响应…",
         ConversationStatus::WaitingForInteraction => "⏳ 等待用户处理交互…",
         ConversationStatus::Completed => "（未返回内容）",
         ConversationStatus::Failed => "❌ 运行失败，未返回内容",
         ConversationStatus::Cancelled => "⏹ 已取消，未返回内容",
         ConversationStatus::Idle => "（暂无内容）",
-    }
+    };
+    localize_text(locale, text)
 }
 
-fn streaming_state_text(status: ConversationStatus) -> &'static str {
-    match status {
+fn streaming_state_text(status: ConversationStatus, locale: DisplayLocale) -> String {
+    let text = match status {
         ConversationStatus::WaitingForInteraction => "⏳ 等待用户处理交互…",
         _ => "⏳ 正在生成…",
-    }
+    };
+    localize_text(locale, text)
 }
 
-fn terminal_state_text(status: ConversationStatus) -> &'static str {
-    match status {
+fn terminal_state_text(status: ConversationStatus, locale: DisplayLocale) -> String {
+    let text = match status {
         ConversationStatus::Completed => "✅ 已完成",
         ConversationStatus::Failed => "❌ 运行失败",
         ConversationStatus::Cancelled => "⏹ 已取消",
         _ => "",
-    }
+    };
+    localize_text(locale, text)
 }
 
-fn with_role(role: MessageRole, content: &str) -> String {
+fn with_role(role: MessageRole, content: &str, locale: DisplayLocale) -> String {
     match role {
         MessageRole::Assistant => content.to_string(),
-        MessageRole::User => format!("**用户**\n{content}"),
-        MessageRole::System => format!("**系统**\n{content}"),
-        MessageRole::Tool => format!("**工具**\n{content}"),
+        MessageRole::User => format!("{}\n{content}", localize_text(locale, "**用户**")),
+        MessageRole::System => format!("{}\n{content}", localize_text(locale, "**系统**")),
+        MessageRole::Tool => format!("{}\n{content}", localize_text(locale, "**工具**")),
     }
 }
 
-fn render_tool(tool: &ToolView, compact: bool) -> String {
+fn render_tool(tool: &ToolView, compact: bool, locale: DisplayLocale) -> String {
     let (icon, status) = match tool.status {
-        ToolViewStatus::Running => ("⏳", "运行中"),
-        ToolViewStatus::Completed => ("✅", "完成"),
-        ToolViewStatus::Error => ("❌", "失败"),
+        ToolViewStatus::Running => ("⏳", localize_text(locale, "运行中")),
+        ToolViewStatus::Completed => ("✅", localize_text(locale, "完成")),
+        ToolViewStatus::Error => ("❌", localize_text(locale, "失败")),
     };
     let name = single_line(&tool.name, 80);
     let mut out = format!("**{icon} {name}**");
@@ -499,17 +518,29 @@ fn render_tool(tool: &ToolView, compact: bool) -> String {
         MAX_INPUT_CHARS
     };
     if let Some((input, lang)) = tool_input_code(tool, input_limit, compact) {
-        out.push_str(&format!("\n**输入**\n{}", fenced_code(&input, lang)));
+        out.push_str(&format!(
+            "\n{}\n{}",
+            localize_text(locale, "**输入**"),
+            fenced_code(&input, lang)
+        ));
     }
     let output_limit = if compact {
         COMPACT_OUTPUT_CHARS
     } else {
         MAX_OUTPUT_CHARS
     };
-    if let Some((output, lang)) = tool_output_code(tool, output_limit, compact) {
-        out.push_str(&format!("\n**输出**\n{}", fenced_code(&output, lang)));
+    if let Some((output, lang)) = tool_output_code(tool, output_limit, compact, locale) {
+        out.push_str(&format!(
+            "\n{}\n{}",
+            localize_text(locale, "**输出**"),
+            fenced_code(&output, lang)
+        ));
     } else if tool.is_error {
-        out.push_str("\n**输出**\n```plain_text\n执行失败\n```");
+        out.push_str(&format!(
+            "\n{}\n```plain_text\n{}\n```",
+            localize_text(locale, "**输出**"),
+            localize_text(locale, "执行失败")
+        ));
     }
     out
 }
@@ -563,6 +594,7 @@ fn tool_output_code(
     tool: &ToolView,
     max_chars: usize,
     compact: bool,
+    locale: DisplayLocale,
 ) -> Option<(String, &'static str)> {
     let mut rendered = Vec::new();
     let mut only_json = true;
@@ -570,7 +602,7 @@ fn tool_output_code(
         match block {
             ContentBlock::Json { value } => rendered.push(format_json_pretty(value)),
             other => {
-                if let Some(text) = content_block_text(other)
+                if let Some(text) = content_block_text(other, locale)
                     && !text.trim().is_empty()
                 {
                     only_json = false;
@@ -618,49 +650,61 @@ fn fenced_code(content: &str, lang: &str) -> String {
     format!("{fence}{lang}\n{content}\n{fence}")
 }
 
-fn render_usage(usage: &UsageView) -> String {
+fn render_usage(usage: &UsageView, locale: DisplayLocale) -> String {
     let mut parts = Vec::new();
     if let Some(value) = usage.input_tokens {
-        parts.push(format!("输入 {value}"));
+        parts.push(format!("{} {value}", localize_text(locale, "输入")));
     }
     if let Some(value) = usage.output_tokens {
-        parts.push(format!("输出 {value}"));
+        parts.push(format!("{} {value}", localize_text(locale, "输出")));
     }
     if let Some(value) = usage.cached_input_tokens {
-        parts.push(format!("缓存 {value}"));
+        parts.push(format!("{} {value}", localize_text(locale, "缓存")));
     }
     if let Some(value) = usage.reasoning_output_tokens {
-        parts.push(format!("推理 {value}"));
+        parts.push(format!("{} {value}", localize_text(locale, "推理")));
     }
     if let Some(cost) = usage.cost_usd {
-        parts.push(format!("费用 ${cost:.4}"));
+        parts.push(format!("{} ${cost:.4}", localize_text(locale, "费用")));
     }
     parts.join(" · ")
 }
 
-fn render_interaction(interaction: &InteractionView) -> String {
-    let status = match interaction.status {
-        InteractionStatus::Pending => "⏳ 等待中",
-        InteractionStatus::Resolving => "⏳ 处理中",
-        InteractionStatus::Responded => "✅ 已响应",
-        InteractionStatus::Expired => "⌛ 已过期",
-        InteractionStatus::Cancelled => "⏹ 已取消",
-        InteractionStatus::Failed => "❌ 失败",
-    };
+fn render_interaction(interaction: &InteractionView, locale: DisplayLocale) -> String {
+    let status = localize_text(
+        locale,
+        match interaction.status {
+            InteractionStatus::Pending => "⏳ 等待中",
+            InteractionStatus::Resolving => "⏳ 处理中",
+            InteractionStatus::Responded => "✅ 已响应",
+            InteractionStatus::Expired => "⌛ 已过期",
+            InteractionStatus::Cancelled => "⏹ 已取消",
+            InteractionStatus::Failed => "❌ 失败",
+        },
+    );
     match &interaction.payload {
         InteractionPayload::Permission(request) => {
             let mut lines = vec![format!(
-                "- {status} **权限请求**：{}",
+                "- {status} {}: {}",
+                localize_text(locale, "**权限请求**"),
                 single_line(&request.title, 160)
             )];
             if let Some(description) = &request.description {
                 lines.push(format!("  {}", single_line(description, 240)));
             }
             if let Some(resource) = &request.resource {
-                lines.push(format!("  资源：`{}`", single_line(resource, 160)));
+                lines.push(format!(
+                    "  {}: `{}`",
+                    localize_text(locale, "资源"),
+                    single_line(resource, 160)
+                ));
             }
             if let Some(command) = &request.command {
-                lines.push(format!("  命令：`{}`", single_line(command, 160)));
+                lines.push(format!(
+                    "  {}: `{}`",
+                    localize_text(locale, "命令"),
+                    single_line(command, 160)
+                ));
             }
             if !request.options.is_empty() {
                 let labels = request
@@ -669,13 +713,14 @@ fn render_interaction(interaction: &InteractionView) -> String {
                     .map(|option| option.label.as_str())
                     .collect::<Vec<_>>()
                     .join(" / ");
-                lines.push(format!("  选项：{labels}"));
+                lines.push(format!("  {}: {labels}", localize_text(locale, "选项")));
             }
             lines.join("\n")
         }
         InteractionPayload::Question(request) => {
             let mut lines = vec![format!(
-                "- {status} **用户提问**：{}",
+                "- {status} {}: {}",
+                localize_text(locale, "**用户提问**"),
                 single_line(&request.title, 160)
             )];
             for question in &request.questions {
@@ -689,7 +734,7 @@ fn render_interaction(interaction: &InteractionView) -> String {
                     lines.push(format!("  - {}", single_line(&question.question, 200)));
                 } else {
                     lines.push(format!(
-                        "  - {}（{}）",
+                        "  - {} ({})",
                         single_line(&question.question, 200),
                         labels
                     ));
@@ -700,15 +745,21 @@ fn render_interaction(interaction: &InteractionView) -> String {
     }
 }
 
-fn content_block_text(block: &ContentBlock) -> Option<String> {
+fn content_block_text(block: &ContentBlock, locale: DisplayLocale) -> Option<String> {
     match block {
         ContentBlock::Text { text } => Some(text.clone()),
         ContentBlock::Image { alt, .. } => Some(match alt {
-            Some(alt) if !alt.is_empty() => format!("[图片：{alt}]"),
-            _ => "[图片]".to_string(),
+            Some(alt) if !alt.is_empty() => {
+                format!("{}: {alt}]", localize_text(locale, "[图片"))
+            }
+            _ => localize_text(locale, "[图片]"),
         }),
-        ContentBlock::Resource { uri, .. } => Some(format!("[资源] {uri}")),
-        ContentBlock::File { name, .. } => Some(format!("[文件] {name}")),
+        ContentBlock::Resource { uri, .. } => {
+            Some(format!("{} {uri}", localize_text(locale, "[资源]")))
+        }
+        ContentBlock::File { name, .. } => {
+            Some(format!("{} {name}", localize_text(locale, "[文件]")))
+        }
         ContentBlock::Json { value } => Some(format!(
             "`{}`",
             single_line(&value.to_string(), MAX_INPUT_CHARS)
@@ -737,14 +788,15 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
     }
 }
 
-fn truncate_section(value: &str, max_chars: usize) -> String {
+fn truncate_section(value: &str, max_chars: usize, locale: DisplayLocale) -> String {
     if value.chars().count() <= max_chars {
         value.to_string()
     } else {
-        let suffix_len = SECTION_TRUNCATION_SUFFIX.chars().count();
+        let suffix = localize_text(locale, SECTION_TRUNCATION_SUFFIX);
+        let suffix_len = suffix.chars().count();
         let keep = max_chars.saturating_sub(suffix_len);
         let mut out: String = value.chars().take(keep).collect();
-        out.push_str(SECTION_TRUNCATION_SUFFIX);
+        out.push_str(&suffix);
         out
     }
 }
@@ -760,7 +812,8 @@ fn json_len(value: &Value) -> usize {
 /// Plain markdown elements (answer blocks) are preferred; notation blocks
 /// (such as a pathological terminal notice) are only shrunk when nothing else
 /// remains. Buttons and note elements are never candidates.
-fn trim_answer_text(value: Value, cap: usize) -> Value {
+fn trim_answer_text(value: Value, cap: usize, locale: DisplayLocale) -> Value {
+    let suffix = localize_text(locale, CARD_TRUNCATION_SUFFIX);
     let mut value = value;
     for _ in 0..128 {
         let len = json_len(&value);
@@ -806,20 +859,14 @@ fn trim_answer_text(value: Value, cap: usize) -> Value {
         let overflow = len.saturating_sub(cap);
         let already_suffixed = elements[index]["content"]
             .as_str()
-            .is_some_and(|content| content.ends_with(CARD_TRUNCATION_SUFFIX));
-        let reserve = if already_suffixed {
-            0
-        } else {
-            CARD_TRUNCATION_SUFFIX.len()
-        };
+            .is_some_and(|content| content.ends_with(&suffix));
+        let reserve = if already_suffixed { 0 } else { suffix.len() };
         let drop_chars = ((overflow + reserve) / 3).max(1) + 1;
         let content = elements[index]["content"].as_str().unwrap_or_default();
-        let body = content
-            .strip_suffix(CARD_TRUNCATION_SUFFIX)
-            .unwrap_or(content);
+        let body = content.strip_suffix(&suffix).unwrap_or(content);
         let keep = body.chars().count().saturating_sub(drop_chars);
         let mut next: String = body.chars().take(keep).collect();
-        next.push_str(CARD_TRUNCATION_SUFFIX);
+        next.push_str(&suffix);
         elements[index]["content"] = Value::String(next);
     }
     value
@@ -1271,5 +1318,70 @@ mod tests {
     #[test]
     fn visible_sections_helper_detects_content() {
         assert!(has_visible_sections(&rich_view()));
+    }
+}
+
+#[cfg(test)]
+mod english_tests {
+    use super::*;
+    use larkline_core::domain::view_model::{MessageStatus, MessageView};
+    use larkline_kernel::domain::ids::{AgentSessionRecordId, SessionId};
+
+    #[test]
+    fn english_conversation_card_uses_english_section_labels() {
+        let mut view = ConversationView::new(
+            SessionId::new("sess-en"),
+            AgentSessionRecordId::new("agent-en"),
+        );
+        view.status = ConversationStatus::Completed;
+        view.messages.push(MessageView {
+            id: "m1".into(),
+            role: MessageRole::Assistant,
+            parts: vec![
+                MessagePart::Thinking {
+                    text: "consider tests".into(),
+                },
+                MessagePart::Text {
+                    text: "final answer".into(),
+                },
+            ],
+            status: MessageStatus::Completed,
+            created_at: None,
+            completed_at: None,
+        });
+        view.tools.push(ToolView {
+            id: "t1".into(),
+            name: "bash".into(),
+            title: Some("Run tests".into()),
+            kind: Some("command".into()),
+            input: serde_json::json!({"command": "cargo test"}),
+            locations: vec![],
+            status: ToolViewStatus::Completed,
+            output: vec![ContentBlock::text("ok")],
+            is_error: false,
+            started_at: serde_json::from_value(serde_json::json!("2023-11-14T22:13:20Z")).unwrap(),
+            completed_at: Some(
+                serde_json::from_value(serde_json::json!("2023-11-14T22:13:21Z")).unwrap(),
+            ),
+        });
+        let options = CardRenderOptions {
+            locale: larkline_i18n::DisplayLocale::En,
+            metadata_note: Some(
+                "Claude Code · ✅ Completed · 1.2s · Model: demo · effort: high · Output: 10 tokens"
+                    .into(),
+            ),
+            stop_value: None,
+            ..CardRenderOptions::default()
+        };
+        let card = render_conversation_card(&view, &options);
+        let text = serde_json::to_string(card.as_value()).unwrap();
+        assert!(text.contains("💭 Thinking"), "{text}");
+        assert!(text.contains("🔧 Tool calls"), "{text}");
+        assert!(text.contains("Tool calls (1)"), "{text}");
+        assert!(text.contains("Run tests"), "{text}");
+        assert!(!text.contains("思考过程"), "{text}");
+        assert!(!text.contains("工具调用"), "{text}");
+        assert!(!text.contains("**输入**"), "{text}");
+        assert!(!text.contains("**输出**"), "{text}");
     }
 }

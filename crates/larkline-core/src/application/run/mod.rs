@@ -896,37 +896,53 @@ fn card_reasoning(profile: &ProfileConfig) -> bool {
     profile.reasoning_display() != ReasoningDisplay::Off
 }
 
-fn text_render_options(profile: &ProfileConfig) -> TextRenderOptions {
+fn text_render_options(
+    profile: &ProfileConfig,
+    locale: larkline_i18n::DisplayLocale,
+) -> TextRenderOptions {
     TextRenderOptions {
         format: TextFormat::Plain,
         show_tool_calls: profile.show_tool_calls(),
         reasoning: profile.reasoning_display() == ReasoningDisplay::Inline,
+        locale,
         ..TextRenderOptions::default()
     }
 }
 
-fn markdown_render_options(profile: &ProfileConfig) -> TextRenderOptions {
+fn markdown_render_options(
+    profile: &ProfileConfig,
+    locale: larkline_i18n::DisplayLocale,
+) -> TextRenderOptions {
     TextRenderOptions {
         format: TextFormat::Markdown,
         show_tool_calls: profile.show_tool_calls(),
         reasoning: profile.reasoning_display() == ReasoningDisplay::Inline,
+        locale,
         ..TextRenderOptions::default()
     }
 }
 
-fn text_final_body(profile: &ProfileConfig, view: &ConversationView) -> String {
-    let body = render_conversation_text(view, &text_render_options(profile));
+fn text_final_body(
+    profile: &ProfileConfig,
+    view: &ConversationView,
+    locale: larkline_i18n::DisplayLocale,
+) -> String {
+    let body = render_conversation_text(view, &text_render_options(profile, locale));
     if body.trim().is_empty() {
-        "（没有输出）".to_string()
+        larkline_i18n::localize_text(locale, "（没有输出）")
     } else {
         body
     }
 }
 
-fn markdown_final_body(profile: &ProfileConfig, view: &ConversationView) -> String {
-    let body = render_conversation_text(view, &markdown_render_options(profile));
+fn markdown_final_body(
+    profile: &ProfileConfig,
+    view: &ConversationView,
+    locale: larkline_i18n::DisplayLocale,
+) -> String {
+    let body = render_conversation_text(view, &markdown_render_options(profile, locale));
     if body.trim().is_empty() {
-        "（没有输出）".to_string()
+        larkline_i18n::localize_text(locale, "（没有输出）")
     } else {
         body
     }

@@ -4,6 +4,8 @@
 //! renderer show compact collapsible sections instead of a single long text
 //! wall, while the plain-text fallback stays short.
 
+use larkline_i18n::{DisplayLocale, localize_text};
+
 use crate::application::presentation::cards::{HelpCardEntry, HelpCardInput, HelpCardSection};
 
 fn entry(command: &str, usage: &str, description: &str) -> HelpCardEntry {
@@ -15,8 +17,8 @@ fn entry(command: &str, usage: &str, description: &str) -> HelpCardEntry {
 }
 
 /// Structured command reference used by `/help`.
-pub(crate) fn help_card_input() -> HelpCardInput {
-    HelpCardInput {
+pub(crate) fn help_card_input(locale: DisplayLocale) -> HelpCardInput {
+    let mut input = HelpCardInput {
         title: "Larkline 命令帮助".to_string(),
         subtitle: "点击分类展开或收起。群聊中请使用 `@机器人 /命令`；管理类命令需要管理员权限。"
             .to_string(),
@@ -84,6 +86,7 @@ pub(crate) fn help_card_input() -> HelpCardInput {
                 expanded: false,
                 entries: vec![
                     entry("/config", "[set ...]", "查看或修改机器人级回复偏好"),
+                    entry("/lang", "[zh|en|reset]", "查看或设置当前会话展示语言"),
                     entry("/doctor", "[echo]", "运行自检"),
                     entry("/account", "", "显示当前应用信息"),
                     entry("/doc", "", "查看云文档评论说明"),
@@ -102,7 +105,23 @@ pub(crate) fn help_card_input() -> HelpCardInput {
             "与 larkline 同名的 `/...` 斜杠命令会优先由 larkline 处理；其他 `/` 开头消息会透传给 OpenCode。"
                 .to_string(),
         ],
+        locale,
+    };
+    if locale != DisplayLocale::Zh {
+        input.title = localize_text(locale, &input.title);
+        input.subtitle = localize_text(locale, &input.subtitle);
+        for section in &mut input.sections {
+            section.title = localize_text(locale, &section.title);
+            for entry in &mut section.entries {
+                entry.description = localize_text(locale, &entry.description);
+                entry.usage = localize_text(locale, &entry.usage);
+            }
+        }
+        for note in &mut input.notes {
+            *note = localize_text(locale, note);
+        }
     }
+    input
 }
 
 /// Short text only used when the help card cannot be sent.

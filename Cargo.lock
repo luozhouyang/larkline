@@ -1405,6 +1405,7 @@ dependencies = [
  "larkline-agent",
  "larkline-comments",
  "larkline-core",
+ "larkline-i18n",
  "larkline-kernel",
  "larkline-lark",
  "larkline-meeting",
@@ -1443,6 +1444,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "larkline-i18n",
  "larkline-kernel",
  "serde",
  "serde_json",
@@ -1454,10 +1456,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "larkline-i18n"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "larkline-kernel"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "larkline-i18n",
  "serde",
  "serde_json",
  "thiserror",
@@ -1474,6 +1485,7 @@ dependencies = [
  "lark-channel",
  "larkline-comments",
  "larkline-core",
+ "larkline-i18n",
  "larkline-kernel",
  "larkline-meeting",
  "reqwest",

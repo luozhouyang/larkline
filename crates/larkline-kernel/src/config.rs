@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 
+use larkline_i18n::DisplayLocale;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -325,6 +326,9 @@ pub struct Preferences {
     /// Legacy per-profile default model, superseded by `defaults.model`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Profile-level display language. Defaults to Chinese when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_locale: Option<DisplayLocale>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -351,6 +355,7 @@ impl Default for Preferences {
             cleanup_on_startup: None,
             wal_warn_bytes: None,
             model: None,
+            display_locale: None,
             extra: Map::new(),
         }
     }
@@ -518,6 +523,14 @@ impl ProfileConfig {
             .as_ref()
             .and_then(|p| p.show_tool_calls)
             .unwrap_or(true)
+    }
+
+    /// Effective display language for this profile; unset defaults to Chinese.
+    pub fn display_locale(&self) -> DisplayLocale {
+        self.preferences
+            .as_ref()
+            .and_then(|p| p.display_locale)
+            .unwrap_or_default()
     }
 
     /// COT process-message mode, defaulting to off (TS `getCotMessages`).

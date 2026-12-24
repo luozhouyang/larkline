@@ -1128,7 +1128,12 @@ impl CardRenderer for TestCards {
     fn permission_card(&self, _input: &PermissionCardInput<'_>) -> CoreRenderedCard {
         empty_card()
     }
-    fn permission_decided_card(&self, _title: &str, _status: &str) -> CoreRenderedCard {
+    fn permission_decided_card(
+        &self,
+        _locale: larkline_i18n::DisplayLocale,
+        _title: &str,
+        _status: &str,
+    ) -> CoreRenderedCard {
         empty_card()
     }
     fn question_card(&self, _input: &QuestionCardInput<'_>) -> CoreRenderedCard {
@@ -1136,6 +1141,7 @@ impl CardRenderer for TestCards {
     }
     fn question_decided_card(
         &self,
+        _locale: larkline_i18n::DisplayLocale,
         _status: &str,
         _answers: &[(String, String)],
     ) -> CoreRenderedCard {
@@ -1169,7 +1175,11 @@ impl CardRenderer for TestCards {
     ) -> CoreRenderedCard {
         empty_card()
     }
-    fn new_session_cancelled_card(&self, _message: &str) -> CoreRenderedCard {
+    fn new_session_cancelled_card(
+        &self,
+        _locale: larkline_i18n::DisplayLocale,
+        _message: &str,
+    ) -> CoreRenderedCard {
         empty_card()
     }
     fn panel_card(&self, _input: &PanelCardInput<'_>) -> CoreRenderedCard {

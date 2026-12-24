@@ -1,5 +1,7 @@
 //! Plain-text and Markdown rendering for unified conversation views.
 
+use larkline_i18n::{DisplayLocale, localize_text};
+
 use super::view_model::{ConversationStatus, ConversationView, ToolViewStatus};
 
 pub const DEFAULT_REASONING_MAX_CHARS: usize = 3_000;
@@ -20,6 +22,7 @@ pub struct TextRenderOptions {
     pub reasoning: bool,
     pub reasoning_max_chars: usize,
     pub max_chars: usize,
+    pub locale: DisplayLocale,
 }
 
 impl Default for TextRenderOptions {
@@ -30,6 +33,7 @@ impl Default for TextRenderOptions {
             reasoning: false,
             reasoning_max_chars: DEFAULT_REASONING_MAX_CHARS,
             max_chars: DEFAULT_TEXT_MAX_CHARS,
+            locale: DisplayLocale::Zh,
         }
     }
 }
@@ -50,19 +54,21 @@ impl TextRenderOptions {
 
 /// Render a conversation snapshot for a text/markdown IM message.
 pub fn render_conversation_text(view: &ConversationView, options: &TextRenderOptions) -> String {
+    let locale = options.locale;
     let mut sections = Vec::new();
     if options.reasoning {
         let reasoning = truncate_chars(view.reasoning_text().trim(), options.reasoning_max_chars);
         if !reasoning.is_empty() {
+            let label = localize_text(locale, "💭 思考过程");
             sections.push(match options.format {
-                TextFormat::Markdown => format!("> **💭 思考过程**\n{}", quote_lines(&reasoning)),
-                TextFormat::Plain => format!("💭 思考过程：\n{reasoning}"),
+                TextFormat::Markdown => format!("> **{label}**\n{}", quote_lines(&reasoning)),
+                TextFormat::Plain => format!("{label}：\n{reasoning}"),
             });
         }
     }
 
     if options.show_tool_calls && !view.tools.is_empty() {
-        let mut lines = vec!["🔧 **工具调用**".to_string()];
+        let mut lines = vec![format!("🔧 **{}**", localize_text(locale, "工具调用"))];
         for tool in &view.tools {
             let marker = match tool.status {
                 ToolViewStatus::Running => "⏳",
@@ -96,11 +102,15 @@ pub fn render_conversation_text(view: &ConversationView, options: &TextRenderOpt
         sections.push(format!("❌ {}", error.message));
     }
     match view.status {
-        ConversationStatus::Running => sections.push("⏳ 正在生成…".to_string()),
-        ConversationStatus::WaitingForInteraction => {
-            sections.push("⏳ 等待用户处理交互…".to_string())
+        ConversationStatus::Running => {
+            sections.push(localize_text(locale, "⏳ 正在生成…").to_string())
         }
-        ConversationStatus::Cancelled => sections.push("⏹ 已取消".to_string()),
+        ConversationStatus::WaitingForInteraction => {
+            sections.push(localize_text(locale, "⏳ 等待用户处理交互…").to_string())
+        }
+        ConversationStatus::Cancelled => {
+            sections.push(localize_text(locale, "⏹ 已取消").to_string())
+        }
         _ => {}
     }
 
@@ -114,11 +124,10 @@ pub fn render_conversation_text(view: &ConversationView, options: &TextRenderOpt
         return String::new();
     }
     if text.chars().count() > options.max_chars {
-        let keep = options
-            .max_chars
-            .saturating_sub(TRUNCATION_SUFFIX.chars().count());
+        let suffix = localize_text(locale, TRUNCATION_SUFFIX);
+        let keep = options.max_chars.saturating_sub(suffix.chars().count());
         let mut capped: String = text.chars().take(keep).collect();
-        capped.push_str(TRUNCATION_SUFFIX);
+        capped.push_str(&suffix);
         return capped;
     }
     text
