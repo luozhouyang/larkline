@@ -254,7 +254,7 @@ fn build_elements(
         elements.push(collapsible_panel(
             format!("🔧 工具调用（{}）", view.tools.len()),
             expanded,
-            vec![markdown(lines.join("\n"))],
+            vec![markdown(lines.join("\n\n"))],
         ));
     }
 
@@ -483,38 +483,140 @@ fn render_tool(tool: &ToolView, compact: bool) -> String {
         ToolViewStatus::Completed => ("✅", "完成"),
         ToolViewStatus::Error => ("❌", "失败"),
     };
-    let mut out = format!(
-        "- {icon} **{}**（{status}）",
-        single_line(tool.display_name(), 120)
-    );
+    let name = single_line(&tool.name, 80);
+    let mut out = format!("**{icon} {name}**");
+    if let Some(title) = tool
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty() && *title != tool.name)
+    {
+        out.push_str(&format!(" · {}", single_line(title, 120)));
+    }
+    out.push_str(&format!(" · {status}"));
     let input_limit = if compact {
         COMPACT_INPUT_CHARS
     } else {
         MAX_INPUT_CHARS
     };
-    if let Some(input) = summarize_input(&tool.input, input_limit) {
-        out.push_str(&format!("\n  输入：`{input}`"));
+    if let Some((input, lang)) = tool_input_code(tool, input_limit, compact) {
+        out.push_str(&format!("\n**输入**\n{}", fenced_code(&input, lang)));
     }
     let output_limit = if compact {
         COMPACT_OUTPUT_CHARS
     } else {
         MAX_OUTPUT_CHARS
     };
-    if !tool.output.is_empty() {
-        let rendered: Vec<String> = tool
-            .output
-            .iter()
-            .filter_map(content_block_text)
-            .filter(|text| !text.is_empty())
-            .collect();
-        if !rendered.is_empty() {
-            let joined = rendered.join("\n");
-            out.push_str(&format!("\n  输出：{}", single_line(&joined, output_limit)));
-        }
+    if let Some((output, lang)) = tool_output_code(tool, output_limit, compact) {
+        out.push_str(&format!("\n**输出**\n{}", fenced_code(&output, lang)));
     } else if tool.is_error {
-        out.push_str("\n  输出：执行失败");
+        out.push_str("\n**输出**\n```plain_text\n执行失败\n```");
     }
     out
+}
+
+fn tool_input_code(
+    tool: &ToolView,
+    max_chars: usize,
+    compact: bool,
+) -> Option<(String, &'static str)> {
+    let (raw, lang) = match &tool.input {
+        Value::Null => return None,
+        Value::String(text) => (text.clone(), tool_input_lang(tool, false)),
+        Value::Object(map) => {
+            if let Some(command) = map
+                .get("command")
+                .or_else(|| map.get("cmd"))
+                .or_else(|| map.get("script"))
+                .and_then(Value::as_str)
+            {
+                (command.to_string(), "bash")
+            } else {
+                (format_json_pretty(&tool.input), tool_input_lang(tool, true))
+            }
+        }
+        other => (format_json_pretty(other), tool_input_lang(tool, true)),
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some((truncate_tool_code(trimmed, max_chars, compact), lang))
+}
+
+fn tool_input_lang(tool: &ToolView, is_json: bool) -> &'static str {
+    let name = tool.name.to_ascii_lowercase();
+    if name.contains("bash")
+        || name.contains("shell")
+        || name.contains("exec")
+        || name.contains("command")
+        || name.contains("terminal")
+    {
+        "bash"
+    } else if is_json {
+        "json"
+    } else {
+        "plain_text"
+    }
+}
+
+fn tool_output_code(
+    tool: &ToolView,
+    max_chars: usize,
+    compact: bool,
+) -> Option<(String, &'static str)> {
+    let mut rendered = Vec::new();
+    let mut only_json = true;
+    for block in &tool.output {
+        match block {
+            ContentBlock::Json { value } => rendered.push(format_json_pretty(value)),
+            other => {
+                if let Some(text) = content_block_text(other)
+                    && !text.trim().is_empty()
+                {
+                    only_json = false;
+                    rendered.push(text);
+                }
+            }
+        }
+    }
+    if rendered.is_empty() {
+        return None;
+    }
+    let joined = rendered.join("\n");
+    let trimmed = joined.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lang = if only_json { "json" } else { "plain_text" };
+    Some((truncate_tool_code(trimmed, max_chars, compact), lang))
+}
+
+fn format_json_pretty(value: &Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+}
+
+fn truncate_tool_code(value: &str, max_chars: usize, compact: bool) -> String {
+    if compact {
+        single_line(value, max_chars)
+    } else {
+        truncate_chars(value, max_chars)
+    }
+}
+
+fn fenced_code(content: &str, lang: &str) -> String {
+    let mut max_run = 0usize;
+    let mut run = 0usize;
+    for ch in content.chars() {
+        if ch == '`' {
+            run += 1;
+            max_run = max_run.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat((max_run + 1).max(3));
+    format!("{fence}{lang}\n{content}\n{fence}")
 }
 
 fn render_usage(usage: &UsageView) -> String {
@@ -612,14 +714,6 @@ fn content_block_text(block: &ContentBlock) -> Option<String> {
             "`{}`",
             single_line(&value.to_string(), MAX_INPUT_CHARS)
         )),
-    }
-}
-
-fn summarize_input(input: &Value, max_chars: usize) -> Option<String> {
-    match input {
-        Value::Null => None,
-        Value::String(text) => Some(single_line(text, max_chars)),
-        other => Some(single_line(&other.to_string(), max_chars)),
     }
 }
 
@@ -1089,6 +1183,59 @@ mod tests {
             })
             .expect("finished tools panel");
         assert_eq!(tools["expanded"], false);
+    }
+
+    #[test]
+    fn tool_calls_render_fenced_code_blocks() {
+        let mut view = base_view();
+        view.tools.push(ToolView {
+            id: "t-tool".into(),
+            name: "bash".into(),
+            title: Some("Run tests".into()),
+            kind: Some("command".into()),
+            input: json!({"command": "cargo test\n--all"}),
+            locations: vec![],
+            status: ToolViewStatus::Completed,
+            output: vec![ContentBlock::text("line one\nline two")],
+            is_error: false,
+            started_at: timestamp!(),
+            completed_at: Some(timestamp!()),
+        });
+        view.tools.push(ToolView {
+            id: "t-read".into(),
+            name: "read".into(),
+            title: None,
+            kind: Some("file".into()),
+            input: json!({"path": "src/lib.rs", "offset": 10}),
+            locations: vec![],
+            status: ToolViewStatus::Running,
+            output: vec![],
+            is_error: false,
+            started_at: timestamp!(),
+            completed_at: None,
+        });
+        let card = render_markdown_card(&view, &CardRenderOptions::default());
+        let elements = card.as_value()["body"]["elements"].as_array().unwrap();
+        let tools = elements
+            .iter()
+            .find(|element| {
+                element["header"]["title"]["content"]
+                    .as_str()
+                    .is_some_and(|title| title.starts_with("🔧 工具调用"))
+            })
+            .expect("tools panel");
+        let body = tools["elements"][0]["content"].as_str().unwrap();
+        assert!(body.contains("**✅ bash** · Run tests · 完成"), "{body}");
+        assert!(body.contains("```bash\ncargo test\n--all\n```"), "{body}");
+        assert!(
+            body.contains("```plain_text\nline one\nline two\n```"),
+            "{body}"
+        );
+        assert!(body.contains("**⏳ read** · 运行中"), "{body}");
+        assert!(
+            body.contains("```json\n{\n  \"path\": \"src/lib.rs\",\n  \"offset\": 10\n}\n```"),
+            "{body}"
+        );
     }
 
     #[test]
