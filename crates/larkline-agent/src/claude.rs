@@ -115,6 +115,7 @@ pub struct PendingClaudePermission {
 pub struct ClaudeStreamTranslator {
     current_message_id: Option<String>,
     partial_thinking_messages: HashSet<String>,
+    partial_text_messages: HashSet<String>,
     native_session_id: Option<String>,
     pending_permissions: HashMap<String, PendingClaudePermission>,
     pending_questions: HashMap<String, Value>,
@@ -320,22 +321,39 @@ impl ClaudeStreamTranslator {
                 let Some(delta) = event.get("delta").and_then(Value::as_object) else {
                     return;
                 };
-                if string_field(delta, "type").as_deref() != Some("thinking_delta") {
-                    return;
+                match string_field(delta, "type").as_deref() {
+                    Some("thinking_delta") => {
+                        let Some(text) = string_field(delta, "thinking") else {
+                            return;
+                        };
+                        if text.is_empty() {
+                            return;
+                        }
+                        if let Some(message_id) = &self.current_message_id {
+                            self.partial_thinking_messages.insert(message_id.clone());
+                        }
+                        out.push(AgentEvent::ThinkingDelta {
+                            message_id: self.current_message_id.clone(),
+                            text,
+                        });
+                    }
+                    Some("text_delta") => {
+                        let Some(text) = string_field(delta, "text") else {
+                            return;
+                        };
+                        if text.is_empty() {
+                            return;
+                        }
+                        if let Some(message_id) = &self.current_message_id {
+                            self.partial_text_messages.insert(message_id.clone());
+                        }
+                        out.push(AgentEvent::TextDelta {
+                            message_id: self.current_message_id.clone(),
+                            text,
+                        });
+                    }
+                    _ => {}
                 }
-                let Some(text) = string_field(delta, "thinking") else {
-                    return;
-                };
-                if text.is_empty() {
-                    return;
-                }
-                if let Some(message_id) = &self.current_message_id {
-                    self.partial_thinking_messages.insert(message_id.clone());
-                }
-                out.push(AgentEvent::ThinkingDelta {
-                    message_id: self.current_message_id.clone(),
-                    text,
-                });
             }
             _ => {}
         }
@@ -355,6 +373,13 @@ impl ClaudeStreamTranslator {
             };
             match string_field(block, "type").as_deref() {
                 Some("text") => {
+                    if message_id
+                        .as_ref()
+                        .map(|id| self.partial_text_messages.contains(id))
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
                     if let Some(text) = string_field(block, "text")
                         && !text.is_empty()
                     {
@@ -589,6 +614,87 @@ mod tests {
                     && usage.cached_input_tokens == Some(2)
         )));
         assert!(result.contains(&AgentEvent::TurnCompleted));
+    }
+
+    #[test]
+    fn streams_partial_text_without_duplicating_completed_message() {
+        let mut translator = ClaudeStreamTranslator::new();
+        let events = translator.translate(
+            &json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "message_start",
+                    "message": { "id": "m-stream" }
+                }
+            }),
+            &context(),
+        );
+        assert!(events.is_empty());
+
+        let thinking = translator.translate(
+            &json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": { "type": "thinking_delta", "thinking": "plan" }
+                }
+            }),
+            &context(),
+        );
+        assert!(matches!(
+            thinking.as_slice(),
+            [AgentEvent::ThinkingDelta { text, message_id }]
+                if text == "plan" && message_id.as_deref() == Some("m-stream")
+        ));
+
+        let first = translator.translate(
+            &json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "index": 1,
+                    "delta": { "type": "text_delta", "text": "hel" }
+                }
+            }),
+            &context(),
+        );
+        let second = translator.translate(
+            &json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "index": 1,
+                    "delta": { "type": "text_delta", "text": "lo" }
+                }
+            }),
+            &context(),
+        );
+        assert!(matches!(
+            first.as_slice(),
+            [AgentEvent::TextDelta { text, message_id }]
+                if text == "hel" && message_id.as_deref() == Some("m-stream")
+        ));
+        assert!(matches!(
+            second.as_slice(),
+            [AgentEvent::TextDelta { text, message_id }]
+                if text == "lo" && message_id.as_deref() == Some("m-stream")
+        ));
+
+        let completed = translator.translate(
+            &json!({
+                "type": "assistant",
+                "message": {
+                    "id": "m-stream",
+                    "content": [
+                        { "type": "thinking", "thinking": "plan" },
+                        { "type": "text", "text": "hello" }
+                    ]
+                }
+            }),
+            &context(),
+        );
+        assert!(completed.is_empty(), "{completed:?}");
     }
 
     #[test]
