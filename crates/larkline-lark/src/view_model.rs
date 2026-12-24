@@ -369,10 +369,7 @@ fn build_elements(
             .map(str::trim)
             .filter(|note| !note.is_empty())
     {
-        elements.push(json!({
-            "tag": "note",
-            "elements": [{ "tag": "plain_text", "content": note }]
-        }));
+        elements.push(notation(note));
     }
 
     // The stop button is last, after the footer, on live frames only.
@@ -854,8 +851,15 @@ mod tests {
         }
         assert!(!text.contains("alice@example.com"), "{text}");
         assert!(text.contains("a[at]example.com"), "{text}");
+        assert!(!text.contains(r#""tag":"note""#), "{text}");
 
         let elements = card.as_value()["body"]["elements"].as_array().unwrap();
+        let metadata = elements
+            .iter()
+            .find(|element| element["content"] == "Claude Code · 运行中 · 0.1s")
+            .expect("metadata element");
+        assert_eq!(metadata["tag"], "markdown");
+        assert_eq!(metadata["text_size"], "notation");
         let answer = elements
             .iter()
             .find(|element| element.get("element_id").is_some())
