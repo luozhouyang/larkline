@@ -1990,6 +1990,29 @@ async fn resume_uses_the_effective_agent_for_use_and_list() {
 }
 
 #[tokio::test]
+async fn at_bot_new_sends_wizard_card() {
+    let root = tempfile::tempdir().unwrap();
+    let bridge = test_bridge(root.path(), plain_profile());
+    let mentioned = with_mentions(group("@Larkline /new"), &[("ou_bot", "Larkline", true)]);
+    bridge.core.handle_message(mentioned).await;
+    let cards = bridge
+        .platform
+        .sent_cards
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert_eq!(cards.len(), 1, "expected one wizard card, got {cards:?}");
+    let sent = bridge
+        .platform
+        .sent_text
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert!(
+        sent.is_empty(),
+        "wizard command should not send text: {sent:?}"
+    );
+}
+
+#[tokio::test]
 async fn at_bot_slash_command_is_dispatched_instead_of_agent_prompt() {
     let root = tempfile::tempdir().unwrap();
     let bridge = test_bridge(root.path(), plain_profile());
