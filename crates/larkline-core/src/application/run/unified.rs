@@ -79,15 +79,23 @@ impl CoreRuntime {
             .describe()
             .await
             .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let origin = crate::domain::durable::TurnOrigin {
+            profile_id: ProfileId::new(&self.profile_name),
+            scope: scope.clone(),
+            chat_id: chat_id.clone(),
+            source_message_id: last_message_id.clone(),
+            reply_mode: reply_mode_label(reply_mode).to_string(),
+        };
         let mut durable_run = match self
             .durable
-            .begin_run(
+            .begin_run_with_origin(
                 &scope,
                 agent,
                 described.transport,
                 cwd.clone(),
                 &idempotency_key,
                 self.approval_timeout,
+                Some(origin),
             )
             .await?
         {

@@ -11,9 +11,9 @@ use rusqlite::{Connection, params};
 
 use super::codec::fmt_ts;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 3;
+pub const CURRENT_SCHEMA_VERSION: i64 = 4;
 
-pub const REQUIRED_TABLES: [&str; 13] = [
+pub const REQUIRED_TABLES: [&str; 14] = [
     "schema_migrations",
     "profiles",
     "conversations",
@@ -27,6 +27,7 @@ pub const REQUIRED_TABLES: [&str; 13] = [
     "outbox",
     "inbound_messages",
     "turn_reconciliations",
+    "turn_origins",
 ];
 
 struct Migration {
@@ -50,6 +51,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 3,
         description: "turn reconciliation audit table",
         sql: V3_TURN_RECONCILIATIONS,
+    },
+    Migration {
+        version: 4,
+        description: "turn origin metadata for final reply reconstruction",
+        sql: V4_TURN_ORIGINS,
     },
 ];
 
@@ -75,6 +81,18 @@ CREATE TABLE IF NOT EXISTS turn_reconciliations (
 );
 CREATE INDEX IF NOT EXISTS idx_turn_reconciliations_turn
 ON turn_reconciliations(turn_id, created_at);
+"#;
+
+const V4_TURN_ORIGINS: &str = r#"
+CREATE TABLE IF NOT EXISTS turn_origins (
+    turn_id TEXT PRIMARY KEY,
+    profile_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    source_message_id TEXT NOT NULL,
+    reply_mode TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 "#;
 
 const V1_SCHEMA: &str = r#"

@@ -73,6 +73,7 @@ pub struct StoreDiagnostics {
     pub oldest_outbox_age_secs: Option<i64>,
     pub oldest_interaction_age_secs: Option<i64>,
     pub unknown_turn_ids: Vec<String>,
+    pub unknown_turn_reasons: Vec<String>,
     pub dead_letter_recent: Vec<String>,
 }
 
@@ -151,17 +152,33 @@ pub(crate) fn store_diagnostics(conn: &Connection) -> Result<StoreDiagnostics, R
         .map(|raw| codec::parse_ts(&raw))
         .transpose()?
         .map(|requested| (now - requested).num_seconds().max(0));
-    let unknown_turn_ids = {
+    let unknown_rows = {
         let mut stmt = conn
             .prepare(
-                "SELECT id FROM turns WHERE status = 'unknown' ORDER BY created_at ASC LIMIT 5",
+                "SELECT id, error_json FROM turns WHERE status = 'unknown' ORDER BY created_at ASC LIMIT 5",
             )
             .map_err(repo_err)?;
-        stmt.query_map([], |row| row.get::<_, String>(0))
-            .map_err(repo_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(repo_err)?
+        stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .map_err(repo_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(repo_err)?
     };
+    let unknown_turn_ids: Vec<String> = unknown_rows.iter().map(|(id, _)| id.clone()).collect();
+    let unknown_turn_reasons: Vec<String> = unknown_rows
+        .iter()
+        .map(|(id, error_json)| {
+            let reason = error_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<AgentError>(raw).ok())
+                .map(|error| {
+                    larkline_core::domain::durable::classify_unknown_reason(&error.message).as_str()
+                })
+                .unwrap_or("other");
+            format!("{id}:{reason}")
+        })
+        .collect();
     let dead_letter_recent = {
         let mut stmt = conn
             .prepare(
@@ -192,6 +209,7 @@ pub(crate) fn store_diagnostics(conn: &Connection) -> Result<StoreDiagnostics, R
         oldest_outbox_age_secs,
         oldest_interaction_age_secs,
         unknown_turn_ids,
+        unknown_turn_reasons,
         dead_letter_recent,
     })
 }
@@ -427,9 +445,11 @@ pub(crate) fn list_recoverable_turns(
         .prepare(
             "SELECT t.id, t.session_id, t.agent_session_id, t.sequence, t.status, \
                     t.idempotency_key, t.started_at, t.completed_at, t.error_json, \
-                    COALESCE(a.provider_id, 'unknown'), a.native_session_id, a.runtime_id \
+                    COALESCE(a.provider_id, 'unknown'), a.native_session_id, a.runtime_id, \
+                    o.profile_id, o.scope, o.chat_id, o.source_message_id, o.reply_mode \
              FROM turns t \
              LEFT JOIN agent_sessions a ON a.id = t.agent_session_id \
+             LEFT JOIN turn_origins o ON o.turn_id = t.id \
              WHERE t.status IN ('created','queued','starting','running', \
                                 'waiting_for_permission','waiting_for_user_input','cancelling') \
              ORDER BY t.created_at ASC, t.sequence ASC, t.id ASC",
@@ -448,6 +468,11 @@ pub(crate) fn list_recoverable_turns(
         String,
         Option<String>,
         Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
     );
     let rows = stmt
         .query_map([], |row| {
@@ -464,6 +489,11 @@ pub(crate) fn list_recoverable_turns(
                 row.get(9)?,
                 row.get(10)?,
                 row.get(11)?,
+                row.get(12)?,
+                row.get(13)?,
+                row.get(14)?,
+                row.get(15)?,
+                row.get(16)?,
             ))
         })
         .map_err(repo_err)?
@@ -485,6 +515,11 @@ pub(crate) fn list_recoverable_turns(
             provider_id,
             native_session_id,
             runtime_id,
+            origin_profile_id,
+            origin_scope,
+            origin_chat_id,
+            origin_source_message_id,
+            origin_reply_mode,
         ) = row;
         let turn = parse_turn((
             id,
@@ -497,11 +532,34 @@ pub(crate) fn list_recoverable_turns(
             completed_at,
             error_json,
         ))?;
+        let origin = match (
+            origin_profile_id,
+            origin_scope,
+            origin_chat_id,
+            origin_source_message_id,
+            origin_reply_mode,
+        ) {
+            (
+                Some(profile_id),
+                Some(scope),
+                Some(chat_id),
+                Some(source_message_id),
+                Some(reply_mode),
+            ) => Some(larkline_core::domain::durable::TurnOrigin {
+                profile_id: ProfileId::new(profile_id),
+                scope,
+                chat_id,
+                source_message_id,
+                reply_mode,
+            }),
+            _ => None,
+        };
         result.push(RecoverableTurn {
             turn,
             provider_id: ProviderId::new(provider_id),
             native_session_id,
             runtime_id: runtime_id.map(RuntimeId::new),
+            origin,
         });
     }
     Ok(result)
@@ -1136,6 +1194,42 @@ pub(crate) fn get_outbox(
         .optional()
         .map_err(repo_err)?;
     row.map(parse_outbox).transpose()
+}
+
+pub(crate) fn recent_outbox(
+    conn: &Connection,
+    status: Option<larkline_core::domain::durable::OutboxStatus>,
+    limit: usize,
+) -> Result<Vec<OutboxEntry>, RepositoryError> {
+    let limit = limit.min(i64::MAX as usize) as i64;
+    let rows = match status {
+        Some(status) => {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {OUTBOX_COLUMNS} FROM outbox WHERE status = ?1 ORDER BY created_at DESC, id DESC LIMIT ?2"
+                ))
+                .map_err(repo_err)?;
+            stmt.query_map(
+                params![codec::outbox_status_str(status), limit],
+                outbox_row_from_query,
+            )
+            .map_err(repo_err)?
+            .collect::<Result<Vec<OutboxRow>, _>>()
+            .map_err(repo_err)?
+        }
+        None => {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {OUTBOX_COLUMNS} FROM outbox ORDER BY created_at DESC, id DESC LIMIT ?1"
+                ))
+                .map_err(repo_err)?;
+            stmt.query_map(params![limit], outbox_row_from_query)
+                .map_err(repo_err)?
+                .collect::<Result<Vec<OutboxRow>, _>>()
+                .map_err(repo_err)?
+        }
+    };
+    rows.into_iter().map(parse_outbox).collect()
 }
 
 pub(crate) fn due_outbox(
@@ -2078,6 +2172,67 @@ impl TurnRepository for SqliteStore {
             )
             .collect()
     }
+
+    async fn save_origin(
+        &self,
+        id: &TurnId,
+        origin: &larkline_core::domain::durable::TurnOrigin,
+    ) -> Result<(), RepositoryError> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO turn_origins (turn_id, profile_id, scope, chat_id, source_message_id, reply_mode, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT(turn_id) DO UPDATE SET profile_id = excluded.profile_id, \
+                 scope = excluded.scope, chat_id = excluded.chat_id, \
+                 source_message_id = excluded.source_message_id, reply_mode = excluded.reply_mode",
+            params![
+                id.as_str(),
+                origin.profile_id.as_str(),
+                origin.scope,
+                origin.chat_id,
+                origin.source_message_id,
+                origin.reply_mode,
+                codec::fmt_ts(Utc::now())
+            ],
+        )
+        .map_err(repo_err)?;
+        Ok(())
+    }
+
+    async fn origin(
+        &self,
+        id: &TurnId,
+    ) -> Result<Option<larkline_core::domain::durable::TurnOrigin>, RepositoryError> {
+        let conn = self.lock_conn();
+        let row: Option<(String, String, String, String, String)> = conn
+            .query_row(
+                "SELECT profile_id, scope, chat_id, source_message_id, reply_mode \
+                 FROM turn_origins WHERE turn_id = ?1",
+                params![id.as_str()],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(repo_err)?;
+        Ok(row.map(
+            |(profile_id, scope, chat_id, source_message_id, reply_mode)| {
+                larkline_core::domain::durable::TurnOrigin {
+                    profile_id: ProfileId::new(profile_id),
+                    scope,
+                    chat_id,
+                    source_message_id,
+                    reply_mode,
+                }
+            },
+        ))
+    }
 }
 
 #[async_trait]
@@ -2184,6 +2339,15 @@ impl OutboxRepository for SqliteStore {
     async fn enqueue(&self, entry: &OutboxEntry) -> Result<bool, RepositoryError> {
         let conn = self.lock_conn();
         enqueue_outbox(&conn, entry)
+    }
+
+    async fn recent(
+        &self,
+        status: Option<larkline_core::domain::durable::OutboxStatus>,
+        limit: usize,
+    ) -> Result<Vec<OutboxEntry>, RepositoryError> {
+        let conn = self.lock_conn();
+        recent_outbox(&conn, status, limit)
     }
 
     async fn oldest_active_created_at(&self) -> Result<Option<DateTime<Utc>>, RepositoryError> {
@@ -2510,6 +2674,16 @@ impl SqliteStore {
     }
 }
 
+impl SqliteStore {
+    /// Synchronous integrity check used by CLI doctor and `db verify`.
+    pub fn verify_integrity_sync(
+        &self,
+    ) -> Result<larkline_core::ports::durable::IntegrityReport, RepositoryError> {
+        let conn = self.lock_conn();
+        super::maintenance::verify_integrity(&conn)
+    }
+}
+
 #[async_trait]
 impl larkline_core::ports::durable::DurableMaintenancePort for SqliteStore {
     async fn cleanup_before(
@@ -2529,5 +2703,11 @@ impl larkline_core::ports::durable::DurableMaintenancePort for SqliteStore {
             delete_audit,
             dry_run,
         )
+    }
+
+    async fn verify_integrity(
+        &self,
+    ) -> Result<larkline_core::ports::durable::IntegrityReport, RepositoryError> {
+        self.verify_integrity_sync()
     }
 }

@@ -89,10 +89,10 @@ pub(super) async fn handle_doctor(
     );
     let durable_line = match bridge.durable_diagnostics().await {
         Ok(diagnostics) => {
-            let unknown_ids = if diagnostics.unknown_turn_ids.is_empty() {
+            let unknown_ids = if diagnostics.unknown_turn_reasons.is_empty() {
                 "-".to_string()
             } else {
-                diagnostics.unknown_turn_ids.join(",")
+                diagnostics.unknown_turn_reasons.join(",")
             };
             let dead_recent = if diagnostics.dead_letter_recent.is_empty() {
                 "-".to_string()

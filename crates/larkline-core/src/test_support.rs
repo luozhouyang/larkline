@@ -19,7 +19,7 @@ use crate::application::owner::OwnerGate;
 use crate::application::presentation::cards::*;
 use crate::application::run::{CoreRuntime, CoreRuntimeDeps, RunLimiter};
 use crate::domain::cot::{CotCompleteReason, CotEvent, CotRef};
-use crate::domain::durable::{OutboxEntry, OutboxStatus, RecoverableTurn, StoredEvent};
+use crate::domain::durable::{OutboxEntry, OutboxStatus, RecoverableTurn, StoredEvent, TurnOrigin};
 use crate::domain::ids::MessageId;
 use crate::domain::pending::LoadedPending;
 use crate::domain::project::ProjectEntry;
@@ -1354,6 +1354,7 @@ impl AgentRuntime for FakeAgentRuntime {
 #[derive(Default)]
 struct TestDurableData {
     turns: Vec<Turn>,
+    turn_origins: HashMap<TurnId, TurnOrigin>,
     events: Vec<StoredEvent>,
     interactions: HashMap<InteractionId, PendingInteraction>,
     outbox: Vec<OutboxEntry>,
@@ -1475,9 +1476,19 @@ impl TurnRepository for TestDurableStore {
                     .get(&turn.agent_session_id)
                     .and_then(|session| session.native_session_id.clone()),
                 runtime_id: None,
+                origin: data.turn_origins.get(&turn.id).cloned(),
             })
             .collect())
     }
+    async fn save_origin(&self, id: &TurnId, origin: &TurnOrigin) -> Result<(), RepositoryError> {
+        self.lock().turn_origins.insert(id.clone(), origin.clone());
+        Ok(())
+    }
+
+    async fn origin(&self, id: &TurnId) -> Result<Option<TurnOrigin>, RepositoryError> {
+        Ok(self.lock().turn_origins.get(id).cloned())
+    }
+
     async fn count_unknown(&self) -> Result<usize, RepositoryError> {
         Ok(self
             .lock()

@@ -38,7 +38,9 @@ use larkline_kernel::domain::{
 use larkline_kernel::ports::Clock;
 
 use crate::application::permissions::{expiry_response_for, interaction_deadline};
-use crate::domain::durable::{OutboxEntry, RecoverableTurn, RecoveryReport, StoredEvent};
+use crate::domain::durable::{
+    OutboxEntry, OutboxStatus, RecoverableTurn, RecoveryReport, StoredEvent,
+};
 use crate::ports::durable::{
     AgentSessionRepository, DurableTransactionPort, EventRepository, InteractionRepository,
     OutboxRepository, TurnRepository, TurnTransition,
@@ -105,6 +107,106 @@ pub trait RecoveryFinalReplyReconstructor: Send + Sync {
         events: &[StoredEvent],
         terminal: &PersistedTerminalEvent,
     ) -> Option<OutboxEntry>;
+}
+
+/// Production reconstructor for turns whose origin metadata and assistant
+/// content were persisted before the crash. It only rebuilds text/markdown
+/// replies; card replies require the original rendered card and therefore stay
+/// `Unknown` rather than fabricating a different message.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultFinalReplyReconstructor;
+
+#[async_trait]
+impl RecoveryFinalReplyReconstructor for DefaultFinalReplyReconstructor {
+    async fn reconstruct(
+        &self,
+        turn: &RecoverableTurn,
+        events: &[StoredEvent],
+        terminal: &PersistedTerminalEvent,
+    ) -> Option<OutboxEntry> {
+        if !matches!(terminal, PersistedTerminalEvent::Completed) {
+            return None;
+        }
+        let origin = turn.origin.as_ref()?;
+        if origin.reply_mode.eq_ignore_ascii_case("card") {
+            return None;
+        }
+        let body = final_assistant_text(events)?;
+        let payload = if origin.reply_mode.eq_ignore_ascii_case("text") {
+            serde_json::json!({
+                "kind": "text",
+                "scope": origin.scope,
+                "chat_id": origin.chat_id,
+                "source_message_id": origin.source_message_id,
+                "text": body,
+            })
+        } else if origin.reply_mode.eq_ignore_ascii_case("markdown") {
+            serde_json::json!({
+                "kind": "markdown",
+                "scope": origin.scope,
+                "chat_id": origin.chat_id,
+                "source_message_id": origin.source_message_id,
+                "markdown": body,
+            })
+        } else {
+            return None;
+        };
+        Some(OutboxEntry {
+            id: format!("outbox-final-{}", turn.turn.id.as_str()),
+            profile_id: origin.profile_id.clone(),
+            conversation_id: None,
+            aggregate_id: format!("{}:final", turn.turn.id.as_str()),
+            aggregate_version: 1,
+            destination: origin.chat_id.clone(),
+            payload,
+            status: OutboxStatus::Pending,
+            attempts: 0,
+            next_attempt_at: None,
+            last_error: None,
+            created_at: Utc::now(),
+            sent_at: None,
+        })
+    }
+}
+
+/// Return the last non-empty assistant message text found in the persisted
+/// event stream. Tool/thinking deltas are ignored.
+fn final_assistant_text(events: &[StoredEvent]) -> Option<String> {
+    use larkline_kernel::domain::MessageRole;
+    use larkline_kernel::domain::agent_event::AgentEvent;
+
+    let mut in_assistant = false;
+    let mut current = String::new();
+    let mut last = String::new();
+    for event in events {
+        match &event.envelope.event {
+            AgentEvent::MessageStarted { role, .. } => {
+                if in_assistant && !current.trim().is_empty() {
+                    last = std::mem::take(&mut current);
+                } else {
+                    current.clear();
+                }
+                in_assistant = matches!(role, MessageRole::Assistant);
+            }
+            AgentEvent::TextDelta { text, .. } if in_assistant => {
+                current.push_str(text);
+            }
+            AgentEvent::MessageCompleted { .. } => {
+                if in_assistant && !current.trim().is_empty() {
+                    last = std::mem::take(&mut current);
+                }
+                in_assistant = false;
+            }
+            _ => {}
+        }
+    }
+    if !in_assistant && current.trim().is_empty() {
+        return (!last.trim().is_empty()).then_some(last);
+    }
+    if !current.trim().is_empty() {
+        last = current;
+    }
+    (!last.trim().is_empty()).then_some(last)
 }
 
 /// Coordinates startup recovery over durable repository ports.
@@ -249,16 +351,27 @@ impl RecoveryManager {
                             ),
                         )
                     }
-                    _ => (
-                        TurnStatus::Unknown,
-                        AgentError::with_kind(
-                            AgentErrorKind::Unknown,
-                            format!(
-                                "terminal event `{}` was persisted before turn/outbox finalization; replay blocked",
-                                terminal.kind()
+                    _ => {
+                        let detail = if self.policy == RecoveryPolicy::MarkUnknown {
+                            "recovery policy mark_unknown"
+                        } else if self.reconstructor.is_none() {
+                            "reconstructor unavailable"
+                        } else if recoverable_turn.origin.is_none() {
+                            "missing turn origin"
+                        } else {
+                            "reply could not be reconstructed"
+                        };
+                        (
+                            TurnStatus::Unknown,
+                            AgentError::with_kind(
+                                AgentErrorKind::Unknown,
+                                format!(
+                                    "terminal event `{}` was persisted before turn/outbox finalization ({detail}); replay blocked",
+                                    terminal.kind()
+                                ),
                             ),
-                        ),
-                    ),
+                        )
+                    }
                 }
             } else {
                 let state = self.inspector.inspect(recoverable_turn).await;
@@ -617,6 +730,7 @@ mod tests {
                     provider_id: agent_session.provider_id.clone(),
                     native_session_id: agent_session.native_session_id.clone(),
                     runtime_id: agent_session.runtime_id.clone(),
+                    origin: None,
                 });
             }
             Ok(result)

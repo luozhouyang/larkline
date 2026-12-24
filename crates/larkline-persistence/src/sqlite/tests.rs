@@ -3252,3 +3252,170 @@ async fn recovery_reconciles_failed_and_cancelled_terminal_events_without_replay
     );
     let _ = InteractionRepository::list_pending(&store).await.unwrap();
 }
+
+#[tokio::test]
+async fn recovery_reconstructs_deterministic_final_reply_from_origin_and_events() {
+    use larkline_core::application::recovery::{
+        DefaultFinalReplyReconstructor, RecoveryManager, UnknownProviderInspector,
+    };
+    use larkline_core::domain::durable::TurnOrigin;
+    use larkline_core::ports::durable::{
+        AgentSessionRepository, EventRepository, InteractionRepository, OutboxRepository,
+        TurnRepository,
+    };
+    use larkline_kernel::domain::MessageRole;
+    use larkline_kernel::domain::ProfileId;
+    use larkline_kernel::domain::agent_event::AgentEvent;
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    AgentSessionRepository::upsert(
+        &store,
+        &agent_session("agent-reconstruct", AgentSessionStatus::Active),
+    )
+    .await
+    .unwrap();
+    let mut running = turn(
+        "turn-reconstruct",
+        "key-reconstruct",
+        1,
+        TurnStatus::Running,
+    );
+    running.agent_session_id = AgentSessionRecordId::new("agent-reconstruct");
+    TurnRepository::insert(&store, &running).await.unwrap();
+    TurnRepository::save_origin(
+        &store,
+        &running.id,
+        &TurnOrigin {
+            profile_id: ProfileId::new("claude"),
+            scope: "chat-1".to_string(),
+            chat_id: "chat-1".to_string(),
+            source_message_id: "om-source".to_string(),
+            reply_mode: "text".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let make = |id: &str, seq: u64, event: AgentEvent| {
+        let mut envelope = event_envelope(id, seq, "");
+        envelope.agent_session_id = AgentSessionRecordId::new("agent-reconstruct");
+        envelope.turn_id = Some(running.id.clone());
+        envelope.event = event;
+        envelope
+    };
+    EventRepository::append(
+        &store,
+        &make(
+            "evt-reconstruct-start",
+            1,
+            AgentEvent::MessageStarted {
+                message_id: Some("m1".into()),
+                role: MessageRole::Assistant,
+            },
+        ),
+        ts(0),
+    )
+    .await
+    .unwrap();
+    EventRepository::append(
+        &store,
+        &make(
+            "evt-reconstruct-delta",
+            2,
+            AgentEvent::TextDelta {
+                message_id: Some("m1".into()),
+                text: "reconstructed final answer".to_string(),
+            },
+        ),
+        ts(0),
+    )
+    .await
+    .unwrap();
+    EventRepository::append(
+        &store,
+        &make("evt-reconstruct-done", 3, AgentEvent::TurnCompleted),
+        ts(0),
+    )
+    .await
+    .unwrap();
+
+    let manager = RecoveryManager::new(
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+        Arc::new(UnknownProviderInspector),
+        Arc::new(larkline_kernel::ports::SystemClock),
+    )
+    .with_events(Arc::new(store.clone()))
+    .with_policy(larkline_kernel::config::RecoveryPolicy::Reconcile)
+    .with_transactions(Arc::new(store.clone()))
+    .with_reconstructor(Arc::new(DefaultFinalReplyReconstructor));
+    let report = manager.recover().await.unwrap();
+    assert_eq!(report.terminal_event_turns, 1);
+    assert_eq!(report.reconstructed_turns, 1);
+    assert_eq!(report.unknown_turns, 0);
+    assert_eq!(
+        TurnRepository::get(&store, &running.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Completed
+    );
+    let entry = OutboxRepository::get(&store, "outbox-final-turn-reconstruct")
+        .await
+        .unwrap()
+        .expect("reconstructed deterministic final reply");
+    assert_eq!(entry.destination, "chat-1");
+    assert_eq!(entry.payload["kind"], "text");
+    assert_eq!(entry.payload["text"], "reconstructed final answer");
+    assert_eq!(entry.payload["source_message_id"], "om-source");
+    let _ = InteractionRepository::list_pending(&store).await.unwrap();
+}
+
+#[tokio::test]
+async fn verify_integrity_reports_schema_quick_check_and_orphans() {
+    use larkline_core::ports::durable::DurableMaintenancePort;
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    let clean = store.verify_integrity().await.unwrap();
+    assert!(clean.is_ok(), "{clean:?}");
+    assert_eq!(clean.orphan_total(), 0);
+
+    {
+        let conn = store.lock_conn();
+        conn.execute(
+            "INSERT INTO turns (id, session_id, agent_session_id, sequence, status, idempotency_key, input_json, error_json, started_at, completed_at, created_at) \
+             VALUES ('turn-orphan','session-orphan','agent-orphan',1,'running','key-orphan','{}',NULL,NULL,NULL,?1)",
+            [ts(0).to_rfc3339()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, session_id, turn_id, role, content_json, source_json, created_at) \
+             VALUES ('msg-orphan','session-missing',NULL,'assistant','{}','{}',?1)",
+            [ts(0).to_rfc3339()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO events (event_id, session_id, agent_session_id, turn_id, provider_id, sequence, event_type, payload_json, native_json, occurred_at, persisted_at) \
+             VALUES ('evt-orphan','session-orphan','agent-missing','turn-missing','claude',99,'native','{}',NULL,?1,?1)",
+            [ts(0).to_rfc3339()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pending_interactions (id, session_id, agent_session_id, turn_id, provider_id, kind, request_json, status, requested_at, expires_at, responded_at, responder_user_id, response_json) \
+             VALUES ('int-orphan','session-orphan','agent-missing','turn-missing','claude','question','{}','pending',?1,NULL,NULL,NULL,NULL)",
+            [ts(0).to_rfc3339()],
+        )
+        .unwrap();
+    }
+    let dirty = store.verify_integrity().await.unwrap();
+    assert!(!dirty.is_ok());
+    assert!(dirty.schema_ok);
+    assert!(dirty.quick_check_ok);
+    assert_eq!(dirty.orphan_turns, 1);
+    assert_eq!(dirty.orphan_messages, 1);
+    assert_eq!(dirty.orphan_events, 1);
+    assert_eq!(dirty.orphan_interactions, 1);
+}

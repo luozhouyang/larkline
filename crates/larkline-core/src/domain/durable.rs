@@ -74,6 +74,51 @@ impl OutboxEntry {
     }
 }
 
+/// Classification for a turn parked in `Unknown`, derived from its recovery
+/// error message so diagnostics do not require a separate reason column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnknownTurnReason {
+    ProviderUnconfirmed,
+    TerminalEventBlocked,
+    MissingOrigin,
+    ReconstructorUnavailable,
+    Other,
+}
+
+impl UnknownTurnReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ProviderUnconfirmed => "provider_unconfirmed",
+            Self::TerminalEventBlocked => "terminal_event_blocked",
+            Self::MissingOrigin => "missing_origin",
+            Self::ReconstructorUnavailable => "reconstructor_unavailable",
+            Self::Other => "other",
+        }
+    }
+}
+
+pub fn classify_unknown_turn(turn: &Turn) -> UnknownTurnReason {
+    let Some(error) = turn.error.as_ref() else {
+        return UnknownTurnReason::Other;
+    };
+    classify_unknown_reason(&error.message)
+}
+
+pub fn classify_unknown_reason(message: &str) -> UnknownTurnReason {
+    let message = message.to_ascii_lowercase();
+    if message.contains("reconstructor unavailable") {
+        UnknownTurnReason::ReconstructorUnavailable
+    } else if message.contains("missing turn origin") || message.contains("missing origin") {
+        UnknownTurnReason::MissingOrigin
+    } else if message.contains("terminal event") || message.contains("replay blocked") {
+        UnknownTurnReason::TerminalEventBlocked
+    } else if message.contains("could not be confirmed") || message.contains("provider") {
+        UnknownTurnReason::ProviderUnconfirmed
+    } else {
+        UnknownTurnReason::Other
+    }
+}
+
 /// Recovery summary emitted at startup so operators can diagnose how many
 /// runs require manual attention.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +137,17 @@ pub struct RecoveryReport {
     pub due_outbox: usize,
 }
 
+/// Origin metadata captured when a turn is created so a crash window after a
+/// persisted terminal event can rebuild the deterministic final reply target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnOrigin {
+    pub profile_id: ProfileId,
+    pub scope: String,
+    pub chat_id: String,
+    pub source_message_id: String,
+    pub reply_mode: String,
+}
+
 /// A turn row plus the provider/session metadata needed to check whether a
 /// recovered run is still alive.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -100,6 +156,8 @@ pub struct RecoverableTurn {
     pub provider_id: ProviderId,
     pub native_session_id: Option<String>,
     pub runtime_id: Option<larkline_kernel::domain::RuntimeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<TurnOrigin>,
 }
 
 /// Persisted session aggregate used by session/agent-session repositories.

@@ -277,7 +277,10 @@ impl Runtime {
         )
         .with_events(events)
         .with_policy(policy)
-        .with_transactions(transactions);
+        .with_transactions(transactions)
+        .with_reconstructor(Arc::new(
+            larkline_core::application::recovery::DefaultFinalReplyReconstructor,
+        ));
         match manager.recover().await {
             Ok(report) => {
                 self.core.record_recovery(&report);

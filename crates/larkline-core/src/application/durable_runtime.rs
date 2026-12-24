@@ -77,6 +77,7 @@ pub struct DurableDiagnostics {
     pub oldest_outbox_age_secs: Option<i64>,
     pub oldest_interaction_age_secs: Option<i64>,
     pub unknown_turn_ids: Vec<String>,
+    pub unknown_turn_reasons: Vec<String>,
     pub dead_letter_recent: Vec<String>,
 }
 
@@ -187,10 +188,21 @@ impl DurableRuntime {
             .await?
             .map(|created_at| (now - created_at).num_seconds().max(0));
         let turns_unknown = self.turns.count_unknown().await?;
-        let unknown_turn_ids = self
-            .turns
-            .unknown_ids(5)
-            .await?
+        let unknown_turn_id_values = self.turns.unknown_ids(5).await?;
+        let unknown_turn_reasons = {
+            let mut reasons = Vec::with_capacity(unknown_turn_id_values.len());
+            for id in &unknown_turn_id_values {
+                let reason = match self.turns.get(id).await? {
+                    Some(turn) => crate::domain::durable::classify_unknown_turn(&turn)
+                        .as_str()
+                        .to_string(),
+                    None => "missing_turn".to_string(),
+                };
+                reasons.push(format!("{}:{reason}", id.as_str()));
+            }
+            reasons
+        };
+        let unknown_turn_ids = unknown_turn_id_values
             .into_iter()
             .map(|id| id.as_str().to_string())
             .collect();
@@ -215,6 +227,7 @@ impl DurableRuntime {
             oldest_outbox_age_secs,
             oldest_interaction_age_secs,
             unknown_turn_ids,
+            unknown_turn_reasons,
             dead_letter_recent,
         })
     }
@@ -294,6 +307,31 @@ impl DurableRuntime {
         idempotency_key: &str,
         interaction_timeout: std::time::Duration,
     ) -> Result<BeginRun, RepositoryError> {
+        self.begin_run_with_origin(
+            scope,
+            provider,
+            transport,
+            cwd,
+            idempotency_key,
+            interaction_timeout,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`Self::begin_run`] but records origin metadata used by crash
+    /// recovery to rebuild the deterministic final reply destination.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn begin_run_with_origin(
+        &self,
+        scope: &str,
+        provider: AgentKind,
+        transport: AgentTransport,
+        cwd: PathBuf,
+        idempotency_key: &str,
+        interaction_timeout: std::time::Duration,
+        origin: Option<crate::domain::durable::TurnOrigin>,
+    ) -> Result<BeginRun, RepositoryError> {
         if let Some(existing) = self.turns.find_by_idempotency_key(idempotency_key).await? {
             return Ok(BeginRun::Duplicate(existing));
         }
@@ -342,6 +380,9 @@ impl DurableRuntime {
             error: None,
         };
         self.turns.insert(&turn).await?;
+        if let Some(origin) = origin.as_ref() {
+            self.turns.save_origin(&turn_id, origin).await?;
+        }
 
         Ok(BeginRun::Active(Box::new(DurableRun {
             runtime: self.clone(),
@@ -725,7 +766,9 @@ mod diagnostics_tests {
                 idempotency_key: "key-1".into(),
                 started_at: Some(now),
                 completed_at: Some(now),
-                error: None,
+                error: Some(larkline_kernel::domain::AgentError::new(
+                    "turn state could not be confirmed during recovery",
+                )),
             },
         )
         .await
@@ -769,6 +812,10 @@ mod diagnostics_tests {
         assert_eq!(diagnostics.interactions_pending, 1);
         assert_eq!(diagnostics.turns_unknown, 1);
         assert_eq!(diagnostics.unknown_turn_ids, vec!["turn-unknown"]);
+        assert_eq!(
+            diagnostics.unknown_turn_reasons,
+            vec!["turn-unknown:provider_unconfirmed"]
+        );
         assert!(diagnostics.oldest_outbox_age_secs.is_some());
         assert!(diagnostics.oldest_interaction_age_secs.is_some());
     }

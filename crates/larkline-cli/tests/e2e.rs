@@ -352,6 +352,14 @@ async fn db_outbox_commands_list_retry_and_purge_dead_letters() {
         stdout.contains("permanent payload failure"),
         "stdout:\n{stdout}"
     );
+    let show = run_cli(&home, &["db", "outbox", "show", "outbox-dead-1"]);
+    let stdout = String::from_utf8_lossy(&show.stdout);
+    assert!(show.status.success(), "stdout:\n{stdout}");
+    assert!(stdout.contains("payload:"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("permanent payload failure"),
+        "stdout:\n{stdout}"
+    );
 
     let retry = run_cli(&home, &["db", "outbox", "retry", "outbox-dead-1"]);
     let stdout = String::from_utf8_lossy(&retry.stdout);
@@ -540,4 +548,245 @@ fn db_turns_command_lists_unknown_turn_and_resolves_conditionally() {
     let stdout = String::from_utf8_lossy(&empty.stdout);
     assert!(empty.status.success());
     assert!(stdout.contains("none"), "stdout:\n{stdout}");
+}
+
+#[tokio::test]
+async fn db_interactions_commands_list_show_and_cancel_waiting_turn() {
+    use larkline_core::ports::durable::{
+        DurableTransactionPort, InteractionRepository, TurnRepository,
+    };
+    use larkline_kernel::domain::{
+        AgentSessionRecordId, InteractionId, InteractionPayload, InteractionStatus,
+        PendingInteraction, ProviderId, QuestionRequest, SessionId, Turn, TurnId, TurnStatus,
+    };
+    use larkline_persistence::AppPaths;
+    use larkline_persistence::sqlite::SqliteStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let config = serde_json::json!({
+        "schemaVersion": 2,
+        "activeProfile": "test",
+        "profiles": {"test": {"schemaVersion": 2, "agentKind": "claude"}}
+    });
+    fs::write(
+        home.join("config.json"),
+        serde_json::to_vec_pretty(&config).unwrap(),
+    )
+    .unwrap();
+    let paths = AppPaths::resolve(home.clone(), "test").unwrap();
+    let store = SqliteStore::open(&paths.runtime_db_file).unwrap();
+    let now = chrono::Utc::now();
+    let turn = Turn {
+        id: TurnId::new("turn-interaction"),
+        session_id: SessionId::new("session-interaction"),
+        agent_session_id: AgentSessionRecordId::new("agent-interaction"),
+        sequence: 1,
+        status: TurnStatus::Running,
+        idempotency_key: "key-interaction".into(),
+        started_at: Some(now),
+        completed_at: None,
+        error: None,
+    };
+    TurnRepository::insert(&store, &turn).await.unwrap();
+    let pending = PendingInteraction {
+        id: InteractionId::new("interaction-cli"),
+        session_id: SessionId::new("session-interaction"),
+        agent_session_id: AgentSessionRecordId::new("agent-interaction"),
+        turn_id: turn.id.clone(),
+        provider_id: ProviderId::new(ProviderId::CLAUDE),
+        payload: InteractionPayload::Question(QuestionRequest {
+            id: InteractionId::new("interaction-cli"),
+            session_id: SessionId::new("session-interaction"),
+            agent_session_id: AgentSessionRecordId::new("agent-interaction"),
+            turn_id: turn.id.clone(),
+            provider_id: ProviderId::new(ProviderId::CLAUDE),
+            title: "Need input".into(),
+            questions: Vec::new(),
+            expires_at: None,
+        }),
+        status: InteractionStatus::Pending,
+        requested_at: now,
+        expires_at: None,
+        responded_at: None,
+        responder_user_id: None,
+        response: None,
+    };
+    let wait = larkline_core::ports::durable::TurnTransition {
+        turn_id: turn.id.clone(),
+        expected: TurnStatus::Running,
+        next: TurnStatus::WaitingForUserInput,
+        error: None,
+    };
+    store
+        .insert_interaction_with_turn_transition(&pending, Some(&wait))
+        .await
+        .unwrap();
+
+    let list = run_cli(&home, &["db", "interactions", "list"]);
+    let stdout = String::from_utf8_lossy(&list.stdout);
+    assert!(list.status.success(), "stdout:\n{stdout}");
+    assert!(stdout.contains("interaction-cli"), "stdout:\n{stdout}");
+    assert!(stdout.contains("kind=question"), "stdout:\n{stdout}");
+
+    let show = run_cli(&home, &["db", "interactions", "show", "interaction-cli"]);
+    let stdout = String::from_utf8_lossy(&show.stdout);
+    assert!(show.status.success(), "stdout:\n{stdout}");
+    assert!(stdout.contains("Need input"), "stdout:\n{stdout}");
+
+    let cancel = run_cli(
+        &home,
+        &[
+            "db",
+            "interactions",
+            "cancel",
+            "interaction-cli",
+            "--operator",
+            "operator-1",
+            "--reason",
+            "no longer needed",
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&cancel.stdout);
+    let stderr = String::from_utf8_lossy(&cancel.stderr);
+    assert!(
+        cancel.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("cancelled interaction") && stdout.contains("turn_updated=true"),
+        "stdout:\n{stdout}"
+    );
+    let stored = InteractionRepository::get(&store, &pending.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, InteractionStatus::Cancelled);
+    assert!(stored.response.as_ref().is_some_and(|response| {
+        serde_json::to_string(response)
+            .unwrap()
+            .contains("operator-1")
+    }));
+    assert_eq!(
+        TurnRepository::get(&store, &turn.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Running
+    );
+}
+
+#[tokio::test]
+async fn db_cleanup_all_profiles_prunes_each_store_and_verify_reports_ok() {
+    use chrono::{Duration, Utc};
+    use larkline_core::domain::durable::{OutboxEntry, OutboxStatus};
+    use larkline_core::ports::durable::OutboxRepository;
+    use larkline_persistence::AppPaths;
+    use larkline_persistence::sqlite::SqliteStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let config = serde_json::json!({
+        "schemaVersion": 2,
+        "activeProfile": "alpha",
+        "profiles": {
+            "alpha": {
+                "schemaVersion": 2,
+                "agentKind": "claude",
+                "preferences": {"outboxAuditRetentionDays": 1}
+            },
+            "beta": {
+                "schemaVersion": 2,
+                "agentKind": "codex",
+                "preferences": {"outboxAuditRetentionDays": 1}
+            }
+        }
+    });
+    fs::write(
+        home.join("config.json"),
+        serde_json::to_vec_pretty(&config).unwrap(),
+    )
+    .unwrap();
+    let old = Utc::now() - Duration::days(2);
+    for profile in ["alpha", "beta"] {
+        let paths = AppPaths::resolve(home.clone(), profile).unwrap();
+        let store = SqliteStore::open(&paths.runtime_db_file).unwrap();
+        OutboxRepository::enqueue(
+            &store,
+            &OutboxEntry {
+                id: format!("outbox-old-{profile}"),
+                profile_id: profile.into(),
+                conversation_id: None,
+                aggregate_id: format!("agg-old-{profile}"),
+                aggregate_version: 1,
+                destination: "feishu:chat".into(),
+                payload: serde_json::json!({"kind":"text","text":"old"}),
+                status: OutboxStatus::Sent,
+                attempts: 1,
+                next_attempt_at: None,
+                last_error: None,
+                created_at: old,
+                sent_at: Some(old),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let preview = run_cli(&home, &["db", "cleanup", "--all-profiles", "--dry-run"]);
+    let stdout = String::from_utf8_lossy(&preview.stdout);
+    let stderr = String::from_utf8_lossy(&preview.stderr);
+    assert!(
+        preview.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("profile alpha: dry-run:"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("profile beta: dry-run:"),
+        "stdout:\n{stdout}"
+    );
+    assert!(stdout.contains("outbox=1"), "stdout:\n{stdout}");
+
+    let cleaned = run_cli(&home, &["db", "cleanup", "--all-profiles"]);
+    let stdout = String::from_utf8_lossy(&cleaned.stdout);
+    assert!(
+        cleaned.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&cleaned.stderr)
+    );
+    assert!(
+        stdout.contains("profile alpha: cleaned:"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("profile beta: cleaned:"),
+        "stdout:\n{stdout}"
+    );
+    for profile in ["alpha", "beta"] {
+        let paths = AppPaths::resolve(home.clone(), profile).unwrap();
+        let store = SqliteStore::open(&paths.runtime_db_file).unwrap();
+        assert!(
+            OutboxRepository::get(&store, &format!("outbox-old-{profile}"))
+                .await
+                .unwrap()
+                .is_none(),
+            "profile {profile} old outbox must be cleaned"
+        );
+    }
+
+    let verify = run_cli(&home, &["db", "verify"]);
+    let stdout = String::from_utf8_lossy(&verify.stdout);
+    let stderr = String::from_utf8_lossy(&verify.stderr);
+    assert!(
+        verify.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("verify: ok=true"), "stdout:\n{stdout}");
+    assert!(stdout.contains("quick_check=ok"), "stdout:\n{stdout}");
 }

@@ -428,3 +428,68 @@ pub(crate) fn cleanup_before(
         orphan_rows_removed: deleted_orphans,
     })
 }
+
+/// Validate schema, SQLite quick_check, and orphan audit references.
+pub fn verify_integrity(
+    conn: &Connection,
+) -> Result<larkline_core::ports::durable::IntegrityReport, RepositoryError> {
+    let validation = super::schema::validate(conn)
+        .map_err(|error| RepositoryError::new(format!("schema validation: {error}")))?;
+    let quick_check: String = conn
+        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+        .map_err(sql_err)?;
+    let orphan_events: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events e \
+             LEFT JOIN agent_sessions a ON a.id = e.agent_session_id \
+             LEFT JOIN turns t ON t.id = e.turn_id \
+             WHERE a.id IS NULL OR (e.turn_id IS NOT NULL AND t.id IS NULL)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    let orphan_turns: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM turns t \
+             LEFT JOIN agent_sessions a ON a.id = t.agent_session_id \
+             WHERE a.id IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    let orphan_messages: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages m \
+             LEFT JOIN sessions s ON s.id = m.session_id \
+             WHERE s.id IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    let orphan_interactions: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pending_interactions i \
+             LEFT JOIN turns t ON t.id = i.turn_id \
+             LEFT JOIN agent_sessions a ON a.id = i.agent_session_id \
+             WHERE t.id IS NULL OR a.id IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    Ok(larkline_core::ports::durable::IntegrityReport {
+        schema_ok: validation.is_ok(),
+        schema_version: validation.version,
+        expected_schema_version: validation.expected_version,
+        missing_tables: validation.missing_tables,
+        quick_check_ok: quick_check == "ok",
+        quick_check,
+        orphan_events: orphan_events.max(0) as usize,
+        orphan_turns: orphan_turns.max(0) as usize,
+        orphan_messages: orphan_messages.max(0) as usize,
+        orphan_interactions: orphan_interactions.max(0) as usize,
+    })
+}
+
+fn sql_err(error: rusqlite::Error) -> RepositoryError {
+    RepositoryError::new(error.to_string())
+}

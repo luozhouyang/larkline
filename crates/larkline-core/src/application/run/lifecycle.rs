@@ -372,9 +372,27 @@ impl CoreRuntime {
         result.map(Some)
     }
 
+    /// Verify durable storage integrity through the maintenance port.
+    pub async fn verify_durable_integrity(
+        &self,
+    ) -> Result<
+        Option<crate::ports::durable::IntegrityReport>,
+        crate::ports::repositories::RepositoryError,
+    > {
+        let Some(maintenance) = self.durable.maintenance() else {
+            return Ok(None);
+        };
+        maintenance.verify_integrity().await.map(Some)
+    }
+
     /// Record startup recovery outcome in process metrics.
     pub fn record_recovery(&self, report: &crate::domain::durable::RecoveryReport) {
-        self.metrics.recovery_completed(report.recovered_turns);
+        self.metrics.recovery_outcome(
+            report.recovered_turns,
+            report.terminal_event_turns,
+            report.reconstructed_turns,
+            report.unknown_turns,
+        );
     }
 
     /// Run event retention plus configured startup durable cleanup.

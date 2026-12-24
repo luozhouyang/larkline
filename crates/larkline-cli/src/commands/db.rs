@@ -3,11 +3,15 @@
 use anyhow::Context as _;
 
 use larkline_core::application::retention::DurableCleanupPolicy;
-use larkline_core::ports::durable::{DurableMaintenancePort, OutboxRepository, TurnRepository};
+use larkline_core::domain::durable::OutboxStatus;
+use larkline_core::ports::durable::{
+    CleanupReport, DurableMaintenancePort, DurableTransactionPort, InteractionRepository,
+    OutboxRepository, TurnRepository, TurnTransition,
+};
 use larkline_core::{AgentError, TurnId, TurnStatus};
 use larkline_persistence::sqlite::{SqliteStore, import_legacy_state};
 
-use crate::cli::{Cli, DbCommand, OutboxCommand, TurnOutcome, TurnsCommand};
+use crate::cli::{Cli, DbCommand, InteractionsCommand, OutboxCommand, TurnOutcome, TurnsCommand};
 use crate::context::AppContext;
 
 pub async fn execute(cli: &Cli, command: &DbCommand) -> anyhow::Result<()> {
@@ -53,24 +57,75 @@ pub async fn execute(cli: &Cli, command: &DbCommand) -> anyhow::Result<()> {
             let store = SqliteStore::open(&ctx.paths.runtime_db_file)
                 .with_context(|| format!("open {}", ctx.paths.runtime_db_file.display()))?;
             match command {
-                OutboxCommand::List { limit } => {
-                    let entries = store
-                        .dead_letters(*limit)
-                        .await
-                        .context("list dead letters")?;
-                    if entries.is_empty() {
-                        println!("outbox dead letters: none");
+                OutboxCommand::List { limit, status } => {
+                    if let Some(status) = status {
+                        let filter = if status == "all" {
+                            None
+                        } else {
+                            Some(parse_outbox_status(status)?)
+                        };
+                        let entries = store
+                            .recent(filter, *limit)
+                            .await
+                            .context("list outbox entries")?;
+                        if entries.is_empty() {
+                            println!("outbox entries: none");
+                        } else {
+                            for entry in entries {
+                                println!(
+                                    "outbox id={} status={:?} destination={} attempts={} aggregate={} error={}",
+                                    entry.id,
+                                    entry.status,
+                                    entry.destination,
+                                    entry.attempts,
+                                    entry.aggregate_id,
+                                    entry.last_error.as_deref().unwrap_or("-")
+                                );
+                            }
+                        }
                     } else {
-                        for entry in entries {
-                            println!(
-                                "dead-letter id={} destination={} attempts={} error={}",
-                                entry.id,
-                                entry.destination,
-                                entry.attempts,
-                                entry.last_error.as_deref().unwrap_or("-")
-                            );
+                        let entries = store
+                            .dead_letters(*limit)
+                            .await
+                            .context("list dead letters")?;
+                        if entries.is_empty() {
+                            println!("outbox dead letters: none");
+                        } else {
+                            for entry in entries {
+                                println!(
+                                    "dead-letter id={} destination={} attempts={} error={}",
+                                    entry.id,
+                                    entry.destination,
+                                    entry.attempts,
+                                    entry.last_error.as_deref().unwrap_or("-")
+                                );
+                            }
                         }
                     }
+                }
+                OutboxCommand::Show { id } => {
+                    let entry = OutboxRepository::get(&store, id)
+                        .await
+                        .context("get outbox entry")?
+                        .ok_or_else(|| anyhow::anyhow!("outbox entry `{id}` not found"))?;
+                    println!(
+                        "outbox id={} status={:?} profile={} aggregate={} version={} destination={} attempts={} next_attempt_at={:?} last_error={} created_at={} sent_at={:?}",
+                        entry.id,
+                        entry.status,
+                        entry.profile_id.as_str(),
+                        entry.aggregate_id,
+                        entry.aggregate_version,
+                        entry.destination,
+                        entry.attempts,
+                        entry.next_attempt_at,
+                        entry.last_error.as_deref().unwrap_or("-"),
+                        entry.created_at,
+                        entry.sent_at
+                    );
+                    println!(
+                        "payload: {}",
+                        serde_json::to_string(&entry.payload).context("encode outbox payload")?
+                    );
                 }
                 OutboxCommand::Retry { id } => {
                     let requeued = store
@@ -92,17 +147,168 @@ pub async fn execute(cli: &Cli, command: &DbCommand) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        DbCommand::Interactions { command } => {
+            let ctx = AppContext::load(cli)?;
+            let store = SqliteStore::open(&ctx.paths.runtime_db_file)
+                .with_context(|| format!("open {}", ctx.paths.runtime_db_file.display()))?;
+            match command {
+                InteractionsCommand::List { limit } => {
+                    let mut interactions = InteractionRepository::list_pending(&store)
+                        .await
+                        .context("list pending interactions")?;
+                    interactions.truncate(*limit);
+                    if interactions.is_empty() {
+                        println!("pending interactions: none");
+                    } else {
+                        for interaction in interactions {
+                            println!(
+                                "interaction id={} status={:?} turn={} session={} requested_at={} expires_at={:?} kind={}",
+                                interaction.id.as_str(),
+                                interaction.status,
+                                interaction.turn_id.as_str(),
+                                interaction.session_id.as_str(),
+                                interaction.requested_at,
+                                interaction.expires_at,
+                                match &interaction.payload {
+                                    larkline_kernel::domain::InteractionPayload::Permission(_) =>
+                                        "permission",
+                                    larkline_kernel::domain::InteractionPayload::Question(_) =>
+                                        "question",
+                                }
+                            );
+                        }
+                    }
+                }
+                InteractionsCommand::Show { id } => {
+                    let interaction = InteractionRepository::get(
+                        &store,
+                        &larkline_kernel::domain::InteractionId::new(id),
+                    )
+                    .await
+                    .context("get interaction")?
+                    .ok_or_else(|| anyhow::anyhow!("interaction `{id}` not found"))?;
+                    println!(
+                        "interaction id={} status={:?} turn={} session={} agent_session={} provider={} requested_at={} expires_at={:?} responded_at={:?} responder={}",
+                        interaction.id.as_str(),
+                        interaction.status,
+                        interaction.turn_id.as_str(),
+                        interaction.session_id.as_str(),
+                        interaction.agent_session_id.as_str(),
+                        interaction.provider_id.as_str(),
+                        interaction.requested_at,
+                        interaction.expires_at,
+                        interaction.responded_at,
+                        interaction.responder_user_id.as_deref().unwrap_or("-")
+                    );
+                    println!(
+                        "payload: {}",
+                        serde_json::to_string(&interaction.payload)
+                            .context("encode interaction payload")?
+                    );
+                    if let Some(response) = interaction.response.as_ref() {
+                        println!(
+                            "response: {}",
+                            serde_json::to_string(response)
+                                .context("encode interaction response")?
+                        );
+                    }
+                }
+                InteractionsCommand::Cancel {
+                    id,
+                    operator,
+                    reason,
+                } => {
+                    use larkline_kernel::domain::{
+                        InteractionId, InteractionResponse, InteractionStatus,
+                    };
+                    let interaction_id = InteractionId::new(id);
+                    let interaction = InteractionRepository::get(&store, &interaction_id)
+                        .await
+                        .context("get interaction")?
+                        .ok_or_else(|| anyhow::anyhow!("interaction `{id}` not found"))?;
+                    if interaction.status.is_terminal() {
+                        anyhow::bail!("interaction `{id}` is already {:?}", interaction.status);
+                    }
+                    let turn = TurnRepository::get(&store, &interaction.turn_id)
+                        .await
+                        .context("get interaction turn")?
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("turn `{}` not found", interaction.turn_id.as_str())
+                        })?;
+                    let transition = match turn.status {
+                        TurnStatus::WaitingForPermission | TurnStatus::WaitingForUserInput => {
+                            Some(TurnTransition {
+                                turn_id: turn.id.clone(),
+                                expected: turn.status,
+                                next: TurnStatus::Running,
+                                error: None,
+                            })
+                        }
+                        _ => None,
+                    };
+                    let response = InteractionResponse::Cancelled {
+                        reason: format!("cancelled by {operator}: {reason}"),
+                    };
+                    let result = store
+                        .resolve_interaction_with_turn_transition(
+                            &interaction_id,
+                            InteractionStatus::Cancelled,
+                            Some(operator),
+                            Some(&response),
+                            chrono::Utc::now(),
+                            transition.as_ref(),
+                        )
+                        .await
+                        .context("cancel interaction")?;
+                    if !result.changed {
+                        anyhow::bail!("interaction `{id}` could not be cancelled");
+                    }
+                    println!(
+                        "cancelled interaction `{id}` (operator={operator}, turn_updated={})",
+                        result.turn_updated
+                    );
+                }
+            }
+            Ok(())
+        }
         DbCommand::Cleanup {
             dry_run,
             delete_audit,
+            all_profiles,
         } => {
             let ctx = AppContext::load(cli)?;
+            if *all_profiles {
+                let mut profiles: std::collections::BTreeSet<String> =
+                    ctx.root.profiles.keys().cloned().collect();
+                profiles.insert(ctx.profile_name().to_string());
+                for profile in profiles {
+                    let policy = ctx
+                        .root
+                        .profile(&profile)
+                        .map(DurableCleanupPolicy::from_profile)
+                        .unwrap_or_default();
+                    if !policy.is_enabled() {
+                        println!("profile {profile}: cleanup disabled");
+                        continue;
+                    }
+                    let paths = larkline_persistence::paths::AppPaths::resolve(
+                        ctx.root_dir.clone(),
+                        &profile,
+                    )?;
+                    if !paths.runtime_db_file.exists() {
+                        println!("profile {profile}: skipped (no durable database)");
+                        continue;
+                    }
+                    let store = SqliteStore::open(&paths.runtime_db_file)?;
+                    let report = cleanup_store(&store, &policy, *delete_audit, *dry_run).await?;
+                    print_cleanup(Some(&profile), &report);
+                }
+                return Ok(());
+            }
             let policy = ctx
                 .profile()
                 .map(DurableCleanupPolicy::from_profile)
                 .unwrap_or_default();
-            let (session_cutoff, outbox_cutoff, inbound_cutoff) =
-                policy.cutoffs(chrono::Utc::now());
             if !policy.is_enabled() {
                 println!(
                     "cleanup disabled: set preferences.sessionRetentionDays, preferences.outboxAuditRetentionDays or preferences.inboundDedupRetentionDays"
@@ -111,31 +317,38 @@ pub async fn execute(cli: &Cli, command: &DbCommand) -> anyhow::Result<()> {
             }
             let store = SqliteStore::open(&ctx.paths.runtime_db_file)
                 .with_context(|| format!("open {}", ctx.paths.runtime_db_file.display()))?;
+            let report = cleanup_store(&store, &policy, *delete_audit, *dry_run).await?;
+            print_cleanup(None, &report);
+            Ok(())
+        }
+        DbCommand::Verify => {
+            let ctx = AppContext::load(cli)?;
+            let store = SqliteStore::open(&ctx.paths.runtime_db_file)
+                .with_context(|| format!("open {}", ctx.paths.runtime_db_file.display()))?;
             let report = store
-                .cleanup_before(
-                    session_cutoff,
-                    outbox_cutoff,
-                    inbound_cutoff,
-                    *delete_audit,
-                    *dry_run,
-                )
-                .await
-                .context("durable cleanup")?;
-            let prefix = if report.dry_run { "dry-run" } else { "cleaned" };
+                .verify_integrity_sync()
+                .context("verify durable store")?;
             println!(
-                "{prefix}: sessions={} top_level_sessions={} turns={} events={} messages={} interactions={} inbound={} outbox={} audit_deleted={} skipped_sessions={} orphan_rows_removed={}",
-                report.sessions,
-                report.top_level_sessions,
-                report.turns,
-                report.events,
-                report.messages,
-                report.interactions,
-                report.inbound_messages,
-                report.outbox,
-                report.audit_deleted,
-                report.skipped_sessions,
-                report.orphan_rows_removed
+                "verify: ok={} schema_ok={} schema={}/{} missing={} quick_check_ok={} quick_check={} orphan_events={} orphan_turns={} orphan_messages={} orphan_interactions={}",
+                report.is_ok(),
+                report.schema_ok,
+                report.schema_version,
+                report.expected_schema_version,
+                if report.missing_tables.is_empty() {
+                    "-".to_string()
+                } else {
+                    report.missing_tables.join(",")
+                },
+                report.quick_check_ok,
+                report.quick_check,
+                report.orphan_events,
+                report.orphan_turns,
+                report.orphan_messages,
+                report.orphan_interactions
             );
+            if !report.is_ok() {
+                anyhow::bail!("durable store integrity check failed");
+            }
             Ok(())
         }
         DbCommand::Turns { command } => {
@@ -289,5 +502,56 @@ fn parse_turn_status(raw: &str) -> anyhow::Result<TurnStatus> {
         "interrupted" => Ok(TurnStatus::Interrupted),
         "unknown" => Ok(TurnStatus::Unknown),
         other => anyhow::bail!("unknown turn status `{other}`"),
+    }
+}
+
+async fn cleanup_store(
+    store: &SqliteStore,
+    policy: &DurableCleanupPolicy,
+    delete_audit: bool,
+    dry_run: bool,
+) -> anyhow::Result<CleanupReport> {
+    let (session_cutoff, outbox_cutoff, inbound_cutoff) = policy.cutoffs(chrono::Utc::now());
+    store
+        .cleanup_before(
+            session_cutoff,
+            outbox_cutoff,
+            inbound_cutoff,
+            delete_audit,
+            dry_run,
+        )
+        .await
+        .context("durable cleanup")
+}
+
+fn print_cleanup(profile: Option<&str>, report: &CleanupReport) {
+    let prefix = if report.dry_run { "dry-run" } else { "cleaned" };
+    let label = profile
+        .map(|profile| format!("profile {profile}: "))
+        .unwrap_or_default();
+    println!(
+        "{label}{prefix}: sessions={} top_level_sessions={} turns={} events={} messages={} interactions={} inbound={} outbox={} audit_deleted={} skipped_sessions={} orphan_rows_removed={}",
+        report.sessions,
+        report.top_level_sessions,
+        report.turns,
+        report.events,
+        report.messages,
+        report.interactions,
+        report.inbound_messages,
+        report.outbox,
+        report.audit_deleted,
+        report.skipped_sessions,
+        report.orphan_rows_removed
+    );
+}
+
+fn parse_outbox_status(raw: &str) -> anyhow::Result<OutboxStatus> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pending" => Ok(OutboxStatus::Pending),
+        "sending" => Ok(OutboxStatus::Sending),
+        "retry" => Ok(OutboxStatus::Retry),
+        "sent" => Ok(OutboxStatus::Sent),
+        "dead_letter" | "dead-letter" => Ok(OutboxStatus::DeadLetter),
+        other => anyhow::bail!("unknown outbox status `{other}`"),
     }
 }

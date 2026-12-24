@@ -76,6 +76,25 @@ pub trait TurnRepository: Send + Sync {
         let _ = id;
         Ok(Vec::new())
     }
+
+    /// Persist origin metadata for deterministic recovery reconstruction.
+    async fn save_origin(
+        &self,
+        id: &TurnId,
+        origin: &crate::domain::durable::TurnOrigin,
+    ) -> Result<(), RepositoryError> {
+        let _ = (id, origin);
+        Ok(())
+    }
+
+    /// Load persisted origin metadata for one turn.
+    async fn origin(
+        &self,
+        id: &TurnId,
+    ) -> Result<Option<crate::domain::durable::TurnOrigin>, RepositoryError> {
+        let _ = id;
+        Ok(None)
+    }
 }
 
 #[async_trait]
@@ -190,6 +209,16 @@ pub trait OutboxRepository: Send + Sync {
     async fn purge_dead_letters(&self, id: Option<&str>) -> Result<usize, RepositoryError> {
         let _ = id;
         Ok(0)
+    }
+
+    /// List outbox rows newest first, optionally filtered by status.
+    async fn recent(
+        &self,
+        status: Option<crate::domain::durable::OutboxStatus>,
+        limit: usize,
+    ) -> Result<Vec<OutboxEntry>, RepositoryError> {
+        let _ = (status, limit);
+        Ok(Vec::new())
     }
 
     /// Oldest not-yet-settled outbox row creation time for age diagnostics.
@@ -352,6 +381,53 @@ pub struct CleanupReport {
     pub orphan_rows_removed: usize,
 }
 
+/// Structural and referential integrity snapshot for durable storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntegrityReport {
+    pub schema_ok: bool,
+    pub schema_version: i64,
+    pub expected_schema_version: i64,
+    pub missing_tables: Vec<String>,
+    pub quick_check_ok: bool,
+    pub quick_check: String,
+    pub orphan_events: usize,
+    pub orphan_turns: usize,
+    pub orphan_messages: usize,
+    pub orphan_interactions: usize,
+}
+
+impl Default for IntegrityReport {
+    fn default() -> Self {
+        Self {
+            schema_ok: true,
+            schema_version: 0,
+            expected_schema_version: 0,
+            missing_tables: Vec::new(),
+            quick_check_ok: true,
+            quick_check: "not checked".to_string(),
+            orphan_events: 0,
+            orphan_turns: 0,
+            orphan_messages: 0,
+            orphan_interactions: 0,
+        }
+    }
+}
+
+impl IntegrityReport {
+    pub fn is_ok(&self) -> bool {
+        self.schema_ok
+            && self.quick_check_ok
+            && self.orphan_events == 0
+            && self.orphan_turns == 0
+            && self.orphan_messages == 0
+            && self.orphan_interactions == 0
+    }
+
+    pub fn orphan_total(&self) -> usize {
+        self.orphan_events + self.orphan_turns + self.orphan_messages + self.orphan_interactions
+    }
+}
+
 #[async_trait]
 pub trait DurableMaintenancePort: Send + Sync {
     /// Delete terminal sessions older than the cutoffs and settled outbox /
@@ -368,4 +444,9 @@ pub trait DurableMaintenancePort: Send + Sync {
         delete_audit: bool,
         dry_run: bool,
     ) -> Result<CleanupReport, RepositoryError>;
+
+    /// Validate schema, SQLite quick_check and orphan audit references.
+    async fn verify_integrity(&self) -> Result<IntegrityReport, RepositoryError> {
+        Ok(IntegrityReport::default())
+    }
 }

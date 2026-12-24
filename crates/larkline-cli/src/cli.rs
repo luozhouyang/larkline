@@ -101,10 +101,15 @@ pub enum DbCommand {
     },
     /// Remove the SQLite database and fall back to untouched legacy files.
     Rollback,
-    /// Inspect or repair dead-letter outbox entries.
+    /// Inspect or repair outbox entries.
     Outbox {
         #[command(subcommand)]
         command: OutboxCommand,
+    },
+    /// Inspect and cancel pending interactions.
+    Interactions {
+        #[command(subcommand)]
+        command: InteractionsCommand,
     },
     /// Prune expired terminal sessions and settled outbox audit rows.
     Cleanup {
@@ -114,7 +119,12 @@ pub enum DbCommand {
         /// Also delete turn/event/message/interaction audit rows for pruned sessions.
         #[arg(long)]
         delete_audit: bool,
+        /// Run each profile's configured cleanup against its own database.
+        #[arg(long)]
+        all_profiles: bool,
     },
+    /// Verify SQLite schema, quick_check and orphan audit references.
+    Verify,
     /// Inspect and reconcile durable turns, including parked Unknown turns.
     Turns {
         #[command(subcommand)]
@@ -159,15 +169,39 @@ pub enum TurnOutcome {
 
 #[derive(Debug, Subcommand)]
 pub enum OutboxCommand {
-    /// List dead-letter outbox entries (oldest first).
+    /// List outbox entries. Defaults to dead-letter entries for compatibility.
     List {
         #[arg(long, default_value_t = 50)]
         limit: usize,
+        /// Filter by status: pending, sending, retry, sent, dead_letter, or all.
+        #[arg(long)]
+        status: Option<String>,
     },
+    /// Show one outbox entry with its payload.
+    Show { id: String },
     /// Requeue one dead-letter entry for retry.
     Retry { id: String },
     /// Delete one dead-letter entry, or all when no id is supplied.
     Purge { id: Option<String> },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum InteractionsCommand {
+    /// List pending interactions, oldest first.
+    List {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Show one interaction by id.
+    Show { id: String },
+    /// Cancel a pending interaction and return its waiting turn to Running.
+    Cancel {
+        id: String,
+        #[arg(long, default_value = "cli")]
+        operator: String,
+        #[arg(long)]
+        reason: String,
+    },
 }
 
 #[derive(Debug, Args)]

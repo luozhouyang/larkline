@@ -479,21 +479,31 @@ fn check_runtime_store(ctx: &AppContext) -> Check {
         age.map(|seconds| format!("{seconds}s"))
             .unwrap_or_else(|| "-".to_string())
     };
-    let unknown_ids = if diagnostics.unknown_turn_ids.is_empty() {
+    let unknown_ids = if diagnostics.unknown_turn_reasons.is_empty() {
         "-".to_string()
     } else {
-        diagnostics.unknown_turn_ids.join(",")
+        diagnostics.unknown_turn_reasons.join(",")
     };
     let dead_recent = if diagnostics.dead_letter_recent.is_empty() {
         "-".to_string()
     } else {
         diagnostics.dead_letter_recent.join(" | ")
     };
+    let verify_label = match store.verify_integrity_sync() {
+        Ok(report) => format!(
+            "ok={} quick_check={} orphans={}",
+            report.is_ok(),
+            report.quick_check,
+            report.orphan_total()
+        ),
+        Err(error) => format!("error({error})"),
+    };
     let detail = format!(
-        "SQLite: {} · schema {}/{} · outbox pending={} retry={} sending={} dead_letter={} oldest={} · interactions pending={} oldest={} · unknown turns={} ids={} · dead_letter_recent={} · event retention={} · cleanup={}",
+        "SQLite: {} · schema {}/{} · verify={} · outbox pending={} retry={} sending={} dead_letter={} oldest={} · interactions pending={} oldest={} · unknown turns={} ids={} · dead_letter_recent={} · event retention={} · cleanup={}",
         path.display(),
         diagnostics.schema_version,
         diagnostics.expected_schema_version,
+        verify_label,
         diagnostics.outbox_pending,
         diagnostics.outbox_retry,
         diagnostics.outbox_sending,
