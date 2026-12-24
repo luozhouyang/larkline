@@ -533,6 +533,50 @@ async fn ps_lists_active_scopes_and_queued_batches() {
 }
 
 #[tokio::test]
+async fn stop_button_callback_stops_active_run_and_rejects_bad_token() {
+    use crate::domain::action::{CardActionEvent, CardActionOperator, CardActionPayload};
+
+    let root = tempfile::tempdir().unwrap();
+    let bridge = test_bridge(root.path(), admin_profile());
+    let active = bridge.spawn_tracked("oc_live", std::future::pending::<()>());
+    let scope = "oc_live";
+    let good = bridge.callback_token_for(scope, "stop");
+    let action = |token: &str| CardActionEvent {
+        operator: CardActionOperator {
+            open_id: Some("ou_admin".into()),
+            ..CardActionOperator::default()
+        },
+        action: CardActionPayload {
+            value: json!({
+                "__bridge_cb": true,
+                "action": "stop",
+                "scope": scope,
+                "token": token,
+            }),
+            form_value: None,
+            raw: json!({}),
+        },
+        card_context: None,
+        raw: json!({}),
+    };
+
+    let bad = bridge.core.handle_card_action(&action("bad-token")).await;
+    assert_eq!(bad.as_deref(), Some("操作已失效，请重新发起。"));
+    assert!(bridge.active_run_id_for_scope(scope).is_some());
+
+    let stopped = bridge.core.handle_card_action(&action(&good)).await;
+    assert_eq!(stopped.as_deref(), Some("已停止当前任务。"));
+    let error = tokio::time::timeout(Duration::from_secs(2), active)
+        .await
+        .expect("aborted task finishes")
+        .expect_err("abort yields JoinError");
+    assert!(error.is_cancelled());
+
+    let idle = bridge.core.handle_card_action(&action(&good)).await;
+    assert_eq!(idle.as_deref(), Some("当前没有正在运行的任务。"));
+}
+
+#[tokio::test]
 async fn ps_reports_an_idle_bridge() {
     let root = tempfile::tempdir().unwrap();
     let bridge = test_bridge(root.path(), admin_profile());

@@ -393,6 +393,43 @@ fn step1_card_carries_signed_actions_forms_and_disabled_agents() {
 }
 
 #[test]
+fn step1_card_marks_the_selected_agent_from_input() {
+    let agents = vec![
+        button(
+            "Claude Code",
+            "new_session:select_agent:ns1:claude",
+            false,
+            false,
+        ),
+        button("Codex", "new_session:select_agent:ns1:codex", true, false),
+    ];
+    let card = new_session_step1_card(&NewSessionStep1CardInput {
+        scope: "oc_1",
+        operator: "ou_1",
+        request_id: "ns1",
+        group_name: "demo",
+        group_name_placeholder: "repo-codex",
+        selected_project: Some("repo"),
+        selected_cwd: Some("/work/repo"),
+        projects: &[],
+        agents: &agents,
+        next_action: "new_session:next:ns1",
+        next_token: "tok-next",
+        cancel_action: "new_session:cancel:ns1",
+        cancel_token: "tok-cancel",
+        error: None,
+    });
+    let text = serde_json::to_string(&card).unwrap();
+    assert!(text.contains("✅ Codex"), "{text}");
+    assert!(!text.contains("✅ Claude Code"), "{text}");
+    let codex = elements(&card)
+        .iter()
+        .find(|element| element["tag"] == "button" && element["text"]["content"] == "✅ Codex")
+        .expect("selected Codex button");
+    assert_eq!(codex["type"], "primary");
+}
+
+#[test]
 fn step2_card_renders_model_effort_and_confirm_back_cancel() {
     let models = vec![
         button(

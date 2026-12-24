@@ -290,27 +290,35 @@ async fn dispatch_channel_event(
                 .core
                 .followup_card_for_wizard_callback(&action)
                 .await;
-            let mut response = CardActionResponse::new();
-            if let Some(status) = status {
-                response =
-                    response.with_toast(CardActionToast::new(CardActionToastType::Info, status));
-            }
-            if let Some(card) = followup {
-                match lark_channel::Card::from_value(card.as_value().clone()) {
-                    Ok(card) => response = response.with_card(card),
-                    Err(error) => tracing::warn!(%error, "cannot encode callback followup card"),
-                }
-            }
-            response.to_websocket_ack().unwrap_or_else(|error| {
-                tracing::warn!(%error, "cannot encode card action ack response");
-                WebSocketEventAck::ok()
-            })
+            card_action_response(status, followup)
+                .to_websocket_ack()
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "cannot encode card action ack response");
+                    WebSocketEventAck::ok()
+                })
         }
         ChannelEvent::Unknown { raw, .. } => {
             runtime.handle_unknown_raw(&raw).await;
             WebSocketEventAck::ok()
         }
     }
+}
+
+fn card_action_response(
+    status: Option<String>,
+    followup: Option<larkline_kernel::domain::RenderedCard>,
+) -> CardActionResponse {
+    let mut response = CardActionResponse::new();
+    if let Some(status) = status {
+        response = response.with_toast(CardActionToast::new(CardActionToastType::Info, status));
+    }
+    if let Some(card) = followup {
+        match lark_channel::Card::from_value(card.as_value().clone()) {
+            Ok(card) => response = response.with_card(card),
+            Err(error) => tracing::warn!(%error, "cannot encode callback followup card"),
+        }
+    }
+    response
 }
 
 /// Pick the effective run agent: an explicit `--agent` overrides the profile
@@ -374,6 +382,23 @@ mod tests {
     use super::*;
     use clap::Parser;
     use larkline_core::AgentsConfig;
+    #[test]
+    fn card_action_ack_carries_status_and_wizard_followup_card() {
+        let card = larkline_kernel::domain::RenderedCard::from_value(serde_json::json!({
+            "schema": "2.0",
+            "config": { "update_multi": true },
+            "body": { "elements": [{ "tag": "markdown", "content": "✅ Codex" }] },
+        }))
+        .expect("valid card");
+        let response = card_action_response(Some("已选择 Codex。".to_string()), Some(card));
+        let value = serde_json::to_value(&response).expect("serialize response");
+        assert_eq!(value["toast"]["content"], "已选择 Codex。");
+        assert_eq!(value["card"]["type"], "raw");
+        assert_eq!(
+            value["card"]["data"]["body"]["elements"][0]["content"],
+            "✅ Codex"
+        );
+    }
 
     #[test]
     fn run_without_override_uses_profile_default_agent() {
