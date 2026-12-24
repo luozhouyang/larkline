@@ -1197,7 +1197,7 @@ fn card_metadata_note_includes_agent_elapsed_model_effort_and_output_tokens() {
     let started = std::time::Instant::now() - std::time::Duration::from_millis(2500);
     let note = CoreRuntime::card_metadata_note(&profile, &view, started);
     assert!(note.contains("Claude Code"), "{note}");
-    assert!(note.contains("已完成"), "{note}");
+    assert!(note.contains("✅ 已完成"), "{note}");
     assert!(note.contains("2.5s"), "{note}");
     assert!(
         note.contains("模型：opencode-go/deepseek-v4.1-flash"),

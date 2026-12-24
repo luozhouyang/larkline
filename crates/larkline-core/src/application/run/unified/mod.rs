@@ -1168,11 +1168,11 @@ impl CoreRuntime {
         started: Instant,
     ) -> String {
         let status = match view.status {
-            crate::domain::view_model::ConversationStatus::Running => "运行中",
-            crate::domain::view_model::ConversationStatus::WaitingForInteraction => "等待交互",
-            crate::domain::view_model::ConversationStatus::Completed => "已完成",
-            crate::domain::view_model::ConversationStatus::Failed => "失败",
-            crate::domain::view_model::ConversationStatus::Cancelled => "已取消",
+            crate::domain::view_model::ConversationStatus::Running => "⏳ 正在生成",
+            crate::domain::view_model::ConversationStatus::WaitingForInteraction => "⏳ 等待交互",
+            crate::domain::view_model::ConversationStatus::Completed => "✅ 已完成",
+            crate::domain::view_model::ConversationStatus::Failed => "❌ 失败",
+            crate::domain::view_model::ConversationStatus::Cancelled => "⏹ 已取消",
             crate::domain::view_model::ConversationStatus::Idle => "空闲",
         };
         let mut parts = vec![

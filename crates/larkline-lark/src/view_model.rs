@@ -73,10 +73,14 @@ pub fn render_conversation_card(
     view: &ConversationView,
     options: &CardRenderOptions,
 ) -> RenderedCard {
-    render_adaptive_card(view, options)
+    render_adaptive_card(view, options, false)
 }
 
-fn render_adaptive_card(view: &ConversationView, options: &CardRenderOptions) -> RenderedCard {
+fn render_adaptive_card(
+    view: &ConversationView,
+    options: &CardRenderOptions,
+    markdown_mode: bool,
+) -> RenderedCard {
     let cap = if options.max_bytes == 0 {
         CARD_MAX_BYTES
     } else {
@@ -87,7 +91,7 @@ fn render_adaptive_card(view: &ConversationView, options: &CardRenderOptions) ->
 
     let mut last = Value::Null;
     for policy in CardPolicy::ALL {
-        let mut card = build_card(view, options, policy, summary);
+        let mut card = build_card(view, options, policy, summary, markdown_mode);
         // Mask before measuring: masking can grow the payload (`@` -> `[at]`),
         // and a later truncation must never cut a raw address back open.
         mask_card_sensitive(&mut card);
@@ -110,7 +114,7 @@ pub fn render_markdown_card(view: &ConversationView, options: &CardRenderOptions
         trailing_note: None,
         ..options.clone()
     };
-    render_adaptive_card(view, &options)
+    render_adaptive_card(view, &options, true)
 }
 
 fn build_card(
@@ -118,6 +122,7 @@ fn build_card(
     options: &CardRenderOptions,
     policy: CardPolicy,
     summary: &str,
+    markdown_mode: bool,
 ) -> Value {
     json!({
         "schema": "2.0",
@@ -126,7 +131,7 @@ fn build_card(
             "streaming_mode": false,
             "summary": { "content": summary }
         },
-        "body": { "elements": build_elements(view, options, policy) }
+        "body": { "elements": build_elements(view, options, policy, markdown_mode) }
     })
 }
 
@@ -213,6 +218,7 @@ fn build_elements(
     view: &ConversationView,
     options: &CardRenderOptions,
     policy: CardPolicy,
+    markdown_mode: bool,
 ) -> Vec<Value> {
     let mut elements = Vec::new();
     let expanded = view.status.is_active();
@@ -271,10 +277,13 @@ fn build_elements(
         }
     }
     if !answers.is_empty() {
-        let mut element = markdown(truncate_chars(
-            &format!("**回答**\n{}", answers.join("\n\n")),
-            MAX_CARD_TEXT_CHARS,
-        ));
+        let joined = answers.join("\n\n");
+        let content = if markdown_mode {
+            joined
+        } else {
+            format!("**回答**\n{joined}")
+        };
+        let mut element = markdown(truncate_chars(&content, MAX_CARD_TEXT_CHARS));
         if let Some(id) = options
             .answer_element_id
             .as_deref()
@@ -323,7 +332,7 @@ fn build_elements(
         elements.push(markdown(lines.join("\n")));
     }
 
-    if view.usage.has_data() {
+    if !markdown_mode && view.usage.has_data() {
         elements.push(markdown(format!("**用量**\n{}", render_usage(&view.usage))));
     }
 
@@ -351,24 +360,28 @@ fn build_elements(
         elements.push(notation(empty_state_text(view.status).to_string()));
     }
 
+    let metadata_note = policy
+        .shows_metadata
+        .then_some(options.metadata_note.as_deref())
+        .flatten()
+        .map(str::trim)
+        .filter(|note| !note.is_empty());
+    let metadata_carries_status = markdown_mode && metadata_note.is_some();
+
     if view.status.is_active() {
-        if policy.shows_streaming_footer {
+        if policy.shows_streaming_footer && !metadata_carries_status {
             elements.push(notation(streaming_state_text(view.status).to_string()));
         }
-    } else if view.status.is_terminal() {
-        elements.push(notation(format!(
-            "---\n{}",
-            terminal_state_text(view.status)
-        )));
+    } else if view.status.is_terminal() && !metadata_carries_status {
+        let footer = terminal_state_text(view.status);
+        elements.push(notation(if markdown_mode {
+            footer.to_string()
+        } else {
+            format!("---\n{footer}")
+        }));
     }
 
-    if policy.shows_metadata
-        && let Some(note) = options
-            .metadata_note
-            .as_deref()
-            .map(str::trim)
-            .filter(|note| !note.is_empty())
-    {
+    if let Some(note) = metadata_note {
         elements.push(notation(note));
     }
 
@@ -1021,7 +1034,8 @@ mod tests {
             answer_element_id: Some(STREAMING_ELEMENT_ID.into()),
             stop_value: Some(json!({"action": "stop"})),
             metadata_note: Some(
-                "Claude Code · 已完成 · 3.2s · 模型：demo · effort：high · 输出：123 tokens".into(),
+                "Claude Code · ✅ 已完成 · 3.2s · 模型：demo · effort：high · 输出：123 tokens"
+                    .into(),
             ),
             ..CardRenderOptions::default()
         };
@@ -1048,16 +1062,23 @@ mod tests {
             .find(|element| element["element_id"] == STREAMING_ELEMENT_ID)
             .expect("streaming answer element");
         assert_eq!(answer["tag"], "markdown");
+        assert_eq!(answer["content"], "final answer");
         let text = serde_json::to_string(card.as_value()).unwrap();
-        assert!(text.contains("final answer"), "{text}");
-        assert!(text.contains("Claude Code · 已完成 · 3.2s"), "{text}");
+        assert!(text.contains("Claude Code · ✅ 已完成 · 3.2s"), "{text}");
         assert!(text.contains("输出：123 tokens"), "{text}");
+        assert!(!text.contains("**回答**"), "{text}");
+        assert!(!text.contains("**用量**"), "{text}");
+        assert!(!text.contains("输入 10"), "{text}");
+        assert_eq!(text.matches("已完成").count(), 1, "{text}");
         assert!(!text.contains("alice@example.com"), "{text}");
         assert!(!text.contains("__bridge_cb"), "{text}");
         assert!(!text.contains("\"tag\":\"button\""), "{text}");
 
         view.status = ConversationStatus::Completed;
         let finished = render_markdown_card(&view, &CardRenderOptions::default());
+        let finished_text = serde_json::to_string(finished.as_value()).unwrap();
+        assert!(finished_text.contains("✅ 已完成"), "{finished_text}");
+        assert!(!finished_text.contains("---"), "{finished_text}");
         let finished_elements = finished.as_value()["body"]["elements"].as_array().unwrap();
         let tools = finished_elements
             .iter()
