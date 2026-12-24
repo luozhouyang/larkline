@@ -1208,14 +1208,25 @@ impl CoreRuntime {
         profile: &ProfileConfig,
         view: &ConversationView,
         started: Instant,
+        stop: Option<(&str, &str)>,
     ) -> CardRenderOptions {
         CardRenderOptions {
             show_reasoning: card_reasoning(profile),
             show_tools: profile.show_tool_calls(),
             metadata_note: Some(Self::card_metadata_note(profile, view, started)),
+            stop_value: stop.map(Self::stop_callback_value),
             answer_element_id: Some(STREAMING_ELEMENT_ID.to_string()),
             ..CardRenderOptions::default()
         }
+    }
+
+    fn stop_callback_value((scope, token): (&str, &str)) -> serde_json::Value {
+        serde_json::json!({
+            "__bridge_cb": true,
+            "action": "stop",
+            "scope": scope,
+            "token": token
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1230,23 +1241,17 @@ impl CoreRuntime {
         paused: bool,
     ) -> RenderedCard {
         match format {
-            CardFormat::Markdown => self
-                .cards
-                .render_markdown_card(view, &Self::markdown_card_options(profile, view, started)),
+            CardFormat::Markdown => self.cards.render_markdown_card(
+                view,
+                &Self::markdown_card_options(profile, view, started, stop),
+            ),
             CardFormat::Rich => {
                 let note = Self::card_metadata_note(profile, view, started);
                 let options = CardRenderOptions {
                     show_reasoning: card_reasoning(profile),
                     show_tools: profile.show_tool_calls(),
                     metadata_note: Some(note),
-                    stop_value: stop.map(|(scope, token)| {
-                        serde_json::json!({
-                            "__bridge_cb": true,
-                            "action": "stop",
-                            "scope": scope,
-                            "token": token
-                        })
-                    }),
+                    stop_value: stop.map(Self::stop_callback_value),
                     answer_element_id: Some(STREAMING_ELEMENT_ID.to_string()),
                     max_bytes: 0,
                     summary_override: paused.then_some("已暂停更新".to_string()),

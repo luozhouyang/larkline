@@ -106,11 +106,10 @@ fn render_adaptive_card(
 /// Render the lightweight markdown reply card for `MessageReplyMode::Markdown`.
 ///
 /// It keeps the same collapsible thinking/tool panels as the rich card so long
-/// tool traces never bury or flood the answer, but drops interactive controls,
-/// metadata notes, and trailing notes.
+/// tool traces never bury or flood the answer. Live frames still support the
+/// signed stop button; metadata notes and trailing notes stay omitted.
 pub fn render_markdown_card(view: &ConversationView, options: &CardRenderOptions) -> RenderedCard {
     let options = CardRenderOptions {
-        stop_value: None,
         trailing_note: None,
         ..options.clone()
     };
@@ -1122,11 +1121,16 @@ mod tests {
     }
 
     #[test]
-    fn markdown_card_folds_process_panels_without_controls() {
+    fn markdown_card_folds_process_panels_and_keeps_stop_button() {
         let mut view = rich_view();
         let options = CardRenderOptions {
             answer_element_id: Some(STREAMING_ELEMENT_ID.into()),
-            stop_value: Some(json!({"action": "stop"})),
+            stop_value: Some(json!({
+                "__bridge_cb": true,
+                "action": "stop",
+                "scope": "oc_1",
+                "token": "tk"
+            })),
             metadata_note: Some(
                 "Claude Code · ✅ 已完成 · 3.2s · 模型：demo · effort：high · 输出：123 tokens"
                     .into(),
@@ -1165,14 +1169,19 @@ mod tests {
         assert!(!text.contains("输入 10"), "{text}");
         assert_eq!(text.matches("已完成").count(), 1, "{text}");
         assert!(!text.contains("alice@example.com"), "{text}");
-        assert!(!text.contains("__bridge_cb"), "{text}");
-        assert!(!text.contains("\"tag\":\"button\""), "{text}");
+        assert!(text.contains("__bridge_cb"), "{text}");
+        assert!(text.contains("\"tag\":\"button\""), "{text}");
+        assert!(text.contains("⏹ 终止"), "{text}");
 
         view.status = ConversationStatus::Completed;
         let finished = render_markdown_card(&view, &CardRenderOptions::default());
         let finished_text = serde_json::to_string(finished.as_value()).unwrap();
         assert!(finished_text.contains("✅ 已完成"), "{finished_text}");
         assert!(!finished_text.contains("---"), "{finished_text}");
+        assert!(
+            !finished_text.contains("\"tag\":\"button\""),
+            "{finished_text}"
+        );
         let finished_elements = finished.as_value()["body"]["elements"].as_array().unwrap();
         let tools = finished_elements
             .iter()
