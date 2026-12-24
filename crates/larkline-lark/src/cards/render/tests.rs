@@ -352,8 +352,6 @@ fn step1_card_carries_signed_actions_forms_and_disabled_agents() {
     assert_eq!(card["config"]["update_multi"], true);
     let text = serde_json::to_string(&card).unwrap();
     assert!(text.contains("__bridge_cb"), "{text}");
-    assert!(text.contains("new_session:next:ns1"), "{text}");
-    assert!(text.contains("tok-next"), "{text}");
     assert!(text.contains("tok-cancel"), "{text}");
     assert!(text.contains("\"disabled\":true"), "{text}");
     assert!(text.contains("未安装"), "{text}");
@@ -370,6 +368,15 @@ fn step1_card_carries_signed_actions_forms_and_disabled_agents() {
         .filter_map(|element| element["name"].as_str())
         .collect();
     assert_eq!(inputs, ["group_name", "project", "project_name"]);
+    let submit = form["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|element| element["tag"] == "button")
+        .expect("form submit button");
+    assert_eq!(submit["name"], "new_session_next");
+    assert_eq!(submit["form_action_type"], "submit");
+    assert!(submit.get("behaviors").is_none(), "{submit}");
     let callbacks: Vec<&Value> = elements(&card)
         .iter()
         .filter_map(|element| element.pointer("/behaviors/0/value"))

@@ -13,6 +13,10 @@ use crate::domain::path::validate_cd_target;
 
 /// Prefix of every wizard card callback action.
 pub const NEW_SESSION_ACTION_PREFIX: &str = "new_session:";
+/// Form-submit button name used by the step 1 card. Form buttons in CardKit
+/// 2.0 submit through `form_action_type=submit` and omit the callback value,
+/// so the handler routes by this name plus the card message id.
+pub const NEW_SESSION_FORM_NEXT_BUTTON: &str = "new_session_next";
 /// Stable usage hint shown by the parser and command errors.
 pub const NEW_SESSION_USAGE: &str = "用法：/new [群名] [--project <项目名|路径>] [--agent <claude|codex|opencode>] [--model <模型>] [--effort <思考强度>]";
 /// Maximum group-name length accepted by the wizard/parser.
@@ -422,6 +426,23 @@ impl NewSessionBroker {
 
     pub fn get(&self, request_id: &str) -> Option<PendingWizard> {
         self.lock().get(request_id).cloned()
+    }
+
+    pub fn find_pending_by_card(
+        &self,
+        message_id: &str,
+        operator: &str,
+        chat_id: &str,
+    ) -> Option<PendingWizard> {
+        self.lock()
+            .values()
+            .find(|wizard| {
+                wizard.card_message_id.as_deref() == Some(message_id)
+                    && wizard.operator == operator
+                    && wizard.chat_id == chat_id
+                    && matches!(wizard.state, WizardState::Pending | WizardState::Failed)
+            })
+            .cloned()
     }
 
     pub fn pending_len(&self) -> usize {

@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, bail};
 use lark_channel::event::{
-    ChannelEvent, EventLoop, EventLoopOptions, OpenApiWebSocketEventConnector,
+    CardActionResponse, CardActionToast, CardActionToastType, ChannelEvent, EventLoop,
+    EventLoopOptions, OpenApiWebSocketEventConnector,
 };
 use lark_channel::lark_openapi::{TokioTungsteniteWebSocketTransport, WebSocketEventAck};
 use larkline_core::application::keepalive::start_keepalive;
@@ -239,10 +240,7 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
         let runtime = Arc::clone(&runtime);
         move |event: lark_channel::event::ReceivedEvent| {
             let runtime = Arc::clone(&runtime);
-            async move {
-                dispatch_channel_event(&runtime, event.event).await;
-                Ok(WebSocketEventAck::ok())
-            }
+            async move { Ok(dispatch_channel_event(&runtime, event.event).await) }
         }
     };
     let outcome: anyhow::Result<()> = run_supervised(&mut event_loop, &tracker, handler, async {
@@ -267,7 +265,10 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
     outcome
 }
 
-async fn dispatch_channel_event(runtime: &Arc<crate::runtime::Runtime>, event: ChannelEvent) {
+async fn dispatch_channel_event(
+    runtime: &Arc<crate::runtime::Runtime>,
+    event: ChannelEvent,
+) -> WebSocketEventAck {
     match event {
         ChannelEvent::Message(message) => {
             tracing::info!(
@@ -277,15 +278,34 @@ async fn dispatch_channel_event(runtime: &Arc<crate::runtime::Runtime>, event: C
             );
             let message = crate::runtime::channel::inbound_message(&message);
             runtime.handle_inbound_message(message).await;
+            WebSocketEventAck::ok()
         }
         ChannelEvent::CardAction(action) => {
             let action = crate::runtime::channel::card_action(&action);
-            if let Some(status) = runtime.handle_card_action_event(action).await {
+            let status = runtime.handle_card_action_event(action.clone()).await;
+            if let Some(status) = status.as_deref() {
                 tracing::info!(%status, "card action handled");
             }
+            let followup = runtime.core.followup_card_for_form_submit(&action).await;
+            let mut response = CardActionResponse::new();
+            if let Some(status) = status {
+                response =
+                    response.with_toast(CardActionToast::new(CardActionToastType::Info, status));
+            }
+            if let Some(card) = followup {
+                match lark_channel::Card::from_value(card.as_value().clone()) {
+                    Ok(card) => response = response.with_card(card),
+                    Err(error) => tracing::warn!(%error, "cannot encode callback followup card"),
+                }
+            }
+            response.to_websocket_ack().unwrap_or_else(|error| {
+                tracing::warn!(%error, "cannot encode card action ack response");
+                WebSocketEventAck::ok()
+            })
         }
         ChannelEvent::Unknown { raw, .. } => {
             runtime.handle_unknown_raw(&raw).await;
+            WebSocketEventAck::ok()
         }
     }
 }

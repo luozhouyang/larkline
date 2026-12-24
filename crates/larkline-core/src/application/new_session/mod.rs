@@ -30,9 +30,9 @@ use crate::domain::chat::CreatedChat;
 
 pub use crate::domain::new_session::{
     BrokerRejection, DEFAULT_OPTION_ACTION_VALUE, MAX_GROUP_NAME_CHARS, NEW_SESSION_ACTION_PREFIX,
-    NEW_SESSION_USAGE, NewSessionArgs, NewSessionBroker, PendingWizard, WizardAction, WizardState,
-    WizardStep, agent_action_value, default_group_name, is_new_session_action, next_request_id,
-    now_millis, validate_group_name,
+    NEW_SESSION_FORM_NEXT_BUTTON, NEW_SESSION_USAGE, NewSessionArgs, NewSessionBroker,
+    PendingWizard, WizardAction, WizardState, WizardStep, agent_action_value, default_group_name,
+    is_new_session_action, next_request_id, now_millis, validate_group_name,
 };
 
 /// One raw argument token span plus its unquoted value.
@@ -513,6 +513,84 @@ impl CoreRuntime {
                 self.handle_wizard_confirm(request_id, operator, scope, &snapshot, card_context)
                     .await
             }
+        }
+    }
+
+    /// Handle a CardKit 2.0 form submit callback. Form-contained buttons do
+    /// not carry `behaviors`, so Feishu omits `action.value` and only sends
+    /// `action.name` plus `form_value`. Route by the stable button name and
+    /// look up the wizard by its card message id + operator + chat.
+    pub(crate) async fn handle_new_session_form_submit(
+        &self,
+        form_name: &str,
+        form_value: Option<&Value>,
+        card_context: Option<&CardActionContext>,
+        clicker: &str,
+    ) -> Option<String> {
+        if form_name != NEW_SESSION_FORM_NEXT_BUTTON {
+            return None;
+        }
+        let Some(context) = card_context else {
+            return Some("操作已失效，请重新发起。".to_string());
+        };
+        let message_id = context
+            .open_message_id
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_default();
+        let chat_id = context
+            .open_chat_id
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_default();
+        if message_id.is_empty() || chat_id.is_empty() || clicker.trim().is_empty() {
+            return Some("操作已失效，请重新发起。".to_string());
+        }
+        let Some(snapshot) = self
+            .new_session_broker()
+            .find_pending_by_card(message_id, clicker, chat_id)
+        else {
+            return Some("该向导已失效，请重新发送 /new 打开创建向导。".to_string());
+        };
+        if snapshot.step != WizardStep::Step1 {
+            return Some("操作已失效，请重新发起。".to_string());
+        }
+        if let Some(blocked) = blocked_state_message(snapshot.state) {
+            return Some(blocked);
+        }
+        self.handle_wizard_next(
+            &snapshot.request_id,
+            &snapshot.operator,
+            &snapshot.scope,
+            &snapshot,
+            form_value,
+            card_context,
+        )
+        .await
+    }
+
+    /// Render the current wizard card to attach to the immediate callback
+    /// response. CardKit form submits require the next card in the callback ack
+    /// for the clicker's client to replace the submitted form; a PATCH alone
+    /// does not refresh it.
+    pub async fn followup_card_for_form_submit(
+        &self,
+        action: &crate::domain::action::CardActionEvent,
+    ) -> Option<RenderedCard> {
+        let name = action.action.raw.get("name").and_then(Value::as_str)?;
+        if name != NEW_SESSION_FORM_NEXT_BUTTON {
+            return None;
+        }
+        let operator = action.operator.open_id.as_deref()?;
+        let context = action.card_context.as_ref()?;
+        let message_id = context.open_message_id.as_deref()?;
+        let chat_id = context.open_chat_id.as_deref()?;
+        let snapshot = self
+            .new_session_broker()
+            .find_pending_by_card(message_id, operator, chat_id)?;
+        match snapshot.step {
+            WizardStep::Step2 => self.render_wizard_step2_card(&snapshot, None).await.ok(),
+            WizardStep::Step1 => None,
         }
     }
 

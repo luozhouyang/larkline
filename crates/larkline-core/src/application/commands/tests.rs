@@ -1990,6 +1990,83 @@ async fn resume_uses_the_effective_agent_for_use_and_list() {
 }
 
 #[tokio::test]
+async fn new_session_wizard_next_form_callback_advances_to_step2() {
+    use crate::domain::action::{
+        CardActionContext, CardActionEvent, CardActionOperator, CardActionPayload,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    fake_executable(&root.path().join("nonexistent-agent"));
+    let bridge = test_bridge(root.path(), plain_profile());
+    let mentioned = with_mentions(group("@Larkline /new"), &[("ou_bot", "Larkline", true)]);
+    let context = crate::application::new_session::new_session_context_from_message(&mentioned);
+    let opened = bridge
+        .core
+        .open_new_session_wizard(context)
+        .await
+        .expect("wizard opens");
+    // CardKit 2.0 form submit buttons have no behaviors; Feishu sends only
+    // action.name + form_value, not the button's old action value.
+    let value = json!({});
+    let action = CardActionEvent {
+        operator: CardActionOperator {
+            open_id: Some("ou_admin".into()),
+            ..CardActionOperator::default()
+        },
+        action: CardActionPayload {
+            value,
+            form_value: Some(json!({
+                "group_name": "wizard-test",
+                "project": root.path().to_string_lossy(),
+                "project_name": "",
+            })),
+            raw: json!({
+                "name": "new_session_next",
+                "tag": "button",
+                "form_value": {
+                    "group_name": "wizard-test",
+                    "project": root.path().to_string_lossy(),
+                    "project_name": "",
+                },
+            }),
+        },
+        card_context: Some(CardActionContext {
+            open_chat_id: Some("oc_1".into()),
+            open_message_id: Some(opened.message_id.clone()),
+            ..CardActionContext::default()
+        }),
+        raw: json!({}),
+    };
+    let status = bridge.core.handle_card_action(&action).await;
+    assert!(
+        status
+            .as_deref()
+            .is_some_and(|text| text.contains("模型与思考强度")),
+        "unexpected status: {status:?}"
+    );
+    let updated = bridge
+        .platform
+        .updated_cards
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert!(
+        updated.iter().any(|id| id == &opened.message_id),
+        "wizard card should be updated, got {updated:?}"
+    );
+    let wizard = bridge
+        .core
+        .new_session_broker()
+        .get(&opened.request_id)
+        .expect("wizard remains tracked");
+    assert_eq!(wizard.step, crate::domain::new_session::WizardStep::Step2);
+    let _followup = bridge
+        .core
+        .followup_card_for_form_submit(&action)
+        .await
+        .expect("callback ack should carry followup card");
+}
+
+#[tokio::test]
 async fn at_bot_new_sends_wizard_card() {
     let root = tempfile::tempdir().unwrap();
     let bridge = test_bridge(root.path(), plain_profile());

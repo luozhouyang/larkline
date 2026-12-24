@@ -544,20 +544,10 @@ pub fn new_session_step1_card(input: &NewSessionStep1CardInput<'_>) -> Value {
         }),
         json!({
             "tag": "button",
-            "name": "next",
+            "name": larkline_core::application::new_session::NEW_SESSION_FORM_NEXT_BUTTON,
             "text": { "tag": "plain_text", "content": "下一步 →" },
             "type": "primary",
             "form_action_type": "submit",
-            "behaviors": [{
-                "type": "callback",
-                "value": new_session_callback_value(
-                    input.next_action,
-                    input.next_token,
-                    input.scope,
-                    input.operator,
-                    input.request_id,
-                ),
-            }],
         }),
     ];
     elements.push(json!({

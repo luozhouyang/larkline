@@ -323,6 +323,25 @@ impl CoreRuntime {
     /// itself; `None` for forwarded callbacks (the agent replies) and for
     /// foreign clicks.
     pub async fn handle_card_action(self: &Arc<Self>, action: &CardActionEvent) -> Option<String> {
+        let raw_name = action.action.raw.get("name").and_then(Value::as_str);
+        if raw_name == Some(crate::application::new_session::NEW_SESSION_FORM_NEXT_BUTTON)
+            && action
+                .action
+                .value
+                .get("action")
+                .and_then(Value::as_str)
+                .is_none()
+        {
+            let clicker = action.operator.open_id.as_deref().unwrap_or_default();
+            return self
+                .handle_new_session_form_submit(
+                    raw_name.unwrap_or_default(),
+                    action.action.form_value.as_ref(),
+                    action.card_context.as_ref(),
+                    clicker,
+                )
+                .await;
+        }
         let value = action.action.value.as_object()?;
         if value.get(BRIDGE_CALLBACK_MARKER).and_then(Value::as_bool) != Some(true) {
             return None;
