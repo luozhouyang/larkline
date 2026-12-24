@@ -55,34 +55,38 @@ pub fn render_conversation_text(view: &ConversationView, options: &TextRenderOpt
         let reasoning = truncate_chars(view.reasoning_text().trim(), options.reasoning_max_chars);
         if !reasoning.is_empty() {
             sections.push(match options.format {
-                TextFormat::Markdown => format!("> **思考**\n{}", quote_lines(&reasoning)),
-                TextFormat::Plain => format!("思考：\n{reasoning}"),
+                TextFormat::Markdown => format!("> **💭 思考过程**\n{}", quote_lines(&reasoning)),
+                TextFormat::Plain => format!("💭 思考过程：\n{reasoning}"),
             });
         }
+    }
+
+    if options.show_tool_calls && !view.tools.is_empty() {
+        let mut lines = vec!["🔧 **工具调用**".to_string()];
+        for tool in &view.tools {
+            let marker = match tool.status {
+                ToolViewStatus::Running => "⏳",
+                ToolViewStatus::Completed => "✅",
+                ToolViewStatus::Error => "❌",
+            };
+            let input = summarize_tool_input(tool);
+            if input.is_empty() {
+                lines.push(format!("- {marker} **{}**", tool.display_name()));
+            } else {
+                lines.push(format!(
+                    "- {marker} **{}** — {}",
+                    tool.display_name(),
+                    input
+                ));
+            }
+        }
+        sections.push(lines.join("\n"));
     }
 
     let answer = view.best_answer();
     let answer = answer.trim();
     if !answer.is_empty() {
         sections.push(answer.to_string());
-    }
-
-    if options.show_tool_calls && !view.tools.is_empty() {
-        let mut lines = Vec::new();
-        for tool in &view.tools {
-            let marker = match tool.status {
-                ToolViewStatus::Running => "⏳",
-                ToolViewStatus::Completed => "•",
-                ToolViewStatus::Error => "❌",
-            };
-            let input = summarize_tool_input(tool);
-            if input.is_empty() {
-                lines.push(format!("{marker} {}", tool.display_name()));
-            } else {
-                lines.push(format!("{marker} {} — {}", tool.display_name(), input));
-            }
-        }
-        sections.push(lines.join("\n"));
     }
 
     for notice in &view.notices {
@@ -179,7 +183,8 @@ fn summarize_tool_input(tool: &super::view_model::ToolView) -> String {
     ] {
         if let Some(value) = tool.input.get(key).and_then(serde_json::Value::as_str) {
             let redacted = crate::domain::redaction::redact_sensitive_text(value);
-            return truncate_chars(redacted.trim(), 160);
+            let compact = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+            return truncate_chars(&compact, 1_200);
         }
     }
     String::new()
@@ -212,9 +217,52 @@ mod tests {
         view.notices.push("retrying".into());
         let rendered =
             render_conversation_text(&view, &TextRenderOptions::default().with_reasoning(true));
-        assert!(rendered.contains("**思考**"));
+        assert!(rendered.contains("💭 思考过程"));
         assert!(rendered.contains("hello"));
         assert!(rendered.contains("⚠️ retrying"));
+    }
+
+    #[test]
+    fn text_process_sections_precede_answer_and_use_icons() {
+        let mut view = ConversationView::new(SessionId::new("s"), AgentSessionRecordId::new("a"));
+        view.messages.push(MessageView {
+            id: "m1".into(),
+            role: MessageRole::Assistant,
+            parts: vec![
+                crate::domain::view_model::MessagePart::Thinking {
+                    text: "plan".into(),
+                },
+                crate::domain::view_model::MessagePart::Text {
+                    text: "hello".into(),
+                },
+            ],
+            status: MessageStatus::Completed,
+            created_at: None,
+            completed_at: None,
+        });
+        view.tools.push(crate::domain::view_model::ToolView {
+            id: "t1".into(),
+            name: "bash".into(),
+            title: Some("Run tests".into()),
+            kind: Some("command".into()),
+            input: serde_json::json!({"command": "cargo test\n--all"}),
+            locations: vec![],
+            status: ToolViewStatus::Completed,
+            output: vec![],
+            is_error: false,
+            started_at: "2025-01-01T00:00:00Z".parse().unwrap(),
+            completed_at: None,
+        });
+        let rendered =
+            render_conversation_text(&view, &TextRenderOptions::default().with_reasoning(true));
+        let thinking = rendered.find("💭 思考过程").expect("thinking label");
+        let tools = rendered.find("工具调用").expect("tools label");
+        let answer = rendered.find("hello").expect("answer");
+        assert!(thinking < tools && tools < answer, "{rendered}");
+        assert!(
+            rendered.contains("**Run tests** — cargo test --all"),
+            "{rendered}"
+        );
     }
 
     #[test]

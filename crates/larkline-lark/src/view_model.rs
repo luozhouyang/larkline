@@ -21,15 +21,19 @@ use serde_json::{Value, json};
 
 use crate::streaming::STREAMING_ELEMENT_ID;
 
-const MAX_INPUT_CHARS: usize = 180;
-const MAX_OUTPUT_CHARS: usize = 500;
+const MAX_INPUT_CHARS: usize = 800;
+const MAX_OUTPUT_CHARS: usize = 1_200;
+const COMPACT_INPUT_CHARS: usize = 160;
+const COMPACT_OUTPUT_CHARS: usize = 300;
 
 /// Max characters kept from the aggregated reasoning section.
-pub const REASONING_MAX_CHARS: usize = 3_000;
+pub const REASONING_MAX_CHARS: usize = 6_000;
 /// Reasoning body cap used by the compact size-degradation step.
-pub const SHORT_REASONING_MAX_CHARS: usize = 600;
+pub const SHORT_REASONING_MAX_CHARS: usize = 2_000;
 /// Suffix appended to a markdown block when the card had to be truncated.
 pub const CARD_TRUNCATION_SUFFIX: &str = "\n\n…（内容过长，卡片已截断）";
+/// Suffix appended to a collapsible-panel body when it had to be truncated.
+const SECTION_TRUNCATION_SUFFIX: &str = "\n\n…（内容过长，已截断）";
 
 /// Redact secrets and mask e-mail addresses before text reaches a card.
 pub(crate) fn mask_sensitive(input: &str) -> String {
@@ -61,8 +65,10 @@ pub fn conversation_title(view: &ConversationView) -> String {
 
 /// Render the rich CardKit 2.0 card for a conversation snapshot.
 ///
-/// Section order is fixed: answer, thinking, tools, plan, diff, usage,
-/// interactions, notices, error, then the streaming/terminal footer. Live
+/// Section order is fixed: thinking, tools, answer, plan, diff, usage,
+/// interactions, notices, error, then the streaming/terminal footer. Thinking
+/// and tools use collapsible panels and precede the answer so finished cards
+/// stay readable without pushing the answer below prior process output. Live
 /// frames can append the metadata note and signed stop button; terminal
 /// frames never carry the stop button.
 pub fn render_conversation_card(
@@ -78,8 +84,8 @@ pub fn render_conversation_card(
     let summary = options.summary_override.as_deref().unwrap_or(&title);
 
     let mut last = Value::Null;
-    for detail in CardDetail::ALL {
-        let mut card = build_card(view, options, detail, summary);
+    for policy in CardPolicy::ALL {
+        let mut card = build_card(view, options, policy, summary);
         // Mask before measuring: masking can grow the payload (`@` -> `[at]`),
         // and a later truncation must never cut a raw address back open.
         mask_card_sensitive(&mut card);
@@ -121,7 +127,7 @@ pub fn render_markdown_card(view: &ConversationView) -> RenderedCard {
 fn build_card(
     view: &ConversationView,
     options: &CardRenderOptions,
-    detail: CardDetail,
+    policy: CardPolicy,
     summary: &str,
 ) -> Value {
     json!({
@@ -131,59 +137,80 @@ fn build_card(
             "streaming_mode": false,
             "summary": { "content": summary }
         },
-        "body": { "elements": build_elements(view, options, detail) }
+        "body": { "elements": build_elements(view, options, policy) }
     })
 }
 
 /// How much of the card survives the size budget.
 ///
-/// Variants are ordered from richest to leanest; [`render_conversation_card`]
-/// picks the first one that fits.
+/// Policies are ordered from richest to leanest; [`render_conversation_card`]
+/// picks the first one that fits. Reasoning is reduced before tool previews are
+/// compacted, and tool details are dropped before the answer is trimmed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CardDetail {
-    Full,
-    CollapsedTools,
-    ShortReasoning,
-    NoReasoning,
-    NoTools,
-    NoMeta,
-    Minimal,
+struct CardPolicy {
+    reasoning_limit: Option<usize>,
+    tools_mode: ToolsMode,
+    shows_metadata: bool,
+    shows_streaming_footer: bool,
 }
 
-impl CardDetail {
-    const ALL: [Self; 7] = [
-        Self::Full,
-        Self::CollapsedTools,
-        Self::ShortReasoning,
-        Self::NoReasoning,
-        Self::NoTools,
-        Self::NoMeta,
-        Self::Minimal,
+impl CardPolicy {
+    const ALL: [Self; 9] = [
+        Self {
+            reasoning_limit: Some(REASONING_MAX_CHARS),
+            tools_mode: ToolsMode::Full,
+            shows_metadata: true,
+            shows_streaming_footer: true,
+        },
+        Self {
+            reasoning_limit: Some(SHORT_REASONING_MAX_CHARS),
+            tools_mode: ToolsMode::Full,
+            shows_metadata: true,
+            shows_streaming_footer: true,
+        },
+        Self {
+            reasoning_limit: None,
+            tools_mode: ToolsMode::Full,
+            shows_metadata: true,
+            shows_streaming_footer: true,
+        },
+        Self {
+            reasoning_limit: Some(SHORT_REASONING_MAX_CHARS),
+            tools_mode: ToolsMode::Compact,
+            shows_metadata: true,
+            shows_streaming_footer: true,
+        },
+        Self {
+            reasoning_limit: None,
+            tools_mode: ToolsMode::Compact,
+            shows_metadata: true,
+            shows_streaming_footer: true,
+        },
+        Self {
+            reasoning_limit: Some(SHORT_REASONING_MAX_CHARS),
+            tools_mode: ToolsMode::Hidden,
+            shows_metadata: true,
+            shows_streaming_footer: true,
+        },
+        Self {
+            reasoning_limit: None,
+            tools_mode: ToolsMode::Hidden,
+            shows_metadata: true,
+            shows_streaming_footer: true,
+        },
+        Self {
+            reasoning_limit: None,
+            tools_mode: ToolsMode::Hidden,
+            shows_metadata: false,
+            shows_streaming_footer: true,
+        },
+        Self {
+            reasoning_limit: None,
+            tools_mode: ToolsMode::Hidden,
+            shows_metadata: false,
+            shows_streaming_footer: false,
+        },
     ];
-
-    fn reasoning_limit(self) -> Option<usize> {
-        match self {
-            Self::Full | Self::CollapsedTools => Some(REASONING_MAX_CHARS),
-            Self::ShortReasoning => Some(SHORT_REASONING_MAX_CHARS),
-            Self::NoReasoning | Self::NoTools | Self::NoMeta | Self::Minimal => None,
-        }
-    }
-
-    fn tools_mode(self) -> ToolsMode {
-        match self {
-            Self::Full => ToolsMode::Full,
-            Self::CollapsedTools | Self::ShortReasoning | Self::NoReasoning => ToolsMode::Compact,
-            Self::NoTools | Self::NoMeta | Self::Minimal => ToolsMode::Hidden,
-        }
-    }
-
-    fn shows_metadata(self) -> bool {
-        !matches!(self, Self::NoMeta | Self::Minimal)
-    }
-
-    fn shows_streaming_footer(self) -> bool {
-        !matches!(self, Self::Minimal)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,9 +223,45 @@ enum ToolsMode {
 fn build_elements(
     view: &ConversationView,
     options: &CardRenderOptions,
-    detail: CardDetail,
+    policy: CardPolicy,
 ) -> Vec<Value> {
     let mut elements = Vec::new();
+    let expanded = view.status.is_active();
+
+    if options.show_reasoning
+        && let Some(limit) = policy.reasoning_limit
+    {
+        let mut thinking = Vec::new();
+        for message in &view.messages {
+            for part in &message.parts {
+                if let MessagePart::Thinking { text } = part
+                    && !text.trim().is_empty()
+                {
+                    thinking.push(text.trim().to_string());
+                }
+            }
+        }
+        if !thinking.is_empty() {
+            elements.push(collapsible_panel(
+                "💭 思考过程",
+                expanded,
+                vec![markdown(truncate_section(&thinking.join("\n\n"), limit))],
+            ));
+        }
+    }
+
+    if options.show_tools && !view.tools.is_empty() && policy.tools_mode != ToolsMode::Hidden {
+        let compact = policy.tools_mode == ToolsMode::Compact;
+        let mut lines = Vec::with_capacity(view.tools.len());
+        for tool in &view.tools {
+            lines.push(render_tool(tool, compact));
+        }
+        elements.push(collapsible_panel(
+            format!("🔧 工具调用（{}）", view.tools.len()),
+            expanded,
+            vec![markdown(lines.join("\n"))],
+        ));
+    }
 
     let mut answers = Vec::new();
     for message in &view.messages {
@@ -231,42 +294,6 @@ fn build_elements(
             element["element_id"] = json!(id);
         }
         elements.push(element);
-    }
-
-    if options.show_reasoning
-        && let Some(limit) = detail.reasoning_limit()
-    {
-        let mut thinking = Vec::new();
-        for message in &view.messages {
-            for part in &message.parts {
-                if let MessagePart::Thinking { text } = part
-                    && !text.trim().is_empty()
-                {
-                    thinking.push(text.trim().to_string());
-                }
-            }
-        }
-        if !thinking.is_empty() {
-            elements.push(markdown(format!(
-                "**思考**\n{}",
-                truncate_chars(&thinking.join("\n\n"), limit)
-            )));
-        }
-    }
-
-    if options.show_tools {
-        match detail.tools_mode() {
-            ToolsMode::Hidden => {}
-            mode if !view.tools.is_empty() => {
-                let compact = mode == ToolsMode::Compact;
-                let mut lines = vec!["**工具调用**".to_string()];
-                for tool in &view.tools {
-                    lines.push(render_tool(tool, compact));
-                }
-                elements.push(markdown(lines.join("\n")));
-            }
-            _ => {}
-        }
     }
 
     if let Some(plan) = &view.plan {
@@ -336,7 +363,7 @@ fn build_elements(
     }
 
     if view.status.is_active() {
-        if detail.shows_streaming_footer() {
+        if policy.shows_streaming_footer {
             elements.push(notation(streaming_state_text(view.status).to_string()));
         }
     } else if view.status.is_terminal() {
@@ -346,7 +373,7 @@ fn build_elements(
         )));
     }
 
-    if detail.shows_metadata()
+    if policy.shows_metadata
         && let Some(note) = options
             .metadata_note
             .as_deref()
@@ -382,6 +409,20 @@ fn build_elements(
 
 fn markdown(content: impl Into<String>) -> Value {
     json!({ "tag": "markdown", "content": content.into() })
+}
+
+fn collapsible_panel(title: impl Into<String>, expanded: bool, elements: Vec<Value>) -> Value {
+    json!({
+        "tag": "collapsible_panel",
+        "expanded": expanded,
+        "header": {
+            "title": {
+                "tag": "plain_text",
+                "content": title.into()
+            }
+        },
+        "elements": elements
+    })
 }
 
 fn notation(content: impl Into<String>) -> Value {
@@ -447,12 +488,19 @@ fn render_tool(tool: &ToolView, compact: bool) -> String {
         "- {icon} **{}**（{status}）",
         single_line(tool.display_name(), 120)
     );
-    if compact {
-        return out;
-    }
-    if let Some(input) = summarize_input(&tool.input) {
+    let input_limit = if compact {
+        COMPACT_INPUT_CHARS
+    } else {
+        MAX_INPUT_CHARS
+    };
+    if let Some(input) = summarize_input(&tool.input, input_limit) {
         out.push_str(&format!("\n  输入：`{input}`"));
     }
+    let output_limit = if compact {
+        COMPACT_OUTPUT_CHARS
+    } else {
+        MAX_OUTPUT_CHARS
+    };
     if !tool.output.is_empty() {
         let rendered: Vec<String> = tool
             .output
@@ -462,10 +510,7 @@ fn render_tool(tool: &ToolView, compact: bool) -> String {
             .collect();
         if !rendered.is_empty() {
             let joined = rendered.join("\n");
-            out.push_str(&format!(
-                "\n  输出：{}",
-                single_line(&joined, MAX_OUTPUT_CHARS)
-            ));
+            out.push_str(&format!("\n  输出：{}", single_line(&joined, output_limit)));
         }
     } else if tool.is_error {
         out.push_str("\n  输出：执行失败");
@@ -571,11 +616,11 @@ fn content_block_text(block: &ContentBlock) -> Option<String> {
     }
 }
 
-fn summarize_input(input: &Value) -> Option<String> {
+fn summarize_input(input: &Value, max_chars: usize) -> Option<String> {
     match input {
         Value::Null => None,
-        Value::String(text) => Some(single_line(text, MAX_INPUT_CHARS)),
-        other => Some(single_line(&other.to_string(), MAX_INPUT_CHARS)),
+        Value::String(text) => Some(single_line(text, max_chars)),
+        other => Some(single_line(&other.to_string(), max_chars)),
     }
 }
 
@@ -596,6 +641,18 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
     } else {
         let mut out: String = value.chars().take(max_chars).collect();
         out.push('…');
+        out
+    }
+}
+
+fn truncate_section(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        value.to_string()
+    } else {
+        let suffix_len = SECTION_TRUNCATION_SUFFIX.chars().count();
+        let keep = max_chars.saturating_sub(suffix_len);
+        let mut out: String = value.chars().take(keep).collect();
+        out.push_str(SECTION_TRUNCATION_SUFFIX);
         out
     }
 }
@@ -785,12 +842,12 @@ mod tests {
         let card = render_conversation_card(&view, &options);
         let text = serde_json::to_string(card.as_value()).unwrap();
         for needle in [
+            "💭 思考过程",
+            "consider the tests",
+            "🔧 工具调用",
+            "Run tests",
             "**回答**",
             "final answer",
-            "**思考**",
-            "consider the tests",
-            "**工具调用**",
-            "Run tests",
             "all green",
             "**计划**",
             "Write tests",
@@ -817,9 +874,9 @@ mod tests {
         assert_eq!(elements.last().unwrap()["tag"], "button");
 
         let positions: Vec<usize> = [
+            "💭 思考过程",
+            "🔧 工具调用",
             "**回答**",
-            "**思考**",
-            "**工具调用**",
             "**计划**",
             "**变更**",
             "**用量**",
@@ -845,8 +902,8 @@ mod tests {
         };
         let text = payload(&view, &options);
         assert!(text.contains("final answer"), "{text}");
-        assert!(!text.contains("**思考**"), "{text}");
-        assert!(!text.contains("**工具调用**"), "{text}");
+        assert!(!text.contains("💭 思考过程"), "{text}");
+        assert!(!text.contains("🔧 工具调用"), "{text}");
         assert!(text.contains("已完成"), "{text}");
         assert!(!text.contains("正在生成"), "{text}");
         assert!(!text.contains("__bridge_cb"), "{text}");
@@ -875,6 +932,47 @@ mod tests {
     }
 
     #[test]
+    fn process_panels_are_collapsible_and_collapse_when_terminal() {
+        let mut view = rich_view();
+        let running = render_conversation_card(&view, &CardRenderOptions::default());
+        let running_elements = running.as_value()["body"]["elements"].as_array().unwrap();
+        let thinking = running_elements
+            .iter()
+            .find(|element| element["header"]["title"]["content"] == "💭 思考过程")
+            .expect("thinking panel");
+        assert_eq!(thinking["tag"], "collapsible_panel");
+        assert_eq!(thinking["expanded"], true);
+        let tools = running_elements
+            .iter()
+            .find(|element| {
+                element["header"]["title"]["content"]
+                    .as_str()
+                    .is_some_and(|title| title.starts_with("🔧 工具调用"))
+            })
+            .expect("tools panel");
+        assert_eq!(tools["tag"], "collapsible_panel");
+        assert_eq!(tools["expanded"], true);
+
+        view.status = ConversationStatus::Completed;
+        let finished = render_conversation_card(&view, &CardRenderOptions::default());
+        let finished_elements = finished.as_value()["body"]["elements"].as_array().unwrap();
+        let thinking = finished_elements
+            .iter()
+            .find(|element| element["header"]["title"]["content"] == "💭 思考过程")
+            .expect("thinking panel");
+        assert_eq!(thinking["expanded"], false);
+        let tools = finished_elements
+            .iter()
+            .find(|element| {
+                element["header"]["title"]["content"]
+                    .as_str()
+                    .is_some_and(|title| title.starts_with("🔧 工具调用"))
+            })
+            .expect("tools panel");
+        assert_eq!(tools["expanded"], false);
+    }
+
+    #[test]
     fn max_bytes_degrades_and_truncates_answers() {
         let mut view = rich_view();
         view.messages[0].parts.push(MessagePart::Text {
@@ -889,6 +987,37 @@ mod tests {
         assert!(text.len() <= 4_096, "{} bytes", text.len());
         assert!(text.contains("内容过长，卡片已截断"), "{text}");
         assert!(text.contains("回答"), "{text}");
+    }
+
+    #[test]
+    fn large_thinking_and_tool_traces_keep_the_answer_and_fit_the_card() {
+        let mut view = rich_view();
+        view.status = ConversationStatus::Completed;
+        view.messages[0].parts.push(MessagePart::Thinking {
+            text: "思".repeat(12_000),
+        });
+        for index in 0..6 {
+            view.tools.push(ToolView {
+                id: format!("t-long-{index}"),
+                name: "bash".into(),
+                title: Some(format!("Long tool {index}")),
+                kind: Some("command".into()),
+                input: json!({"command": "echo ".to_string() + &"x".repeat(500)}),
+                locations: vec![],
+                status: ToolViewStatus::Completed,
+                output: vec![ContentBlock::text("y".repeat(4_000))],
+                is_error: false,
+                started_at: timestamp!(),
+                completed_at: Some(timestamp!()),
+            });
+        }
+        let card = render_conversation_card(&view, &CardRenderOptions::default());
+        let text = serde_json::to_string(card.as_value()).unwrap();
+        assert!(text.len() <= CARD_MAX_BYTES, "{} bytes", text.len());
+        assert!(text.contains("final answer"), "{text}");
+        assert!(text.contains("💭 思考过程"), "{text}");
+        assert!(text.contains("🔧 工具调用"), "{text}");
+        assert!(text.contains("已截断"), "{text}");
     }
 
     #[test]
