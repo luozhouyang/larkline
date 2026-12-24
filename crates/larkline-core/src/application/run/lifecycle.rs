@@ -969,7 +969,22 @@ impl CoreRuntime {
             // `/new` wizard card, or a direct `/new <args>` creation whose
             // success reply was sent by the provisioner) returns an empty
             // reply: do not send an empty text message in its place.
-            if let Some(card) = outcome.card {
+            let card = match outcome.card {
+                Some(card) => Some(card),
+                // `/new` has its own wizard/result cards; its direct-argument
+                // validation errors stay plain text so the caller sees the
+                // parser error immediately.
+                None if command != "/new" && !outcome.reply.trim().is_empty() => {
+                    let input = crate::application::presentation::cards::CommandCardInput {
+                        command,
+                        title: crate::application::commands::command_card_title(command),
+                        body: &outcome.reply,
+                    };
+                    Some(self.cards.command_card(&input))
+                }
+                None => None,
+            };
+            if let Some(card) = card {
                 if let Err(err) = reply::send_card(
                     &*self.transport,
                     &scope,

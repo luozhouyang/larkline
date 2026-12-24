@@ -46,6 +46,7 @@
 //! `comment:<hash>` scope, exactly like the TS handler.
 
 pub(crate) mod dev;
+pub(crate) mod help;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -286,6 +287,43 @@ pub async fn handle(
         _ => return None,
     };
     Some(outcome)
+}
+
+/// Human-facing card title for a slash command result card. This is only
+/// used for the card preview/summary; command output remains in the body.
+pub(crate) fn command_card_title(command: &str) -> &'static str {
+    match command {
+        "/help" => "📖 命令帮助",
+        "/status" => "📊 当前状态",
+        "/session" => "⚙️ 会话设置",
+        "/pwd" => "📁 当前目录",
+        "/cd" => "📁 切换目录",
+        "/clear" | "/reset" => "🧹 会话已清理",
+        "/new" => "🆕 新建会话",
+        "/agent" => "🤖 Agent",
+        "/resume" => "📚 历史会话",
+        "/task" => "📋 后台任务",
+        "/diff" => "🧾 Diff 摘要",
+        "/project" => "📦 项目上下文",
+        "/test" => "🧪 测试",
+        "/build" => "🏗️ 构建",
+        "/lint" => "🧹 代码检查",
+        "/pr" => "🔀 Pull Request",
+        "/ci" => "✅ CI 状态",
+        "/ws" | "/work" => "📁 工作目录别名",
+        "/timeout" => "⏱️ 探活超时",
+        "/config" => "⚙️ 配置",
+        "/doctor" => "🩺 自检结果",
+        "/account" => "👤 当前应用",
+        "/ps" => "🧭 运行状态",
+        "/exit" => "🚪 退出指引",
+        "/reconnect" => "🔌 重连指引",
+        "/doc" => "📄 云文档评论",
+        "/invite" | "/remove" => "👥 访问名单",
+        "/stop" => "⏹️ 停止任务",
+        "/meeting" => "📝 会议",
+        _ => "✨ 命令结果",
+    }
 }
 
 /// `/session` usage text.

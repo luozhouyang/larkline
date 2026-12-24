@@ -75,43 +75,16 @@ impl CoreRuntime {
             "/config" => Some(crate::application::commands::CommandOutcome::reply(
                 self.handle_config(message, args).await,
             )),
-            "/help" => Some(crate::application::commands::CommandOutcome::reply(
-                "可用命令：\n\
-                 /new [群名] [--project <项目名|路径>] [--agent <claude|codex|opencode|pi|omp>] [--model <模型>] [--effort <思考强度>] 新建会话（创建新群聊；无参数打开向导）\n\
-                 /new chat [群名] 兼容别名（已迁移，等价于 /new，提示使用 /new）\n\
-                 /clear 或 /reset 中断当前任务并清空上下文（保留会话设置、项目与 timeout）\n\
-                 /session [show|project <名称|路径>|agent <claude|codex|opencode|pi|omp>|model <模型|default>|effort <思考强度|default>] 查看/修改当前会话设置（修改需管理员；project/agent 会重置 session）\n\
-                 /cd <绝对路径|~/子路径> 切换工作目录（需管理员，会重置 session，保留 agent/model/effort）\n\
-                 /pwd 显示当前工作目录\n\
-                 /ws [list|save <name>|use <name>|remove <name>] 命名工作目录/项目别名（/work 同义，需管理员）\n\
-                 /resume [use <session-id>] 查看/恢复会话\n\
-                 /task [goal|list|show <id>|cancel <id>|retry <id>] 后台子任务/多 agent 编排\n\
-                 /diff 查看当前 Git diff 摘要\n\
-                 /project 查看项目上下文（分支、变更、构建命令）\n\
-                 /test|/build|/lint 后台运行项目测试/构建/检查\n\
-                 /pr [create [title]|view] GitHub PR 操作\n\
-                 /ci 查看当前 PR CI 状态\n\
-                 /agent [list|show|capabilities|use <provider>] 查看或切换当前会话 Provider（use 需管理员）\n\
-                 /timeout [<1-120>|off|default] 当前 session 探活（指定 comment scope 需管理员）\n\
-                 /status 显示当前状态\n\
-                 /config 查看/修改机器人级回复偏好（修改需管理员）\n\
-                 /doctor 自检（需管理员）\n\
-                 /account 当前应用（需管理员）\n\
-                 /ps 运行/队列状态（需管理员）\n\
-                 /exit 关闭 bot 的 CLI 指引（需管理员）\n\
-                 /reconnect 重连指引（需管理员）\n\
-                 /doc 云文档评论说明\n\
-                 /invite user|admin|group 维护访问名单（需管理员）\n\
-                 /remove user|admin|group 维护访问名单（需管理员）\n\
-                 /stop 中断当前任务\n\
-                 /stop <scope> 中断指定运行（如 comment:… / meeting:…，需管理员）\n\
-                 /meeting 会议智能体（入会/离会/纪要，需管理员）\n\
-                 /help 显示帮助\n\
-                 OpenCode 说明：需安装支持 `opencode acp --help` 的 OpenCode；provider 登录需在终端执行 `opencode auth login`（飞书内无法完成）。\n\
-                 OpenCode 的模型/思考强度来自当前项目 configOptions（首次运行后缓存，/session model|effort 与 /new 校验使用动态列表）。\n\
-                 同名斜杠命令：与 larkline 命令同名的 `/...` 会被 larkline 优先处理，无法调用 OpenCode 同名命令或 skill；其他 `/` 开头消息会透传给 OpenCode。"
-                    .to_string(),
-            )),
+            "/help" => {
+                let input = crate::application::commands::help::help_card_input();
+                let card = self.cards.help_card(&input);
+                Some(
+                    crate::application::commands::CommandOutcome::reply(
+                        crate::application::commands::help::HELP_FALLBACK,
+                    )
+                    .with_card(card),
+                )
+            }
             _ => None,
         }
     }

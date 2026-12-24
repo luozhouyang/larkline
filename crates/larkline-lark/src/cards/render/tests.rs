@@ -600,3 +600,103 @@ fn panel_card_renders_markdown_and_callback_buttons() {
         "task_cancel"
     );
 }
+
+#[test]
+fn help_card_renders_collapsible_sections_and_concise_entries() {
+    use larkline_core::application::presentation::cards::{
+        HelpCardEntry, HelpCardInput, HelpCardSection,
+    };
+
+    let input = HelpCardInput {
+        title: "Larkline 命令帮助".into(),
+        subtitle: "点击分类展开或收起。".into(),
+        sections: vec![
+            HelpCardSection {
+                title: "常用".into(),
+                icon: "🚀".into(),
+                expanded: true,
+                entries: vec![HelpCardEntry {
+                    command: "/new".into(),
+                    usage: "[群名]".into(),
+                    description: "新建会话；无参数打开创建向导".into(),
+                }],
+            },
+            HelpCardSection {
+                title: "代码开发".into(),
+                icon: "🛠️".into(),
+                expanded: false,
+                entries: vec![HelpCardEntry {
+                    command: "/diff".into(),
+                    usage: "".into(),
+                    description: "查看当前 Git diff 摘要".into(),
+                }],
+            },
+        ],
+        notes: vec!["OpenCode 登录请在终端执行 `opencode auth login`。".into()],
+    };
+
+    let card = help_card(&input);
+    assert_eq!(card["schema"], "2.0");
+    let els = elements(&card);
+    assert_eq!(els[0]["tag"], "markdown");
+    assert!(
+        els[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Larkline 命令帮助")
+    );
+    assert_eq!(els[1]["tag"], "collapsible_panel");
+    assert_eq!(els[1]["expanded"], true);
+    assert_eq!(els[1]["header"]["title"]["content"], "🚀 常用");
+    let common = els[1]["elements"][0]["content"].as_str().unwrap();
+    assert!(
+        common.contains("**`/new`** `[群名]` — 新建会话"),
+        "{common}"
+    );
+    assert_eq!(els[2]["tag"], "collapsible_panel");
+    assert_eq!(els[2]["expanded"], false);
+    assert_eq!(els[2]["header"]["title"]["content"], "🛠️ 代码开发");
+    let dev = els[2]["elements"][0]["content"].as_str().unwrap();
+    assert!(
+        dev.contains("**`/diff`** — 查看当前 Git diff 摘要"),
+        "{dev}"
+    );
+    let notes = els[3]["content"].as_str().unwrap();
+    assert!(notes.contains("opencode auth login"), "{notes}");
+    assert_eq!(els[3]["text_size"], "notation");
+    let text = serde_json::to_string(&card).unwrap();
+    assert!(!text.contains("\"tag\":\"note\""), "{text}");
+}
+
+#[test]
+fn command_card_formats_command_header_and_bullet_lists() {
+    use larkline_core::application::presentation::cards::CommandCardInput;
+
+    let card = command_card(&CommandCardInput {
+        command: "/status",
+        title: "📊 当前状态",
+        body: "profile: test\nagent: Claude Code\ncwd: /work\n当前没有正在运行的任务。",
+    });
+    let els = elements(&card);
+    assert_eq!(els[0]["tag"], "markdown");
+    assert_eq!(els[0]["text_size"], "notation");
+    assert!(els[0]["content"].as_str().unwrap().contains("/status"));
+    assert_eq!(els[1]["tag"], "markdown");
+    let body = els[1]["content"].as_str().unwrap();
+    assert!(body.contains("- profile: test"), "{body}");
+    assert!(body.contains("- agent: Claude Code"), "{body}");
+    assert!(body.contains("- cwd: /work"), "{body}");
+    assert!(body.contains("当前没有正在运行的任务。"), "{body}");
+    assert_eq!(card["config"]["summary"]["content"], "📊 当前状态");
+
+    let short = command_card(&CommandCardInput {
+        command: "/stop",
+        title: "⏹️ 停止任务",
+        body: "已停止当前任务。",
+    });
+    assert_eq!(
+        elements(&short)[1]["content"],
+        "已停止当前任务。",
+        "single-line replies should stay concise"
+    );
+}

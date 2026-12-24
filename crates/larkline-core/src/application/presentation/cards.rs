@@ -93,6 +93,45 @@ impl PanelCardButton {
     }
 }
 
+/// One command entry shown in the `/help` card.
+#[derive(Debug, Clone, Default)]
+pub struct HelpCardEntry {
+    pub command: String,
+    /// Optional usage suffix, already formatted without surrounding backticks.
+    pub usage: String,
+    pub description: String,
+}
+
+/// One collapsible category in the `/help` card.
+#[derive(Debug, Clone, Default)]
+pub struct HelpCardSection {
+    pub title: String,
+    /// Short emoji or symbol shown before the category title.
+    pub icon: String,
+    pub expanded: bool,
+    pub entries: Vec<HelpCardEntry>,
+}
+
+/// One ordinary command reply rendered as a consistent CardKit result card.
+pub struct CommandCardInput<'a> {
+    /// Canonical slash command, e.g. `/status`.
+    pub command: &'a str,
+    /// Card summary/title (used in notification previews and fallbacks).
+    pub title: &'a str,
+    /// Command reply text, possibly already containing Markdown.
+    pub body: &'a str,
+}
+
+/// Structured data for the `/help` command card.
+#[derive(Debug, Clone, Default)]
+pub struct HelpCardInput {
+    pub title: String,
+    pub subtitle: String,
+    pub sections: Vec<HelpCardSection>,
+    /// Footnotes/configuration notes rendered below the sections.
+    pub notes: Vec<String>,
+}
+
 /// Generic read-only/coding panel card (task list, diff summary, project context).
 pub struct PanelCardInput<'a> {
     pub title: &'a str,

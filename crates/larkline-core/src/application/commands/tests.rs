@@ -3830,3 +3830,70 @@ async fn task_groups_are_isolated_by_profile_and_cancel_persists_terminal_state(
     let states = durable.load_states(&legacy.id).unwrap();
     assert_eq!(states[0].status, AgentTaskStatus::Failed);
 }
+
+#[tokio::test]
+async fn help_command_sends_a_grouped_card_instead_of_a_text_wall() {
+    let root = tempfile::tempdir().unwrap();
+    let bridge = test_bridge(root.path(), plain_profile());
+    let mentioned = with_mentions(group("@Larkline /help"), &[("ou_bot", "Larkline", true)]);
+    bridge.core.handle_message(mentioned).await;
+
+    let cards = bridge
+        .platform
+        .sent_cards
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert_eq!(cards.len(), 1, "expected one help card, got {cards:?}");
+    let sent = bridge
+        .platform
+        .sent_text
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert!(
+        sent.is_empty(),
+        "/help should not send a text wall: {sent:?}"
+    );
+
+    let input = crate::application::commands::help::help_card_input();
+    assert!(input.sections.len() >= 4);
+    assert!(input.sections[0].expanded, "常用命令 should start open");
+    assert!(
+        input
+            .sections
+            .iter()
+            .skip(1)
+            .all(|section| !section.expanded),
+        "secondary categories should start collapsed"
+    );
+    let commands: Vec<&str> = input
+        .sections
+        .iter()
+        .flat_map(|section| section.entries.iter())
+        .map(|entry| entry.command.as_str())
+        .collect();
+    for expected in [
+        "/new", "/clear", "/session", "/resume", "/status", "/stop", "/agent", "/task", "/diff",
+        "/project", "/test", "/build", "/lint", "/pr", "/ci", "/config", "/doctor", "/help",
+    ] {
+        assert!(commands.contains(&expected), "help card missing {expected}");
+    }
+}
+
+#[tokio::test]
+async fn ordinary_command_replies_are_delivered_as_cards() {
+    let root = tempfile::tempdir().unwrap();
+    let bridge = test_bridge(root.path(), plain_profile());
+    bridge.core.handle_message(p2p("/pwd")).await;
+    let cards = bridge
+        .platform
+        .sent_cards
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert_eq!(cards.len(), 1, "expected a result card for /pwd: {cards:?}");
+    let sent = bridge
+        .platform
+        .sent_text
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert!(sent.is_empty(), "command reply should use a card: {sent:?}");
+}

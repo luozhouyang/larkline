@@ -6,9 +6,10 @@
 //! cards.
 
 use larkline_core::application::presentation::cards::{
-    CardRenderOptions, NewSessionCardButton, NewSessionErrorCardInput, NewSessionStep1CardInput,
-    NewSessionStep2CardInput, NewSessionSummaryCardInput, PanelCardInput, PermissionCardInput,
-    PermissionCardOption, QuestionCardInput,
+    CardRenderOptions, CommandCardInput, HelpCardInput, NewSessionCardButton,
+    NewSessionErrorCardInput, NewSessionStep1CardInput, NewSessionStep2CardInput,
+    NewSessionSummaryCardInput, PanelCardInput, PermissionCardInput, PermissionCardOption,
+    QuestionCardInput,
 };
 use larkline_core::application::presentation::permission_option_label;
 use larkline_core::domain::view_model::ConversationView;
@@ -807,6 +808,134 @@ pub fn new_session_cancelled_card(message: &str) -> Value {
     )
 }
 
+/// Make plain command output easier to scan inside a card: preserve existing
+/// Markdown structure, code fences, headings and blank lines, while turning a
+/// multi-line list of short status/usage lines into bullets.
+fn command_body_markdown(body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.contains('\n') {
+        let mut in_code = false;
+        let mut out = Vec::new();
+        for line in trimmed.lines() {
+            let line = line.trim_end();
+            let stripped = line.trim_start();
+            if stripped.starts_with("```") {
+                in_code = !in_code;
+                out.push(line.to_string());
+                continue;
+            }
+            if in_code
+                || stripped.is_empty()
+                || stripped.starts_with("- ")
+                || stripped.starts_with("* ")
+                || stripped.starts_with("+ ")
+                || stripped.starts_with("• ")
+                || stripped.starts_with("#")
+                || stripped.starts_with(">")
+                || stripped.starts_with('|')
+                || stripped.chars().next().is_some_and(|c| c.is_ascii_digit())
+                    && stripped.contains(". ")
+                || line.starts_with(' ')
+                || line.starts_with('\t')
+            {
+                out.push(line.to_string());
+            } else if stripped.chars().count() <= 220
+                && (stripped.contains(": ") || stripped.contains("：") || stripped.contains('='))
+            {
+                out.push(format!("- {stripped}"));
+            } else {
+                out.push(line.to_string());
+            }
+        }
+        return out.join("\n");
+    }
+    trimmed.to_string()
+}
+
+/// Ordinary command result card: a small command label followed by the
+/// formatted response body. No callbacks or destructive controls are added.
+pub fn command_card(input: &CommandCardInput<'_>) -> Value {
+    let command = mask_sensitive(input.command.trim());
+    let title = if input.title.trim().is_empty() {
+        format!("Larkline · {command}")
+    } else {
+        mask_sensitive(input.title.trim())
+    };
+    let body = command_body_markdown(&mask_sensitive(input.body));
+    let truncated = body.chars().count() > 12_000;
+    let body = if truncated {
+        format!("{}…", body.chars().take(12_000).collect::<String>())
+    } else {
+        body
+    };
+    let mut elements = vec![notation(format!("Larkline · `{command}`"))];
+    elements.push(json!({
+        "tag": "markdown",
+        "content": body
+    }));
+    if truncated {
+        elements.push(notation("输出较长，卡片显示已截断。"));
+    }
+    card_value(title, elements)
+}
+
+/// `/help` command reference: compact grouped entries inside collapsible
+/// CardKit 2.0 panels. No callback buttons are needed.
+pub fn help_card(input: &HelpCardInput) -> Value {
+    let mut elements = vec![json!({
+        "tag": "markdown",
+        "content": format!(
+            "📖 **{}**\n{}",
+            mask_sensitive(&input.title),
+            mask_sensitive(&input.subtitle)
+        ),
+    })];
+    for section in &input.sections {
+        let title = format!("{} {}", section.icon, section.title);
+        let mut lines = Vec::new();
+        for entry in &section.entries {
+            let usage = if entry.usage.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" `{}`", entry.usage.trim())
+            };
+            lines.push(format!(
+                "- **`{}`**{} — {}",
+                entry.command.trim(),
+                usage,
+                entry.description.trim()
+            ));
+        }
+        elements.push(json!({
+            "tag": "collapsible_panel",
+            "expanded": section.expanded,
+            "header": {
+                "title": {
+                    "tag": "plain_text",
+                    "content": mask_sensitive(&title)
+                }
+            },
+            "elements": [{
+                "tag": "markdown",
+                "content": mask_sensitive(&lines.join("\n"))
+            }]
+        }));
+    }
+    if !input.notes.is_empty() {
+        let notes = input
+            .notes
+            .iter()
+            .map(|note| format!("• {}", note.trim()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        elements.push(notation(mask_sensitive(&notes)));
+    }
+    card_value(
+        format!("命令帮助：{}", mask_sensitive(&input.title)),
+        elements,
+    )
+}
+
 pub fn panel_card(input: &PanelCardInput<'_>) -> Value {
     let content = truncate_chars(&mask_sensitive(input.markdown), 12_000);
     let mut elements = vec![json!({
@@ -902,6 +1031,14 @@ impl larkline_core::ports::cards::CardRenderer for LarkCardRenderer {
 
     fn panel_card(&self, input: &PanelCardInput<'_>) -> RenderedCard {
         into_rendered_card(panel_card(input))
+    }
+
+    fn command_card(&self, input: &CommandCardInput<'_>) -> RenderedCard {
+        into_rendered_card(command_card(input))
+    }
+
+    fn help_card(&self, input: &HelpCardInput) -> RenderedCard {
+        into_rendered_card(help_card(input))
     }
 }
 
