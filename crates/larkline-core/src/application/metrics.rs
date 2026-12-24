@@ -24,6 +24,7 @@ pub struct RuntimeMetrics {
     transaction_failures: AtomicU64,
     cleanup_runs: AtomicU64,
     cleanup_deleted_rows: AtomicU64,
+    cleanup_skipped_large_batches: AtomicU64,
     recovery_runs: AtomicU64,
     recovery_turns: AtomicU64,
     outbox_dead_letter_requeues: AtomicU64,
@@ -46,6 +47,7 @@ pub struct RuntimeMetricsSnapshot {
     pub transaction_failures: u64,
     pub cleanup_runs: u64,
     pub cleanup_deleted_rows: u64,
+    pub cleanup_skipped_large_batches: u64,
     pub recovery_runs: u64,
     pub recovery_turns: u64,
     pub outbox_dead_letter_requeues: u64,
@@ -112,6 +114,10 @@ impl RuntimeMetrics {
         Self::add(&self.transaction_failures, 1);
     }
 
+    pub fn cleanup_skipped_large_batch(&self) {
+        Self::add(&self.cleanup_skipped_large_batches, 1);
+    }
+
     pub fn recovery_completed(&self, recovered_turns: usize) {
         Self::add(&self.recovery_runs, 1);
         Self::add(&self.recovery_turns, recovered_turns as u64);
@@ -141,6 +147,9 @@ impl RuntimeMetrics {
             transaction_failures: self.transaction_failures.load(Ordering::Relaxed),
             cleanup_runs: self.cleanup_runs.load(Ordering::Relaxed),
             cleanup_deleted_rows: self.cleanup_deleted_rows.load(Ordering::Relaxed),
+            cleanup_skipped_large_batches: self
+                .cleanup_skipped_large_batches
+                .load(Ordering::Relaxed),
             recovery_runs: self.recovery_runs.load(Ordering::Relaxed),
             recovery_turns: self.recovery_turns.load(Ordering::Relaxed),
             outbox_dead_letter_requeues: self.outbox_dead_letter_requeues.load(Ordering::Relaxed),
@@ -151,7 +160,7 @@ impl RuntimeMetrics {
     pub fn format_line(&self) -> String {
         let snapshot = self.snapshot();
         format!(
-            "metrics: runs={} (ok={} failed={} cancelled={}) duplicate_inbound={} durable_errors={} interactions_resolved={} outbox={} (dispatch_errors={} dead_letters={}) retention_pruned={} transaction_failures={} cleanup_runs={} cleanup_deleted={} recovery_runs={} recovery_turns={} dead_letter_requeues={} dead_letter_purges={}",
+            "metrics: runs={} (ok={} failed={} cancelled={}) duplicate_inbound={} durable_errors={} interactions_resolved={} outbox={} (dispatch_errors={} dead_letters={}) retention_pruned={} transaction_failures={} cleanup_runs={} cleanup_deleted={} cleanup_skipped_large={} recovery_runs={} recovery_turns={} dead_letter_requeues={} dead_letter_purges={}",
             snapshot.runs_started,
             snapshot.runs_completed,
             snapshot.runs_failed,
@@ -166,6 +175,7 @@ impl RuntimeMetrics {
             snapshot.transaction_failures,
             snapshot.cleanup_runs,
             snapshot.cleanup_deleted_rows,
+            snapshot.cleanup_skipped_large_batches,
             snapshot.recovery_runs,
             snapshot.recovery_turns,
             snapshot.outbox_dead_letter_requeues,
@@ -192,6 +202,7 @@ mod tests {
         metrics.retention_pruned(3);
         metrics.transaction_failure();
         metrics.cleanup_completed(4);
+        metrics.cleanup_skipped_large_batch();
         metrics.recovery_completed(2);
         metrics.outbox_dead_letter_requeued();
         metrics.outbox_dead_letter_purged(2);
@@ -206,6 +217,7 @@ mod tests {
         assert_eq!(snapshot.transaction_failures, 1);
         assert_eq!(snapshot.cleanup_runs, 1);
         assert_eq!(snapshot.cleanup_deleted_rows, 4);
+        assert_eq!(snapshot.cleanup_skipped_large_batches, 1);
         assert_eq!(snapshot.recovery_runs, 1);
         assert_eq!(snapshot.recovery_turns, 2);
         assert_eq!(snapshot.outbox_dead_letter_requeues, 1);
@@ -217,6 +229,7 @@ mod tests {
         assert!(line.contains("transaction_failures=1"));
         assert!(line.contains("cleanup_runs=1"));
         assert!(line.contains("cleanup_deleted=4"));
+        assert!(line.contains("cleanup_skipped_large=1"));
         assert!(line.contains("recovery_runs=1"));
         assert!(line.contains("dead_letter_requeues=1"));
         assert!(line.contains("dead_letter_purges=2"));

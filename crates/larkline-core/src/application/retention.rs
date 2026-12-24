@@ -65,6 +65,10 @@ pub struct DurableCleanupPolicy {
     pub session_days: u64,
     pub outbox_days: u64,
     pub inbound_days: u64,
+    /// Maximum rows one automatic cleanup pass may delete; `0` disables.
+    pub max_batch: usize,
+    /// Whether the runtime performs durable cleanup once at startup.
+    pub on_startup: bool,
 }
 
 impl DurableCleanupPolicy {
@@ -80,6 +84,12 @@ impl DurableCleanupPolicy {
             inbound_days: preferences
                 .and_then(|preferences| preferences.inbound_dedup_retention_days)
                 .unwrap_or(0),
+            max_batch: preferences
+                .and_then(|preferences| preferences.cleanup_max_batch)
+                .unwrap_or(1000),
+            on_startup: preferences
+                .and_then(|preferences| preferences.cleanup_on_startup)
+                .unwrap_or(true),
         }
     }
 
@@ -113,6 +123,28 @@ pub struct RetentionReport {
     pub retention_days: u64,
 }
 
+/// Why an automatic durable cleanup pass did not run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupSkipReason {
+    Disabled,
+    NoMaintenancePort,
+    StartupDisabled,
+    BatchLimitExceeded { projected: usize, max: usize },
+}
+
+impl std::fmt::Display for CleanupSkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Disabled => write!(f, "disabled"),
+            Self::NoMaintenancePort => write!(f, "no maintenance port"),
+            Self::StartupDisabled => write!(f, "startup cleanup disabled"),
+            Self::BatchLimitExceeded { projected, max } => {
+                write!(f, "projected {projected} rows exceeds max batch {max}")
+            }
+        }
+    }
+}
+
 /// Last retention outcome surfaced by in-chat `/doctor`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RetentionStatus {
@@ -122,6 +154,7 @@ pub struct RetentionStatus {
     pub last_cleanup_at: Option<DateTime<Utc>>,
     pub last_cleanup: Option<CleanupReport>,
     pub last_cleanup_error: Option<String>,
+    pub last_cleanup_skip: Option<CleanupSkipReason>,
 }
 
 /// Prune non-critical events older than the configured policy window.

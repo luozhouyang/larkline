@@ -2350,7 +2350,8 @@ async fn cleanup_prunes_expired_sessions_and_settled_outbox_with_audit_choice() 
         .await
         .unwrap();
     assert!(!retained.audit_deleted);
-    assert_eq!(retained.sessions, 1);
+    assert_eq!(retained.sessions, 0);
+    assert_eq!(retained.skipped_sessions, 1);
     assert_eq!(retained.turns, 0);
     assert_eq!(retained.events, 0);
     assert_eq!(retained.interactions, 0);
@@ -2359,7 +2360,8 @@ async fn cleanup_prunes_expired_sessions_and_settled_outbox_with_audit_choice() 
         AgentSessionRepository::get(&store, &AgentSessionRecordId::new("agent-old"))
             .await
             .unwrap()
-            .is_none()
+            .is_some(),
+        "parent session must remain when audit retention is requested"
     );
     assert!(
         TurnRepository::get(&store, &TurnId::new("turn-old"))
@@ -2452,10 +2454,10 @@ async fn cleanup_prunes_expired_sessions_and_settled_outbox_with_audit_choice() 
         .await
         .unwrap();
     assert!(deleted.audit_deleted);
-    assert_eq!(deleted.sessions, 1);
-    assert_eq!(deleted.turns, 1);
-    assert_eq!(deleted.events, 1);
-    assert_eq!(deleted.interactions, 1);
+    assert_eq!(deleted.sessions, 2);
+    assert_eq!(deleted.turns, 2);
+    assert_eq!(deleted.events, 2);
+    assert_eq!(deleted.interactions, 2);
     assert!(
         AgentSessionRepository::get(&store, &AgentSessionRecordId::new("agent-audit"))
             .await
@@ -2735,6 +2737,8 @@ async fn unknown_turns_can_be_listed_shown_and_conditionally_resolved() {
             &TurnId::new("turn-unknown-ops"),
             TurnStatus::Failed,
             Some(&error),
+            "operator-1",
+            "manual cleanup after crash",
         )
         .await
         .unwrap()
@@ -2746,6 +2750,8 @@ async fn unknown_turns_can_be_listed_shown_and_conditionally_resolved() {
             &TurnId::new("turn-unknown-ops"),
             TurnStatus::Cancelled,
             None,
+            "operator-1",
+            "already resolved",
         )
         .await
         .unwrap()
@@ -2783,8 +2789,466 @@ async fn unknown_turns_can_be_listed_shown_and_conditionally_resolved() {
             &TurnId::new("turn-unknown-invalid"),
             TurnStatus::Running,
             None,
+            "operator-1",
+            "invalid target",
         )
         .await
         .unwrap()
     );
+}
+
+#[tokio::test]
+async fn cleanup_retains_session_parents_and_removes_orphans_only_when_deleting_audit() {
+    use larkline_core::ports::durable::{
+        AgentSessionRepository, DurableMaintenancePort, EventRepository, TurnRepository,
+    };
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    AgentSessionRepository::upsert(
+        &store,
+        &agent_session("agent-retain", AgentSessionStatus::Closed),
+    )
+    .await
+    .unwrap();
+    let mut old_turn = turn("turn-retain", "key-retain", 1, TurnStatus::Completed);
+    old_turn.agent_session_id = AgentSessionRecordId::new("agent-retain");
+    TurnRepository::insert(&store, &old_turn).await.unwrap();
+    let mut old_event = event_envelope("evt-retain", 1, "retain");
+    old_event.agent_session_id = AgentSessionRecordId::new("agent-retain");
+    EventRepository::append(&store, &old_event, ts(0))
+        .await
+        .unwrap();
+
+    // Pre-existing orphan child row whose parent agent session is gone.
+    let mut orphan_event = event_envelope("evt-orphan", 99, "orphan");
+    orphan_event.agent_session_id = AgentSessionRecordId::new("agent-missing");
+    EventRepository::append(&store, &orphan_event, ts(0))
+        .await
+        .unwrap();
+
+    // Expired top-level session with no agent session child at all.
+    store
+        .lock_conn()
+        .execute(
+            "INSERT INTO sessions (id, conversation_id, workspace_id, active_provider_id, status, created_at, updated_at) \
+             VALUES ('session-empty-old', 'c1', 'w1', 'claude', 'closed', '2000-01-01T00:00:00.000Z', '2000-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+    store
+        .lock_conn()
+        .execute(
+            "INSERT INTO messages (id, session_id, turn_id, role, content_json, source_json, created_at) \
+             VALUES ('message-empty-old', 'session-empty-old', NULL, 'assistant', '{}', '{}', '2000-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+    store
+        .lock_conn()
+        .execute(
+            "UPDATE agent_sessions SET updated_at = '2000-01-01T00:00:00.000Z' WHERE id = 'agent-retain'",
+            [],
+        )
+        .unwrap();
+
+    let cutoff = ts(1000);
+    let retained = store
+        .cleanup_before(Some(cutoff), None, None, false, false)
+        .await
+        .unwrap();
+    assert_eq!(retained.sessions, 0);
+    assert_eq!(retained.top_level_sessions, 0);
+    assert!(retained.skipped_sessions >= 2);
+    assert!(
+        AgentSessionRepository::get(&store, &AgentSessionRecordId::new("agent-retain"))
+            .await
+            .unwrap()
+            .is_some(),
+        "retained audit mode must keep session parent"
+    );
+    assert!(
+        TurnRepository::get(&store, &TurnId::new("turn-retain"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        store
+            .lock_conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE id = 'session-empty-old'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
+
+    let cleaned = store
+        .cleanup_before(Some(cutoff), None, None, true, false)
+        .await
+        .unwrap();
+    assert_eq!(cleaned.sessions, 1);
+    assert_eq!(cleaned.top_level_sessions, 1);
+    assert_eq!(cleaned.orphan_rows_removed, 1);
+    assert_eq!(cleaned.messages, 1);
+    assert!(
+        AgentSessionRepository::get(&store, &AgentSessionRecordId::new("agent-retain"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        EventRepository::get(&store, &EventId::new("evt-orphan"))
+            .await
+            .unwrap()
+            .is_none(),
+        "orphan child rows are cleaned when audit deletion is requested"
+    );
+    assert_eq!(
+        store
+            .lock_conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE id = 'session-empty-old'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .lock_conn()
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE id = 'message-empty-old'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn unknown_turn_reconciliation_audits_syncs_session_and_guards_completed() {
+    use larkline_core::ports::durable::{AgentSessionRepository, OutboxRepository, TurnRepository};
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    AgentSessionRepository::upsert(
+        &store,
+        &agent_session("agent-reconcile", AgentSessionStatus::Active),
+    )
+    .await
+    .unwrap();
+    let mut unknown = turn("turn-reconcile", "key-reconcile", 1, TurnStatus::Unknown);
+    unknown.agent_session_id = AgentSessionRecordId::new("agent-reconcile");
+    TurnRepository::insert(&store, &unknown).await.unwrap();
+
+    let error = AgentError::new("operator failure");
+    assert!(
+        TurnRepository::resolve_unknown(
+            &store,
+            &unknown.id,
+            TurnStatus::Completed,
+            None,
+            "operator-1",
+            "trying to complete without reply",
+        )
+        .await
+        .is_err(),
+        "Completed requires a final reply outbox entry"
+    );
+    assert_eq!(
+        TurnRepository::get(&store, &unknown.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Unknown
+    );
+
+    assert!(
+        TurnRepository::resolve_unknown(
+            &store,
+            &unknown.id,
+            TurnStatus::Failed,
+            Some(&error),
+            "operator-1",
+            "confirmed dead agent process",
+        )
+        .await
+        .unwrap()
+    );
+    let resolved = TurnRepository::get(&store, &unknown.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resolved.status, TurnStatus::Failed);
+    let session =
+        AgentSessionRepository::get(&store, &AgentSessionRecordId::new("agent-reconcile"))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(session.status, AgentSessionStatus::Failed);
+    let audits = TurnRepository::reconciliations(&store, &unknown.id)
+        .await
+        .unwrap();
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].old_status, TurnStatus::Unknown);
+    assert_eq!(audits[0].new_status, TurnStatus::Failed);
+    assert_eq!(audits[0].operator, "operator-1");
+    assert_eq!(audits[0].reason, "confirmed dead agent process");
+
+    // Completed is allowed only when the deterministic final reply outbox row exists.
+    let mut complete_unknown = turn(
+        "turn-reconcile-complete",
+        "key-reconcile-complete",
+        2,
+        TurnStatus::Unknown,
+    );
+    complete_unknown.agent_session_id = AgentSessionRecordId::new("agent-reconcile");
+    TurnRepository::insert(&store, &complete_unknown)
+        .await
+        .unwrap();
+    OutboxRepository::enqueue(
+        &store,
+        &outbox_entry(
+            "outbox-final-turn-reconcile-complete",
+            "chat-1",
+            "turn-reconcile-complete:final",
+            1,
+            OutboxStatus::Sent,
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        TurnRepository::resolve_unknown(
+            &store,
+            &complete_unknown.id,
+            TurnStatus::Completed,
+            None,
+            "operator-1",
+            "final reply already delivered",
+        )
+        .await
+        .unwrap()
+    );
+    let session =
+        AgentSessionRepository::get(&store, &AgentSessionRecordId::new("agent-reconcile"))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(session.status, AgentSessionStatus::Closed);
+    let audits = TurnRepository::reconciliations(&store, &complete_unknown.id)
+        .await
+        .unwrap();
+    assert_eq!(audits[0].new_status, TurnStatus::Completed);
+}
+
+struct ReconstructFinalReply;
+
+#[async_trait]
+impl larkline_core::application::recovery::RecoveryFinalReplyReconstructor
+    for ReconstructFinalReply
+{
+    async fn reconstruct(
+        &self,
+        turn: &larkline_core::domain::RecoverableTurn,
+        _events: &[larkline_core::domain::StoredEvent],
+        terminal: &larkline_core::application::recovery::PersistedTerminalEvent,
+    ) -> Option<larkline_core::domain::OutboxEntry> {
+        if !matches!(
+            terminal,
+            larkline_core::application::recovery::PersistedTerminalEvent::Completed
+        ) {
+            return None;
+        }
+        Some(larkline_core::domain::OutboxEntry {
+            id: format!("outbox-final-{}", turn.turn.id.as_str()),
+            profile_id: ProfileId::new("test"),
+            conversation_id: None,
+            aggregate_id: format!("{}:final", turn.turn.id.as_str()),
+            aggregate_version: 1,
+            destination: "chat-reconstruct".to_string(),
+            payload: json!({"kind": "text", "text": "reconstructed reply"}),
+            status: OutboxStatus::Pending,
+            attempts: 0,
+            next_attempt_at: None,
+            last_error: None,
+            created_at: Utc::now(),
+            sent_at: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn recovery_reconstructs_completed_terminal_crash_window_atomically() {
+    use larkline_core::application::recovery::{
+        PersistedTerminalEvent, RecoveryFinalReplyReconstructor, RecoveryManager,
+        UnknownProviderInspector,
+    };
+    use larkline_core::ports::durable::{
+        AgentSessionRepository, DurableTransactionPort, EventRepository, InteractionRepository,
+        OutboxRepository, TurnRepository,
+    };
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    AgentSessionRepository::upsert(
+        &store,
+        &agent_session("agent-reconstruct", AgentSessionStatus::Active),
+    )
+    .await
+    .unwrap();
+    let mut recover_turn = turn(
+        "turn-reconstruct",
+        "key-reconstruct",
+        1,
+        TurnStatus::Running,
+    );
+    recover_turn.agent_session_id = AgentSessionRecordId::new("agent-reconstruct");
+    TurnRepository::insert(&store, &recover_turn).await.unwrap();
+    let mut completed = event_envelope("evt-reconstruct", 1, "done");
+    completed.agent_session_id = AgentSessionRecordId::new("agent-reconstruct");
+    completed.turn_id = Some(TurnId::new("turn-reconstruct"));
+    completed.event = AgentEvent::TurnCompleted;
+    EventRepository::append(&store, &completed, ts(0))
+        .await
+        .unwrap();
+
+    let transactions: Arc<dyn DurableTransactionPort> = Arc::new(store.clone());
+    let reconstructor: Arc<dyn RecoveryFinalReplyReconstructor> = Arc::new(ReconstructFinalReply);
+    let manager = RecoveryManager::new(
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+        Arc::new(UnknownProviderInspector),
+        Arc::new(larkline_kernel::ports::SystemClock),
+    )
+    .with_events(Arc::new(store.clone()))
+    .with_policy(larkline_kernel::config::RecoveryPolicy::Reconcile)
+    .with_transactions(transactions)
+    .with_reconstructor(reconstructor);
+    let report = manager.recover().await.unwrap();
+    assert_eq!(report.terminal_event_turns, 1);
+    assert_eq!(report.reconstructed_turns, 1);
+    assert_eq!(report.recovered_turns, 1);
+    assert_eq!(report.unknown_turns, 0);
+
+    assert_eq!(
+        TurnRepository::get(&store, &TurnId::new("turn-reconstruct"))
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Completed
+    );
+    let outbox = OutboxRepository::get(&store, "outbox-final-turn-reconstruct")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outbox.payload["text"], "reconstructed reply");
+    let session =
+        AgentSessionRepository::get(&store, &AgentSessionRecordId::new("agent-reconstruct"))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(session.status, AgentSessionStatus::Closed);
+    let _ = InteractionRepository::list_pending(&store).await.unwrap();
+    let _ = EventRepository::list_by_turn(&store, &TurnId::new("turn-reconstruct"))
+        .await
+        .unwrap();
+    let _ = PersistedTerminalEvent::Completed.kind();
+}
+
+#[tokio::test]
+async fn recovery_reconciles_failed_and_cancelled_terminal_events_without_replaying() {
+    use larkline_core::application::recovery::{RecoveryManager, UnknownProviderInspector};
+    use larkline_core::ports::durable::{
+        AgentSessionRepository, EventRepository, InteractionRepository, OutboxRepository,
+        TurnRepository,
+    };
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    AgentSessionRepository::upsert(
+        &store,
+        &agent_session("agent-reconcile-term", AgentSessionStatus::Active),
+    )
+    .await
+    .unwrap();
+    let mut failed_turn = turn(
+        "turn-term-failed",
+        "key-term-failed",
+        1,
+        TurnStatus::Running,
+    );
+    failed_turn.agent_session_id = AgentSessionRecordId::new("agent-reconcile-term");
+    TurnRepository::insert(&store, &failed_turn).await.unwrap();
+    let mut failed_event = event_envelope("evt-term-failed", 1, "failed");
+    failed_event.agent_session_id = AgentSessionRecordId::new("agent-reconcile-term");
+    failed_event.turn_id = Some(failed_turn.id.clone());
+    failed_event.event = AgentEvent::TurnFailed {
+        error: AgentError::new("provider crashed"),
+    };
+    EventRepository::append(&store, &failed_event, ts(0))
+        .await
+        .unwrap();
+
+    let mut cancelled_turn = turn(
+        "turn-term-cancelled",
+        "key-term-cancelled",
+        2,
+        TurnStatus::Running,
+    );
+    cancelled_turn.agent_session_id = AgentSessionRecordId::new("agent-reconcile-term");
+    TurnRepository::insert(&store, &cancelled_turn)
+        .await
+        .unwrap();
+    let mut cancelled_event = event_envelope("evt-term-cancelled", 2, "cancelled");
+    cancelled_event.agent_session_id = AgentSessionRecordId::new("agent-reconcile-term");
+    cancelled_event.turn_id = Some(cancelled_turn.id.clone());
+    cancelled_event.event = AgentEvent::TurnCancelled;
+    EventRepository::append(&store, &cancelled_event, ts(0))
+        .await
+        .unwrap();
+
+    let manager = RecoveryManager::new(
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+        Arc::new(UnknownProviderInspector),
+        Arc::new(larkline_kernel::ports::SystemClock),
+    )
+    .with_events(Arc::new(store.clone()))
+    .with_policy(larkline_kernel::config::RecoveryPolicy::Reconcile);
+    let report = manager.recover().await.unwrap();
+    assert_eq!(report.terminal_event_turns, 2);
+    assert_eq!(report.recovered_turns, 2);
+    assert_eq!(report.unknown_turns, 0);
+    assert_eq!(report.reconstructed_turns, 0);
+    assert_eq!(
+        TurnRepository::get(&store, &failed_turn.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Failed
+    );
+    assert_eq!(
+        TurnRepository::get(&store, &cancelled_turn.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Cancelled
+    );
+    assert_eq!(
+        OutboxRepository::pending_count(&store).await.unwrap(),
+        0,
+        "non-completed terminal events never fabricate a final reply"
+    );
+    let _ = InteractionRepository::list_pending(&store).await.unwrap();
 }

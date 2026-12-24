@@ -453,16 +453,26 @@ fn check_runtime_store(ctx: &AppContext) -> Check {
     let cleanup_label = if !cleanup_policy.is_enabled() {
         "disabled".to_string()
     } else {
+        let policy = format!(
+            "{}d/{}d/{}d max_batch={} startup={}",
+            cleanup_policy.session_days,
+            cleanup_policy.outbox_days,
+            cleanup_policy.inbound_days,
+            cleanup_policy.max_batch,
+            cleanup_policy.on_startup
+        );
         match store.cleanup_preview(session_cutoff, outbox_cutoff, inbound_cutoff, false) {
             Ok(report) => format!(
-                "sessions={} top_sessions={} outbox={} inbound={} messages={}",
+                "policy={} sessions={} top_sessions={} outbox={} inbound={} messages={} skipped_sessions={}",
+                policy,
                 report.sessions,
                 report.top_level_sessions,
                 report.outbox,
                 report.inbound_messages,
-                report.messages
+                report.messages,
+                report.skipped_sessions
             ),
-            Err(error) => format!("error({error})"),
+            Err(error) => format!("policy={} error({error})", policy),
         }
     };
     let age_label = |age: Option<i64>| {

@@ -290,9 +290,10 @@ impl CoreRuntime {
     }
 
     /// Run one configured durable session/outbox/inbound cleanup pass.
-    /// Returns `Ok(None)` when cleanup is disabled or no maintenance port is
-    /// configured. Automatic runtime passes retain audit rows unless the
-    /// caller explicitly requests `delete_audit`.
+    /// Returns `Ok(None)` when cleanup is disabled, no maintenance port is
+    /// configured, or the projected batch exceeds the configured safety limit.
+    /// Automatic runtime passes retain audit rows unless the caller explicitly
+    /// requests `delete_audit`.
     pub async fn cleanup_durable(
         &self,
         delete_audit: bool,
@@ -301,14 +302,47 @@ impl CoreRuntime {
         Option<crate::ports::durable::CleanupReport>,
         crate::ports::repositories::RepositoryError,
     > {
+        use crate::application::retention::CleanupSkipReason;
+
         let policy = self.durable_cleanup_policy();
         if !policy.is_enabled() {
+            if !dry_run {
+                lock(&self.retention_status).last_cleanup_skip = Some(CleanupSkipReason::Disabled);
+            }
             return Ok(None);
         }
         let Some(maintenance) = self.durable.maintenance() else {
+            if !dry_run {
+                lock(&self.retention_status).last_cleanup_skip =
+                    Some(CleanupSkipReason::NoMaintenancePort);
+            }
             return Ok(None);
         };
         let (session_cutoff, outbox_cutoff, inbound_cutoff) = policy.cutoffs(chrono::Utc::now());
+        if !dry_run && policy.max_batch > 0 {
+            let preview = maintenance
+                .cleanup_before(
+                    session_cutoff,
+                    outbox_cutoff,
+                    inbound_cutoff,
+                    delete_audit,
+                    true,
+                )
+                .await?;
+            let projected = cleanup_report_total(&preview);
+            if projected > policy.max_batch {
+                {
+                    let mut status = lock(&self.retention_status);
+                    status.last_cleanup_skip = Some(CleanupSkipReason::BatchLimitExceeded {
+                        projected,
+                        max: policy.max_batch,
+                    });
+                    status.last_cleanup_error = None;
+                }
+                self.metrics.cleanup_skipped_large_batch();
+                return Ok(None);
+            }
+        }
         let result = maintenance
             .cleanup_before(
                 session_cutoff,
@@ -325,18 +359,12 @@ impl CoreRuntime {
                     status.last_cleanup_at = Some(chrono::Utc::now());
                     status.last_cleanup = Some(*report);
                     status.last_cleanup_error = None;
-                    let deleted = report.sessions
-                        + report.top_level_sessions
-                        + report.turns
-                        + report.events
-                        + report.messages
-                        + report.interactions
-                        + report.inbound_messages
-                        + report.outbox;
-                    self.metrics.cleanup_completed(deleted);
+                    status.last_cleanup_skip = None;
+                    self.metrics.cleanup_completed(cleanup_report_total(report));
                 }
                 Err(error) => {
                     status.last_cleanup_error = Some(error.to_string());
+                    status.last_cleanup_skip = None;
                     self.metrics.cleanup_failed();
                 }
             }
@@ -347,6 +375,32 @@ impl CoreRuntime {
     /// Record startup recovery outcome in process metrics.
     pub fn record_recovery(&self, report: &crate::domain::durable::RecoveryReport) {
         self.metrics.recovery_completed(report.recovered_turns);
+    }
+
+    /// Run event retention plus configured startup durable cleanup.
+    pub async fn run_startup_maintenance_once(
+        &self,
+    ) -> (
+        Result<
+            crate::application::retention::RetentionReport,
+            crate::ports::repositories::RepositoryError,
+        >,
+        Result<
+            Option<crate::ports::durable::CleanupReport>,
+            crate::ports::repositories::RepositoryError,
+        >,
+    ) {
+        let events = self.prune_expired_events().await;
+        let cleanup = if self.durable_cleanup_policy().on_startup {
+            self.cleanup_durable(false, false).await
+        } else {
+            if self.durable_cleanup_policy().is_enabled() {
+                lock(&self.retention_status).last_cleanup_skip =
+                    Some(crate::application::retention::CleanupSkipReason::StartupDisabled);
+            }
+            Ok(None)
+        };
+        (events, cleanup)
     }
 
     /// Run event retention and durable cleanup together for one maintenance tick.
@@ -1311,4 +1365,16 @@ impl CoreRuntime {
         self.pending_wakeup.notify_one();
         dropped
     }
+}
+
+fn cleanup_report_total(report: &crate::ports::durable::CleanupReport) -> usize {
+    report.sessions
+        + report.top_level_sessions
+        + report.turns
+        + report.events
+        + report.messages
+        + report.interactions
+        + report.inbound_messages
+        + report.outbox
+        + report.orphan_rows_removed
 }

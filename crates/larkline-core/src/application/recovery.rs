@@ -29,6 +29,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
+use larkline_kernel::config::RecoveryPolicy;
+use larkline_kernel::domain::agent_event::AgentEvent;
 use larkline_kernel::domain::{
     AgentError, AgentErrorKind, AgentSession, AgentSessionStatus, InteractionResponse,
     InteractionStatus, SessionId, TurnStatus,
@@ -36,10 +38,10 @@ use larkline_kernel::domain::{
 use larkline_kernel::ports::Clock;
 
 use crate::application::permissions::{expiry_response_for, interaction_deadline};
-use crate::domain::durable::{RecoverableTurn, RecoveryReport};
+use crate::domain::durable::{OutboxEntry, RecoverableTurn, RecoveryReport, StoredEvent};
 use crate::ports::durable::{
-    AgentSessionRepository, EventRepository, InteractionRepository, OutboxRepository,
-    TurnRepository,
+    AgentSessionRepository, DurableTransactionPort, EventRepository, InteractionRepository,
+    OutboxRepository, TurnRepository, TurnTransition,
 };
 use crate::ports::repositories::RepositoryError;
 
@@ -74,6 +76,37 @@ impl ProviderTurnInspector for UnknownProviderInspector {
     }
 }
 
+/// Persisted terminal event found on a turn that never completed finalization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PersistedTerminalEvent {
+    Completed,
+    Failed { error: Option<AgentError> },
+    Cancelled,
+}
+
+impl PersistedTerminalEvent {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Completed => "turn_completed",
+            Self::Failed { .. } => "turn_failed",
+            Self::Cancelled => "turn_cancelled",
+        }
+    }
+}
+
+/// Deterministic final reply reconstructed by an application-specific hook.
+/// The returned outbox entry must use the turn-scoped deterministic id and
+/// aggregate key so retries cannot create a duplicate final reply.
+#[async_trait]
+pub trait RecoveryFinalReplyReconstructor: Send + Sync {
+    async fn reconstruct(
+        &self,
+        turn: &RecoverableTurn,
+        events: &[StoredEvent],
+        terminal: &PersistedTerminalEvent,
+    ) -> Option<OutboxEntry>;
+}
+
 /// Coordinates startup recovery over durable repository ports.
 pub struct RecoveryManager {
     turns: Arc<dyn TurnRepository>,
@@ -83,6 +116,9 @@ pub struct RecoveryManager {
     agent_sessions: Arc<dyn AgentSessionRepository>,
     inspector: Arc<dyn ProviderTurnInspector>,
     clock: Arc<dyn Clock>,
+    policy: RecoveryPolicy,
+    transactions: Option<Arc<dyn DurableTransactionPort>>,
+    reconstructor: Option<Arc<dyn RecoveryFinalReplyReconstructor>>,
 }
 
 impl RecoveryManager {
@@ -102,6 +138,9 @@ impl RecoveryManager {
             agent_sessions,
             inspector,
             clock,
+            policy: RecoveryPolicy::default(),
+            transactions: None,
+            reconstructor: None,
         }
     }
 
@@ -109,6 +148,24 @@ impl RecoveryManager {
     /// persisted before its turn/outbox transaction completed.
     pub fn with_events(mut self, events: Arc<dyn EventRepository>) -> Self {
         self.events = Some(events);
+        self
+    }
+
+    pub fn with_policy(mut self, policy: RecoveryPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    pub fn with_transactions(mut self, transactions: Arc<dyn DurableTransactionPort>) -> Self {
+        self.transactions = Some(transactions);
+        self
+    }
+
+    pub fn with_reconstructor(
+        mut self,
+        reconstructor: Arc<dyn RecoveryFinalReplyReconstructor>,
+    ) -> Self {
+        self.reconstructor = Some(reconstructor);
         self
     }
 
@@ -122,36 +179,108 @@ impl RecoveryManager {
 
         for recoverable_turn in &recoverable {
             let persisted_terminal = self.persisted_terminal_event(recoverable_turn).await?;
-            let state = if persisted_terminal.is_some() {
-                ProviderTurnState::Unknown
-            } else {
-                self.inspector.inspect(recoverable_turn).await
-            };
-            let (next, error) = match state {
-                ProviderTurnState::Interrupted => (
-                    TurnStatus::Interrupted,
-                    AgentError::with_kind(
-                        AgentErrorKind::Cancelled,
-                        "provider confirmed turn interrupted during recovery",
-                    ),
-                ),
-                ProviderTurnState::Unknown => (
-                    TurnStatus::Unknown,
-                    AgentError::with_kind(
-                        AgentErrorKind::Unknown,
-                        if let Some(kind) = persisted_terminal {
-                            format!(
-                                "terminal event `{kind}` was persisted before turn/outbox finalization; replay blocked"
+            let current = recoverable_turn.turn.status;
+
+            if let Some(terminal) = persisted_terminal.as_ref() {
+                report.terminal_event_turns += 1;
+                if self.policy == RecoveryPolicy::Reconcile
+                    && matches!(terminal, PersistedTerminalEvent::Completed)
+                    && let Some(reconstructor) = self.reconstructor.as_ref()
+                    && let Some(transactions) = self.transactions.as_ref()
+                {
+                    let events = match self.events.as_ref() {
+                        Some(events) => events.list_by_turn(&recoverable_turn.turn.id).await?,
+                        None => Vec::new(),
+                    };
+                    if let Some(outbox) = reconstructor
+                        .reconstruct(recoverable_turn, &events, terminal)
+                        .await
+                    {
+                        let transition = TurnTransition {
+                            turn_id: recoverable_turn.turn.id.clone(),
+                            expected: current,
+                            next: TurnStatus::Completed,
+                            error: None,
+                        };
+                        let result = transactions
+                            .finalize_turn_with_outbox(&transition, &outbox)
+                            .await?;
+                        if result.turn_updated {
+                            report.recovered_turns += 1;
+                            report.reconstructed_turns += 1;
+                            self.mark_agent_session(
+                                recoverable_turn,
+                                AgentSessionStatus::Closed,
+                                &mut session_cache,
                             )
-                        } else {
-                            "turn state could not be confirmed during recovery".to_string()
-                        },
+                            .await?;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            let (next, error) = if let Some(terminal) = persisted_terminal.as_ref() {
+                match self.policy {
+                    RecoveryPolicy::Reconcile
+                        if matches!(terminal, PersistedTerminalEvent::Failed { .. }) =>
+                    {
+                        let failed_error = match terminal {
+                            PersistedTerminalEvent::Failed { error } => {
+                                error.clone().unwrap_or_else(|| {
+                                    AgentError::with_kind(
+                                        AgentErrorKind::Unknown,
+                                        "terminal turn_failed event persisted before finalization",
+                                    )
+                                })
+                            }
+                            _ => unreachable!(),
+                        };
+                        (TurnStatus::Failed, failed_error)
+                    }
+                    RecoveryPolicy::Reconcile
+                        if matches!(terminal, PersistedTerminalEvent::Cancelled) =>
+                    {
+                        (
+                            TurnStatus::Cancelled,
+                            AgentError::with_kind(
+                                AgentErrorKind::Cancelled,
+                                "terminal turn_cancelled event persisted before finalization",
+                            ),
+                        )
+                    }
+                    _ => (
+                        TurnStatus::Unknown,
+                        AgentError::with_kind(
+                            AgentErrorKind::Unknown,
+                            format!(
+                                "terminal event `{}` was persisted before turn/outbox finalization; replay blocked",
+                                terminal.kind()
+                            ),
+                        ),
                     ),
-                ),
-                ProviderTurnState::Running => continue,
+                }
+            } else {
+                let state = self.inspector.inspect(recoverable_turn).await;
+                match state {
+                    ProviderTurnState::Interrupted => (
+                        TurnStatus::Interrupted,
+                        AgentError::with_kind(
+                            AgentErrorKind::Cancelled,
+                            "provider confirmed turn interrupted during recovery",
+                        ),
+                    ),
+                    ProviderTurnState::Unknown => (
+                        TurnStatus::Unknown,
+                        AgentError::with_kind(
+                            AgentErrorKind::Unknown,
+                            "turn state could not be confirmed during recovery",
+                        ),
+                    ),
+                    ProviderTurnState::Running => continue,
+                }
             };
 
-            let current = recoverable_turn.turn.status;
             let changed = self
                 .turns
                 .update_status(&recoverable_turn.turn.id, current, next, Some(&error))
@@ -161,9 +290,6 @@ impl RecoveryManager {
             }
 
             report.recovered_turns += 1;
-            if persisted_terminal.is_some() {
-                report.terminal_event_turns += 1;
-            }
             match next {
                 TurnStatus::Interrupted => report.interrupted_turns += 1,
                 TurnStatus::Unknown => report.unknown_turns += 1,
@@ -171,8 +297,10 @@ impl RecoveryManager {
             }
 
             let session_status = match next {
-                TurnStatus::Interrupted => AgentSessionStatus::Closed,
-                TurnStatus::Unknown => AgentSessionStatus::Failed,
+                TurnStatus::Interrupted | TurnStatus::Cancelled | TurnStatus::Completed => {
+                    AgentSessionStatus::Closed
+                }
+                TurnStatus::Unknown | TurnStatus::Failed => AgentSessionStatus::Failed,
                 _ => continue,
             };
             self.mark_agent_session(recoverable_turn, session_status, &mut session_cache)
@@ -244,25 +372,21 @@ impl RecoveryManager {
     async fn persisted_terminal_event(
         &self,
         recoverable_turn: &RecoverableTurn,
-    ) -> Result<Option<&'static str>, RepositoryError> {
+    ) -> Result<Option<PersistedTerminalEvent>, RepositoryError> {
         let Some(events) = self.events.as_ref() else {
             return Ok(None);
         };
         for stored in events.list_by_turn(&recoverable_turn.turn.id).await? {
-            let kind = match &stored.envelope.event {
-                larkline_kernel::domain::agent_event::AgentEvent::TurnCompleted => {
-                    Some("turn_completed")
-                }
-                larkline_kernel::domain::agent_event::AgentEvent::TurnFailed { .. } => {
-                    Some("turn_failed")
-                }
-                larkline_kernel::domain::agent_event::AgentEvent::TurnCancelled => {
-                    Some("turn_cancelled")
-                }
+            let terminal = match &stored.envelope.event {
+                AgentEvent::TurnCompleted => Some(PersistedTerminalEvent::Completed),
+                AgentEvent::TurnFailed { error } => Some(PersistedTerminalEvent::Failed {
+                    error: Some(error.clone()),
+                }),
+                AgentEvent::TurnCancelled => Some(PersistedTerminalEvent::Cancelled),
                 _ => None,
             };
-            if kind.is_some() {
-                return Ok(kind);
+            if terminal.is_some() {
+                return Ok(terminal);
             }
         }
         Ok(None)
@@ -936,6 +1060,7 @@ mod tests {
                 interrupted_turns: 1,
                 unknown_turns: 1,
                 terminal_event_turns: 0,
+                reconstructed_turns: 0,
                 closed_interactions: 2,
                 due_outbox: 1,
             }

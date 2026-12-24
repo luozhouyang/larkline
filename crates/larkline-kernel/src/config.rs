@@ -235,6 +235,30 @@ pub struct Accounts {
     pub app: Option<AppCredentials>,
 }
 
+/// How startup recovery handles a crash window where a terminal event was
+/// persisted before turn/outbox finalization completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryPolicy {
+    /// Park every such turn in Unknown (never replay).
+    MarkUnknown,
+    /// Reconcile safe outcomes: failed/cancelled turns are finalized;
+    /// completed turns are reconstructed only when a reconstructor returns a
+    /// deterministic final outbox entry, otherwise they still become Unknown.
+    #[default]
+    Reconcile,
+}
+
+impl RecoveryPolicy {
+    pub fn from_profile(profile: &ProfileConfig) -> Self {
+        profile
+            .preferences
+            .as_ref()
+            .and_then(|preferences| preferences.recovery_policy)
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Preferences {
@@ -276,6 +300,16 @@ pub struct Preferences {
     /// `0` or unset disables pruning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inbound_dedup_retention_days: Option<u64>,
+    /// Startup recovery behavior for deferred terminal crash windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_policy: Option<RecoveryPolicy>,
+    /// Maximum rows one automatic durable cleanup pass may delete before the
+    /// pass is skipped. `0` disables the guard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_max_batch: Option<usize>,
+    /// Whether automatic runtime startup runs durable cleanup once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_on_startup: Option<bool>,
     /// Legacy per-profile default model, superseded by `defaults.model`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -299,6 +333,9 @@ impl Default for Preferences {
             session_retention_days: None,
             outbox_audit_retention_days: None,
             inbound_dedup_retention_days: None,
+            recovery_policy: None,
+            cleanup_max_batch: None,
+            cleanup_on_startup: None,
             model: None,
             extra: Map::new(),
         }

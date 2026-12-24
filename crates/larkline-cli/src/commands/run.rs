@@ -116,16 +116,17 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
         && (report.recovered_turns > 0 || report.closed_interactions > 0)
     {
         println!(
-            "durable recovery: {} turn(s) ({} interrupted, {} unknown, {} terminal-event blocked), {} interaction(s) closed, {} outbox due",
+            "durable recovery: {} turn(s) ({} interrupted, {} unknown, {} terminal-event, {} reconstructed), {} interaction(s) closed, {} outbox due",
             report.recovered_turns,
             report.interrupted_turns,
             report.unknown_turns,
             report.terminal_event_turns,
+            report.reconstructed_turns,
             report.closed_interactions,
             report.due_outbox
         );
     }
-    let (event_result, cleanup_result) = runtime.core.run_maintenance_once().await;
+    let (event_result, cleanup_result) = runtime.core.run_startup_maintenance_once().await;
     match event_result {
         Ok(report) if report.pruned_events > 0 => println!(
             "retention: pruned {} event(s) older than {} day(s)",
@@ -144,12 +145,14 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
                 > 0 =>
         {
             println!(
-                "cleanup: sessions={} top_sessions={} messages={} inbound={} outbox={}",
+                "cleanup: sessions={} top_sessions={} messages={} inbound={} outbox={} skipped_sessions={} orphans_removed={}",
                 report.sessions,
                 report.top_level_sessions,
                 report.messages,
                 report.inbound_messages,
-                report.outbox
+                report.outbox,
+                report.skipped_sessions,
+                report.orphan_rows_removed
             );
         }
         Ok(_) => {}

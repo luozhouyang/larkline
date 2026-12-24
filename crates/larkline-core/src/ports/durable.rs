@@ -53,14 +53,28 @@ pub trait TurnRepository: Send + Sync {
 
     /// Operator reconciliation for a turn parked in `Unknown`. This is the only
     /// explicit bypass of normal transition rules and only matches `Unknown`.
+    /// Implementations must write the audit row and synchronize the agent
+    /// session status in the same transaction. `Completed` is only allowed
+    /// when a final-reply outbox entry already exists for the turn.
     async fn resolve_unknown(
         &self,
         id: &TurnId,
         next: TurnStatus,
         error: Option<&larkline_kernel::domain::AgentError>,
+        operator: &str,
+        reason: &str,
     ) -> Result<bool, RepositoryError> {
-        let _ = (id, next, error);
+        let _ = (id, next, error, operator, reason);
         Ok(false)
+    }
+
+    /// Reconciliation audit rows for one turn, oldest first.
+    async fn reconciliations(
+        &self,
+        id: &TurnId,
+    ) -> Result<Vec<TurnReconciliation>, RepositoryError> {
+        let _ = id;
+        Ok(Vec::new())
     }
 }
 
@@ -307,6 +321,17 @@ pub trait DurableTransactionPort: Send + Sync {
     ) -> Result<TurnFinalizeResult, RepositoryError>;
 }
 
+/// One explicit operator reconciliation of a turn parked in `Unknown`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnReconciliation {
+    pub turn_id: TurnId,
+    pub old_status: TurnStatus,
+    pub new_status: TurnStatus,
+    pub operator: String,
+    pub reason: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
 /// Result of a durable audit/session cleanup pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CleanupReport {
@@ -320,14 +345,21 @@ pub struct CleanupReport {
     pub interactions: usize,
     pub inbound_messages: usize,
     pub outbox: usize,
+    /// Session rows left intact because audit retention was requested.
+    pub skipped_sessions: usize,
+    /// Child audit rows referencing already-missing parent sessions that were
+    /// removed during an audit-deleting cleanup pass.
+    pub orphan_rows_removed: usize,
 }
 
 #[async_trait]
 pub trait DurableMaintenancePort: Send + Sync {
     /// Delete terminal sessions older than the cutoffs and settled outbox /
-    /// inbound-dedup rows. When `delete_audit` is false, session rows are
-    /// removed while turn/event/message/interaction audit rows stay.
-    /// `dry_run` only computes the projected counts.
+    /// inbound-dedup rows. When `delete_audit` is false, session parents and
+    /// their turn/event/message/interaction audit rows are all retained; only
+    /// parentless outbox and inbound-dedup rows are pruned. When `delete_audit`
+    /// is true, fully expired sessions and their audit children are removed
+    /// atomically. `dry_run` only computes the projected counts.
     async fn cleanup_before(
         &self,
         session_cutoff: Option<chrono::DateTime<chrono::Utc>>,

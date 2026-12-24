@@ -2950,3 +2950,84 @@ async fn maintenance_cleanup_updates_status_metrics_and_doctor() {
     assert_eq!(metrics.cleanup_deleted_rows, 1);
     let _ = DurableCleanupPolicy::from_profile(&bridge.core.live_profile());
 }
+
+#[tokio::test]
+async fn maintenance_cleanup_batch_guard_skip_status_metrics_and_doctor() {
+    use crate::application::retention::CleanupSkipReason;
+    use crate::domain::durable::{OutboxEntry, OutboxStatus};
+    use crate::ports::durable::OutboxRepository;
+    use chrono::{Duration as ChronoDuration, Utc};
+    use larkline_kernel::domain::ProfileId;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut profile = admin_profile();
+    profile.preferences = Some(Preferences {
+        outbox_audit_retention_days: Some(1),
+        cleanup_max_batch: Some(1),
+        cleanup_on_startup: Some(false),
+        ..Preferences::default()
+    });
+    let bridge = test_bridge(root.path(), profile);
+    let created = Utc::now() - ChronoDuration::days(2);
+    for index in 0..2 {
+        let entry = OutboxEntry {
+            id: format!("outbox-guard-{index}"),
+            profile_id: ProfileId::new("test"),
+            conversation_id: None,
+            aggregate_id: format!("agg-guard-{index}"),
+            aggregate_version: 1,
+            destination: "feishu:card".into(),
+            payload: json!({}),
+            status: OutboxStatus::Sent,
+            attempts: 1,
+            next_attempt_at: None,
+            last_error: None,
+            created_at: created,
+            sent_at: Some(created),
+        };
+        OutboxRepository::enqueue(bridge.durable.as_ref(), &entry)
+            .await
+            .unwrap();
+    }
+
+    let (_, cleanup) = bridge.core.run_maintenance_once().await;
+    assert!(cleanup.unwrap().is_none(), "large batch must be skipped");
+    let status = bridge.core.retention_status();
+    assert_eq!(
+        status.last_cleanup_skip,
+        Some(CleanupSkipReason::BatchLimitExceeded {
+            projected: 2,
+            max: 1
+        })
+    );
+    let metrics = bridge.core.metrics.snapshot();
+    assert_eq!(metrics.cleanup_skipped_large_batches, 1);
+    assert_eq!(metrics.cleanup_runs, 0);
+    assert!(
+        OutboxRepository::get(bridge.durable.as_ref(), "outbox-guard-0")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let doctor = dispatch(&bridge, &group("/doctor"), "/doctor").await;
+    assert!(
+        doctor
+            .reply
+            .contains("cleanup: skipped (projected 2 rows exceeds max batch 1)"),
+        "{}",
+        doctor.reply
+    );
+    assert!(
+        doctor.reply.contains("outbox_audit_retention_days=1")
+            || doctor.reply.contains("max_batch=1"),
+        "{}",
+        doctor.reply
+    );
+
+    let (_, startup_cleanup) = bridge.core.run_startup_maintenance_once().await;
+    assert!(startup_cleanup.unwrap().is_none());
+    assert_eq!(
+        bridge.core.retention_status().last_cleanup_skip,
+        Some(CleanupSkipReason::StartupDisabled)
+    );
+}

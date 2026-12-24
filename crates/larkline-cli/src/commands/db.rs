@@ -123,7 +123,7 @@ pub async fn execute(cli: &Cli, command: &DbCommand) -> anyhow::Result<()> {
                 .context("durable cleanup")?;
             let prefix = if report.dry_run { "dry-run" } else { "cleaned" };
             println!(
-                "{prefix}: sessions={} top_level_sessions={} turns={} events={} messages={} interactions={} inbound={} outbox={} audit_deleted={}",
+                "{prefix}: sessions={} top_level_sessions={} turns={} events={} messages={} interactions={} inbound={} outbox={} audit_deleted={} skipped_sessions={} orphan_rows_removed={}",
                 report.sessions,
                 report.top_level_sessions,
                 report.turns,
@@ -132,7 +132,9 @@ pub async fn execute(cli: &Cli, command: &DbCommand) -> anyhow::Result<()> {
                 report.interactions,
                 report.inbound_messages,
                 report.outbox,
-                report.audit_deleted
+                report.audit_deleted,
+                report.skipped_sessions,
+                report.orphan_rows_removed
             );
             Ok(())
         }
@@ -188,28 +190,66 @@ pub async fn execute(cli: &Cli, command: &DbCommand) -> anyhow::Result<()> {
                             .unwrap_or("-")
                     );
                 }
-                TurnsCommand::Resolve { id, outcome } => {
+                TurnsCommand::Resolve {
+                    id,
+                    outcome,
+                    operator,
+                    reason,
+                } => {
                     let (next, error) = match outcome {
                         TurnOutcome::Failed => (
                             TurnStatus::Failed,
-                            Some(AgentError::new(
-                                "operator reconciled unknown turn as failed",
-                            )),
+                            Some(AgentError::new(format!("reconciled failed: {reason}"))),
                         ),
                         TurnOutcome::Abandoned => (
                             TurnStatus::Cancelled,
-                            Some(AgentError::new("operator abandoned unknown turn")),
+                            Some(AgentError::new(format!("abandoned: {reason}"))),
                         ),
                         TurnOutcome::Reconciled => (TurnStatus::Completed, None),
                     };
+                    if matches!(outcome, TurnOutcome::Reconciled) {
+                        let final_id = format!("outbox-final-{id}");
+                        if OutboxRepository::get(&store, &final_id)
+                            .await
+                            .context("check final reply outbox")?
+                            .is_none()
+                        {
+                            anyhow::bail!(
+                                "reconciled requires a final reply outbox entry (`{final_id}`); use failed or abandoned to close without a reply"
+                            );
+                        }
+                    }
                     let resolved = store
-                        .resolve_unknown(&TurnId::new(id), next, error.as_ref())
+                        .resolve_unknown(&TurnId::new(id), next, error.as_ref(), operator, reason)
                         .await
                         .context("resolve unknown turn")?;
                     if !resolved {
-                        anyhow::bail!("no unknown turn `{id}`");
+                        anyhow::bail!("no unknown turn `{id}` or transition rejected");
                     }
-                    println!("resolved unknown turn `{id}` as {next:?}");
+                    println!(
+                        "resolved unknown turn `{id}` as {next:?} (operator={operator}, audit recorded)"
+                    );
+                }
+                TurnsCommand::Audit { id } => {
+                    let audits = store
+                        .reconciliations(&TurnId::new(id))
+                        .await
+                        .context("list turn reconciliations")?;
+                    if audits.is_empty() {
+                        println!("turn `{id}` has no reconciliation audit rows");
+                    } else {
+                        for audit in audits {
+                            println!(
+                                "turn={} old={:?} new={:?} operator={} reason={} at={}",
+                                audit.turn_id.as_str(),
+                                audit.old_status,
+                                audit.new_status,
+                                audit.operator,
+                                audit.reason,
+                                audit.created_at
+                            );
+                        }
+                    }
                 }
             }
             Ok(())

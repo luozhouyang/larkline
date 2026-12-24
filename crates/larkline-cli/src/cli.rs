@@ -139,7 +139,15 @@ pub enum TurnsCommand {
         id: String,
         #[arg(long, value_enum)]
         outcome: TurnOutcome,
+        /// Operator recorded in the reconciliation audit row.
+        #[arg(long, default_value = "cli")]
+        operator: String,
+        /// Why this Unknown turn is being resolved.
+        #[arg(long)]
+        reason: String,
     },
+    /// Show reconciliation audit rows for one turn.
+    Audit { id: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

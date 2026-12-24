@@ -144,16 +144,31 @@ pub(super) async fn handle_doctor(
     };
 
     let cleanup_policy = bridge.durable_cleanup_policy();
+    let cleanup_policy_label = format!(
+        "{}d/{}d/{}d max_batch={} startup={}",
+        cleanup_policy.session_days,
+        cleanup_policy.outbox_days,
+        cleanup_policy.inbound_days,
+        cleanup_policy.max_batch,
+        cleanup_policy.on_startup
+    );
+    let cleanup_last_at = retention_status
+        .last_cleanup_at
+        .map(|at| at.to_rfc3339())
+        .unwrap_or_else(|| "-".to_string());
     let cleanup_line = if !cleanup_policy.is_enabled() {
-        "cleanup: disabled".to_string()
+        format!("cleanup: disabled (policy={cleanup_policy_label})")
     } else if let Some(error) = retention_status.last_cleanup_error.as_deref() {
-        format!("cleanup: last failed ({error})")
+        format!(
+            "cleanup: last failed ({error}) · policy={cleanup_policy_label} · last_at={cleanup_last_at}"
+        )
+    } else if let Some(skip) = retention_status.last_cleanup_skip {
+        format!(
+            "cleanup: skipped ({skip}) · policy={cleanup_policy_label} · last_at={cleanup_last_at}"
+        )
     } else if let Some(report) = retention_status.last_cleanup {
         format!(
-            "cleanup: {}d/{}d/{}d · last sessions={} top={} turns={} events={} messages={} interactions={} inbound={} outbox={}",
-            cleanup_policy.session_days,
-            cleanup_policy.outbox_days,
-            cleanup_policy.inbound_days,
+            "cleanup: policy={cleanup_policy_label} · last_at={cleanup_last_at} · sessions={} top={} turns={} events={} messages={} interactions={} inbound={} outbox={} skipped_sessions={} orphans_removed={}",
             report.sessions,
             report.top_level_sessions,
             report.turns,
@@ -161,13 +176,12 @@ pub(super) async fn handle_doctor(
             report.messages,
             report.interactions,
             report.inbound_messages,
-            report.outbox
+            report.outbox,
+            report.skipped_sessions,
+            report.orphan_rows_removed
         )
     } else {
-        format!(
-            "cleanup: {}d/{}d/{}d · last run: not yet",
-            cleanup_policy.session_days, cleanup_policy.outbox_days, cleanup_policy.inbound_days
-        )
+        format!("cleanup: policy={cleanup_policy_label} · last run: not yet")
     };
 
     let echo_requested = args.split_whitespace().any(|arg| arg == "echo");

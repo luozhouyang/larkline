@@ -90,12 +90,23 @@ fn fully_removed_logical_sessions(
     Ok(logical)
 }
 
+fn has_any_agent_session(conn: &Connection, session_id: &str) -> Result<bool, RepositoryError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_sessions WHERE session_id = ?1)",
+        params![session_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|exists| exists != 0)
+    .map_err(|err| RepositoryError::new(format!("cleanup session existence query: {err}")))
+}
+
 fn top_level_session_ids(
     conn: &Connection,
     logical_sessions: &[String],
     cutoff: DateTime<Utc>,
 ) -> Result<Vec<String>, RepositoryError> {
     let mut eligible = Vec::new();
+    let mut seen = HashSet::new();
     for session_id in logical_sessions {
         let updated: Option<String> = conn
             .query_row(
@@ -108,7 +119,28 @@ fn top_level_session_ids(
         if let Some(updated) = updated
             && codec::parse_ts(&updated)? < cutoff
         {
+            seen.insert(session_id.clone());
             eligible.push(session_id.clone());
+        }
+    }
+    // Expired top-level sessions that never had an agent session child are
+    // still eligible; otherwise they would live forever with no cleanup path.
+    let mut stmt = conn
+        .prepare("SELECT id, updated_at FROM sessions ORDER BY id ASC")
+        .map_err(|err| RepositoryError::new(format!("cleanup orphan top sessions query: {err}")))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|err| RepositoryError::new(format!("cleanup orphan top sessions rows: {err}")))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| RepositoryError::new(format!("cleanup orphan top sessions load: {err}")))?;
+    for (session_id, updated) in rows {
+        if seen.contains(&session_id) {
+            continue;
+        }
+        if !has_any_agent_session(conn, &session_id)? && codec::parse_ts(&updated)? < cutoff {
+            eligible.push(session_id);
         }
     }
     Ok(eligible)
@@ -195,6 +227,35 @@ fn inbound_count(conn: &Connection, cutoff: DateTime<Utc>) -> Result<usize, Repo
     .map_err(|err| RepositoryError::new(format!("cleanup inbound count: {err}")))
 }
 
+fn orphan_counts(conn: &Connection) -> Result<usize, RepositoryError> {
+    let mut total = 0usize;
+    for sql in [
+        "SELECT COUNT(*) FROM events WHERE NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.id = events.agent_session_id)",
+        "SELECT COUNT(*) FROM turns WHERE NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.id = turns.agent_session_id)",
+        "SELECT COUNT(*) FROM pending_interactions WHERE NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.id = pending_interactions.agent_session_id)",
+    ] {
+        total += conn
+            .query_row(sql, [], |row| row.get::<_, i64>(0))
+            .map(|count| count.max(0) as usize)
+            .map_err(|err| RepositoryError::new(format!("cleanup orphan count: {err}")))?;
+    }
+    Ok(total)
+}
+
+fn delete_orphan_rows(tx: &rusqlite::Transaction<'_>) -> Result<usize, RepositoryError> {
+    let mut total = 0usize;
+    for sql in [
+        "DELETE FROM events WHERE NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.id = events.agent_session_id)",
+        "DELETE FROM turns WHERE NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.id = turns.agent_session_id)",
+        "DELETE FROM pending_interactions WHERE NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.id = pending_interactions.agent_session_id)",
+    ] {
+        total += tx
+            .execute(sql, [])
+            .map_err(|err| RepositoryError::new(format!("cleanup orphan delete: {err}")))?;
+    }
+    Ok(total)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cleanup_before(
     conn: &Connection,
@@ -213,13 +274,34 @@ pub(crate) fn cleanup_before(
         Some(cutoff) => top_level_session_ids(conn, &logical_sessions, cutoff)?,
         None => Vec::new(),
     };
-    let (projected_turns, projected_events, projected_interactions) = if delete_audit {
-        audit_counts_for_sessions(conn, &candidates)?
+    let skipped_sessions = if delete_audit && session_cutoff.is_some() {
+        0
     } else {
-        (0, 0, 0)
+        candidates.len() + top_sessions.len()
+    };
+    let target_sessions: HashSet<String> = logical_sessions
+        .iter()
+        .chain(top_sessions.iter())
+        .cloned()
+        .collect();
+    let projected_turns = if delete_audit {
+        audit_counts_for_sessions(conn, &candidates)?.0
+    } else {
+        0
+    };
+    let (projected_events, projected_interactions) = if delete_audit {
+        let (_, events, interactions) = audit_counts_for_sessions(conn, &candidates)?;
+        (events, interactions)
+    } else {
+        (0, 0)
     };
     let projected_messages = if delete_audit {
-        messages_count(conn, &logical_sessions)?
+        messages_count(conn, &target_sessions.iter().cloned().collect::<Vec<_>>())?
+    } else {
+        0
+    };
+    let projected_orphans = if delete_audit {
+        orphan_counts(conn)?
     } else {
         0
     };
@@ -235,14 +317,16 @@ pub(crate) fn cleanup_before(
         return Ok(CleanupReport {
             dry_run: true,
             audit_deleted: delete_audit,
-            sessions: candidates.len(),
-            top_level_sessions: top_sessions.len(),
+            sessions: if delete_audit { candidates.len() } else { 0 },
+            top_level_sessions: if delete_audit { top_sessions.len() } else { 0 },
             turns: projected_turns,
             events: projected_events,
             messages: projected_messages,
             interactions: projected_interactions,
             inbound_messages: projected_inbound,
             outbox: projected_outbox,
+            skipped_sessions,
+            orphan_rows_removed: projected_orphans,
         });
     }
 
@@ -253,6 +337,9 @@ pub(crate) fn cleanup_before(
     let mut deleted_events = 0;
     let mut deleted_messages = 0;
     let mut deleted_interactions = 0;
+    let mut deleted_sessions = 0;
+    let mut deleted_top_sessions = 0;
+    let mut deleted_orphans = 0;
     if delete_audit {
         for candidate in &candidates {
             deleted_events += tx
@@ -274,7 +361,7 @@ pub(crate) fn cleanup_before(
                 )
                 .map_err(|err| RepositoryError::new(format!("cleanup turns: {err}")))?;
         }
-        for session_id in &logical_sessions {
+        for session_id in &target_sessions {
             deleted_messages += tx
                 .execute(
                     "DELETE FROM messages WHERE session_id = ?1",
@@ -282,26 +369,27 @@ pub(crate) fn cleanup_before(
                 )
                 .map_err(|err| RepositoryError::new(format!("cleanup messages: {err}")))?;
         }
-    }
-    let mut deleted_sessions = 0;
-    for candidate in &candidates {
-        deleted_sessions += tx
-            .execute(
-                "DELETE FROM agent_sessions WHERE id = ?1",
-                params![candidate.agent_session_id],
-            )
-            .map_err(|err| RepositoryError::new(format!("cleanup sessions: {err}")))?;
-    }
-    let mut deleted_top_sessions = 0;
-    if let Some(cutoff) = session_cutoff {
-        for session_id in &top_sessions {
-            deleted_top_sessions += tx
+        for candidate in &candidates {
+            deleted_sessions += tx
                 .execute(
-                    "DELETE FROM sessions WHERE id = ?1 AND updated_at < ?2",
-                    params![session_id, codec::fmt_ts(cutoff)],
+                    "DELETE FROM agent_sessions WHERE id = ?1",
+                    params![candidate.agent_session_id],
                 )
-                .map_err(|err| RepositoryError::new(format!("cleanup top sessions: {err}")))?;
+                .map_err(|err| RepositoryError::new(format!("cleanup sessions: {err}")))?;
         }
+        if let Some(cutoff) = session_cutoff {
+            for session_id in &top_sessions {
+                deleted_top_sessions += tx
+                    .execute(
+                        "DELETE FROM sessions WHERE id = ?1 AND updated_at < ?2",
+                        params![session_id, codec::fmt_ts(cutoff)],
+                    )
+                    .map_err(|err| RepositoryError::new(format!("cleanup top sessions: {err}")))?;
+            }
+        }
+        // Remove child audit rows that were already orphaned by older builds
+        // or manual parent deletion.
+        deleted_orphans = delete_orphan_rows(&tx)?;
     }
     let deleted_outbox = match outbox_cutoff {
         Some(cutoff) => tx
@@ -336,5 +424,7 @@ pub(crate) fn cleanup_before(
         interactions: deleted_interactions,
         inbound_messages: deleted_inbound,
         outbox: deleted_outbox,
+        skipped_sessions,
+        orphan_rows_removed: deleted_orphans,
     })
 }

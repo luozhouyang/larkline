@@ -254,16 +254,19 @@ impl Runtime {
             ProviderTurnInspector, RecoveryManager, UnknownProviderInspector,
         };
         use larkline_core::ports::durable::{
-            AgentSessionRepository, EventRepository, InteractionRepository, OutboxRepository,
-            TurnRepository,
+            AgentSessionRepository, DurableTransactionPort, EventRepository, InteractionRepository,
+            OutboxRepository, TurnRepository,
         };
         let store = self.durable.clone();
         let turns: Arc<dyn TurnRepository> = store.clone();
         let events: Arc<dyn EventRepository> = store.clone();
         let interactions: Arc<dyn InteractionRepository> = store.clone();
         let outbox: Arc<dyn OutboxRepository> = store.clone();
-        let agent_sessions: Arc<dyn AgentSessionRepository> = store;
+        let agent_sessions: Arc<dyn AgentSessionRepository> = store.clone();
+        let transactions: Arc<dyn DurableTransactionPort> = store;
         let inspector: Arc<dyn ProviderTurnInspector> = Arc::new(UnknownProviderInspector);
+        let policy =
+            larkline_kernel::config::RecoveryPolicy::from_profile(&self.core.live_profile());
         let manager = RecoveryManager::new(
             turns,
             interactions,
@@ -272,7 +275,9 @@ impl Runtime {
             inspector,
             Arc::new(larkline_kernel::ports::SystemClock),
         )
-        .with_events(events);
+        .with_events(events)
+        .with_policy(policy)
+        .with_transactions(transactions);
         match manager.recover().await {
             Ok(report) => {
                 self.core.record_recovery(&report);
@@ -281,6 +286,7 @@ impl Runtime {
                     interrupted_turns = report.interrupted_turns,
                     unknown_turns = report.unknown_turns,
                     terminal_event_turns = report.terminal_event_turns,
+                    reconstructed_turns = report.reconstructed_turns,
                     closed_interactions = report.closed_interactions,
                     due_outbox = report.due_outbox,
                     "durable runtime recovery complete"

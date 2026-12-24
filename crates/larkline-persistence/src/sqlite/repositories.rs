@@ -19,7 +19,8 @@ use larkline_core::domain::durable::{
 use larkline_core::ports::durable::{
     AgentSessionRepository, ConversationRepository, DurableTransactionPort, EventRepository,
     EventWriteResult, InteractionRepository, InteractionWriteResult, OutboxRepository,
-    TurnFinalizeResult, TurnRepository, TurnTransition, WorkspaceRecordRepository,
+    TurnFinalizeResult, TurnReconciliation, TurnRepository, TurnTransition,
+    WorkspaceRecordRepository,
 };
 use larkline_core::ports::repositories::RepositoryError;
 
@@ -29,8 +30,9 @@ use larkline_kernel::domain::ids::{
     RuntimeId, SessionId, TurnId, WorkspaceId,
 };
 use larkline_kernel::domain::{
-    AgentError, AgentSession, Conversation, InteractionPayload, InteractionResponse,
-    InteractionStatus, PendingInteraction, Session, Turn, TurnStatus, Workspace,
+    AgentError, AgentSession, AgentSessionStatus, Conversation, InteractionPayload,
+    InteractionResponse, InteractionStatus, PendingInteraction, Session, Turn, TurnStatus,
+    Workspace,
 };
 
 use super::SqliteStore;
@@ -341,6 +343,12 @@ pub(crate) fn update_turn_status(
     error: Option<&AgentError>,
 ) -> Result<bool, RepositoryError> {
     if !expected.can_transition_to(next) {
+        if next == TurnStatus::Cancelled && expected.can_transition_to(TurnStatus::Cancelling) {
+            if !update_turn_status(conn, id, expected, TurnStatus::Cancelling, error)? {
+                return Ok(false);
+            }
+            return update_turn_status(conn, id, TurnStatus::Cancelling, next, error);
+        }
         return Ok(false);
     }
     let error_json = codec::error_json(error)?;
@@ -1944,6 +1952,8 @@ impl TurnRepository for SqliteStore {
         id: &TurnId,
         next: TurnStatus,
         error: Option<&AgentError>,
+        operator: &str,
+        reason: &str,
     ) -> Result<bool, RepositoryError> {
         if !matches!(
             next,
@@ -1951,16 +1961,122 @@ impl TurnRepository for SqliteStore {
         ) {
             return Ok(false);
         }
+        if operator.trim().is_empty() || reason.trim().is_empty() {
+            return Err(RepositoryError::new(
+                "turn reconciliation requires non-empty operator and reason",
+            ));
+        }
         let conn = self.lock_conn();
+        let tx = conn.unchecked_transaction().map_err(repo_err)?;
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT agent_session_id, status FROM turns WHERE id = ?1",
+                params![id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(repo_err)?;
+        let Some((agent_session_id, current_status)) = row else {
+            return Ok(false);
+        };
+        if current_status != "unknown" {
+            return Ok(false);
+        }
+        if next == TurnStatus::Completed {
+            let final_id = format!("outbox-final-{}", id.as_str());
+            let aggregate_id = format!("{}:final", id.as_str());
+            let has_final_reply: i64 = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM outbox WHERE id = ?1 OR aggregate_id = ?2)",
+                    params![final_id, aggregate_id],
+                    |row| row.get(0),
+                )
+                .map_err(repo_err)?;
+            if has_final_reply == 0 {
+                return Err(RepositoryError::new(
+                    "cannot reconcile Unknown turn as Completed without a final reply outbox entry",
+                ));
+            }
+        }
         let error_json = codec::error_json(error)?;
         let now = codec::fmt_ts(Utc::now());
-        let changed = conn
+        let changed = tx
             .execute(
                 "UPDATE turns SET status = ?1, error_json = ?2, completed_at = COALESCE(completed_at, ?3) WHERE id = ?4 AND status = 'unknown'",
                 params![codec::turn_status_str(next), error_json, now, id.as_str()],
             )
             .map_err(repo_err)?;
-        Ok(changed == 1)
+        if changed != 1 {
+            return Ok(false);
+        }
+        let session_status = match next {
+            TurnStatus::Failed => AgentSessionStatus::Failed,
+            TurnStatus::Cancelled | TurnStatus::Completed => AgentSessionStatus::Closed,
+            _ => unreachable!("validated terminal target"),
+        };
+        tx.execute(
+            "UPDATE agent_sessions SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            params![
+                codec::agent_session_status_str(session_status),
+                now,
+                agent_session_id
+            ],
+        )
+        .map_err(repo_err)?;
+        tx.execute(
+            "INSERT INTO turn_reconciliations (turn_id, old_status, new_status, operator, reason, created_at)              VALUES (?1, 'unknown', ?2, ?3, ?4, ?5)",
+            params![
+                id.as_str(),
+                codec::turn_status_str(next),
+                operator.trim(),
+                reason.trim(),
+                now
+            ],
+        )
+        .map_err(repo_err)?;
+        tx.commit().map_err(repo_err)?;
+        Ok(true)
+    }
+
+    async fn reconciliations(
+        &self,
+        id: &TurnId,
+    ) -> Result<Vec<TurnReconciliation>, RepositoryError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT turn_id, old_status, new_status, operator, reason, created_at \
+                 FROM turn_reconciliations WHERE turn_id = ?1 ORDER BY id ASC",
+            )
+            .map_err(repo_err)?;
+        let rows = stmt
+            .query_map(params![id.as_str()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(repo_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(repo_err)?;
+        rows.into_iter()
+            .map(
+                |(turn_id, old_status, new_status, operator, reason, created_at)| {
+                    Ok(TurnReconciliation {
+                        turn_id: TurnId::new(turn_id),
+                        old_status: codec::parse_turn_status(&old_status)?,
+                        new_status: codec::parse_turn_status(&new_status)?,
+                        operator,
+                        reason,
+                        created_at: codec::parse_ts(&created_at)?,
+                    })
+                },
+            )
+            .collect()
     }
 }
 

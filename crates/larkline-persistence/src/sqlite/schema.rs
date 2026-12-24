@@ -11,9 +11,9 @@ use rusqlite::{Connection, params};
 
 use super::codec::fmt_ts;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 
-pub const REQUIRED_TABLES: [&str; 12] = [
+pub const REQUIRED_TABLES: [&str; 13] = [
     "schema_migrations",
     "profiles",
     "conversations",
@@ -26,6 +26,7 @@ pub const REQUIRED_TABLES: [&str; 12] = [
     "pending_interactions",
     "outbox",
     "inbound_messages",
+    "turn_reconciliations",
 ];
 
 struct Migration {
@@ -45,6 +46,11 @@ const MIGRATIONS: &[Migration] = &[
         description: "inbound message idempotency table",
         sql: V2_INBOUND_MESSAGES,
     },
+    Migration {
+        version: 3,
+        description: "turn reconciliation audit table",
+        sql: V3_TURN_RECONCILIATIONS,
+    },
 ];
 
 const V2_INBOUND_MESSAGES: &str = r#"
@@ -55,6 +61,20 @@ CREATE TABLE IF NOT EXISTS inbound_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_inbound_messages_received
 ON inbound_messages(received_at);
+"#;
+
+const V3_TURN_RECONCILIATIONS: &str = r#"
+CREATE TABLE IF NOT EXISTS turn_reconciliations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    turn_id TEXT NOT NULL,
+    old_status TEXT NOT NULL,
+    new_status TEXT NOT NULL,
+    operator TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_turn_reconciliations_turn
+ON turn_reconciliations(turn_id, created_at);
 "#;
 
 const V1_SCHEMA: &str = r#"

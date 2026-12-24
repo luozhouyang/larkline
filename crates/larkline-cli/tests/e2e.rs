@@ -410,7 +410,7 @@ fn db_cleanup_command_reports_dry_run_and_cleanup_counts() {
     );
     assert!(
         stdout.contains(
-            "dry-run: sessions=0 top_level_sessions=0 turns=0 events=0 messages=0 interactions=0 inbound=0 outbox=0 audit_deleted=false"
+            "dry-run: sessions=0 top_level_sessions=0 turns=0 events=0 messages=0 interactions=0 inbound=0 outbox=0 audit_deleted=false skipped_sessions=0 orphan_rows_removed=0"
         ),
         "stdout:\n{stdout}"
     );
@@ -424,7 +424,7 @@ fn db_cleanup_command_reports_dry_run_and_cleanup_counts() {
     );
     assert!(
         stdout.contains(
-            "cleaned: sessions=0 top_level_sessions=0 turns=0 events=0 messages=0 interactions=0 inbound=0 outbox=0 audit_deleted=true"
+            "cleaned: sessions=0 top_level_sessions=0 turns=0 events=0 messages=0 interactions=0 inbound=0 outbox=0 audit_deleted=true skipped_sessions=0 orphan_rows_removed=0"
         ),
         "stdout:\n{stdout}"
     );
@@ -497,12 +497,27 @@ fn db_turns_command_lists_unknown_turn_and_resolves_conditionally() {
             "turn-cli-unknown",
             "--outcome",
             "failed",
+            "--operator",
+            "test-operator",
+            "--reason",
+            "manual reconciliation",
         ],
     );
     let stdout = String::from_utf8_lossy(&resolved.stdout);
     assert!(resolved.status.success(), "stdout:\n{stdout}");
     assert!(
-        stdout.contains("resolved unknown turn"),
+        stdout.contains("resolved unknown turn") && stdout.contains("audit recorded"),
+        "stdout:\n{stdout}"
+    );
+    let audit = run_cli(&home, &["db", "turns", "audit", "turn-cli-unknown"]);
+    let stdout = String::from_utf8_lossy(&audit.stdout);
+    assert!(audit.status.success(), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("operator=test-operator"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("reason=manual reconciliation"),
         "stdout:\n{stdout}"
     );
 
@@ -515,6 +530,8 @@ fn db_turns_command_lists_unknown_turn_and_resolves_conditionally() {
             "turn-cli-unknown",
             "--outcome",
             "abandoned",
+            "--reason",
+            "second resolution attempt",
         ],
     );
     assert!(!again.status.success(), "second resolution must fail");
