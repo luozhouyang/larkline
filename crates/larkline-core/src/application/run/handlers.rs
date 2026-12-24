@@ -5,7 +5,7 @@ impl CoreRuntime {
         self: &Arc<Self>,
         message: &InboundMessage,
         text: &str,
-    ) -> Option<String> {
+    ) -> Option<crate::application::commands::CommandOutcome> {
         let command = text.split_whitespace().next().unwrap_or_default();
         let args = text.get(command.len()..).unwrap_or_default().trim();
         // Commands must target exactly the scope the message belongs to: in a
@@ -27,7 +27,7 @@ impl CoreRuntime {
                     "command changed bridge state"
                 );
             }
-            return Some(outcome.into_reply());
+            return Some(outcome);
         }
 
         match command {
@@ -35,11 +35,13 @@ impl CoreRuntime {
                 let target = args.trim();
                 if target.is_empty() {
                     let (stopped, _dropped) = self.stop_scope(&scope);
-                    return Some(if stopped {
-                        "已停止当前任务。".to_string()
-                    } else {
-                        "当前没有正在运行的任务。".to_string()
-                    });
+                    return Some(crate::application::commands::CommandOutcome::reply(
+                        if stopped {
+                            "已停止当前任务。".to_string()
+                        } else {
+                            "当前没有正在运行的任务。".to_string()
+                        },
+                    ));
                 }
                 // Explicit scopes are admin-only, matching the TypeScript
                 // `handleStop` gate. They let a user abort a run that has no
@@ -47,23 +49,33 @@ impl CoreRuntime {
                 // meeting run (`meeting:<id>`).
                 if !self.can_run_admin_command(message_sender_id(message)).await {
                     tracing::info!(command = "/stop", target, "admin-deny");
-                    return Some(STOP_SCOPE_DENIED_REPLY.to_string());
+                    return Some(crate::application::commands::CommandOutcome::reply(
+                        STOP_SCOPE_DENIED_REPLY.to_string(),
+                    ));
                 }
                 let (stopped, _dropped) = self.stop_scope(target);
                 // The meeting manager mirrors its runs in core's active map
                 // but still owns its own map; synchronously clear it too so
                 // `/stop meeting:<id>` and `/meeting stop` cannot race.
                 let stopped = stopped || self.interrupt_external_scope(target);
-                Some(if stopped {
-                    format!("已请求停止 `{target}`。")
-                } else {
-                    format!("未找到正在运行的任务：`{target}`。")
-                })
+                Some(crate::application::commands::CommandOutcome::reply(
+                    if stopped {
+                        format!("已请求停止 `{target}`。")
+                    } else {
+                        format!("未找到正在运行的任务：`{target}`。")
+                    },
+                ))
             }
-            "/pwd" => Some(self.handle_pwd(&scope).await),
-            "/status" => Some(self.handle_status(&scope).await),
-            "/config" => Some(self.handle_config(message, args).await),
-            "/help" => Some(
+            "/pwd" => Some(crate::application::commands::CommandOutcome::reply(
+                self.handle_pwd(&scope).await,
+            )),
+            "/status" => Some(crate::application::commands::CommandOutcome::reply(
+                self.handle_status(&scope).await,
+            )),
+            "/config" => Some(crate::application::commands::CommandOutcome::reply(
+                self.handle_config(message, args).await,
+            )),
+            "/help" => Some(crate::application::commands::CommandOutcome::reply(
                 "可用命令：\n\
                  /new [群名] [--project <项目名|路径>] [--agent <claude|codex|opencode|pi|omp>] [--model <模型>] [--effort <思考强度>] 新建会话（创建新群聊；无参数打开向导）\n\
                  /new chat [群名] 兼容别名（已迁移，等价于 /new，提示使用 /new）\n\
@@ -73,6 +85,12 @@ impl CoreRuntime {
                  /pwd 显示当前工作目录\n\
                  /ws [list|save <name>|use <name>|remove <name>] 命名工作目录/项目别名（/work 同义，需管理员）\n\
                  /resume [use <session-id>] 查看/恢复会话\n\
+                 /task [goal|list|show <id>|cancel <id>|retry <id>] 后台子任务/多 agent 编排\n\
+                 /diff 查看当前 Git diff 摘要\n\
+                 /project 查看项目上下文（分支、变更、构建命令）\n\
+                 /test|/build|/lint 后台运行项目测试/构建/检查\n\
+                 /pr [create [title]|view] GitHub PR 操作\n\
+                 /ci 查看当前 PR CI 状态\n\
                  /agent [list|show|capabilities|use <provider>] 查看或切换当前会话 Provider（use 需管理员）\n\
                  /timeout [<1-120>|off|default] 当前 session 探活（指定 comment scope 需管理员）\n\
                  /status 显示当前状态\n\
@@ -93,7 +111,7 @@ impl CoreRuntime {
                  OpenCode 的模型/思考强度来自当前项目 configOptions（首次运行后缓存，/session model|effort 与 /new 校验使用动态列表）。\n\
                  同名斜杠命令：与 larkline 命令同名的 `/...` 会被 larkline 优先处理，无法调用 OpenCode 同名命令或 skill；其他 `/` 开头消息会透传给 OpenCode。"
                     .to_string(),
-            ),
+            )),
             _ => None,
         }
     }
@@ -179,6 +197,10 @@ impl CoreRuntime {
             .join(", ");
         let default_agent = profile.default_agent();
 
+        let project_context =
+            crate::application::commands::dev::project_status_lines(&settings.cwd)
+                .await
+                .join("\n");
         format!(
             "📊 当前状态\n\
              profile: {}\n\
@@ -201,7 +223,8 @@ impl CoreRuntime {
              reply mode: {}\n\
              session: {session}\n\
              active run: {}\n\
-             active scopes: {active_scopes}",
+             active scopes: {active_scopes}\n\
+             {project_context}",
             self.profile_name,
             settings.agent.display_name(),
             settings.model.as_deref().unwrap_or("跟随默认"),

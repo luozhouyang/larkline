@@ -67,6 +67,12 @@ pub struct QuestionCardInput<'a> {
     pub submit_token: &'a str,
     pub timeout_minutes: u64,
 }
+/// Generic read-only/coding panel card (task list, diff summary, project context).
+pub struct PanelCardInput<'a> {
+    pub title: &'a str,
+    pub markdown: &'a str,
+}
+
 /// One selectable option/button on a [/new] wizard card.
 ///
 /// The caller supplies the already-signed action name and callback token;

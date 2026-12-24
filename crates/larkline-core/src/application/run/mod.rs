@@ -267,6 +267,10 @@ pub struct CoreRuntime {
     pub(crate) projects: Arc<dyn crate::ports::repositories::ProjectRepository>,
     pub(crate) scope_settings: Arc<dyn crate::ports::repositories::ScopeSettingsRepository>,
     pub(crate) agent_registry: Arc<dyn crate::ports::agent::AgentRuntime>,
+    /// Chat-command subagent task runner.
+    pub(crate) task_executor: Arc<crate::application::task::DriverTaskExecutor>,
+    /// Background task groups created by `/task`.
+    pub(crate) task_groups: StdMutex<HashMap<String, crate::application::chat_task::ChatTaskGroup>>,
     /// Creates Feishu group chats for `/new` sessions.
     pub(crate) chat_provisioner: Arc<dyn crate::ports::chat::ChatProvisioner>,
     /// In-memory `/new` wizard state keyed by request id.

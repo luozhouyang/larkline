@@ -45,6 +45,8 @@
 //! everyone for the current scope and admin-only when it targets an explicit
 //! `comment:<hash>` scope, exactly like the TS handler.
 
+pub(crate) mod dev;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -123,10 +125,11 @@ use crate::domain::workspace_alias::{
 /// `effect` is `None` for pure reads and for commands that can only return
 /// guidance. The caller (`run.rs`) logs non-trivial effects; tests use them to
 /// assert that a command really mutated live state instead of only replying.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct CommandOutcome {
     pub reply: String,
     pub effect: CommandEffect,
+    pub card: Option<crate::domain::card::RenderedCard>,
 }
 
 impl CommandOutcome {
@@ -135,6 +138,7 @@ impl CommandOutcome {
         Self {
             reply: reply.into(),
             effect: CommandEffect::None,
+            card: None,
         }
     }
 
@@ -143,6 +147,7 @@ impl CommandOutcome {
         Self {
             reply: reply.into(),
             effect,
+            card: None,
         }
     }
 
@@ -153,6 +158,7 @@ impl CommandOutcome {
         Self {
             reply: String::new(),
             effect,
+            card: None,
         }
     }
 
@@ -163,6 +169,11 @@ impl CommandOutcome {
 
     /// The text to send back to the chat (empty when the command already
     /// replied through a card or another side effect).
+    pub fn with_card(mut self, card: crate::domain::card::RenderedCard) -> Self {
+        self.card = Some(card);
+        self
+    }
+
     pub fn into_reply(self) -> String {
         self.reply
     }
@@ -249,6 +260,10 @@ pub async fn handle(
     {
         tracing::info!(command = canonical, "admin-deny");
         return Some(CommandOutcome::reply(ADMIN_DENIED_REPLY));
+    }
+
+    if let Some(outcome) = dev::handle(bridge, message, canonical, args).await {
+        return Some(outcome);
     }
 
     let outcome = match canonical {

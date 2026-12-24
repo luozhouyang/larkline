@@ -1153,6 +1153,43 @@ impl CardRenderer for TestCards {
     fn new_session_cancelled_card(&self, _message: &str) -> CoreRenderedCard {
         empty_card()
     }
+    fn panel_card(&self, _input: &PanelCardInput<'_>) -> CoreRenderedCard {
+        empty_card()
+    }
+}
+
+struct TestWorktrees;
+
+#[async_trait]
+impl crate::ports::workspace::WorktreeManager for TestWorktrees {
+    async fn create(
+        &self,
+        spec: &crate::domain::workspace_policy::WorktreeSpec,
+    ) -> Result<crate::domain::workspace_policy::WorktreeInfo, crate::ports::workspace::WorktreeError>
+    {
+        Ok(crate::domain::workspace_policy::WorktreeInfo {
+            path: spec.worktree.clone(),
+            branch: Some(spec.branch.clone()),
+            head: None,
+        })
+    }
+
+    async fn list(
+        &self,
+        _repository: &std::path::Path,
+    ) -> Result<
+        Vec<crate::domain::workspace_policy::WorktreeInfo>,
+        crate::ports::workspace::WorktreeError,
+    > {
+        Ok(Vec::new())
+    }
+
+    async fn remove(
+        &self,
+        _worktree: &std::path::Path,
+    ) -> Result<(), crate::ports::workspace::WorktreeError> {
+        Ok(())
+    }
 }
 
 struct TestChatProvisioner;
@@ -2298,6 +2335,7 @@ impl TestBridge {
             projects: Arc::new(TestProjectRepository(projects.clone())),
             scope_settings: Arc::new(TestScopeSettingsRepository(scope_settings.clone())),
             agent_registry: agent.clone(),
+            worktrees: Arc::new(TestWorktrees),
             chat_provisioner: Arc::new(TestChatProvisioner),
             media,
             pending_store: Arc::new(TestPendingStore::new(paths.pending_file.clone())),

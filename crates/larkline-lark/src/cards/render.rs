@@ -7,7 +7,7 @@
 
 use larkline_core::application::presentation::cards::{
     CardRenderOptions, NewSessionCardButton, NewSessionErrorCardInput, NewSessionStep1CardInput,
-    NewSessionStep2CardInput, NewSessionSummaryCardInput, PermissionCardInput,
+    NewSessionStep2CardInput, NewSessionSummaryCardInput, PanelCardInput, PermissionCardInput,
     PermissionCardOption, QuestionCardInput,
 };
 use larkline_core::application::presentation::permission_option_label;
@@ -817,6 +817,17 @@ pub fn new_session_cancelled_card(message: &str) -> Value {
     )
 }
 
+pub fn panel_card(input: &PanelCardInput<'_>) -> Value {
+    let content = truncate_chars(&mask_sensitive(input.markdown), 12_000);
+    card_value(
+        mask_sensitive(input.title),
+        vec![json!({
+            "tag": "markdown",
+            "content": content,
+        })],
+    )
+}
+
 /// CardKit JSON renderer adapter implementing the core `CardRenderer` port.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LarkCardRenderer;
@@ -880,6 +891,10 @@ impl larkline_core::ports::cards::CardRenderer for LarkCardRenderer {
 
     fn new_session_cancelled_card(&self, message: &str) -> RenderedCard {
         into_rendered_card(new_session_cancelled_card(message))
+    }
+
+    fn panel_card(&self, input: &PanelCardInput<'_>) -> RenderedCard {
+        into_rendered_card(panel_card(input))
     }
 }
 

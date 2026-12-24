@@ -772,6 +772,27 @@ pub(super) async fn apply_resume(
     )
 }
 
+async fn local_catalog_lines(bridge: &Arc<CoreRuntime>, limit: usize) -> Vec<String> {
+    let entries = bridge.sessions.entries().await.unwrap_or_default();
+    let mut rows: Vec<(String, crate::domain::scope_session::SessionEntry)> = entries
+        .into_iter()
+        .filter(|(_, entry)| entry.session_id.is_some() && entry.cwd.is_some())
+        .collect();
+    rows.sort_by(|left, right| right.1.updated_at.cmp(&left.1.updated_at));
+    rows.into_iter()
+        .take(limit)
+        .map(|(scope, entry)| {
+            let agent = entry
+                .agent_id
+                .map(|agent| agent.display_name().to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            let session = entry.session_id.unwrap_or_default();
+            let cwd = entry.cwd.unwrap_or_default();
+            format!("- `{scope}` · {agent} · `{session}` · `{cwd}`")
+        })
+        .collect()
+}
+
 pub(super) async fn list_resume(
     bridge: &Arc<CoreRuntime>,
     message: &InboundMessage,
@@ -787,11 +808,16 @@ pub(super) async fn list_resume(
         );
     }
 
+    let local_catalog = local_catalog_lines(bridge, limit).await;
     if agent == AgentKind::Codex {
-        return CommandOutcome::reply(
-            "⚠️ 本构建未实现 Codex thread 历史与恢复（会话目录未移植）。\
-请直接发送消息开始新的 Codex 会话。",
-        );
+        let mut reply = "⚠️ 本构建未实现 Codex thread 历史与恢复（会话目录未移植）。\n\
+请直接发送消息开始新的 Codex 会话。"
+            .to_string();
+        if !local_catalog.is_empty() {
+            reply.push_str("\n\n📚 本地已保存会话目录\n");
+            reply.push_str(&local_catalog.join("\n"));
+        }
+        return CommandOutcome::reply(reply);
     }
     if agent == AgentKind::Opencode {
         let current = bridge
@@ -811,6 +837,10 @@ pub(super) async fn list_resume(
             format!("当前 cwd：`{cwd}`"),
             format!("当前 session：{current}"),
         ];
+        if !local_catalog.is_empty() {
+            lines.push("本地已保存会话目录：".to_string());
+            lines.extend(local_catalog.clone());
+        }
         match bridge
             .agent_registry()
             .list_sessions(agent, Path::new(&cwd))
@@ -865,15 +895,21 @@ pub(super) async fn list_resume(
         Some(id) => format!("`{}…`", id.chars().take(8).collect::<String>()),
         None => "(无)".to_string(),
     };
-    CommandOutcome::reply(format!(
-        "📚 历史会话\n\
-         当前 agent：{}\n\
-         当前 cwd：`{cwd}`\n\
-         当前 session：{current}\n\
-         本构建没有移植历史会话读取，无法列出最近 {limit} 个会话。\n\
-         用 `/resume use <session-id>` 恢复已知会话。",
-        agent.display_name()
-    ))
+    let mut lines = vec![
+        "📚 历史会话".to_string(),
+        format!("当前 agent：{}", agent.display_name()),
+        format!("当前 cwd：`{cwd}`"),
+        format!("当前 session：{current}"),
+    ];
+    if !local_catalog.is_empty() {
+        lines.push("本地已保存会话目录：".to_string());
+        lines.extend(local_catalog);
+    }
+    lines.push(format!(
+        "本构建没有移植历史会话读取，无法列出最近 {limit} 个会话。"
+    ));
+    lines.push("用 `/resume use <session-id>` 恢复已知会话。".to_string());
+    CommandOutcome::reply(lines.join("\n"))
 }
 
 pub(super) fn sanitize_session_title(title: &str) -> String {

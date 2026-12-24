@@ -22,6 +22,7 @@ pub struct CoreRuntimeDeps {
     pub projects: Arc<dyn ProjectRepository>,
     pub scope_settings: Arc<dyn ScopeSettingsRepository>,
     pub agent_registry: Arc<dyn AgentRuntime>,
+    pub worktrees: Arc<dyn crate::ports::workspace::WorktreeManager>,
     pub chat_provisioner: Arc<dyn crate::ports::chat::ChatProvisioner>,
     pub media: Arc<dyn MediaResolverPort>,
     pub pending_store: Arc<dyn PendingRepository<InboundMessage>>,
@@ -86,6 +87,11 @@ impl CoreRuntime {
                 "pending queue restored"
             );
         }
+        let task_executor = Arc::new(crate::application::task::DriverTaskExecutor::new(
+            Arc::clone(&deps.agent_registry),
+            Arc::clone(&deps.worktrees),
+            crate::domain::ids::ProfileId::new(&deps.profile_name),
+        ));
         let live_profile = deps.profile.clone();
         tracing::info!(
             cap = deps.run_limit.cap(),
@@ -114,6 +120,8 @@ impl CoreRuntime {
             projects: deps.projects,
             scope_settings: deps.scope_settings,
             agent_registry: deps.agent_registry,
+            task_executor,
+            task_groups: StdMutex::new(std::collections::HashMap::new()),
             chat_provisioner: deps.chat_provisioner,
             new_session_wizards: Arc::new(
                 crate::application::new_session::NewSessionBroker::default(),
@@ -919,7 +927,7 @@ impl CoreRuntime {
             }
         }
 
-        if let Some(reply) = self.handle_command(&message, &text).await {
+        if let Some(outcome) = self.handle_command(&message, &text).await {
             // Boundary/location commands bypass the debounce queue and drop
             // anything waiting for this scope (TS: `pending.cancel(scope)`).
             // Non-interrupting `/session show|model|effort` keep queued
@@ -940,6 +948,31 @@ impl CoreRuntime {
             // `/new` wizard card, or a direct `/new <args>` creation whose
             // success reply was sent by the provisioner) returns an empty
             // reply: do not send an empty text message in its place.
+            if let Some(card) = outcome.card {
+                if let Err(err) = reply::send_card(
+                    &*self.transport,
+                    &scope,
+                    &message.chat_id.0,
+                    Some(message.message_id.0.as_str()),
+                    &card,
+                )
+                .await
+                {
+                    tracing::warn!(error = %err, "cannot send command card");
+                    if !outcome.reply.is_empty() {
+                        let _ = reply::send_text(
+                            &*self.transport,
+                            &scope,
+                            &message.chat_id.0,
+                            Some(message.message_id.0.as_str()),
+                            outcome.reply,
+                        )
+                        .await;
+                    }
+                }
+                return;
+            }
+            let reply = outcome.reply;
             if reply.is_empty() {
                 return;
             }

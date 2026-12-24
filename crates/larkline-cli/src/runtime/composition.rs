@@ -635,6 +635,8 @@ pub fn build_runtime(
     let run_limit = Arc::new(RunLimiter::new(profile.max_concurrent_runs()));
     tracing::info!(cap = run_limit.cap(), "global agent run concurrency cap");
 
+    let worktrees: Arc<dyn larkline_core::ports::workspace::WorktreeManager> =
+        Arc::new(crate::runtime::worktree::GitWorktreeManager::new());
     let core = Arc::new(CoreRuntime::new(CoreRuntimeDeps {
         transport,
         cards,
@@ -656,6 +658,7 @@ pub fn build_runtime(
         projects,
         scope_settings,
         agent_registry,
+        worktrees,
         chat_provisioner,
         media,
         pending_store,

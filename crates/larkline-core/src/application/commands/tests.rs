@@ -111,7 +111,7 @@ async fn dispatch(bridge: &Arc<Bridge>, message: &NormalizedMessage, text: &str)
     let args = text.get(command.len()..).unwrap_or_default().trim();
     handle(&bridge.core, message, command, args)
         .await
-        .expect("command belongs to this module")
+        .unwrap_or_else(|| panic!("command belongs to this module: {text}"))
 }
 
 /// Every admin-only command answers with the shared denial reply.
@@ -3034,4 +3034,101 @@ async fn maintenance_cleanup_batch_guard_skip_status_metrics_and_doctor() {
         bridge.core.retention_status().last_cleanup_skip,
         Some(CleanupSkipReason::StartupDisabled)
     );
+}
+
+#[tokio::test]
+async fn coding_workflow_commands_are_control_plane_and_project_aware() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .expect("git available");
+        assert!(
+            status.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    fs::write(repo.join("AGENTS.md"), "# agent\n").unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    git(&["add", "AGENTS.md", "Cargo.toml"]);
+    git(&["commit", "-q", "-m", "init"]);
+    fs::write(repo.join("AGENTS.md"), "# changed\n").unwrap();
+
+    let bridge = test_bridge(root.path(), plain_profile());
+    bridge
+        .workspace_store()
+        .lock()
+        .await
+        .set("oc_1", repo.as_path())
+        .unwrap();
+
+    let task_list = dispatch(&bridge, &group("/task list"), "/task list").await;
+    assert!(
+        task_list.reply.contains("当前没有后台任务"),
+        "{}",
+        task_list.reply
+    );
+    let task_usage = dispatch(&bridge, &group("/task help"), "/task help").await;
+    assert!(
+        task_usage.reply.contains("/task <目标>"),
+        "{}",
+        task_usage.reply
+    );
+
+    let project = dispatch(&bridge, &group("/project"), "/project").await;
+    assert!(project.reply.contains("项目上下文"), "{}", project.reply);
+    assert!(project.reply.contains("AGENTS.md"), "{}", project.reply);
+    assert!(project.reply.contains("Cargo.toml"), "{}", project.reply);
+
+    let diff = dispatch(&bridge, &group("/diff"), "/diff").await;
+    assert!(diff.reply.contains("Diff review"), "{}", diff.reply);
+    assert!(diff.reply.contains("AGENTS.md"), "{}", diff.reply);
+    assert!(diff.reply.contains("unstaged"), "{}", diff.reply);
+
+    let no_repo = tempfile::tempdir().unwrap();
+    let other = test_bridge(no_repo.path(), plain_profile());
+    let diff = dispatch(&other, &group("/diff"), "/diff").await;
+    assert!(diff.reply.contains("Diff review"), "{}", diff.reply);
+    assert!(
+        diff.reply.contains("not a git repository"),
+        "{}",
+        diff.reply
+    );
+    let ci = dispatch(&other, &group("/ci"), "/ci").await;
+    assert!(ci.reply.contains("不是可用的 Git 仓库"), "{}", ci.reply);
+}
+
+#[tokio::test]
+async fn resume_lists_local_session_catalog_for_saved_sessions() {
+    let root = tempfile::tempdir().unwrap();
+    let bridge = test_bridge(root.path(), admin_profile());
+    let cwd = root.path().join("catalog-cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    bridge
+        .sessions
+        .lock()
+        .await
+        .set("oc_saved", "sess-catalog-1234", &cwd.to_string_lossy())
+        .unwrap();
+    let reply = dispatch(&bridge, &p2p("/resume 5"), "/resume 5").await;
+    assert!(
+        reply.reply.contains("本地已保存会话目录"),
+        "{}",
+        reply.reply
+    );
+    assert!(reply.reply.contains("sess-catalog-1234"), "{}", reply.reply);
+    assert!(reply.reply.contains("oc_saved"), "{}", reply.reply);
 }

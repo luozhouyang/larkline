@@ -31,6 +31,14 @@ pub fn is_owned_command(command: &str) -> bool {
             | "/session"
             | "/timeout"
             | "/ws"
+            | "/task"
+            | "/diff"
+            | "/test"
+            | "/build"
+            | "/lint"
+            | "/project"
+            | "/pr"
+            | "/ci"
     )
 }
 
@@ -143,6 +151,16 @@ pub fn preserves_pending(command: &str, args: &str) -> bool {
                 | SessionCommand::Usage
         ),
         "/agent" => !matches!(parse_agent(args), AgentCommand::Use(_)),
+        "/diff" | "/project" | "/pr" | "/ci" => true,
+        "/task" => {
+            let trimmed = args.trim();
+            trimmed.is_empty()
+                || trimmed == "list"
+                || trimmed.starts_with("show ")
+                || trimmed.starts_with("cancel ")
+                || trimmed.starts_with("retry ")
+        }
+        "/test" | "/build" | "/lint" => true,
         _ => false,
     }
 }

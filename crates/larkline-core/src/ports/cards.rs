@@ -4,7 +4,8 @@ use larkline_kernel::domain::card::RenderedCard;
 
 use crate::application::presentation::cards::{
     CardRenderOptions, NewSessionErrorCardInput, NewSessionStep1CardInput,
-    NewSessionStep2CardInput, NewSessionSummaryCardInput, PermissionCardInput, QuestionCardInput,
+    NewSessionStep2CardInput, NewSessionSummaryCardInput, PanelCardInput, PermissionCardInput,
+    QuestionCardInput,
 };
 use crate::domain::view_model::ConversationView;
 
@@ -31,4 +32,5 @@ pub trait CardRenderer: Send + Sync {
     ) -> RenderedCard;
     fn new_session_welcome_card(&self, input: &NewSessionSummaryCardInput<'_>) -> RenderedCard;
     fn new_session_cancelled_card(&self, message: &str) -> RenderedCard;
+    fn panel_card(&self, input: &PanelCardInput<'_>) -> RenderedCard;
 }

@@ -118,6 +118,19 @@ pub trait PlatformPort: Send + Sync {
         card: RenderedCard,
         element_id: &str,
     ) -> Result<Box<dyn PlatformStream>, PlatformError>;
+
+    /// Upload and send a file attachment (logs, diffs). Adapters that do not
+    /// support outbound files keep the default error.
+    async fn send_file(
+        &self,
+        _chat_id: &str,
+        _file_name: String,
+        _bytes: Vec<u8>,
+    ) -> Result<MessageId, PlatformError> {
+        Err(PlatformError::Other(
+            "outbound file upload unsupported".to_string(),
+        ))
+    }
 }
 
 /// Reaction operations performed while a run is live.

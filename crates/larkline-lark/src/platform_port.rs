@@ -1,8 +1,8 @@
 //! Core port implementations over the real Lark transport/adapters.
 
 use async_trait::async_trait;
-use lark_channel::Card;
-use lark_channel::message::MessageId as LarkMessageId;
+use lark_channel::message::{MessageContent, MessageId as LarkMessageId, Recipient};
+use lark_channel::{Card, MediaUpload, MediaUploader};
 
 use larkline_core::domain::card::RenderedCard;
 use larkline_core::domain::cot::{CotCompleteReason, CotEvent, CotRef};
@@ -190,6 +190,26 @@ impl PlatformPort for crate::Channel {
         <Self as BridgeTransport>::create_card_entity(self, &card)
             .await
             .map(|id| id.0)
+            .map_err(PlatformError::other)
+    }
+
+    async fn send_file(
+        &self,
+        chat_id: &str,
+        file_name: String,
+        bytes: Vec<u8>,
+    ) -> Result<MessageId, PlatformError> {
+        let uploader = MediaUploader::new(self.openapi().clone());
+        let uploaded = uploader
+            .upload(MediaUpload::file(file_name, bytes))
+            .await
+            .map_err(PlatformError::other)?;
+        let content = MessageContent::try_from(uploaded).map_err(PlatformError::other)?;
+        self.sender()
+            .message(Recipient::Chat(chat_id.to_owned()), content)
+            .send()
+            .await
+            .map(core_mid)
             .map_err(PlatformError::other)
     }
 
