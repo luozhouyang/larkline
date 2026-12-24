@@ -1990,6 +1990,26 @@ async fn resume_uses_the_effective_agent_for_use_and_list() {
 }
 
 #[tokio::test]
+async fn at_bot_slash_command_is_dispatched_instead_of_agent_prompt() {
+    let root = tempfile::tempdir().unwrap();
+    let bridge = test_bridge(root.path(), plain_profile());
+    let mentioned = with_mentions(
+        group("@Larkline /new --nope"),
+        &[("ou_bot", "Larkline", true)],
+    );
+    bridge.core.handle_message(mentioned).await;
+    let sent = bridge
+        .platform
+        .sent_text
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert!(
+        sent.iter().any(|(_, text)| text.contains("未知参数")),
+        "{sent:?}"
+    );
+}
+
+#[tokio::test]
 async fn new_chat_alias_and_parse_errors_are_reported_without_network() {
     let root = tempfile::tempdir().unwrap();
     let bridge = test_bridge(root.path(), plain_profile());

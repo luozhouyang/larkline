@@ -31,6 +31,14 @@ pub fn allowed(
     )
 }
 
+pub fn strip_bot_mentions(
+    text: &str,
+    message: &InboundMessage,
+    bot_open_id: Option<&str>,
+) -> String {
+    policy::strip_bot_mentions(text, &message.mentions, bot_open_id)
+}
+
 pub fn scope_key(message: &InboundMessage) -> String {
     match message.thread_id.as_deref().filter(|id| !id.is_empty()) {
         Some(thread_id) => format!("{}:{thread_id}", message.chat_id.0),

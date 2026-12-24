@@ -921,10 +921,10 @@ impl CoreRuntime {
         if !self.message_allowed(&message) {
             return;
         }
-        let text = message.text.trim().to_string();
-        if text.is_empty() {
+        if message.text.trim().is_empty() {
             return;
         }
+        let text = policy::strip_bot_mentions(&message.text, &message, self.bot_open_id.as_deref());
         // Resolve once for command side effects; `scope_key` is pure, so the
         // command handlers can resolve the same scope from the same message.
         let scope = scope_key(&message);
