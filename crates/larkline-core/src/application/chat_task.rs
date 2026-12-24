@@ -4,11 +4,12 @@ use std::path::PathBuf;
 
 use larkline_kernel::config::AgentKind;
 use larkline_kernel::domain::ids::ProviderId;
+use serde::{Deserialize, Serialize};
 
 use crate::ports::task::{AgentTaskState, AgentTaskStatus, TaskId};
 
 /// One `/task` request and the subagent task ids it spawned.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatTaskGroup {
     pub id: String,
     pub scope: String,

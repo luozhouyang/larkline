@@ -751,7 +751,7 @@ async fn resume_use_persists_the_session_and_interrupts_the_live_run() {
     let p2p_list = dispatch(&bridge, &p2p("/resume 3"), "/resume 3").await;
     assert!(p2p_list.reply.contains("当前 cwd"), "{}", p2p_list.reply);
     assert!(
-        p2p_list.reply.contains("无法列出最近 3 个会话"),
+        p2p_list.reply.contains("无法列出历史会话"),
         "{}",
         p2p_list.reply
     );
@@ -1008,7 +1008,7 @@ async fn clear_and_reset_interrupt_clear_context_and_keep_settings() {
 }
 
 #[tokio::test]
-async fn resume_refuses_codex_threads_with_guidance() {
+async fn resume_accepts_codex_threads_now() {
     let root = tempfile::tempdir().unwrap();
     let profile = ProfileConfig {
         agent_kind: AgentKind::Codex,
@@ -1031,25 +1031,26 @@ async fn resume_refuses_codex_threads_with_guidance() {
         .set("oc_1", &cwd)
         .unwrap();
 
+    let cwd_text = cwd.to_string_lossy().to_string();
     let outcome = dispatch(
         &bridge,
         &group("/resume use thread-1"),
         "/resume use thread-1",
     )
     .await;
-    assert!(
-        outcome.reply.contains("未实现 Codex thread"),
-        "{}",
-        outcome.reply
-    );
-    assert_eq!(outcome.effect, CommandEffect::None);
+    assert_eq!(outcome.reply, RESUME_APPLIED_REPLY);
+    assert!(matches!(
+        outcome.effect,
+        CommandEffect::SessionResumed { ref scope, ref session_id, ref cwd }
+            if scope == "oc_1" && session_id == "thread-1" && cwd == &cwd_text
+    ));
     assert_eq!(
-        bridge
-            .sessions
-            .lock()
-            .await
-            .resume_for("oc_1", &cwd.to_string_lossy()),
-        None
+        bridge.sessions.lock().await.resume_for_agent(
+            "oc_1",
+            AgentKind::Codex,
+            &cwd.to_string_lossy()
+        ),
+        Some("thread-1")
     );
 }
 
@@ -1930,12 +1931,11 @@ async fn resume_uses_the_effective_agent_for_use_and_list() {
         "/resume use thread-1",
     )
     .await;
-    assert!(
-        codex.reply.contains("未实现 Codex thread"),
-        "{}",
-        codex.reply
-    );
-    assert_eq!(codex.effect, CommandEffect::None);
+    assert_eq!(codex.reply, RESUME_APPLIED_REPLY);
+    assert!(matches!(
+        codex.effect,
+        CommandEffect::SessionResumed { ref session_id, .. } if session_id == "thread-1"
+    ));
     let codex_list = dispatch(&bridge, &p2p("/resume"), "/resume").await;
     assert!(codex_list.reply.contains("Codex"), "{}", codex_list.reply);
 
@@ -1976,7 +1976,7 @@ async fn resume_uses_the_effective_agent_for_use_and_list() {
         claude_list.reply
     );
     assert!(
-        claude_list.reply.contains("无法列出最近 3 个会话"),
+        claude_list.reply.contains("无法列出历史会话"),
         "{}",
         claude_list.reply
     );
@@ -2736,6 +2736,37 @@ async fn resume_list_and_use_work_for_opencode_history() {
     );
     assert!(!listed.reply.contains("ses_c"), "{}", listed.reply);
 
+    let (page_one, page_buttons) =
+        super::admin::build_resume_page(&bridge.core, "oc_1", 2, 1).await;
+    assert!(page_one.contains("ses_a"), "{page_one}");
+    assert!(page_buttons.iter().any(|button| button.label == "下一页"));
+    assert!(
+        page_buttons
+            .iter()
+            .any(|button| button.label.starts_with("恢复 "))
+    );
+    let next_button = page_buttons
+        .iter()
+        .find(|button| button.label == "下一页")
+        .expect("next-page button");
+    let page_result = super::handle_resume_card_action(
+        &bridge.core,
+        "oc_1",
+        "resume_page",
+        next_button.value.as_object().expect("next button object"),
+        None,
+    )
+    .await;
+    assert_eq!(page_result.as_deref(), Some("已加载第 2 页"));
+    let (page_two, page_two_buttons) =
+        super::admin::build_resume_page(&bridge.core, "oc_1", 2, 2).await;
+    assert!(page_two.contains("ses_c"), "{page_two}");
+    assert!(
+        page_two_buttons
+            .iter()
+            .any(|button| button.label == "上一页")
+    );
+
     let group_list = dispatch(&bridge, &group("/resume"), "/resume").await;
     assert!(
         group_list.reply.contains("群聊中不展示历史会话详情"),
@@ -2752,6 +2783,29 @@ async fn resume_list_and_use_work_for_opencode_history() {
             .await
             .resume_for_agent("oc_1", AgentKind::Opencode, &cwd_text),
         Some("ses_c")
+    );
+
+    let use_value = serde_json::json!({ "session_id": "ses_a" });
+    let resumed = super::handle_resume_card_action(
+        &bridge.core,
+        "oc_1",
+        "resume_use",
+        use_value.as_object().expect("use value object"),
+        None,
+    )
+    .await;
+    assert!(
+        resumed
+            .as_deref()
+            .is_some_and(|text| text.contains("ses_a"))
+    );
+    assert_eq!(
+        bridge
+            .sessions
+            .lock()
+            .await
+            .resume_for_agent("oc_1", AgentKind::Opencode, &cwd_text),
+        Some("ses_a")
     );
 }
 
@@ -3135,4 +3189,87 @@ async fn resume_lists_local_session_catalog_for_saved_sessions() {
     );
     assert!(reply.reply.contains("sess-catalog-1234"), "{}", reply.reply);
     assert!(reply.reply.contains("oc_saved"), "{}", reply.reply);
+}
+
+#[tokio::test]
+async fn persisted_task_group_is_loaded_and_interrupted_states_marked_failed() {
+    use crate::SessionId;
+    use crate::application::chat_task::ChatTaskGroup;
+    use crate::ports::task::{AgentTaskState, AgentTaskStatus, ChatTaskRepository, TaskId};
+    use crate::test_support::{
+        FakeAgentRuntime, TestDurableStore, TestPlatform, build_runtime_harness_with_store,
+    };
+    use larkline_kernel::domain::ids::ProviderId;
+
+    let root = tempfile::tempdir().unwrap();
+    let profile = plain_profile();
+    let durable = Arc::new(TestDurableStore::default());
+    let cwd = root.path().join("repo");
+    fs::create_dir_all(&cwd).unwrap();
+    let group = ChatTaskGroup {
+        id: "task-group-persisted".to_string(),
+        scope: "oc_1".to_string(),
+        chat_id: "oc_1".to_string(),
+        source_message_id: Some("om_source".to_string()),
+        goal: "restore task".to_string(),
+        agent: AgentKind::Claude,
+        provider_id: ProviderId::new("claude"),
+        cwd: cwd.clone(),
+        worktree: false,
+        max_tasks: 1,
+        task_ids: vec![TaskId("task-persisted-1".to_string())],
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        card_message_id: Some("om_card".to_string()),
+    };
+    let state = AgentTaskState {
+        id: TaskId("task-persisted-1".to_string()),
+        parent_session_id: SessionId::new("chat:oc_1"),
+        agent_session_id: None,
+        provider_id: ProviderId::new("claude"),
+        workspace: cwd,
+        status: AgentTaskStatus::Running,
+        result_summary: None,
+        error: None,
+    };
+    durable.save_group(&group).unwrap();
+    durable
+        .save_states(&group.id, std::slice::from_ref(&state))
+        .unwrap();
+    let agent = Arc::new(FakeAgentRuntime::new(
+        profile.clone(),
+        root.path().join("fake"),
+    ));
+    let platform = Arc::new(TestPlatform::new());
+    let harness =
+        build_runtime_harness_with_store(root.path(), profile, agent, platform, durable.clone());
+    assert!(
+        harness
+            .core
+            .task_groups
+            .lock()
+            .unwrap()
+            .contains_key(&group.id),
+        "persisted group must be loaded at runtime construction"
+    );
+    let outcome = super::handle(
+        &harness.core,
+        &p2p("/task show task-group-persisted"),
+        "/task",
+        "show task-group-persisted",
+    )
+    .await
+    .expect("task show handled");
+    assert!(
+        outcome.reply.contains("task-group-persisted"),
+        "{}",
+        outcome.reply
+    );
+    assert!(outcome.reply.contains("failed"), "{}", outcome.reply);
+    assert!(
+        outcome.reply.contains("task interrupted by bridge restart"),
+        "{}",
+        outcome.reply
+    );
+    let states = durable.load_states(&group.id).unwrap();
+    assert_eq!(states[0].status, AgentTaskStatus::Failed);
 }

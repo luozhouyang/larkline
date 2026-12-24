@@ -1417,6 +1417,8 @@ struct TestDurableData {
     outbox: Vec<OutboxEntry>,
     agent_sessions: HashMap<AgentSessionRecordId, AgentSession>,
     inbound: HashSet<String>,
+    chat_task_groups: HashMap<String, crate::application::chat_task::ChatTaskGroup>,
+    chat_task_states: HashMap<String, Vec<crate::ports::task::AgentTaskState>>,
 }
 
 #[derive(Default)]
@@ -2359,6 +2361,7 @@ impl TestBridge {
             pending_store: Arc::new(TestPendingStore::new(paths.pending_file.clone())),
             durable,
             outbox_transport: outbox_transport.clone(),
+            chat_tasks: durable_store.clone(),
         }));
         Arc::new(Self {
             core,
@@ -2472,6 +2475,22 @@ pub fn build_runtime_harness(
     agent_registry: Arc<dyn AgentRuntime>,
     platform: Arc<TestPlatform>,
 ) -> Arc<RuntimeHarness> {
+    build_runtime_harness_with_store(
+        root,
+        profile,
+        agent_registry,
+        platform,
+        Arc::new(TestDurableStore::default()),
+    )
+}
+
+pub fn build_runtime_harness_with_store(
+    root: &Path,
+    profile: ProfileConfig,
+    agent_registry: Arc<dyn AgentRuntime>,
+    platform: Arc<TestPlatform>,
+    durable_store: Arc<TestDurableStore>,
+) -> Arc<RuntimeHarness> {
     let paths = TestAppPaths::resolve(root, "test");
     let default_workspace_dir = root.join("workspace");
     let sessions = TestSessionHandle::new();
@@ -2486,7 +2505,6 @@ pub fn build_runtime_harness(
     ));
     register_profile_state(root, profile_repo.state.clone(), "test");
     let run_limit = Arc::new(RunLimiter::new(profile.max_concurrent_runs()));
-    let durable_store = Arc::new(TestDurableStore::default());
     let outbox_transport = Arc::new(TestOutboxTransport::default());
     let durable = DurableRuntime::with_transactions(
         durable_store.clone(),
@@ -2525,6 +2543,7 @@ pub fn build_runtime_harness(
         pending_store: Arc::new(TestPendingStore::new(paths.pending_file.clone())),
         durable,
         outbox_transport: outbox_transport.clone(),
+        chat_tasks: durable_store.clone(),
     }));
     Arc::new(RuntimeHarness {
         core,
@@ -2532,4 +2551,45 @@ pub fn build_runtime_harness(
         outbox_transport,
         platform,
     })
+}
+
+impl crate::ports::task::ChatTaskRepository for TestDurableStore {
+    fn save_group(
+        &self,
+        group: &crate::application::chat_task::ChatTaskGroup,
+    ) -> Result<(), RepositoryError> {
+        self.lock()
+            .chat_task_groups
+            .insert(group.id.clone(), group.clone());
+        Ok(())
+    }
+
+    fn load_groups(
+        &self,
+    ) -> Result<Vec<crate::application::chat_task::ChatTaskGroup>, RepositoryError> {
+        Ok(self.lock().chat_task_groups.values().cloned().collect())
+    }
+
+    fn save_states(
+        &self,
+        group_id: &str,
+        states: &[crate::ports::task::AgentTaskState],
+    ) -> Result<(), RepositoryError> {
+        self.lock()
+            .chat_task_states
+            .insert(group_id.to_string(), states.to_vec());
+        Ok(())
+    }
+
+    fn load_states(
+        &self,
+        group_id: &str,
+    ) -> Result<Vec<crate::ports::task::AgentTaskState>, RepositoryError> {
+        Ok(self
+            .lock()
+            .chat_task_states
+            .get(group_id)
+            .cloned()
+            .unwrap_or_default())
+    }
 }

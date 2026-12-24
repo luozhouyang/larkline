@@ -505,6 +505,7 @@ pub use crate::domain::command::{
     SESSION_USAGE, SessionCommand, canonical_command, is_admin_command, is_owned_command,
     new_chat_alias_args, parse_session, parse_session_agent, preserves_pending,
 };
+pub(crate) use admin::handle_resume_card_action;
 use admin::*;
 use agent::*;
 use session::*;

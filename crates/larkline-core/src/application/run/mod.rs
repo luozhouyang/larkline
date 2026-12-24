@@ -271,6 +271,8 @@ pub struct CoreRuntime {
     pub(crate) task_executor: Arc<crate::application::task::DriverTaskExecutor>,
     /// Background task groups created by `/task`.
     pub(crate) task_groups: StdMutex<HashMap<String, crate::application::chat_task::ChatTaskGroup>>,
+    /// Durable persistence for `/task` groups and subagent states.
+    pub(crate) chat_tasks: Arc<dyn crate::ports::task::ChatTaskRepository>,
     /// Active local tool commands started by `/test`, `/build` or `/lint`.
     pub(crate) tool_runs: Arc<StdMutex<HashMap<String, tokio::task::AbortHandle>>>,
     /// Creates Feishu group chats for `/new` sessions.

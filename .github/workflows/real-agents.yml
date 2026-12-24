@@ -18,13 +18,17 @@ on:
 
 jobs:
   real-agents:
-    name: Real agent CLIs
+    name: Real ${{ matrix.provider }} smoke
     runs-on: [self-hosted, linux, larkline-real-agents]
     environment: real-agents
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: [claude, codex, opencode, pi, omp]
     env:
       LARKLINE_REAL_TESTS: "1"
-      LARKLINE_REAL_PROVIDER: ${{ inputs.providers }}
+      LARKLINE_REAL_PROVIDER: ${{ matrix.provider }}
       LARKLINE_REAL_AGENT_SCENARIO: ${{ inputs.scenario }}
       LARKLINE_REAL_CLAUDE_BIN: ${{ vars.LARKLINE_REAL_CLAUDE_BIN }}
       LARKLINE_REAL_CODEX_BIN: ${{ vars.LARKLINE_REAL_CODEX_BIN }}
@@ -50,13 +54,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run opt-in real provider driver scenarios
-        if: ${{ inputs.scenario != 'runtime' }}
+        if: >-
+          ${{ contains(inputs.providers, matrix.provider) && inputs.scenario != 'runtime' }}
         run: |
           cargo test -p larkline-agent --test real_agents -- \
             --ignored --test-threads=1 --nocapture
 
       - name: Run CoreRuntime bridge smoke
-        if: ${{ inputs.run_runtime || inputs.scenario == 'runtime' }}
+        if: >-
+          ${{ contains(inputs.providers, matrix.provider) && (inputs.run_runtime || inputs.scenario == 'runtime') }}
         run: |
           cargo test -p larkline-cli --test real_agent_runtime -- \
             --ignored --test-threads=1 --nocapture

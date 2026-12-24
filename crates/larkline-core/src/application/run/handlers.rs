@@ -377,6 +377,16 @@ impl CoreRuntime {
                 crate::application::commands::dev::handle_card_action(self, scope, name, value)
                     .await
             }
+            name if name == "resume_page" || name == "resume_use" => {
+                crate::application::commands::handle_resume_card_action(
+                    self,
+                    scope,
+                    name,
+                    value,
+                    action.card_context.as_ref(),
+                )
+                .await
+            }
             name if larkline_kernel::domain::interaction::is_permission_action(name) => {
                 let clicker = action.operator.open_id.as_deref().unwrap_or_default();
                 self.handle_permission_action(scope, name, value, clicker)

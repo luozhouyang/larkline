@@ -140,11 +140,30 @@ fn format_task_state(state: &AgentTaskState) -> String {
 }
 
 async fn task_states(bridge: &CoreRuntime, group: &ChatTaskGroup) -> Vec<AgentTaskState> {
+    let persisted = bridge.chat_tasks.load_states(&group.id).unwrap_or_default();
+    let mut by_id: std::collections::HashMap<_, _> = persisted
+        .into_iter()
+        .map(|state| (state.id.clone(), state))
+        .collect();
     let mut states = Vec::with_capacity(group.task_ids.len());
+    let mut changed = false;
     for id in &group.task_ids {
-        if let Ok(state) = bridge.task_executor.status(id).await {
-            states.push(state);
-        }
+        let state = if let Ok(state) = bridge.task_executor.status(id).await {
+            state
+        } else if let Some(mut state) = by_id.remove(id) {
+            if !state.status.is_terminal() {
+                changed = true;
+                state.status = AgentTaskStatus::Failed;
+                state.error = Some("task interrupted by bridge restart".to_string());
+            }
+            state
+        } else {
+            continue;
+        };
+        states.push(state);
+    }
+    if changed {
+        let _ = bridge.chat_tasks.save_states(&group.id, &states);
     }
     states
 }
@@ -327,17 +346,21 @@ async fn spawn_task_group(
     specs: Vec<crate::ports::task::AgentTaskSpec>,
 ) -> Result<ChatTaskGroup, String> {
     let mut task_ids = Vec::with_capacity(specs.len());
+    let mut initial_states = Vec::with_capacity(specs.len());
     for spec in specs {
         let state = bridge
             .task_executor
             .submit(spec)
             .await
             .map_err(|error| error.to_string())?;
-        task_ids.push(state.id);
+        task_ids.push(state.id.clone());
+        initial_states.push(state);
     }
     let mut group = group;
     group.task_ids = task_ids;
     group.card_message_id = None;
+    let _ = bridge.chat_tasks.save_group(&group);
+    let _ = bridge.chat_tasks.save_states(&group.id, &initial_states);
     let initial = render_task_card(bridge, &group, &[]);
     let sent = crate::application::reply::send_card(
         &*bridge.transport,
@@ -350,6 +373,7 @@ async fn spawn_task_group(
     .ok();
     let message_id = sent.as_ref().map(|id| id.0.clone());
     group.card_message_id = message_id.clone();
+    let _ = bridge.chat_tasks.save_group(&group);
     bridge
         .task_groups
         .lock()
@@ -360,10 +384,11 @@ async fn spawn_task_group(
     let transport = Arc::clone(&bridge.transport);
     let cards = Arc::clone(&bridge.cards);
     let tokens = Arc::clone(&bridge.tokens);
+    let chat_tasks = Arc::clone(&bridge.chat_tasks);
     let scope = group.scope.clone();
     let chat_id = group.chat_id.clone();
     let source = group.source_message_id.clone();
-    let monitor_group = group.clone();
+    let mut monitor_group = group.clone();
     tokio::spawn(async move {
         let mut last_update = std::time::Instant::now();
         let mut card_id = message_id;
@@ -371,6 +396,7 @@ async fn spawn_task_group(
             let states = task_states_for(&executor, &monitor_group.task_ids).await;
             let terminal =
                 !states.is_empty() && states.iter().all(|state| state.status.is_terminal());
+            let _ = chat_tasks.save_states(&monitor_group.id, &states);
             if last_update.elapsed() >= Duration::from_millis(700) || terminal {
                 let card = render_task_card_with(&cards, &tokens, &monitor_group, &states);
                 let updated = match card_id.as_deref() {
@@ -389,6 +415,10 @@ async fn spawn_task_group(
                 {
                     card_id = Some(id.0);
                 }
+                if card_id != monitor_group.card_message_id {
+                    monitor_group.card_message_id = card_id.clone();
+                    let _ = chat_tasks.save_group(&monitor_group);
+                }
                 last_update = std::time::Instant::now();
             }
             if terminal {
@@ -398,7 +428,6 @@ async fn spawn_task_group(
         }
         // Keep the group's card id current for later actions.
         if let Some(id) = card_id {
-            // No reference to the map here; the next list/show card is rebuilt.
             tracing::debug!(task_group = %monitor_group.id, card = %id, "task group finished");
         }
     });

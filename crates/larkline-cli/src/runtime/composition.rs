@@ -664,6 +664,7 @@ pub fn build_runtime(
         pending_store,
         durable,
         outbox_transport,
+        chat_tasks: durable_store.clone(),
     }));
 
     let comment_host: Arc<dyn CommentHost> = Arc::new(CoreCommentHost {

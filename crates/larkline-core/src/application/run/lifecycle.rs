@@ -30,6 +30,8 @@ pub struct CoreRuntimeDeps {
     pub durable: DurableRuntime,
     /// Transport used by the at-least-once outbox dispatcher.
     pub outbox_transport: Arc<dyn OutboxTransport>,
+    /// Persisted chat-created task groups and subagent states.
+    pub chat_tasks: Arc<dyn crate::ports::task::ChatTaskRepository>,
 }
 
 impl CoreRuntime {
@@ -93,6 +95,16 @@ impl CoreRuntime {
             crate::domain::ids::ProfileId::new(&deps.profile_name),
         ));
         let live_profile = deps.profile.clone();
+        let persisted_task_groups = deps
+            .chat_tasks
+            .load_groups()
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "cannot load persisted chat task groups");
+                Vec::new()
+            })
+            .into_iter()
+            .map(|group| (group.id.clone(), group))
+            .collect::<HashMap<_, _>>();
         tracing::info!(
             cap = deps.run_limit.cap(),
             "global agent run concurrency cap"
@@ -121,7 +133,8 @@ impl CoreRuntime {
             scope_settings: deps.scope_settings,
             agent_registry: deps.agent_registry,
             task_executor,
-            task_groups: StdMutex::new(std::collections::HashMap::new()),
+            task_groups: StdMutex::new(persisted_task_groups),
+            chat_tasks: deps.chat_tasks,
             tool_runs: Arc::new(StdMutex::new(std::collections::HashMap::new())),
             chat_provisioner: deps.chat_provisioner,
             new_session_wizards: Arc::new(

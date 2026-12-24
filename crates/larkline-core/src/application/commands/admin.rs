@@ -722,66 +722,62 @@ pub(super) async fn handle_resume(
     }
 }
 
+async fn resume_in_scope(
+    bridge: &Arc<CoreRuntime>,
+    scope: &str,
+    raw_session_id: &str,
+) -> Result<(String, String), String> {
+    let effective = bridge.resolve_effective_settings(scope, false).await;
+    let agent = effective.agent;
+    let session_id = normalize_session_id(raw_session_id)?;
+    let cwd = effective.cwd.to_string_lossy().into_owned();
+    if let Err(err) = validate_cd_target(&cwd) {
+        return Err(format!("工作目录不可用：{err}"));
+    }
+    bridge.interrupt_scope(scope);
+    bridge.bump_scope_generation(scope);
+    bridge
+        .sessions
+        .set_agent(scope, agent, &session_id, &cwd)
+        .await
+        .map_err(|err| format!("保存会话失败：{err}"))?;
+    Ok((session_id, cwd))
+}
+
 pub(super) async fn apply_resume(
     bridge: &Arc<CoreRuntime>,
     message: &InboundMessage,
     raw_session_id: &str,
 ) -> CommandOutcome {
     let scope = scope_key(message);
-    let effective = bridge.resolve_effective_settings(&scope, false).await;
-    let agent = effective.agent;
-    if agent == AgentKind::Codex {
-        return CommandOutcome::reply(
-            "⚠️ 本构建未实现 Codex thread 历史与恢复（会话目录未移植）。\
-请直接发送消息开始新的 Codex 会话。",
-        );
+    match resume_in_scope(bridge, &scope, raw_session_id).await {
+        Ok((session_id, cwd)) => CommandOutcome::applied(
+            RESUME_APPLIED_REPLY,
+            CommandEffect::SessionResumed {
+                scope,
+                session_id,
+                cwd,
+            },
+        ),
+        Err(message) => CommandOutcome::reply(message),
     }
-
-    let session_id = match normalize_session_id(raw_session_id) {
-        Ok(id) => id,
-        Err(message) => return CommandOutcome::reply(message),
-    };
-    let cwd = effective.cwd.to_string_lossy().into_owned();
-    if let Err(err) = validate_cd_target(&cwd) {
-        return CommandOutcome::reply(format!("工作目录不可用：{err}"));
-    }
-
-    // Persist the effective cwd string, not a recanonicalized spelling: the
-    // run flow compares the session entry against the same effective cwd, so
-    // storing a different spelling would make the session unresumable. A live
-    // run owns the old session; abort it so the next message starts in the
-    // resumed one. Queued messages stay queued (TS interrupts the run without
-    // cancelling its pending batch).
-    bridge.interrupt_scope(&scope);
-    // Any finishing run from before this resume must not overwrite the
-    // explicitly chosen session.
-    bridge.bump_scope_generation(&scope);
-    if let Err(err) = bridge
-        .sessions
-        .set_agent(&scope, agent, &session_id, &cwd)
-        .await
-    {
-        return CommandOutcome::reply(format!("保存会话失败：{err}"));
-    }
-    CommandOutcome::applied(
-        RESUME_APPLIED_REPLY,
-        CommandEffect::SessionResumed {
-            scope,
-            session_id,
-            cwd,
-        },
-    )
 }
 
-async fn local_catalog_lines(bridge: &Arc<CoreRuntime>, limit: usize, page: usize) -> Vec<String> {
+async fn local_catalog_page(
+    bridge: &Arc<CoreRuntime>,
+    limit: usize,
+    page: usize,
+) -> (Vec<String>, usize) {
     let entries = bridge.sessions.entries().await.unwrap_or_default();
     let mut rows: Vec<(String, crate::domain::scope_session::SessionEntry)> = entries
         .into_iter()
         .filter(|(_, entry)| entry.session_id.is_some() && entry.cwd.is_some())
         .collect();
     rows.sort_by(|left, right| right.1.updated_at.cmp(&left.1.updated_at));
+    let total = rows.len();
     let skip = page.saturating_sub(1).saturating_mul(limit);
-    rows.into_iter()
+    let lines = rows
+        .into_iter()
         .skip(skip)
         .take(limit)
         .map(|(scope, entry)| {
@@ -793,131 +789,113 @@ async fn local_catalog_lines(bridge: &Arc<CoreRuntime>, limit: usize, page: usiz
             let cwd = entry.cwd.unwrap_or_default();
             format!("- `{scope}` · {agent} · `{session}` · `{cwd}`")
         })
-        .collect()
+        .collect();
+    (lines, total)
 }
 
-fn resume_list_outcome(
+fn resume_callback_value(
     bridge: &Arc<CoreRuntime>,
-    reply: String,
-    private_chat: bool,
-) -> CommandOutcome {
-    if !private_chat {
-        return CommandOutcome::reply(reply);
+    scope: &str,
+    action: &str,
+    extra: serde_json::Value,
+) -> serde_json::Value {
+    let mut value = serde_json::json!({
+        "__bridge_cb": true,
+        "action": action,
+        "scope": scope,
+        "token": bridge.tokens.sign(scope, action),
+    });
+    if let (Some(target), Some(extra)) = (value.as_object_mut(), extra.as_object()) {
+        for (key, item) in extra {
+            target.insert(key.clone(), item.clone());
+        }
     }
-    let card = bridge
+    value
+}
+
+fn resume_buttons(
+    bridge: &Arc<CoreRuntime>,
+    scope: &str,
+    page: usize,
+    has_next: bool,
+    session_ids: &[String],
+) -> Vec<crate::application::presentation::cards::PanelCardButton> {
+    use crate::application::presentation::cards::PanelCardButton;
+    let mut buttons = Vec::new();
+    if page > 1 {
+        buttons.push(PanelCardButton::new(
+            "上一页",
+            resume_callback_value(
+                bridge,
+                scope,
+                "resume_page",
+                serde_json::json!({ "page": page - 1, "limit": 5 }),
+            ),
+            "default",
+        ));
+    }
+    if has_next {
+        buttons.push(PanelCardButton::new(
+            "下一页",
+            resume_callback_value(
+                bridge,
+                scope,
+                "resume_page",
+                serde_json::json!({ "page": page + 1, "limit": 5 }),
+            ),
+            "default",
+        ));
+    }
+    for session_id in session_ids.iter().take(5) {
+        let label = if session_id.chars().count() > 12 {
+            format!("恢复 {}…", session_id.chars().take(8).collect::<String>())
+        } else {
+            format!("恢复 {session_id}")
+        };
+        buttons.push(PanelCardButton::new(
+            label,
+            resume_callback_value(
+                bridge,
+                scope,
+                "resume_use",
+                serde_json::json!({ "session_id": session_id }),
+            ),
+            "primary",
+        ));
+    }
+    buttons
+}
+
+fn render_resume_card(
+    bridge: &Arc<CoreRuntime>,
+    reply: &str,
+    buttons: &[crate::application::presentation::cards::PanelCardButton],
+) -> crate::domain::card::RenderedCard {
+    bridge
         .cards
         .panel_card(&crate::application::presentation::cards::PanelCardInput {
             title: "历史会话",
-            markdown: &reply,
-            buttons: &[],
-        });
-    CommandOutcome::reply(reply).with_card(card)
+            markdown: reply,
+            buttons,
+        })
 }
 
-pub(super) async fn list_resume(
+pub(super) async fn build_resume_page(
     bridge: &Arc<CoreRuntime>,
-    message: &InboundMessage,
+    scope: &str,
     limit: usize,
     page: usize,
-) -> CommandOutcome {
-    let scope = scope_key(message);
-    let private_chat = message.chat_type == ChatType::P2p;
-    let effective = bridge.resolve_effective_settings(&scope, false).await;
+) -> (
+    String,
+    Vec<crate::application::presentation::cards::PanelCardButton>,
+) {
+    let effective = bridge.resolve_effective_settings(scope, false).await;
     let agent = effective.agent;
     let cwd = effective.cwd.to_string_lossy().into_owned();
-    if !private_chat {
-        return CommandOutcome::reply(
-            "群聊中不展示历史会话详情。请私聊 bot 使用 `/resume` 查看和选择历史会话。",
-        );
-    }
-
-    let local_catalog = local_catalog_lines(bridge, limit, page).await;
-    if agent == AgentKind::Codex {
-        let mut reply = "⚠️ 本构建未实现 Codex thread 历史与恢复（会话目录未移植）。\n\
-请直接发送消息开始新的 Codex 会话。"
-            .to_string();
-        if !local_catalog.is_empty() {
-            reply.push_str("\n\n📚 本地已保存会话目录\n");
-            reply.push_str(&local_catalog.join("\n"));
-        }
-        return resume_list_outcome(bridge, reply, private_chat);
-    }
-    if agent == AgentKind::Opencode {
-        let current = bridge
-            .sessions
-            .raw(&scope)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|entry| entry.session_id);
-        let current = match current {
-            Some(id) => format!("`{}…`", id.chars().take(8).collect::<String>()),
-            None => "(无)".to_string(),
-        };
-        let mut lines = vec![
-            "📚 历史会话".to_string(),
-            format!("当前 agent：{}", agent.display_name()),
-            format!("当前 cwd：`{cwd}`"),
-            format!("当前 session：{current}"),
-        ];
-        if !local_catalog.is_empty() {
-            lines.push("本地已保存会话目录：".to_string());
-            lines.extend(local_catalog.clone());
-        }
-        match bridge
-            .agent_registry()
-            .list_sessions(agent, Path::new(&cwd))
-            .await
-        {
-            Ok(mut candidates) => {
-                candidates.sort_by(|left, right| match (left.updated_at, right.updated_at) {
-                    (Some(a), Some(b)) => b.cmp(&a),
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => left.id.cmp(&right.id),
-                });
-                let skip = page.saturating_sub(1).saturating_mul(limit);
-                let page_items: Vec<_> = candidates.into_iter().skip(skip).take(limit).collect();
-                let shown = page_items.len();
-                if shown == 0 {
-                    if page > 1 {
-                        lines.push("没有更多会话。".to_string());
-                    } else {
-                        lines.push("没有找到该工作目录下的最近会话。".to_string());
-                    }
-                } else {
-                    lines.push(format!("最近 {shown} 个会话（第 {page} 页）："));
-                    for (index, session) in page_items.into_iter().enumerate() {
-                        let title = session
-                            .title
-                            .as_deref()
-                            .map(sanitize_session_title)
-                            .filter(|title| !title.is_empty())
-                            .unwrap_or_else(|| "(无标题)".to_string());
-                        let updated = session
-                            .updated_at
-                            .map(format_session_time)
-                            .unwrap_or_else(|| "时间未知".to_string());
-                        lines.push(format!(
-                            "{}. `{}` — {title} · {updated}",
-                            index + 1,
-                            session.id
-                        ));
-                    }
-                }
-            }
-            Err(err) => lines.push(format!("无法列出历史会话：{err}")),
-        }
-        lines.push(format!(
-            "第 {page} 页；用 `/resume page {}` 翻页，或 `/resume use <session-id>` 恢复已知会话。",
-            page + 1
-        ));
-        return CommandOutcome::reply(lines.join("\n"));
-    }
-
+    let (local_catalog, local_total) = local_catalog_page(bridge, limit, page).await;
     let current = bridge
         .sessions
-        .raw(&scope)
+        .raw(scope)
         .await
         .ok()
         .flatten()
@@ -937,14 +915,157 @@ pub(super) async fn list_resume(
         lines.push("本地已保存会话目录：".to_string());
         lines.extend(local_catalog);
     }
+
+    let mut history_total = 0usize;
+    let mut page_session_ids = Vec::new();
+    match bridge
+        .agent_registry()
+        .list_sessions(agent, Path::new(&cwd))
+        .await
+    {
+        Ok(mut candidates) => {
+            candidates.sort_by(|left, right| match (left.updated_at, right.updated_at) {
+                (Some(a), Some(b)) => b.cmp(&a),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => left.id.cmp(&right.id),
+            });
+            history_total = candidates.len();
+            let skip = page.saturating_sub(1).saturating_mul(limit);
+            let page_items: Vec<_> = candidates.into_iter().skip(skip).take(limit).collect();
+            let shown = page_items.len();
+            if shown == 0 {
+                if page > 1 {
+                    lines.push("没有更多会话。".to_string());
+                } else {
+                    lines.push("没有找到该工作目录下的最近会话。".to_string());
+                }
+            } else {
+                lines.push(format!("最近 {shown} 个会话（第 {page} 页）："));
+                for (index, session) in page_items.into_iter().enumerate() {
+                    let title = session
+                        .title
+                        .as_deref()
+                        .map(sanitize_session_title)
+                        .filter(|title| !title.is_empty())
+                        .unwrap_or_else(|| "(无标题)".to_string());
+                    let updated = session
+                        .updated_at
+                        .map(format_session_time)
+                        .unwrap_or_else(|| "时间未知".to_string());
+                    lines.push(format!(
+                        "{}. `{}` — {title} · {updated}",
+                        index + 1,
+                        session.id
+                    ));
+                    page_session_ids.push(session.id);
+                }
+            }
+        }
+        Err(err)
+            if err.kind == Some(larkline_kernel::domain::error::AgentErrorKind::Unsupported) =>
+        {
+            lines.push(format!("当前 provider 不支持原生历史列表：{err}"));
+        }
+        Err(err) => lines.push(format!("无法列出历史会话：{err}")),
+    }
+    let has_next =
+        (page.saturating_mul(limit)) < history_total || (page.saturating_mul(limit)) < local_total;
+    let buttons = resume_buttons(bridge, scope, page, has_next, &page_session_ids);
     lines.push(format!(
-        "本构建没有移植历史会话读取，无法列出最近 {limit} 个会话。"
-    ));
-    lines.push(format!(
-        "第 {page} 页；用 `/resume page {}` 翻页，或 `/resume use <session-id>` 恢复已知会话。",
+        "第 {page} 页；用 `/resume page {}` 翻页，或点击按钮恢复会话。",
         page + 1
     ));
-    CommandOutcome::reply(lines.join("\n"))
+    (lines.join("\n"), buttons)
+}
+
+fn resume_list_outcome(
+    bridge: &Arc<CoreRuntime>,
+    reply: String,
+    private_chat: bool,
+    buttons: Vec<crate::application::presentation::cards::PanelCardButton>,
+) -> CommandOutcome {
+    if !private_chat {
+        return CommandOutcome::reply(reply);
+    }
+    let card = render_resume_card(bridge, &reply, &buttons);
+    CommandOutcome::reply(reply).with_card(card)
+}
+
+pub(super) async fn list_resume(
+    bridge: &Arc<CoreRuntime>,
+    message: &InboundMessage,
+    limit: usize,
+    page: usize,
+) -> CommandOutcome {
+    let scope = scope_key(message);
+    let private_chat = message.chat_type == ChatType::P2p;
+    if !private_chat {
+        return CommandOutcome::reply(
+            "群聊中不展示历史会话详情。请私聊 bot 使用 `/resume` 查看和选择历史会话。",
+        );
+    }
+    let (reply, buttons) = build_resume_page(bridge, &scope, limit, page).await;
+    resume_list_outcome(bridge, reply, private_chat, buttons)
+}
+
+pub(crate) async fn handle_resume_card_action(
+    bridge: &Arc<CoreRuntime>,
+    scope: &str,
+    action: &str,
+    value: &serde_json::Map<String, serde_json::Value>,
+    card_context: Option<&crate::domain::action::CardActionContext>,
+) -> Option<String> {
+    match action {
+        "resume_page" => {
+            let page = value
+                .get("page")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1)
+                .max(1) as usize;
+            let limit = value
+                .get("limit")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(5)
+                .clamp(1, 20) as usize;
+            let (reply, buttons) = build_resume_page(bridge, scope, limit, page).await;
+            let card = render_resume_card(bridge, &reply, &buttons);
+            let updated = if let Some(message_id) = card_context
+                .and_then(|context| context.open_message_id.as_deref())
+                .filter(|id| !id.is_empty())
+            {
+                bridge
+                    .transport
+                    .update_card_message(message_id, &card)
+                    .await
+                    .is_ok()
+            } else {
+                false
+            };
+            if !updated {
+                let chat_id = scope.split(':').next().unwrap_or(scope);
+                let _ = crate::application::reply::send_card(
+                    &*bridge.transport,
+                    scope,
+                    chat_id,
+                    None,
+                    &card,
+                )
+                .await;
+            }
+            Some(format!("已加载第 {page} 页"))
+        }
+        "resume_use" => {
+            let session_id = value
+                .get("session_id")
+                .and_then(serde_json::Value::as_str)?;
+            match resume_in_scope(bridge, scope, session_id).await {
+                Ok((session_id, _cwd)) => Some(format!("已恢复会话 `{session_id}`")),
+                Err(error) => Some(error),
+            }
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn sanitize_session_title(title: &str) -> String {

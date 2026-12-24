@@ -53,6 +53,7 @@ mod maintenance_port;
 mod ops;
 mod outbox;
 mod records;
+mod tasks;
 mod transactions;
 mod turns;
 

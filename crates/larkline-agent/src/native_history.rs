@@ -4,9 +4,11 @@
 //! home directory. These readers extract only the small metadata needed by the
 //! session catalog (id, cwd, title, mtime); they never return transcript text.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use larkline_core::ports::agent::AgentSessionSummary;
@@ -14,6 +16,27 @@ use serde_json::Value;
 
 const MAX_LINES_PER_FILE: usize = 120;
 const MAX_SESSIONS: usize = 100;
+const MAX_SCAN_FILES: usize = 5000;
+const MAX_DEPTH: usize = 8;
+const MAX_CACHE_ENTRIES: usize = 4096;
+
+#[derive(Clone)]
+struct CachedMeta {
+    id: String,
+    cwd: Option<String>,
+    title: Option<String>,
+}
+
+#[derive(Clone)]
+struct CachedFile {
+    mtime_ms: i64,
+    meta: Option<CachedMeta>,
+}
+
+fn history_cache() -> &'static Mutex<HashMap<PathBuf, CachedFile>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedFile>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 fn list_sessions(
     root: &Path,
@@ -24,26 +47,53 @@ fn list_sessions(
 ) -> Vec<AgentSessionSummary> {
     let target = normalize_path(cwd);
     let mut files = Vec::new();
-    collect_jsonl(root, &mut files);
+    collect_jsonl(root, 0, &mut files);
     files.sort_by_key(|path| file_mtime_ms(path));
     files.reverse();
     let mut sessions = Vec::new();
     for path in files {
-        let Some((id, session_cwd, title)) = read_metadata(&path, &session_id, &cwd_of, &title_of)
-        else {
+        let mtime_ms = file_mtime_ms(&path);
+        let cached = history_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&path)
+            .filter(|entry| entry.mtime_ms == mtime_ms)
+            .cloned();
+        let meta = match cached {
+            Some(entry) => entry.meta,
+            None => {
+                let parsed = read_metadata(&path, &session_id, &cwd_of, &title_of)
+                    .map(|(id, cwd, title)| CachedMeta { id, cwd, title });
+                let mut cache = history_cache()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if cache.len() >= MAX_CACHE_ENTRIES {
+                    cache.clear();
+                }
+                cache.insert(
+                    path.clone(),
+                    CachedFile {
+                        mtime_ms,
+                        meta: parsed.clone(),
+                    },
+                );
+                parsed
+            }
+        };
+        let Some(meta) = meta else {
             continue;
         };
-        if session_cwd
+        if meta
+            .cwd
             .as_deref()
             .is_none_or(|value| normalize_path(Path::new(value)) != target)
         {
             continue;
         }
-        let updated_at = file_mtime_ms(&path);
         sessions.push(AgentSessionSummary {
-            id,
-            title,
-            updated_at: Some(updated_at),
+            id: meta.id,
+            title: meta.title,
+            updated_at: Some(mtime_ms),
         });
         if sessions.len() >= MAX_SESSIONS {
             break;
@@ -116,14 +166,20 @@ fn file_mtime_ms(path: &Path) -> i64 {
         .unwrap_or(0)
 }
 
-fn collect_jsonl(dir: &Path, out: &mut Vec<PathBuf>) {
+fn collect_jsonl(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > MAX_DEPTH || out.len() >= MAX_SCAN_FILES {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        if out.len() >= MAX_SCAN_FILES {
+            break;
+        }
         let path = entry.path();
         if path.is_dir() {
-            collect_jsonl(&path, out);
+            collect_jsonl(&path, depth + 1, out);
         } else if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
             out.push(path);
         }
@@ -141,6 +197,7 @@ fn read_metadata(
     let mut id = None;
     let mut cwd = None;
     let mut title = None;
+    let mut sidechain = false;
     for line in reader.lines().take(MAX_LINES_PER_FILE) {
         let Ok(line) = line else {
             break;
@@ -152,6 +209,10 @@ fn read_metadata(
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             continue;
         };
+        if value.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+            sidechain = true;
+            break;
+        }
         if id.is_none() {
             id = session_id(&value);
         }
@@ -164,6 +225,9 @@ fn read_metadata(
         if id.is_some() && cwd.is_some() && title.is_some() {
             break;
         }
+    }
+    if sidechain {
+        return None;
     }
     let mut id = id?;
     if id.trim().is_empty() {
@@ -209,7 +273,8 @@ fn extract_title(value: Option<&Value>) -> Option<String> {
     if title.is_empty() {
         return None;
     }
-    Some(title.chars().take(80).collect())
+    let masked = larkline_core::domain::text::mask_emails(&title);
+    Some(masked.chars().take(80).collect())
 }
 
 #[cfg(test)]
@@ -280,5 +345,36 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id, "codex-1");
         assert_eq!(sessions[0].title.as_deref(), Some("add a test"));
+    }
+    #[test]
+    fn skips_sidechains_and_masks_titles() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let cwd = home.join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let cwd_str = cwd.to_string_lossy();
+        write(
+            &home.join(".claude/projects/proj/sidechain.jsonl"),
+            &format!(
+                "{}\n{}\n",
+                serde_json::json!({"type":"user","isSidechain":true,"sessionId":"side","cwd":cwd_str}),
+                serde_json::json!({"type":"user","isSidechain":true,"cwd":cwd_str,"message":{"content":"side task"}}),
+            ),
+        );
+        let long = format!("fix login for user test@example.com {}", "x".repeat(120));
+        write(
+            &home.join(".claude/projects/proj/main.jsonl"),
+            &format!(
+                "{}\n{}\n",
+                serde_json::json!({"type":"system","sessionId":"main-1"}),
+                serde_json::json!({"type":"user","cwd":cwd_str,"message":{"content":long}}),
+            ),
+        );
+        let sessions = list_claude_sessions(home, &cwd);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "main-1");
+        let title = sessions[0].title.as_deref().unwrap_or_default();
+        assert!(!title.contains("test@example.com"), "{title}");
+        assert!(title.chars().count() <= 80, "{title}");
     }
 }

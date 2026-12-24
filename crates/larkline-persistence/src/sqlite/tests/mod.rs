@@ -163,6 +163,7 @@ mod reconciliation;
 mod records;
 mod recovery;
 mod snapshots;
+mod tasks;
 
 struct MapInspector {
     states: HashMap<TurnId, ProviderTurnState>,

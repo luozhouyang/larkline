@@ -11,9 +11,9 @@ use rusqlite::{Connection, params};
 
 use super::codec::fmt_ts;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 7;
+pub const CURRENT_SCHEMA_VERSION: i64 = 8;
 
-pub const REQUIRED_TABLES: [&str; 18] = [
+pub const REQUIRED_TABLES: [&str; 20] = [
     "schema_migrations",
     "profiles",
     "conversations",
@@ -32,12 +32,14 @@ pub const REQUIRED_TABLES: [&str; 18] = [
     "maintenance_state",
     "outbox_operations",
     "interaction_operations",
+    "chat_task_groups",
+    "chat_task_states",
 ];
 
 /// Indexes created by migrations. They are checked separately from tables so
 /// accidental drops or partial manual schema edits are detectable and
 /// repairable without rerunning table migrations.
-pub const REQUIRED_INDEXES: [&str; 12] = [
+pub const REQUIRED_INDEXES: [&str; 14] = [
     "idx_conversations_scope_unique",
     "idx_agent_sessions_session",
     "idx_turns_status",
@@ -50,9 +52,11 @@ pub const REQUIRED_INDEXES: [&str; 12] = [
     "idx_turn_reconciliations_turn",
     "idx_outbox_operations_outbox",
     "idx_interaction_operations_interaction",
+    "idx_chat_task_groups_scope",
+    "idx_chat_task_states_group",
 ];
 
-const REQUIRED_INDEX_DDL: [(&str, &str); 12] = [
+const REQUIRED_INDEX_DDL: [(&str, &str); 14] = [
     (
         "idx_conversations_scope_unique",
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_scope_unique \
@@ -113,6 +117,16 @@ const REQUIRED_INDEX_DDL: [(&str, &str); 12] = [
         "CREATE INDEX IF NOT EXISTS idx_interaction_operations_interaction \
          ON interaction_operations(interaction_id, created_at)",
     ),
+    (
+        "idx_chat_task_groups_scope",
+        "CREATE INDEX IF NOT EXISTS idx_chat_task_groups_scope \
+         ON chat_task_groups(scope, created_at)",
+    ),
+    (
+        "idx_chat_task_states_group",
+        "CREATE INDEX IF NOT EXISTS idx_chat_task_states_group \
+         ON chat_task_states(group_id, task_id)",
+    ),
 ];
 
 struct Migration {
@@ -157,7 +171,32 @@ const MIGRATIONS: &[Migration] = &[
         description: "maintenance task duration",
         sql: V7_MAINTENANCE_DURATION,
     },
+    Migration {
+        version: 8,
+        description: "chat task group persistence",
+        sql: V8_CHAT_TASKS,
+    },
 ];
+
+const V8_CHAT_TASKS: &str = r#"
+CREATE TABLE IF NOT EXISTS chat_task_groups (
+    id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    group_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_task_groups_scope
+ON chat_task_groups(scope);
+
+CREATE TABLE IF NOT EXISTS chat_task_states (
+    task_id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL,
+    state_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_task_states_group
+ON chat_task_states(group_id, task_id);
+"#;
 
 const V2_INBOUND_MESSAGES: &str = r#"
 CREATE TABLE IF NOT EXISTS inbound_messages (

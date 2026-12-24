@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use larkline_kernel::domain::{AgentSessionRecordId, ProviderId, SessionId, TurnId};
 
+use crate::application::chat_task::ChatTaskGroup;
+use crate::ports::repositories::RepositoryError;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TaskId(pub String);
 
@@ -110,3 +113,15 @@ pub trait TaskPlanner: Send + Sync {
 
 /// Convenience bound for storing a planner in an orchestrator.
 pub type SharedTaskPlanner = Arc<dyn TaskPlanner>;
+
+/// Persistence for chat-created task groups and their subagent states.
+///
+/// Synchronous because adapters are local SQLite/JSON stores and `/task`
+/// command handlers persist small snapshots before/after spawning work.
+pub trait ChatTaskRepository: Send + Sync {
+    fn save_group(&self, group: &ChatTaskGroup) -> Result<(), RepositoryError>;
+    fn load_groups(&self) -> Result<Vec<ChatTaskGroup>, RepositoryError>;
+    fn save_states(&self, group_id: &str, states: &[AgentTaskState])
+    -> Result<(), RepositoryError>;
+    fn load_states(&self, group_id: &str) -> Result<Vec<AgentTaskState>, RepositoryError>;
+}
