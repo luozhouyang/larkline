@@ -106,7 +106,6 @@ fn render_adaptive_card(view: &ConversationView, options: &CardRenderOptions) ->
 /// metadata notes, and trailing notes.
 pub fn render_markdown_card(view: &ConversationView, options: &CardRenderOptions) -> RenderedCard {
     let options = CardRenderOptions {
-        metadata_note: None,
         stop_value: None,
         trailing_note: None,
         ..options.clone()
@@ -1017,6 +1016,9 @@ mod tests {
         let options = CardRenderOptions {
             answer_element_id: Some(STREAMING_ELEMENT_ID.into()),
             stop_value: Some(json!({"action": "stop"})),
+            metadata_note: Some(
+                "Claude Code · 已完成 · 3.2s · 模型：demo · effort：high · 输出：123 tokens".into(),
+            ),
             ..CardRenderOptions::default()
         };
         let card = render_markdown_card(&view, &options);
@@ -1044,6 +1046,8 @@ mod tests {
         assert_eq!(answer["tag"], "markdown");
         let text = serde_json::to_string(card.as_value()).unwrap();
         assert!(text.contains("final answer"), "{text}");
+        assert!(text.contains("Claude Code · 已完成 · 3.2s"), "{text}");
+        assert!(text.contains("输出：123 tokens"), "{text}");
         assert!(!text.contains("alice@example.com"), "{text}");
         assert!(!text.contains("__bridge_cb"), "{text}");
         assert!(!text.contains("\"tag\":\"button\""), "{text}");

@@ -155,6 +155,8 @@ impl CoreRuntime {
         view.provider_id = Some(durable_run.provider_id().clone());
         view.turn_id = Some(durable_run.turn_id().clone());
         view.status = crate::domain::view_model::ConversationStatus::Running;
+        view.model = effective.model.clone();
+        view.effort = effective.effort.clone();
 
         let mut streaming: Option<Box<dyn PlatformStream>> = None;
         let mut message_id: Option<String> = None;
@@ -547,6 +549,7 @@ impl CoreRuntime {
                                     &session,
                                     descriptor.as_ref(),
                                     request.clone(),
+                                    started,
                                     &mut interaction_rx,
                                     &interrupt,
                                     &mut watchdog,
@@ -756,6 +759,7 @@ impl CoreRuntime {
         session: &AgentSessionHandle,
         driver: &dyn crate::ports::agent_driver::AgentDriver,
         request: UnifiedPermissionRequest,
+        started: Instant,
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<InteractionDecision>,
         interrupt: &Arc<RunInterrupt>,
         watchdog: &mut IdleWatchdog,
@@ -906,7 +910,7 @@ impl CoreRuntime {
                 profile,
                 view,
                 format,
-                Instant::now(),
+                started,
                 None,
             )
             .await;
@@ -1138,10 +1142,77 @@ impl CoreRuntime {
         Ok(())
     }
 
-    fn markdown_card_options(profile: &ProfileConfig) -> CardRenderOptions {
+    fn config_option_current<'a>(view: &'a ConversationView, id: &str) -> Option<&'a str> {
+        view.config_options
+            .iter()
+            .find(|option| {
+                option.id.eq_ignore_ascii_case(id) || option.name.eq_ignore_ascii_case(id)
+            })
+            .and_then(|option| option.current.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+
+    fn format_card_elapsed(elapsed: std::time::Duration) -> String {
+        if elapsed.as_secs() >= 60 {
+            let seconds = elapsed.as_secs();
+            format!("{}m{:02}s", seconds / 60, seconds % 60)
+        } else {
+            format!("{:.1}s", elapsed.as_secs_f64())
+        }
+    }
+
+    fn card_metadata_note(
+        profile: &ProfileConfig,
+        view: &ConversationView,
+        started: Instant,
+    ) -> String {
+        let status = match view.status {
+            crate::domain::view_model::ConversationStatus::Running => "运行中",
+            crate::domain::view_model::ConversationStatus::WaitingForInteraction => "等待交互",
+            crate::domain::view_model::ConversationStatus::Completed => "已完成",
+            crate::domain::view_model::ConversationStatus::Failed => "失败",
+            crate::domain::view_model::ConversationStatus::Cancelled => "已取消",
+            crate::domain::view_model::ConversationStatus::Idle => "空闲",
+        };
+        let mut parts = vec![
+            profile.agent_kind.display_name().to_string(),
+            status.to_string(),
+            Self::format_card_elapsed(started.elapsed()),
+        ];
+        let model = view
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or_else(|| Self::config_option_current(view, "model"));
+        if let Some(model) = model {
+            parts.push(format!("模型：{model}"));
+        }
+        let effort = view
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or_else(|| Self::config_option_current(view, "effort"));
+        if let Some(effort) = effort {
+            parts.push(format!("effort：{effort}"));
+        }
+        if let Some(output_tokens) = view.usage.output_tokens {
+            parts.push(format!("输出：{output_tokens} tokens"));
+        }
+        parts.join(" · ")
+    }
+
+    fn markdown_card_options(
+        profile: &ProfileConfig,
+        view: &ConversationView,
+        started: Instant,
+    ) -> CardRenderOptions {
         CardRenderOptions {
             show_reasoning: card_reasoning(profile),
             show_tools: profile.show_tool_calls(),
+            metadata_note: Some(Self::card_metadata_note(profile, view, started)),
             answer_element_id: Some(STREAMING_ELEMENT_ID.to_string()),
             ..CardRenderOptions::default()
         }
@@ -1161,13 +1232,9 @@ impl CoreRuntime {
         match format {
             CardFormat::Markdown => self
                 .cards
-                .render_markdown_card(view, &Self::markdown_card_options(profile)),
+                .render_markdown_card(view, &Self::markdown_card_options(profile, view, started)),
             CardFormat::Rich => {
-                let note = format!(
-                    "{} · 运行中 · {:.1}s",
-                    profile.agent_kind.display_name(),
-                    started.elapsed().as_secs_f64()
-                );
+                let note = Self::card_metadata_note(profile, view, started);
                 let options = CardRenderOptions {
                     show_reasoning: card_reasoning(profile),
                     show_tools: profile.show_tool_calls(),
@@ -1244,18 +1311,23 @@ impl CoreRuntime {
                 "text": text_final_body(profile, view),
             }),
             MessageReplyMode::Markdown => {
-                let body = markdown_final_body(profile, view);
                 if !paused && message_id.is_some() {
+                    let card = self.conversation_card(
+                        profile,
+                        view,
+                        CardFormat::Markdown,
+                        scope,
+                        started,
+                        None,
+                        false,
+                    );
                     serde_json::json!({
                         "kind": "card_update",
                         "scope": scope,
                         "chat_id": chat_id,
                         "source_message_id": source_message_id,
                         "message_id": message_id.unwrap_or_default(),
-                        "card": self.cards.render_markdown_card(
-                            view,
-                            &Self::markdown_card_options(profile),
-                        ),
+                        "card": card,
                     })
                 } else {
                     serde_json::json!({
@@ -1263,7 +1335,7 @@ impl CoreRuntime {
                         "scope": scope,
                         "chat_id": chat_id,
                         "source_message_id": source_message_id,
-                        "markdown": body,
+                        "markdown": markdown_final_body(profile, view),
                     })
                 }
             }

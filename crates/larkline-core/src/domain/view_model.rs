@@ -303,6 +303,12 @@ pub struct ConversationView {
     pub config_options: Vec<ConfigOption>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagents: Vec<SubagentInfo>,
+    /// Explicit model selected for this run, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Explicit effort selected for this run, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -330,6 +336,8 @@ impl ConversationView {
             error: None,
             config_options: Vec::new(),
             subagents: Vec::new(),
+            model: None,
+            effort: None,
             created_at: None,
             updated_at: None,
         }

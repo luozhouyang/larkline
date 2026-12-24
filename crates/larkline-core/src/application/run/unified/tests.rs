@@ -1178,3 +1178,51 @@ async fn doctor_echo_runs_opt_in_probe_without_durable_side_effects() {
         "opt-in echo probe must not write a durable turn"
     );
 }
+
+#[test]
+fn card_metadata_note_includes_agent_elapsed_model_effort_and_output_tokens() {
+    let profile = ProfileConfig {
+        agent_kind: AgentKind::Claude,
+        ..ProfileConfig::default()
+    };
+    let mut view = crate::domain::view_model::ConversationView::new(
+        SessionId::new("sess-meta"),
+        AgentSessionRecordId::new("agent-meta"),
+    );
+    view.status = crate::domain::view_model::ConversationStatus::Completed;
+    view.model = Some("opencode-go/deepseek-v4.1-flash".into());
+    view.effort = Some("high".into());
+    view.usage.output_tokens = Some(1234);
+
+    let started = std::time::Instant::now() - std::time::Duration::from_millis(2500);
+    let note = CoreRuntime::card_metadata_note(&profile, &view, started);
+    assert!(note.contains("Claude Code"), "{note}");
+    assert!(note.contains("已完成"), "{note}");
+    assert!(note.contains("2.5s"), "{note}");
+    assert!(
+        note.contains("模型：opencode-go/deepseek-v4.1-flash"),
+        "{note}"
+    );
+    assert!(note.contains("effort：high"), "{note}");
+    assert!(note.contains("输出：1234 tokens"), "{note}");
+
+    view.model = None;
+    view.effort = None;
+    view.config_options = vec![
+        larkline_kernel::domain::agent_event::ConfigOption {
+            id: "model".into(),
+            name: "Model".into(),
+            current: Some("configured-model".into()),
+            choices: Vec::new(),
+        },
+        larkline_kernel::domain::agent_event::ConfigOption {
+            id: "effort".into(),
+            name: "Effort".into(),
+            current: Some("medium".into()),
+            choices: Vec::new(),
+        },
+    ];
+    let fallback = CoreRuntime::card_metadata_note(&profile, &view, started);
+    assert!(fallback.contains("模型：configured-model"), "{fallback}");
+    assert!(fallback.contains("effort：medium"), "{fallback}");
+}
