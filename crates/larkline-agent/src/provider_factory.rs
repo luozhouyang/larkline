@@ -143,6 +143,19 @@ pub fn builtin_provider_factories() -> Vec<Arc<dyn ProviderFactory>> {
 
     factories.push(Arc::new(FnProviderFactory::new(
         ProviderId::OMP,
+        AgentTransport::AcpStdio,
+        |request: DriverBuildRequest| -> Result<Arc<dyn AgentDriver>, AgentError> {
+            let defaults = omp::DEFAULT_ACP_ARGS
+                .iter()
+                .map(|arg| (*arg).to_string())
+                .collect::<Vec<_>>();
+            let args = acp_args(&request, &defaults);
+            Ok(Arc::new(omp::acp_driver(request.binary.clone(), args)))
+        },
+    )));
+
+    factories.push(Arc::new(FnProviderFactory::new(
+        ProviderId::OMP,
         AgentTransport::NativeStdio,
         |request: DriverBuildRequest| -> Result<Arc<dyn AgentDriver>, AgentError> {
             let config = omp_config(&request).to_config();
@@ -208,6 +221,20 @@ fn register_pi(registry: &DriverRegistry) {
 fn register_omp(registry: &DriverRegistry) {
     registry.register_factory(Arc::new(FnProviderFactory::new(
         ProviderId::OMP,
+        AgentTransport::AcpStdio,
+        |request: DriverBuildRequest| -> Result<Arc<dyn AgentDriver>, AgentError> {
+            let defaults = omp::DEFAULT_ACP_ARGS
+                .iter()
+                .map(|arg| (*arg).to_string())
+                .collect::<Vec<_>>();
+            let args = acp_args(&request, &defaults);
+            Ok(Arc::new(omp::acp_driver(request.binary.clone(), args)))
+        },
+    )));
+    // Keep the legacy native transport available for explicit opt-in and
+    // existing embedding/tests.
+    registry.register_factory(Arc::new(FnProviderFactory::new(
+        ProviderId::OMP,
         AgentTransport::NativeStdio,
         |request: DriverBuildRequest| -> Result<Arc<dyn AgentDriver>, AgentError> {
             let config = omp_config(&request).to_config();
@@ -252,6 +279,7 @@ mod tests {
             AgentTransport::AcpStdio
         ));
         assert!(registry.has_factory(&ProviderId::new(ProviderId::PI), AgentTransport::AcpStdio));
+        assert!(registry.has_factory(&ProviderId::new(ProviderId::OMP), AgentTransport::AcpStdio));
         assert!(registry.has_factory(
             &ProviderId::new(ProviderId::OMP),
             AgentTransport::NativeStdio
@@ -260,12 +288,9 @@ mod tests {
     }
 
     #[test]
-    fn pi_is_acp_and_omp_stays_a_separate_native_provider() {
+    fn pi_and_omp_are_separate_acp_providers_by_default() {
         assert_eq!(AgentKind::Pi.default_transport(), AgentTransport::AcpStdio);
-        assert_eq!(
-            AgentKind::Omp.default_transport(),
-            AgentTransport::NativeStdio
-        );
+        assert_eq!(AgentKind::Omp.default_transport(), AgentTransport::AcpStdio);
         assert_ne!(provider_id(AgentKind::Pi), provider_id(AgentKind::Omp));
     }
 }

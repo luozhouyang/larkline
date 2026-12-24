@@ -183,6 +183,7 @@ pub struct CodexAppServerTranslator {
     /// messages before tools; only the last one before `turn/completed` is the
     /// final answer.
     last_agent_message: Option<String>,
+    agent_message_delta_items: HashSet<String>,
 }
 
 impl CodexAppServerTranslator {
@@ -303,6 +304,13 @@ impl CodexAppServerTranslator {
                 if delta.is_empty() {
                     return Vec::new();
                 }
+                if let Some(item_id) = params.get("itemId").and_then(Value::as_str) {
+                    self.agent_message_delta_items.insert(item_id.to_string());
+                }
+                // The completed item is a fallback for providers that do not
+                // stream deltas; once this item streams, never replay it at
+                // turn/completed.
+                self.last_agent_message = None;
                 vec![AgentEvent::TextDelta {
                     message_id: params
                         .get("itemId")
@@ -348,7 +356,11 @@ impl CodexAppServerTranslator {
                     if text.is_empty() || !self.completed_items.insert(id.to_string()) {
                         return Vec::new();
                     }
-                    self.last_agent_message = Some(text.to_string());
+                    if self.agent_message_delta_items.contains(id) {
+                        self.last_agent_message = None;
+                    } else {
+                        self.last_agent_message = Some(text.to_string());
+                    }
                 }
                 Vec::new()
             }
@@ -832,6 +844,20 @@ mod tests {
             [AgentEvent::ToolCompleted { tool_call_id, result }]
                 if tool_call_id == "cmd-1" && !result.is_error
         ));
+
+        let deltas = translator.translate_notification(
+            "item/agentMessage/delta",
+            &json!({ "itemId": "msg-1", "delta": "answer" }),
+        );
+        assert!(matches!(
+            deltas.as_slice(),
+            [AgentEvent::TextDelta { text, .. }] if text == "answer"
+        ));
+        let completed_message = translator.translate_notification(
+            "item/completed",
+            &json!({ "item": { "id": "msg-1", "type": "agentMessage", "text": "answer" } }),
+        );
+        assert!(completed_message.is_empty());
 
         let permission = translator
             .translate_server_request(

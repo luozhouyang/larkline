@@ -683,7 +683,7 @@ mod tests {
         );
         assert_eq!(
             agent_transport(&profile, AgentKind::Omp),
-            AgentTransport::NativeStdio
+            AgentTransport::AcpStdio
         );
         assert!(!agent_transport_is_configured(&profile, AgentKind::Claude));
 

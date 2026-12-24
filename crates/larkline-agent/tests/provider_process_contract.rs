@@ -45,6 +45,19 @@ fn profile_for(
     }
 }
 
+fn native_omp_profile() -> ProfileConfig {
+    profile_for(
+        &[AgentKind::Omp],
+        Some(BTreeMap::from([(
+            AgentKind::Omp,
+            ProviderConfig {
+                transport: Some("native_stdio".into()),
+                ..ProviderConfig::default()
+            },
+        )])),
+    )
+}
+
 fn context(session: &str, cwd: &Path) -> DriverContext {
     DriverContext {
         profile_id: ProfileId::from("profile"),
@@ -594,7 +607,7 @@ done
 
 #[tokio::test]
 async fn acp_process_contract_roundtrips_permission_for_opencode_and_pi() {
-    for kind in [AgentKind::Opencode, AgentKind::Pi] {
+    for kind in [AgentKind::Opencode, AgentKind::Pi, AgentKind::Omp] {
         let temp = tempfile::tempdir().unwrap();
         let binary = script_binary(
             temp.path(),
@@ -755,10 +768,7 @@ printf '{"id":%s,"result":{"session_id":"omp-sess-1","ok":true}}\n' "$prompt_id"
     .replace("__PERM_LOG__", &perm_log.to_string_lossy())
     .replace("__QUESTION_LOG__", &question_log.to_string_lossy());
     let binary = script_binary(temp.path(), "fake-omp", &script);
-    let runtime = runtime_with(
-        profile_for(&[AgentKind::Omp], None),
-        [(AgentKind::Omp, binary)],
-    );
+    let runtime = runtime_with(native_omp_profile(), [(AgentKind::Omp, binary)]);
     let driver = runtime
         .driver(AgentKind::Omp, Some(temp.path()))
         .await
@@ -878,10 +888,7 @@ printf '{"id":%s,"result":{"session_id":"omp-sess-resume","ok":true}}\n' "$promp
 "#
     .replace("__ARGS_LOG__", &args_log.to_string_lossy());
     let binary = script_binary(temp.path(), "fake-omp-resume", &script);
-    let runtime = runtime_with(
-        profile_for(&[AgentKind::Omp], None),
-        [(AgentKind::Omp, binary)],
-    );
+    let runtime = runtime_with(native_omp_profile(), [(AgentKind::Omp, binary)]);
     let driver = runtime
         .driver(AgentKind::Omp, Some(temp.path()))
         .await

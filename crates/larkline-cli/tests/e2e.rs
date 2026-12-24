@@ -209,18 +209,6 @@ done
     write_script(dir, name, &body)
 }
 
-fn write_fake_omp(dir: &Path, answer: &str) -> PathBuf {
-    let body = r#"#!/bin/sh
-IFS= read -r prompt
-prompt_id=$(printf '%s' "$prompt" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
-printf '%s\n' '{"type":"session_metadata","session_id":"omp-cli-1","model":"m"}'
-printf '%s\n' '{"type":"text_delta","message_id":"m1","delta":"__ANSWER__"}'
-printf '{"id":%s,"result":{"session_id":"omp-cli-1","ok":true}}\n' "$prompt_id"
-"#
-    .replace("__ANSWER__", answer);
-    write_script(dir, "fake-omp", &body)
-}
-
 #[test]
 fn task_command_supports_all_five_provider_protocols() {
     let dir = tempfile::tempdir().unwrap();
@@ -231,7 +219,7 @@ fn task_command_supports_all_five_provider_protocols() {
     let codex = write_fake_codex(dir.path(), "answer-codex");
     let opencode = write_fake_acp_provider(dir.path(), "fake-opencode", "answer-opencode");
     let pi = write_fake_acp_provider(dir.path(), "fake-pi", "answer-pi");
-    let omp = write_fake_omp(dir.path(), "answer-omp");
+    let omp = write_fake_acp_provider(dir.path(), "fake-omp", "answer-omp");
     write_home_with_binaries(
         &home,
         &[

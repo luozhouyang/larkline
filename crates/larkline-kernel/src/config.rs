@@ -39,8 +39,7 @@ pub enum AgentKind {
 }
 
 impl AgentKind {
-    /// Providers enabled when a profile has no explicit `agents.enabled`
-    /// list. Oh My Pi remains opt-in until its native protocol is configured.
+    /// All supported providers.
     pub const ALL: [AgentKind; 5] = [
         AgentKind::Claude,
         AgentKind::Codex,
@@ -48,11 +47,14 @@ impl AgentKind {
         AgentKind::Pi,
         AgentKind::Omp,
     ];
-    pub const DEFAULT_ENABLED: [AgentKind; 4] = [
+    /// Providers enabled when a profile has no explicit `agents.enabled`
+    /// list.
+    pub const DEFAULT_ENABLED: [AgentKind; 5] = [
         AgentKind::Claude,
         AgentKind::Codex,
         AgentKind::Opencode,
         AgentKind::Pi,
+        AgentKind::Omp,
     ];
 
     pub fn binary_name(self) -> &'static str {
@@ -90,13 +92,14 @@ impl AgentKind {
         }
     }
 
-    /// Default transport for this provider. Existing providers keep their
-    /// stable native/ACP path; Pi defaults to ACP and OMP is native.
+    /// Default transport for this provider. Claude and Codex keep their
+    /// native paths; OpenCode, Pi and OMP use ACP (OMP can still opt into its
+    /// legacy native transport via provider config).
     pub fn default_transport(self) -> crate::domain::runtime::AgentTransport {
         use crate::domain::runtime::AgentTransport;
         match self {
-            AgentKind::Claude | AgentKind::Codex | AgentKind::Omp => AgentTransport::NativeStdio,
-            AgentKind::Opencode | AgentKind::Pi => AgentTransport::AcpStdio,
+            AgentKind::Claude | AgentKind::Codex => AgentTransport::NativeStdio,
+            AgentKind::Opencode | AgentKind::Pi | AgentKind::Omp => AgentTransport::AcpStdio,
         }
     }
 }
@@ -559,8 +562,7 @@ impl ProfileConfig {
     }
 
     /// Enabled agents for this profile, de-duplicated in configured order.
-    /// Missing `agents.enabled` enables the default provider set (Oh My Pi
-    /// remains opt-in until configured).
+    /// Missing `agents.enabled` enables the default provider set.
     pub fn enabled_agents(&self) -> Vec<AgentKind> {
         match self
             .agents
@@ -816,7 +818,8 @@ mod tests {
                 AgentKind::Claude,
                 AgentKind::Codex,
                 AgentKind::Opencode,
-                AgentKind::Pi
+                AgentKind::Pi,
+                AgentKind::Omp
             ]
         );
         assert!(AgentKind::ALL.contains(&AgentKind::Omp));

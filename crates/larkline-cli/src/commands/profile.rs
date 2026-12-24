@@ -290,7 +290,7 @@ mod tests {
         );
         assert_eq!(
             larkline_core::AgentKind::Omp.default_transport(),
-            larkline_core::AgentTransport::NativeStdio
+            larkline_core::AgentTransport::AcpStdio
         );
     }
 }

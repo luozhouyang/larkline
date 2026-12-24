@@ -1,7 +1,9 @@
 //! Oh My Pi (OMP) provider launch/config spec and factory constructor.
 //!
-//! OMP is registered under its own `omp` provider id and native JSONL/stdio
-//! transport; it is independent from the Pi Coding Agent ACP provider.
+//! OMP is registered under its own `omp` provider id. Modern OMP releases
+//! speak ACP (`omp --mode acp`), which is the default transport; the legacy
+//! native JSONL config remains available for explicit `native_stdio` opt-in
+//! and backwards-compatible embedding.
 
 use std::path::PathBuf;
 
@@ -10,11 +12,28 @@ use larkline_core::domain::AgentCapabilities;
 use larkline_core::domain::ProviderId;
 use larkline_core::domain::runtime::{AgentTransport, ProviderDescriptor};
 
+use crate::acp::driver::AcpDriver;
+use crate::acp::runtime::AcpLaunchSpec;
 use crate::native::omp::{OMP_PROVIDER_ID, OmpNativeConfig, OmpNativeDriver, omp_capabilities};
 
 pub const PROVIDER_ID: &str = OMP_PROVIDER_ID;
 pub const DISPLAY_NAME_STR: &str = "Oh My Pi";
 pub const DEFAULT_BINARY: &str = "omp";
+/// Default ACP launch arguments for modern OMP CLIs.
+pub const DEFAULT_ACP_ARGS: &[&str] = &["--mode", "acp"];
+/// Environment variables passed through to the ACP child process by default.
+pub const DEFAULT_ACP_ENV_ALLOWLIST: &[&str] = &[
+    "HOME",
+    "PATH",
+    "USER",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+];
 
 /// Static provider metadata exported for registry/diagnostics consumers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,8 +54,11 @@ pub fn provider_metadata() -> OmpProviderMetadata {
         agent_kind: AgentKind::Omp,
         transport: AgentKind::Omp.default_transport(),
         default_binary: DEFAULT_BINARY.to_string(),
-        default_args: vec!["--jsonl".into()],
-        capability_source: "native_jsonl_experimental",
+        default_args: DEFAULT_ACP_ARGS
+            .iter()
+            .map(|arg| (*arg).to_string())
+            .collect(),
+        capability_source: "acp_initialize",
     }
 }
 
@@ -48,6 +70,26 @@ pub fn launch_spec_with_binary(binary: impl Into<PathBuf>) -> OmpLaunchSpec {
     OmpLaunchSpec::default().with_binary(binary)
 }
 
+/// Build an ACP launch spec for modern OMP (`omp --mode acp`).
+pub fn acp_launch_spec(
+    binary: impl Into<PathBuf>,
+    args: impl IntoIterator<Item = impl Into<String>>,
+) -> AcpLaunchSpec {
+    AcpLaunchSpec::new(ProviderId::new(PROVIDER_ID), binary)
+        .display_name(DISPLAY_NAME_STR)
+        .args(args)
+        .env_allowlist(DEFAULT_ACP_ENV_ALLOWLIST.iter().copied())
+}
+
+/// Build an ACP driver for OMP.
+pub fn acp_driver(
+    binary: impl Into<PathBuf>,
+    args: impl IntoIterator<Item = impl Into<String>>,
+) -> AcpDriver {
+    AcpDriver::new(acp_launch_spec(binary, args))
+}
+
+/// Legacy native JSONL driver constructor.
 pub fn driver(config: OmpNativeConfig) -> OmpNativeDriver {
     OmpNativeDriver::new(config)
 }

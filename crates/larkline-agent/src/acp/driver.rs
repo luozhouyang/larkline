@@ -662,6 +662,7 @@ impl AgentDriver for AcpDriver {
         }
         {
             let mut mapper = lock(&entry.mapper);
+            mapper.translator_mut().begin_turn();
             mapper.set_turn_id(request.turn_id.clone());
         }
         let started_envelope = {
@@ -1975,6 +1976,13 @@ mod tests {
             .await
             .expect("second turn");
         assert_eq!(second.turn_id, TurnId::new("turn-2"));
+        let second_completed = sink
+            .wait_for(|event| {
+                matches!(event.event, AgentEvent::TurnCompleted)
+                    && event.turn_id.as_ref() == Some(&second.turn_id)
+            })
+            .await;
+        assert_eq!(second_completed.turn_id.as_ref(), Some(&second.turn_id));
     }
 
     #[tokio::test]

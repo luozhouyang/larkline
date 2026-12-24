@@ -641,7 +641,7 @@ mod tests {
         );
         assert_eq!(
             select_provider_transport(&profile, AgentKind::Omp).unwrap(),
-            AgentTransport::NativeStdio
+            AgentTransport::AcpStdio
         );
     }
 

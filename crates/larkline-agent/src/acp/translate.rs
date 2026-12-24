@@ -244,6 +244,16 @@ impl AcpTranslator {
         self.session_id.as_deref()
     }
 
+    /// Prepare the translator for a new prompt on the same ACP session.
+    ///
+    /// Session-scoped state (session id, config options, cumulative usage
+    /// baselines and informational metadata) is retained; per-turn terminal
+    /// state and tool-call lifecycle entries are reset.
+    pub fn begin_turn(&mut self) {
+        self.terminal = false;
+        self.tools.clear();
+    }
+
     /// Translate one `session/update` notification. Accepts any of:
     ///
     /// * the full JSON-RPC notification `{ method, params: { sessionId, update } }`

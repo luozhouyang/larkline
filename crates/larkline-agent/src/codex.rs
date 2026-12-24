@@ -21,9 +21,6 @@ pub struct CodexArgsInput {
     pub sandbox: SandboxMode,
     pub thread_id: Option<String>,
     pub images: Vec<String>,
-    pub ignore_user_config: bool,
-    /// `None` means "ignore rules" (the default); `Some(false)` keeps them.
-    pub ignore_rules: Option<bool>,
     pub model: Option<String>,
     /// Reasoning effort forwarded as `-c model_reasoning_effort="..."`.
     /// Omitted when `None` so the CLI keeps its configured default.
@@ -64,13 +61,9 @@ pub fn build_codex_args(input: &CodexArgsInput) -> Result<Vec<String>, CodexArgE
     global.push("-c".into());
     global.push("approval_policy=\"never\"".into());
     global.push("-c".into());
+    global.push("approvals_reviewer=\"user\"".into());
+    global.push("-c".into());
     global.push("shell_environment_policy.inherit=\"all\"".into());
-    if input.ignore_user_config {
-        global.push("--ignore-user-config".into());
-    }
-    if input.ignore_rules != Some(false) {
-        global.push("--ignore-rules".into());
-    }
     global.push("--skip-git-repo-check".into());
     global.push("-C".into());
     global.push(input.cwd.clone());
@@ -451,8 +444,6 @@ mod tests {
             sandbox: permissions(AccessMode::Workspace).sandbox(),
             thread_id: None,
             images: vec!["/tmp/a.png".into()],
-            ignore_user_config: false,
-            ignore_rules: None,
             model: Some("gpt-5-codex".into()),
             effort: Some("high".into()),
         })
@@ -469,6 +460,12 @@ mod tests {
                 .any(|w| w[0] == "-c" && w[1] == "model_reasoning_effort=\"high\"")
         );
         assert!(args.windows(2).any(|w| w == ["--image", "/tmp/a.png"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["-c", "approvals_reviewer=\"user\""])
+        );
+        assert!(!args.iter().any(|arg| arg == "--ignore-rules"));
+        assert!(!args.iter().any(|arg| arg == "--ignore-user-config"));
         assert_eq!(args.last().map(String::as_str), Some("-"));
     }
 

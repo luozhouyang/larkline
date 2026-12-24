@@ -291,7 +291,7 @@ fn agent_check(
                 let acp_ok = if kind == AgentKind::Opencode {
                     preflight.acp_supported == Some(true)
                 } else {
-                    match probe_acp(&preflight.binary, crate::context::AGENT_PROBE_TIMEOUT) {
+                    match probe_acp(kind, &preflight.binary, crate::context::AGENT_PROBE_TIMEOUT) {
                         Ok(()) => true,
                         Err(message) => {
                             detail.push_str(&format!(" · ACP unsupported: {message}"));
@@ -387,10 +387,15 @@ fn capability_summary(capabilities: &larkline_core::AgentCapabilities) -> String
 
 /// Short, bounded `acp --help` capability probe for ACP providers other than
 /// OpenCode (whose preflight already performs the same probe).
-fn probe_acp(binary: &Path, timeout: Duration) -> Result<(), String> {
+fn probe_acp(kind: AgentKind, binary: &Path, timeout: Duration) -> Result<(), String> {
+    let args: &[&str] = match kind {
+        AgentKind::Opencode | AgentKind::Pi => &["acp", "--help"],
+        AgentKind::Omp => &["--help"],
+        _ => &["--help"],
+    };
     let mut command = Command::new(binary);
     command
-        .args(["acp", "--help"])
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -924,13 +929,14 @@ exit 1
     }
 
     #[test]
-    fn doctor_flags_invalid_configured_transport_and_omp_stays_native() {
+    fn doctor_flags_invalid_configured_transport_and_omp_defaults_to_acp() {
         let dir = tempfile::tempdir().unwrap();
         let omp = crate::context::write_executable_script(
             dir.path(),
             "omp",
             r#"
 if [ "$1" = "--version" ]; then echo "omp 1.0.0"; exit 0; fi
+if [ "$1" = "--help" ]; then echo "usage: omp [--mode acp|json|rpc]"; exit 0; fi
 exit 2
 "#,
         );
@@ -941,9 +947,7 @@ exit 2
         });
         assert_eq!(checks[0].status, Status::Ok, "{checks:?}");
         assert!(
-            checks[0]
-                .detail
-                .contains("transport=native_stdio (default)"),
+            checks[0].detail.contains("transport=acp_stdio (default)"),
             "{}",
             checks[0].detail
         );

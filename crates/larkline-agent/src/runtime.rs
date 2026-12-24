@@ -764,12 +764,16 @@ impl std::fmt::Debug for DriverAgentRuntime {
 /// constructing a process. Kept small so runtime diagnostics can call it.
 pub fn supported_transport(kind: AgentKind, transport: AgentTransport) -> Result<(), AgentError> {
     let ok = match kind {
-        AgentKind::Claude | AgentKind::Omp => transport == AgentTransport::NativeStdio,
+        AgentKind::Claude => transport == AgentTransport::NativeStdio,
         AgentKind::Codex => matches!(
             transport,
             AgentTransport::NativeStdio | AgentTransport::NativeJsonRpc
         ),
         AgentKind::Opencode | AgentKind::Pi => transport == AgentTransport::AcpStdio,
+        AgentKind::Omp => matches!(
+            transport,
+            AgentTransport::AcpStdio | AgentTransport::NativeStdio
+        ),
     };
     if ok {
         Ok(())

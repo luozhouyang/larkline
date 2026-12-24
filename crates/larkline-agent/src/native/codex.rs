@@ -193,8 +193,6 @@ pub fn codex_exec_args(
         sandbox: permissions.sandbox(),
         thread_id: session_id.map(str::to_string),
         images: images.to_vec(),
-        ignore_user_config: false,
-        ignore_rules: None,
         model: model.map(str::to_string),
         effort: effort.map(str::to_string),
     })
@@ -210,7 +208,14 @@ pub fn codex_exec_args(
 
 /// Build `codex app-server` arguments.
 pub fn codex_app_server_args(extra_args: &[String]) -> Vec<String> {
-    let mut args = vec!["app-server".to_string()];
+    // `approvals_reviewer="user"` keeps the bridge's card-driven approval
+    // channel authoritative and overrides user configs written for a newer or
+    // incompatible Codex release.
+    let mut args = vec![
+        "app-server".to_string(),
+        "-c".to_string(),
+        "approvals_reviewer=\"user\"".to_string(),
+    ];
     args.extend(extra_args.iter().cloned());
     args
 }
@@ -770,7 +775,12 @@ mod tests {
     fn app_server_args_and_config_expose_explicit_transport() {
         assert_eq!(
             codex_app_server_args(&["--verbose".to_string()]),
-            vec!["app-server", "--verbose"]
+            vec![
+                "app-server",
+                "-c",
+                "approvals_reviewer=\"user\"",
+                "--verbose"
+            ]
         );
         let config = CodexNativeConfig::default()
             .with_binary("/opt/codex")
