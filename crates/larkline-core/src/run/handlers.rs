@@ -70,7 +70,7 @@ impl CoreRuntime {
                 self.handle_config(message, args).await,
             )),
             "/help" => {
-                let locale = self.display_locale_for_scope(&scope).await;
+                let locale = self.localizer_for_scope(&scope).await;
                 let input = crate::commands::help::help_card_input(locale);
                 let card = self.cards.help_card(&input);
                 Some(
@@ -307,10 +307,10 @@ impl CoreRuntime {
             });
         let status = self.handle_card_action_impl(action).await?;
         let locale = match scope.as_deref() {
-            Some(scope) if !scope.is_empty() => self.display_locale_for_scope(scope).await,
-            _ => self.profile_display_locale(),
+            Some(scope) if !scope.is_empty() => self.localizer_for_scope(scope).await,
+            _ => self.profile_display_locale().into(),
         };
-        Some(larkline_i18n::translate_text(locale, &status))
+        Some(locale.text(&status))
     }
 
     async fn handle_card_action_impl(self: &Arc<Self>, action: &CardActionEvent) -> Option<String> {

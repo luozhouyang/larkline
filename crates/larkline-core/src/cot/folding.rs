@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 pub use larkline_contract::model::cot::{CotCompleteReason, CotEvent, CotEventType, CotRef};
-use larkline_i18n::{DisplayLocale, translate_text};
+use larkline_i18n::Localizer;
 use larkline_kernel::config::{CotMessagesMode, ProfileConfig, ReasoningDisplay};
 use larkline_kernel::domain::agent_event::{AgentEvent, ContentBlock};
 
@@ -118,7 +118,7 @@ pub struct CotRunParams {
     /// Preview of the user's message(s), shown in `RUN_STARTED.input.query`.
     pub input_preview: String,
     /// Display language for static COT labels.
-    pub locale: DisplayLocale,
+    pub locale: Localizer,
 }
 
 /// One tool call remembered until its result arrives (TS `toolBrief`).
@@ -139,7 +139,7 @@ pub struct CotStream {
     detail: CotMessagesMode,
     mode: CotRunMode,
     include_reasoning: bool,
-    locale: DisplayLocale,
+    locale: Localizer,
     reasoning_open: bool,
     text_step_open: bool,
     text_message_open: bool,
@@ -187,7 +187,7 @@ impl CotStream {
                 CotEventType::StepStarted,
                 json!({
                     "stepId": format!("step-understand-{}", self.run_id),
-                    "stepName": translate_text(self.locale, UNDERSTAND_STEP_NAME),
+                    "stepName": self.locale.text(UNDERSTAND_STEP_NAME),
                 }),
             ),
         ]
@@ -260,7 +260,7 @@ impl CotStream {
                 CotEventType::StepFinished,
                 json!({
                     "stepId": self.final_step_id,
-                    "stepName": translate_text(self.locale, FINAL_STEP_NAME),
+                    "stepName": self.locale.text(FINAL_STEP_NAME),
                 }),
             ));
         }
@@ -402,7 +402,7 @@ impl CotStream {
             };
             cot_brief_tool_title(&brief.name, &brief.input, status)
         } else {
-            translate_text(self.locale, TOOL_FALLBACK_RESULT)
+            self.locale.text(TOOL_FALLBACK_RESULT)
         };
         vec![CotEvent::now(
             CotEventType::ToolCallResult,
@@ -423,7 +423,7 @@ impl CotStream {
                 CotEventType::StepStarted,
                 json!({
                     "stepId": self.final_step_id,
-                    "stepName": translate_text(self.locale, FINAL_STEP_NAME),
+                    "stepName": self.locale.text(FINAL_STEP_NAME),
                 }),
             ));
         }

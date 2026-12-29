@@ -186,7 +186,7 @@ fn render_task_card(
     bridge: &CoreRuntime,
     group: &ChatTaskGroup,
     states: &[AgentTaskState],
-    locale: larkline_i18n::DisplayLocale,
+    locale: larkline_i18n::Localizer,
 ) -> larkline_kernel::domain::card::RenderedCard {
     let mut buttons = vec![
         PanelCardButton::new(
@@ -228,7 +228,7 @@ fn render_task_card(
             "default",
         ));
     }
-    let markdown = larkline_i18n::translate_text(locale, &task_card_markdown(group, states));
+    let markdown = locale.text(&task_card_markdown(group, states));
     bridge.cards.panel_card(&PanelCardInput {
         locale,
         title: "任务进度",
@@ -242,7 +242,7 @@ fn render_task_card_with(
     tokens: &Arc<dyn larkline_contract::ports::callback::CallbackTokenPort>,
     group: &ChatTaskGroup,
     states: &[AgentTaskState],
-    locale: larkline_i18n::DisplayLocale,
+    locale: larkline_i18n::Localizer,
 ) -> larkline_kernel::domain::card::RenderedCard {
     let mut buttons = vec![
         PanelCardButton::new(
@@ -298,7 +298,7 @@ fn render_task_card_with(
             "default",
         ));
     }
-    let markdown = larkline_i18n::translate_text(locale, &task_card_markdown(group, states));
+    let markdown = locale.text(&task_card_markdown(group, states));
     cards.panel_card(&PanelCardInput {
         locale,
         title: "任务进度",
@@ -344,7 +344,7 @@ pub(super) async fn spawn_task_group(
     group.card_message_id = None;
     let _ = bridge.chat_tasks.save_group(&group);
     let _ = bridge.chat_tasks.save_states(&group.id, &initial_states);
-    let locale = bridge.display_locale_for_scope(&group.scope).await;
+    let locale = bridge.localizer_for_scope(&group.scope).await;
     let initial = render_task_card(bridge, &group, &[], locale);
     let sent = crate::reply::send_card(
         &*bridge.transport,
@@ -369,11 +369,11 @@ pub(super) async fn spawn_task_group(
     let cards = Arc::clone(&bridge.cards);
     let tokens = Arc::clone(&bridge.tokens);
     let chat_tasks = Arc::clone(&bridge.chat_tasks);
+    let runtime = Arc::clone(bridge);
     let scope = group.scope.clone();
     let chat_id = group.chat_id.clone();
     let source = group.source_message_id.clone();
     let mut monitor_group = group.clone();
-    let monitor_locale = locale;
     tokio::spawn(async move {
         let mut last_update = std::time::Instant::now();
         let mut card_id = message_id;
@@ -383,8 +383,8 @@ pub(super) async fn spawn_task_group(
                 !states.is_empty() && states.iter().all(|state| state.status.is_terminal());
             let _ = chat_tasks.save_states(&monitor_group.id, &states);
             if last_update.elapsed() >= Duration::from_millis(700) || terminal {
-                let card =
-                    render_task_card_with(&cards, &tokens, &monitor_group, &states, monitor_locale);
+                let locale = runtime.localizer_for_scope(&scope).await;
+                let card = render_task_card_with(&cards, &tokens, &monitor_group, &states, locale);
                 let updated = match card_id.as_deref() {
                     Some(id) => transport.update_card_message(id, &card).await.is_ok(),
                     None => false,
@@ -455,8 +455,8 @@ pub(super) async fn handle_task(
                 ));
             }
             let reply = lines.join("\n");
-            let locale = bridge.display_locale_for_scope(&scope).await;
-            let localized = larkline_i18n::translate_text(locale, &reply);
+            let locale = bridge.localizer_for_scope(&scope).await;
+            let localized = locale.text(&reply);
             let card = bridge.cards.panel_card(&PanelCardInput {
                 locale,
                 title: "后台任务",
@@ -488,8 +488,8 @@ pub(super) async fn handle_task(
                 lines.push(format_task_state(&state));
             }
             let reply = lines.join("\n");
-            let locale = bridge.display_locale_for_scope(&scope).await;
-            let localized = larkline_i18n::translate_text(locale, &reply);
+            let locale = bridge.localizer_for_scope(&scope).await;
+            let localized = locale.text(&reply);
             let card = bridge.cards.panel_card(&PanelCardInput {
                 locale,
                 title: "任务详情",
@@ -667,8 +667,8 @@ pub(crate) async fn handle_card_action(
     action: &str,
     value: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<String> {
-    let locale = bridge.display_locale_for_scope(scope).await;
-    let l = |s: String| larkline_i18n::translate_text(locale, &s);
+    let locale = bridge.localizer_for_scope(scope).await;
+    let l = |s: String| locale.text(&s);
     let group_id = value.get("group_id").and_then(serde_json::Value::as_str)?;
     let group = bridge
         .task_groups
@@ -711,7 +711,7 @@ pub(crate) async fn handle_card_action(
                     &group_clone.scope,
                     &group_clone.chat_id,
                     group_clone.source_message_id.as_deref(),
-                    larkline_i18n::translate_text(locale, &result),
+                    locale.text(&result),
                 )
                 .await;
             });
@@ -734,7 +734,7 @@ pub(crate) async fn handle_card_action(
                     &group_clone.scope,
                     &group_clone.chat_id,
                     group_clone.source_message_id.as_deref(),
-                    larkline_i18n::translate_text(locale, &result),
+                    locale.text(&result),
                 )
                 .await;
             });

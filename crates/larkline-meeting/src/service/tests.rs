@@ -152,8 +152,8 @@ impl FakeHost {
 
 #[async_trait]
 impl MeetingHost for FakeHost {
-    async fn display_locale(&self, _scope: &str) -> larkline_i18n::DisplayLocale {
-        *lock(&self.locale)
+    async fn localizer(&self, _scope: &str) -> larkline_i18n::Localizer {
+        larkline_i18n::Localizer::new(*lock(&self.locale))
     }
 
     fn profile_name(&self) -> String {
@@ -1358,7 +1358,7 @@ async fn join_failure_surfaces_the_not_in_gray_hint() {
 fn scope_ids_are_meeting_scoped() {
     assert_eq!(meeting_scope_id("70001"), "meeting:70001");
     assert_eq!(
-        format_summary("周会", "纪要", larkline_i18n::DisplayLocale::Zh),
+        format_summary("周会", "纪要", larkline_i18n::Localizer::zh()),
         "**会议纪要 · 周会**\n\n纪要"
     );
 }

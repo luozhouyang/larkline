@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum DisplayLocale {
     #[default]
@@ -44,6 +44,64 @@ impl DisplayLocale {
 
     pub fn is_zh(self) -> bool {
         matches!(self, Self::Zh)
+    }
+}
+
+/// Resolved display language for one render / request boundary.
+///
+/// `Localizer` is a cheap `Copy` handle. Application and adapter code should
+/// resolve it once for a scope (see `CoreRuntime::localizer_for_scope`) and
+/// pass this handle down instead of repeatedly resolving configuration or
+/// threading a raw locale enum through every rendering helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Localizer {
+    locale: DisplayLocale,
+}
+
+impl Localizer {
+    pub const fn new(locale: DisplayLocale) -> Self {
+        Self { locale }
+    }
+
+    pub const fn zh() -> Self {
+        Self::new(DisplayLocale::Zh)
+    }
+
+    pub const fn en() -> Self {
+        Self::new(DisplayLocale::En)
+    }
+
+    pub const fn locale(self) -> DisplayLocale {
+        self.locale
+    }
+
+    pub fn native_name(self) -> &'static str {
+        self.locale.native_name()
+    }
+
+    pub fn t(self, key: &str, args: &[(&str, &str)]) -> String {
+        t(self.locale, key, args)
+    }
+
+    pub fn label(self, key: &str) -> String {
+        label(self.locale, key)
+    }
+
+    /// Translate Larkline-authored UI text using the unified locale catalog.
+    pub fn text(self, source: &str) -> String {
+        translate_text(self.locale, source)
+    }
+}
+
+impl Default for Localizer {
+    fn default() -> Self {
+        Self::zh()
+    }
+}
+
+impl From<DisplayLocale> for Localizer {
+    fn from(locale: DisplayLocale) -> Self {
+        Self::new(locale)
     }
 }
 
@@ -156,6 +214,16 @@ mod tests {
             "当前 cwd：/tmp"
         );
         assert!(translate_text(DisplayLocale::En, "当前 cwd：/tmp").contains("Current cwd"));
+    }
+
+    #[test]
+    fn localizer_wraps_locale_and_delegates() {
+        let en = Localizer::en();
+        assert_eq!(en.locale(), DisplayLocale::En);
+        assert_eq!(en.label("language.title"), "Display language");
+        assert!(en.text("当前 cwd：/tmp").contains("Current cwd"));
+        assert_eq!(Localizer::default(), Localizer::zh());
+        assert_eq!(Localizer::from(DisplayLocale::Zh), Localizer::zh());
     }
 
     #[test]

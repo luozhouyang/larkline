@@ -13,7 +13,7 @@ use larkline_contract::presentation::cards::{
     QuestionCardInput,
 };
 use larkline_contract::presentation::permission_option_label;
-use larkline_i18n::{DisplayLocale, translate_text};
+use larkline_i18n::Localizer;
 use larkline_kernel::domain::card::RenderedCard;
 use larkline_kernel::domain::permission::PermissionOptionKind;
 use serde_json::{Value, json};
@@ -107,17 +107,16 @@ pub fn permission_card(input: &PermissionCardInput<'_>) -> Value {
     let title = truncate_chars(&mask_sensitive(input.tool_title.trim()), 200);
     let mut elements = vec![json!({
         "tag": "markdown",
-        "content": translate_text(locale, &format!("🔐 **需要授权：{title}**")),
+        "content": locale.text(&format!("🔐 **需要授权：{title}**")),
     })];
     if let Some(kind) = input
         .tool_kind
         .map(str::trim)
         .filter(|kind| !kind.is_empty())
     {
-        elements.push(notation(translate_text(
-            locale,
-            &format!("工具类型：{}", mask_sensitive(kind)),
-        )));
+        elements.push(notation(
+            locale.text(&format!("工具类型：{}", mask_sensitive(kind))),
+        ));
     }
     if let Some(context) = input.context.map(str::trim).filter(|text| !text.is_empty()) {
         elements.push(notation(mask_sensitive(context)));
@@ -134,10 +133,9 @@ pub fn permission_card(input: &PermissionCardInput<'_>) -> Value {
         }));
     }
     if preview_truncated {
-        elements.push(notation(translate_text(
-            locale,
-            &format!("预览超过 {PERMISSION_PREVIEW_MAX_CHARS} 字符，已截断显示。"),
-        )));
+        elements.push(notation(locale.text(&format!(
+            "预览超过 {PERMISSION_PREVIEW_MAX_CHARS} 字符，已截断显示。"
+        ))));
     }
 
     for option in input.options {
@@ -146,24 +144,18 @@ pub fn permission_card(input: &PermissionCardInput<'_>) -> Value {
         }
     }
 
-    elements.push(notation(translate_text(
-        locale,
-        &format!(
-            "仅发起本次任务的人或管理员可以操作；{} 分钟内未处理将自动拒绝。",
-            input.timeout_minutes
-        ),
-    )));
-    card_value(
-        translate_text(locale, &format!("等待授权：{title}")),
-        elements,
-    )
+    elements.push(notation(locale.text(&format!(
+        "仅发起本次任务的人或管理员可以操作；{} 分钟内未处理将自动拒绝。",
+        input.timeout_minutes
+    ))));
+    card_value(locale.text(&format!("等待授权：{title}")), elements)
 }
 
 /// The unified permission card after a decision: result and actor, no buttons.
-pub fn permission_decided_card(locale: DisplayLocale, tool_title: &str, status: &str) -> Value {
+pub fn permission_decided_card(locale: Localizer, tool_title: &str, status: &str) -> Value {
     let title = truncate_chars(&mask_sensitive(tool_title.trim()), 200);
     card_value(
-        translate_text(locale, "授权已处理"),
+        locale.text("授权已处理"),
         vec![
             json!({
                 "tag": "markdown",
@@ -171,7 +163,7 @@ pub fn permission_decided_card(locale: DisplayLocale, tool_title: &str, status: 
             }),
             json!({
                 "tag": "markdown",
-                "content": translate_text(locale, &mask_sensitive(status)),
+                "content": locale.text(&mask_sensitive(status)),
             }),
         ],
     )
@@ -184,7 +176,7 @@ pub fn permission_decided_card(locale: DisplayLocale, tool_title: &str, status: 
 fn question_submit_button(input: &QuestionCardInput<'_>, in_form: bool) -> Value {
     let mut button = json!({
         "tag": "button",
-        "text": { "tag": "plain_text", "content": translate_text(input.locale, "提交回答") },
+        "text": { "tag": "plain_text", "content": input.locale.text("提交回答") },
         "type": "primary",
         "behaviors": [{
             "type": "callback",
@@ -219,7 +211,7 @@ fn question_submit_button(input: &QuestionCardInput<'_>, in_form: bool) -> Value
 pub fn question_card(input: &QuestionCardInput<'_>) -> Value {
     let locale = input.locale;
     let heading = if input.title.trim().is_empty() {
-        translate_text(locale, "需要你的选择或回答")
+        locale.text("需要你的选择或回答")
     } else {
         mask_sensitive(input.title.trim())
     };
@@ -314,30 +306,26 @@ pub fn question_card(input: &QuestionCardInput<'_>) -> Value {
                 .filter(|header| !header.is_empty())
                 .map(mask_sensitive);
             let label = if question.options.is_empty() {
-                header.unwrap_or_else(|| {
-                    translate_text(locale, &format!("问题 {} 的回答", question_index + 1))
-                })
+                header
+                    .unwrap_or_else(|| locale.text(&format!("问题 {} 的回答", question_index + 1)))
             } else {
                 format!(
                     "{}（其他回答，可选）",
                     header.unwrap_or_else(|| {
-                        translate_text(locale, &format!("问题 {}", question_index + 1))
+                        locale.text(&format!("问题 {}", question_index + 1))
                     })
                 )
             };
-            let label = translate_text(locale, &label);
-            let placeholder = translate_text(
-                locale,
-                if question.options.is_empty() {
-                    if question.is_secret {
-                        "输入你的回答（保密）"
-                    } else {
-                        "输入你的回答"
-                    }
+            let label = locale.text(&label);
+            let placeholder = locale.text(if question.options.is_empty() {
+                if question.is_secret {
+                    "输入你的回答（保密）"
                 } else {
-                    "也可以输入其他回答"
-                },
-            );
+                    "输入你的回答"
+                }
+            } else {
+                "也可以输入其他回答"
+            });
             form_elements.push(json!({
                 "tag": "input",
                 "name": format!("q_{question_index}"),
@@ -360,33 +348,27 @@ pub fn question_card(input: &QuestionCardInput<'_>) -> Value {
         elements.push(question_submit_button(input, false));
     }
 
-    elements.push(notation(translate_text(
-        locale,
-        &format!(
+    elements.push(notation(locale.text(&format!(
             "仅发起本次任务的用户可以操作；{} 分钟内未回答将自动拒绝。选择选项后点「提交回答」生效；其他回答可填在输入框。",
             input.timeout_minutes
-        ),
-    )));
+        ))));
     card_value(
-        translate_text(
-            locale,
-            if has_text_question {
-                "等待你的回答"
-            } else {
-                "等待你的选择"
-            },
-        ),
+        locale.text(if has_text_question {
+            "等待你的回答"
+        } else {
+            "等待你的选择"
+        }),
         elements,
     )
 }
 
 /// The question card after an answer/timeout: status plus a compact Q/A log.
 pub fn question_decided_card(
-    locale: DisplayLocale,
+    locale: Localizer,
     status: &str,
     answers: &[(String, String)],
 ) -> Value {
-    let status = translate_text(locale, &mask_sensitive(status.trim()));
+    let status = locale.text(&mask_sensitive(status.trim()));
     let mut elements = vec![json!({
         "tag": "markdown",
         "content": format!("🙋 **{status}**"),
@@ -427,9 +409,9 @@ fn new_session_button(
     scope: &str,
     operator: &str,
     request_id: &str,
-    locale: DisplayLocale,
+    locale: Localizer,
 ) -> Value {
-    let label = translate_text(locale, &mask_sensitive(&button.label));
+    let label = locale.text(&mask_sensitive(&button.label));
     let label = if button.selected {
         format!("✅ {label}")
     } else {
@@ -462,7 +444,7 @@ fn push_new_session_buttons(
     scope: &str,
     operator: &str,
     request_id: &str,
-    locale: DisplayLocale,
+    locale: Localizer,
 ) {
     for button in buttons {
         elements.push(new_session_button(
@@ -474,7 +456,7 @@ fn push_new_session_buttons(
             .map(str::trim)
             .filter(|note| !note.is_empty())
         {
-            elements.push(notation(translate_text(locale, &mask_sensitive(note))));
+            elements.push(notation(locale.text(&mask_sensitive(note))));
         }
     }
 }
@@ -494,7 +476,7 @@ fn new_session_card(summary: &str, elements: Vec<Value>) -> Value {
 /// Step 1 wizard card: group name, project selection/input and agent choice.
 pub fn new_session_step1_card(input: &NewSessionStep1CardInput<'_>) -> Value {
     let locale = input.locale;
-    let l = |s: &str| translate_text(locale, s);
+    let l = |s: &str| locale.text(s);
     let mut elements = vec![json!({
         "tag": "markdown",
         "content": l("🆕 **新建会话 · 第 1 步：项目与 Agent**"),
@@ -629,7 +611,7 @@ pub fn new_session_step1_card(input: &NewSessionStep1CardInput<'_>) -> Value {
 /// summary and confirm/back/cancel actions.
 pub fn new_session_step2_card(input: &NewSessionStep2CardInput<'_>) -> Value {
     let locale = input.locale;
-    let l = |s: &str| translate_text(locale, s);
+    let l = |s: &str| locale.text(s);
     let mut elements = vec![json!({
         "tag": "markdown",
         "content": l("🆕 **新建会话 · 第 2 步：模型与思考强度**"),
@@ -642,7 +624,7 @@ pub fn new_session_step2_card(input: &NewSessionStep2CardInput<'_>) -> Value {
     }
     elements.push(json!({
         "tag": "markdown",
-        "content": translate_text(locale, &mask_sensitive(input.summary)),
+        "content": locale.text(&mask_sensitive(input.summary)),
     }));
     elements.push(json!({
         "tag": "markdown",
@@ -727,7 +709,7 @@ pub fn new_session_step2_card(input: &NewSessionStep2CardInput<'_>) -> Value {
 /// cancel.
 pub fn new_session_error_card(input: &NewSessionErrorCardInput<'_>) -> Value {
     let locale = input.locale;
-    let l = |s: &str| translate_text(locale, s);
+    let l = |s: &str| locale.text(s);
     let mut elements = vec![
         json!({
             "tag": "markdown",
@@ -783,18 +765,18 @@ fn new_session_summary_lines(input: &NewSessionSummaryCardInput<'_>) -> String {
     let locale = input.locale;
     format!(
         "- {}：**{}**\n- {}：`{}`\n- {}：{}\n- {}：`{}`\n- Agent：{}\n- {}：{}\n- {}：{}",
-        translate_text(locale, "群名"),
+        locale.text("群名"),
         input.group_name,
-        translate_text(locale, "群 ID"),
+        locale.text("群 ID"),
         input.chat_id,
-        translate_text(locale, "项目"),
+        locale.text("项目"),
         input.project,
-        translate_text(locale, "工作目录"),
+        locale.text("工作目录"),
         input.cwd,
         input.agent,
-        translate_text(locale, "模型"),
+        locale.text("模型"),
         input.model,
-        translate_text(locale, "思考强度"),
+        locale.text("思考强度"),
         input.effort,
     )
 }
@@ -802,7 +784,7 @@ fn new_session_summary_lines(input: &NewSessionSummaryCardInput<'_>) -> String {
 /// Result card shown in the source conversation after successful creation.
 pub fn new_session_created_card(input: &NewSessionSummaryCardInput<'_>) -> Value {
     let locale = input.locale;
-    let l = |s: &str| translate_text(locale, s);
+    let l = |s: &str| locale.text(s);
     new_session_card(
         &l("会话已创建"),
         vec![
@@ -830,7 +812,7 @@ pub fn new_session_committed_error_card(
     error: &str,
 ) -> Value {
     let locale = input.locale;
-    let l = |s: &str| translate_text(locale, s);
+    let l = |s: &str| locale.text(s);
     new_session_card(
         &l("群聊已创建，会话设置保存失败"),
         vec![
@@ -857,7 +839,7 @@ pub fn new_session_committed_error_card(
 /// Welcome card sent to the newly created group chat.
 pub fn new_session_welcome_card(input: &NewSessionSummaryCardInput<'_>) -> Value {
     let locale = input.locale;
-    let l = |s: &str| translate_text(locale, s);
+    let l = |s: &str| locale.text(s);
     new_session_card(
         &format!("{}: {}", l("新会话已就绪"), input.group_name),
         vec![
@@ -878,15 +860,15 @@ pub fn new_session_welcome_card(input: &NewSessionSummaryCardInput<'_>) -> Value
 }
 
 /// Result card shown after the wizard is cancelled.
-pub fn new_session_cancelled_card(locale: DisplayLocale, message: &str) -> Value {
+pub fn new_session_cancelled_card(locale: Localizer, message: &str) -> Value {
     new_session_card(
-        &translate_text(locale, "已取消创建会话"),
+        &locale.text("已取消创建会话"),
         vec![
             json!({
                 "tag": "markdown",
-                "content": translate_text(locale, "已取消创建会话。"),
+                "content": locale.text("已取消创建会话。"),
             }),
-            notation(mask_sensitive(&translate_text(locale, message.trim()))),
+            notation(mask_sensitive(&locale.text(message.trim()))),
         ],
     )
 }
@@ -957,10 +939,7 @@ pub fn command_card(input: &CommandCardInput<'_>) -> Value {
         "content": body
     }));
     if truncated {
-        elements.push(notation(translate_text(
-            input.locale,
-            "输出较长，卡片显示已截断。",
-        )));
+        elements.push(notation(input.locale.text("输出较长，卡片显示已截断。")));
     }
     card_value(title, elements)
 }
@@ -1017,10 +996,9 @@ pub fn help_card(input: &HelpCardInput) -> Value {
         elements.push(notation(mask_sensitive(&notes)));
     }
     card_value(
-        translate_text(
-            input.locale,
-            &format!("命令帮助：{}", mask_sensitive(&input.title)),
-        ),
+        input
+            .locale
+            .text(&format!("命令帮助：{}", mask_sensitive(&input.title))),
         elements,
     )
 }
@@ -1034,7 +1012,7 @@ pub fn panel_card(input: &PanelCardInput<'_>) -> Value {
     for button in input.buttons {
         let mut value = json!({
             "tag": "button",
-            "text": { "tag": "plain_text", "content": translate_text(input.locale, &mask_sensitive(&button.label)) },
+            "text": { "tag": "plain_text", "content": input.locale.text(&mask_sensitive(&button.label)) },
             "type": if button.kind.is_empty() { "default" } else { button.kind.as_str() },
             "behaviors": [{
                 "type": "callback",
@@ -1046,10 +1024,7 @@ pub fn panel_card(input: &PanelCardInput<'_>) -> Value {
         }
         elements.push(value);
     }
-    card_value(
-        translate_text(input.locale, &mask_sensitive(input.title)),
-        elements,
-    )
+    card_value(input.locale.text(&mask_sensitive(input.title)), elements)
 }
 
 /// CardKit JSON renderer adapter implementing the core `CardRenderer` port.
@@ -1079,7 +1054,7 @@ impl larkline_contract::ports::cards::CardRenderer for LarkCardRenderer {
 
     fn permission_decided_card(
         &self,
-        locale: DisplayLocale,
+        locale: Localizer,
         title: &str,
         status: &str,
     ) -> RenderedCard {
@@ -1092,7 +1067,7 @@ impl larkline_contract::ports::cards::CardRenderer for LarkCardRenderer {
 
     fn question_decided_card(
         &self,
-        locale: DisplayLocale,
+        locale: Localizer,
         status: &str,
         answers: &[(String, String)],
     ) -> RenderedCard {
@@ -1127,7 +1102,7 @@ impl larkline_contract::ports::cards::CardRenderer for LarkCardRenderer {
         into_rendered_card(new_session_welcome_card(input))
     }
 
-    fn new_session_cancelled_card(&self, locale: DisplayLocale, message: &str) -> RenderedCard {
+    fn new_session_cancelled_card(&self, locale: Localizer, message: &str) -> RenderedCard {
         into_rendered_card(new_session_cancelled_card(locale, message))
     }
 

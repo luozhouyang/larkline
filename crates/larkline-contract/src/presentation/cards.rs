@@ -3,7 +3,7 @@
 
 use serde_json::Value;
 
-use larkline_i18n::DisplayLocale;
+use larkline_i18n::Localizer;
 use larkline_kernel::domain::permission::PermissionOptionKind;
 
 use crate::presentation::CARD_MAX_BYTES;
@@ -14,7 +14,7 @@ pub struct CardRenderOptions {
     pub show_reasoning: bool,
     pub show_tools: bool,
     /// Display language for static labels inside the card.
-    pub locale: DisplayLocale,
+    pub locale: Localizer,
     pub metadata_note: Option<String>,
     /// Signed stop-button callback value, rendered last on live frames.
     pub stop_value: Option<Value>,
@@ -41,7 +41,7 @@ pub struct PermissionCardOption {
 
 /// Everything needed to render one unified permission approval card.
 pub struct PermissionCardInput<'a> {
-    pub locale: DisplayLocale,
+    pub locale: Localizer,
     pub scope: &'a str,
     pub operator: &'a str,
     pub run_id: u64,
@@ -59,7 +59,7 @@ pub struct PermissionCardInput<'a> {
 ///
 /// Works for choice questions, text-only questions and mixed "other" input.
 pub struct QuestionCardInput<'a> {
-    pub locale: DisplayLocale,
+    pub locale: Localizer,
     pub scope: &'a str,
     pub operator: &'a str,
     pub run_id: u64,
@@ -126,7 +126,7 @@ pub struct CommandCardInput<'a> {
     /// Command reply text, possibly already containing Markdown.
     pub body: &'a str,
     /// Display language for static card labels.
-    pub locale: DisplayLocale,
+    pub locale: Localizer,
 }
 
 /// Structured data for the `/help` command card.
@@ -138,12 +138,12 @@ pub struct HelpCardInput {
     /// Footnotes/configuration notes rendered below the sections.
     pub notes: Vec<String>,
     /// Display language for static labels inside the help card.
-    pub locale: DisplayLocale,
+    pub locale: Localizer,
 }
 
 /// Generic read-only/coding panel card (task list, diff summary, project context).
 pub struct PanelCardInput<'a> {
-    pub locale: DisplayLocale,
+    pub locale: Localizer,
     pub title: &'a str,
     pub markdown: &'a str,
     pub buttons: &'a [PanelCardButton],
@@ -166,7 +166,7 @@ pub struct NewSessionCardButton {
 }
 /// Input for step 1 of the creation wizard (group name, project, agent).
 pub struct NewSessionStep1CardInput<'a> {
-    pub locale: DisplayLocale,
+    pub locale: Localizer,
     pub scope: &'a str,
     pub operator: &'a str,
     pub request_id: &'a str,
@@ -186,7 +186,7 @@ pub struct NewSessionStep1CardInput<'a> {
 }
 /// Input for step 2 of the creation wizard (model/effort + confirm/back/cancel).
 pub struct NewSessionStep2CardInput<'a> {
-    pub locale: DisplayLocale,
+    pub locale: Localizer,
     pub scope: &'a str,
     pub operator: &'a str,
     pub request_id: &'a str,
@@ -203,7 +203,7 @@ pub struct NewSessionStep2CardInput<'a> {
 }
 /// Input for the retryable creation-failure card.
 pub struct NewSessionErrorCardInput<'a> {
-    pub locale: DisplayLocale,
+    pub locale: Localizer,
     pub scope: &'a str,
     pub operator: &'a str,
     pub request_id: &'a str,
@@ -217,7 +217,7 @@ pub struct NewSessionErrorCardInput<'a> {
 }
 /// Fields shared by the created / welcome result cards.
 pub struct NewSessionSummaryCardInput<'a> {
-    pub locale: DisplayLocale,
+    pub locale: Localizer,
     pub group_name: &'a str,
     pub chat_id: &'a str,
     pub project: &'a str,
@@ -231,7 +231,7 @@ impl Default for CardRenderOptions {
         Self {
             show_reasoning: true,
             show_tools: true,
-            locale: DisplayLocale::Zh,
+            locale: Localizer::default(),
             metadata_note: None,
             stop_value: None,
             answer_element_id: None,

@@ -1189,7 +1189,7 @@ impl CoreRuntime {
         created: &NewSessionCreated,
     ) {
         let cwd_text = created.cwd.to_string_lossy().to_string();
-        let locale = self.display_locale_for_scope(&created.chat_id).await;
+        let locale = self.localizer_for_scope(&created.chat_id).await;
         let model_label = created.model.as_deref().unwrap_or("跟随默认");
         let effort_label = created.effort.as_deref().unwrap_or("跟随默认");
         let summary = NewSessionSummaryCardInput {
@@ -1218,19 +1218,16 @@ impl CoreRuntime {
                 "cannot send welcome card to new session group"
             );
         }
-        let source_locale = self.display_locale_for_scope(&resolved.source_scope).await;
-        let source_text = larkline_i18n::translate_text(
-            source_locale,
-            &format!(
-                "✅ 已创建新会话「{}」（群 ID：{}）\n项目：{}\nAgent：{}\n模型：{}\n思考强度：{}",
-                created.group_name,
-                created.chat_id,
-                created.project_label,
-                created.agent.display_name(),
-                model_label,
-                effort_label,
-            ),
-        );
+        let source_locale = self.localizer_for_scope(&resolved.source_scope).await;
+        let source_text = source_locale.text(&format!(
+            "✅ 已创建新会话「{}」（群 ID：{}）\n项目：{}\nAgent：{}\n模型：{}\n思考强度：{}",
+            created.group_name,
+            created.chat_id,
+            created.project_label,
+            created.agent.display_name(),
+            model_label,
+            effort_label,
+        ));
         if let Err(error) = reply::send_text(
             &*self.transport,
             &resolved.source_scope,

@@ -1198,7 +1198,7 @@ fn card_metadata_note_includes_agent_elapsed_model_effort_and_output_tokens() {
 
     let started = std::time::Instant::now() - std::time::Duration::from_millis(2500);
     let note =
-        CoreRuntime::card_metadata_note(&profile, &view, started, larkline_i18n::DisplayLocale::Zh);
+        CoreRuntime::card_metadata_note(&profile, &view, started, larkline_i18n::Localizer::zh());
     assert!(note.contains("Claude Code"), "{note}");
     assert!(note.contains("✅ 已完成"), "{note}");
     assert!(note.contains("2.5s"), "{note}");
@@ -1226,7 +1226,7 @@ fn card_metadata_note_includes_agent_elapsed_model_effort_and_output_tokens() {
         },
     ];
     let fallback =
-        CoreRuntime::card_metadata_note(&profile, &view, started, larkline_i18n::DisplayLocale::Zh);
+        CoreRuntime::card_metadata_note(&profile, &view, started, larkline_i18n::Localizer::zh());
     assert!(fallback.contains("模型：configured-model"), "{fallback}");
     assert!(fallback.contains("effort：medium"), "{fallback}");
 }
@@ -1247,7 +1247,7 @@ fn english_card_metadata_note_is_localized() {
     view.usage.output_tokens = Some(1234);
     let started = std::time::Instant::now() - std::time::Duration::from_millis(2500);
     let note =
-        CoreRuntime::card_metadata_note(&profile, &view, started, larkline_i18n::DisplayLocale::En);
+        CoreRuntime::card_metadata_note(&profile, &view, started, larkline_i18n::Localizer::en());
     assert!(note.contains("Claude Code"), "{note}");
     assert!(note.contains("Completed"), "{note}");
     assert!(note.contains("Model: deepseek-v4.1-flash"), "{note}");

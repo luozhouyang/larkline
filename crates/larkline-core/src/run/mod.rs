@@ -268,6 +268,8 @@ pub struct CoreRuntime {
     pub(crate) projects: Arc<dyn larkline_contract::ports::repositories::ProjectRepository>,
     pub(crate) scope_settings:
         Arc<dyn larkline_contract::ports::repositories::ScopeSettingsRepository>,
+    /// Display-language resolution at request/render boundaries.
+    pub(crate) locale_service: crate::locale::LocaleService,
     pub(crate) agent_registry: Arc<dyn larkline_contract::ports::agent::AgentRuntime>,
     /// Chat-command subagent task runner.
     pub(crate) task_executor: Arc<crate::task::DriverTaskExecutor>,
@@ -907,7 +909,7 @@ fn card_reasoning(profile: &ProfileConfig) -> bool {
 
 fn text_render_options(
     profile: &ProfileConfig,
-    locale: larkline_i18n::DisplayLocale,
+    locale: larkline_i18n::Localizer,
 ) -> TextRenderOptions {
     TextRenderOptions {
         format: TextFormat::Plain,
@@ -920,7 +922,7 @@ fn text_render_options(
 
 fn markdown_render_options(
     profile: &ProfileConfig,
-    locale: larkline_i18n::DisplayLocale,
+    locale: larkline_i18n::Localizer,
 ) -> TextRenderOptions {
     TextRenderOptions {
         format: TextFormat::Markdown,
@@ -934,11 +936,11 @@ fn markdown_render_options(
 fn text_final_body(
     profile: &ProfileConfig,
     view: &ConversationView,
-    locale: larkline_i18n::DisplayLocale,
+    locale: larkline_i18n::Localizer,
 ) -> String {
     let body = render_conversation_text(view, &text_render_options(profile, locale));
     if body.trim().is_empty() {
-        larkline_i18n::translate_text(locale, "（没有输出）")
+        locale.text("（没有输出）")
     } else {
         body
     }
@@ -947,11 +949,11 @@ fn text_final_body(
 fn markdown_final_body(
     profile: &ProfileConfig,
     view: &ConversationView,
-    locale: larkline_i18n::DisplayLocale,
+    locale: larkline_i18n::Localizer,
 ) -> String {
     let body = render_conversation_text(view, &markdown_render_options(profile, locale));
     if body.trim().is_empty() {
-        larkline_i18n::translate_text(locale, "（没有输出）")
+        locale.text("（没有输出）")
     } else {
         body
     }

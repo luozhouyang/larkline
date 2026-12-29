@@ -341,8 +341,8 @@ struct CoreMeetingHost {
 
 #[async_trait]
 impl MeetingHost for CoreMeetingHost {
-    async fn display_locale(&self, scope: &str) -> larkline_i18n::DisplayLocale {
-        self.runtime.display_locale_for_scope(scope).await
+    async fn localizer(&self, scope: &str) -> larkline_i18n::Localizer {
+        self.runtime.localizer_for_scope(scope).await
     }
 
     async fn headless_settings(&self, scope: &str) -> EffectiveSessionSettings {
@@ -406,8 +406,8 @@ struct CoreCommentHost {
 
 #[async_trait]
 impl CommentHost for CoreCommentHost {
-    async fn display_locale(&self, scope: &str) -> larkline_i18n::DisplayLocale {
-        self.runtime.display_locale_for_scope(scope).await
+    async fn localizer(&self, scope: &str) -> larkline_i18n::Localizer {
+        self.runtime.localizer_for_scope(scope).await
     }
 
     fn live_profile(&self) -> ProfileConfig {

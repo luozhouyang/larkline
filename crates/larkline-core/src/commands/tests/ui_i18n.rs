@@ -23,7 +23,7 @@ async fn help_command_sends_a_grouped_card_instead_of_a_text_wall() {
         "/help should not send a text wall: {sent:?}"
     );
 
-    let input = crate::commands::help::help_card_input(larkline_i18n::DisplayLocale::Zh);
+    let input = crate::commands::help::help_card_input(larkline_i18n::Localizer::zh());
     assert!(input.sections.len() >= 4);
     assert!(input.sections[0].expanded, "常用命令 should start open");
     assert!(
@@ -86,7 +86,7 @@ async fn language_command_sets_scope_override_and_resets_to_profile_default() {
         en.effect
     );
     assert_eq!(
-        bridge.core.display_locale_for_scope("oc_1").await,
+        bridge.core.localizer_for_scope("oc_1").await.locale(),
         larkline_i18n::DisplayLocale::En
     );
     assert_eq!(
@@ -102,7 +102,7 @@ async fn language_command_sets_scope_override_and_resets_to_profile_default() {
     let reset = dispatch(&bridge, &p2p("/lang reset"), "/lang reset").await;
     assert!(reset.reply.contains("中文"), "{}", reset.reply);
     assert_eq!(
-        bridge.core.display_locale_for_scope("oc_1").await,
+        bridge.core.localizer_for_scope("oc_1").await.locale(),
         larkline_i18n::DisplayLocale::Zh
     );
     assert_eq!(
@@ -148,7 +148,7 @@ async fn language_command_card_buttons_switch_language() {
     let status = bridge.core.handle_card_action(&action).await;
     assert_eq!(status.as_deref(), Some("Display language set to English."));
     assert_eq!(
-        bridge.core.display_locale_for_scope("oc_1").await,
+        bridge.core.localizer_for_scope("oc_1").await.locale(),
         larkline_i18n::DisplayLocale::En
     );
 }
@@ -163,7 +163,7 @@ async fn language_defaults_to_profile_setting_and_reports_source() {
     });
     let bridge = test_bridge(root.path(), profile);
     assert_eq!(
-        bridge.core.display_locale_for_scope("oc_1").await,
+        bridge.core.localizer_for_scope("oc_1").await.locale(),
         larkline_i18n::DisplayLocale::En
     );
     let shown = dispatch(&bridge, &p2p("/lang"), "/lang").await;
@@ -186,10 +186,10 @@ async fn english_command_replies_and_help_use_english_labels() {
     dispatch(&bridge, &p2p("/lang en"), "/lang en").await;
 
     let session = dispatch(&bridge, &p2p("/session show"), "/session show").await;
-    let localized = larkline_i18n::translate_text(larkline_i18n::DisplayLocale::En, &session.reply);
+    let localized = larkline_i18n::Localizer::en().text(&session.reply);
     assert!(localized.contains("Current session"), "{localized}");
 
-    let help = crate::commands::help::help_card_input(larkline_i18n::DisplayLocale::En);
+    let help = crate::commands::help::help_card_input(larkline_i18n::Localizer::en());
     assert_eq!(help.title, "Larkline command help");
     assert!(
         help.sections
@@ -207,7 +207,7 @@ async fn english_command_replies_and_help_use_english_labels() {
 
 #[tokio::test]
 async fn english_help_contains_no_legacy_chinese_in_static_labels() {
-    let help = crate::commands::help::help_card_input(larkline_i18n::DisplayLocale::En);
+    let help = crate::commands::help::help_card_input(larkline_i18n::Localizer::en());
     assert!(!help.title.chars().any(is_han), "{}", help.title);
     assert!(!help.subtitle.chars().any(is_han), "{}", help.subtitle);
     for section in &help.sections {
@@ -257,11 +257,119 @@ async fn english_localizes_representative_command_replies() {
         "/ws list",
     ] {
         let outcome = dispatch(&bridge, &p2p(command), command).await;
-        let localized =
-            larkline_i18n::translate_text(larkline_i18n::DisplayLocale::En, &outcome.reply);
+        let localized = larkline_i18n::Localizer::en().text(&outcome.reply);
         assert!(
             !localized.chars().any(is_han),
             "{command} still contains Chinese: {localized}"
         );
     }
+}
+
+#[tokio::test]
+async fn localizer_reads_latest_scope_and_profile_settings_without_stale_cache() {
+    use larkline_contract::model::scope_settings::ScopeSettings;
+
+    let root = tempfile::tempdir().unwrap();
+    let bridge = test_bridge(root.path(), admin_profile());
+
+    // Default: Chinese.
+    assert_eq!(
+        bridge.core.localizer_for_scope("oc_1").await,
+        larkline_i18n::Localizer::zh()
+    );
+
+    // A direct scope write is visible to the very next resolution.
+    let store = bridge.scope_settings_store();
+    store
+        .lock()
+        .await
+        .set(
+            "oc_1",
+            ScopeSettings {
+                display_locale: Some(larkline_i18n::DisplayLocale::En),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        bridge.core.localizer_for_scope("oc_1").await,
+        larkline_i18n::Localizer::en()
+    );
+
+    // Another scope is isolated and still falls back to the profile default.
+    assert_eq!(
+        bridge.core.localizer_for_scope("oc_2").await,
+        larkline_i18n::Localizer::zh()
+    );
+
+    // A profile-level config change is visible immediately for scopes without
+    // an explicit override, while an explicit scope override still wins.
+    bridge
+        .core
+        .handle_message(p2p("/config set displayLocale en"))
+        .await;
+    assert_eq!(
+        bridge.core.localizer_for_scope("oc_2").await,
+        larkline_i18n::Localizer::en()
+    );
+    store
+        .lock()
+        .await
+        .set(
+            "oc_1",
+            ScopeSettings {
+                display_locale: Some(larkline_i18n::DisplayLocale::Zh),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        bridge.core.localizer_for_scope("oc_1").await,
+        larkline_i18n::Localizer::zh()
+    );
+
+    // Clearing the override falls back to the newly reloaded profile default.
+    store.lock().await.remove("oc_1").unwrap();
+    assert_eq!(
+        bridge.core.localizer_for_scope("oc_1").await,
+        larkline_i18n::Localizer::en()
+    );
+}
+
+#[tokio::test]
+async fn card_inputs_use_the_resolved_scope_localizer_for_rendering() {
+    use larkline_contract::presentation::HelpCardInput;
+    use larkline_contract::presentation::cards::{CardRenderOptions, PanelCardInput};
+
+    let root = tempfile::tempdir().unwrap();
+    let bridge = test_bridge(root.path(), plain_profile());
+    dispatch(&bridge, &p2p("/lang en"), "/lang en").await;
+
+    let localizer = bridge.core.localizer_for_scope("oc_1").await;
+    assert_eq!(localizer, larkline_i18n::Localizer::en());
+
+    let input = crate::commands::help::help_card_input(localizer);
+    assert_eq!(input.locale, localizer);
+    assert_eq!(input.title, "Larkline command help");
+
+    let options = CardRenderOptions {
+        locale: localizer,
+        ..CardRenderOptions::default()
+    };
+    assert_eq!(options.locale, localizer);
+
+    let panel = PanelCardInput {
+        locale: localizer,
+        title: "Title",
+        markdown: "body",
+        buttons: &[],
+    };
+    assert_eq!(panel.locale, localizer);
+
+    let extra = HelpCardInput {
+        locale: localizer,
+        title: "Help".to_string(),
+        ..HelpCardInput::default()
+    };
+    assert_eq!(extra.locale, localizer);
 }

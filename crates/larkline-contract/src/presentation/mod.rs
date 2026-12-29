@@ -4,7 +4,7 @@ pub mod cards;
 
 pub use cards::*;
 
-use larkline_i18n::{DisplayLocale, translate_text};
+use larkline_i18n::Localizer;
 use larkline_kernel::domain::permission::PermissionOptionKind;
 
 use crate::model::view_model::{ConversationStatus, ConversationView};
@@ -35,13 +35,13 @@ pub fn conversation_status(view: &ConversationView) -> &'static str {
 pub fn permission_option_label(
     kind: PermissionOptionKind,
     name: &str,
-    locale: DisplayLocale,
+    locale: Localizer,
 ) -> Option<String> {
     match kind {
-        PermissionOptionKind::AllowOnce => Some(translate_text(locale, "允许一次")),
-        PermissionOptionKind::AllowAlways => Some(translate_text(locale, "始终允许")),
-        PermissionOptionKind::RejectOnce => Some(translate_text(locale, "拒绝一次")),
-        PermissionOptionKind::RejectAlways => Some(translate_text(locale, "始终拒绝")),
+        PermissionOptionKind::AllowOnce => Some(locale.text("允许一次")),
+        PermissionOptionKind::AllowAlways => Some(locale.text("始终允许")),
+        PermissionOptionKind::RejectOnce => Some(locale.text("拒绝一次")),
+        PermissionOptionKind::RejectAlways => Some(locale.text("始终拒绝")),
         PermissionOptionKind::Other => {
             let name = name.trim();
             (!name.is_empty()).then(|| name.to_string())

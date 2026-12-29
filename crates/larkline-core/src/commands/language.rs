@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use larkline_i18n::{DisplayLocale, t};
+use larkline_i18n::{DisplayLocale, Localizer};
 use serde_json::json;
 
 use crate::commands::{CommandEffect, CommandOutcome};
@@ -11,46 +11,44 @@ use larkline_contract::model::action::CardActionContext;
 use larkline_contract::presentation::cards::{PanelCardButton, PanelCardInput};
 use larkline_kernel::domain::message::InboundMessage;
 
-async fn language_body(bridge: &Arc<CoreRuntime>, scope: &str) -> (DisplayLocale, String) {
-    let (effective, profile_default, source) = bridge.display_locale_source(scope).await;
-    let source_label = match source {
-        "scope" => t(effective, "language.source_scope", &[]),
-        "profile" => t(effective, "language.source_profile", &[]),
-        _ => t(effective, "language.source_default", &[]),
+/// Resolve the scope once at the command / message boundary and render the
+/// language summary with that localizer.
+async fn language_snapshot(bridge: &Arc<CoreRuntime>, scope: &str) -> (Localizer, String) {
+    let resolution = bridge.locale_for_scope(scope).await;
+    let localizer = resolution.localizer;
+    let source_label = match resolution.source {
+        crate::locale::LocaleSource::Scope => localizer.t("language.source_scope", &[]),
+        crate::locale::LocaleSource::Profile => localizer.t("language.source_profile", &[]),
     };
     let body = format!(
         "{}\n{}\n{}\n{}\n{}",
-        t(
-            effective,
-            "language.current",
-            &[("locale", effective.native_name())]
-        ),
-        t(
-            effective,
+        localizer.t("language.current", &[("locale", localizer.native_name())]),
+        localizer.t(
             "language.profile_default",
-            &[("locale", profile_default.native_name())]
+            &[("locale", resolution.profile_default.native_name())]
         ),
-        t(effective, "language.source", &[("source", &source_label)]),
-        t(effective, "language.hint", &[]),
-        t(effective, "language.usage", &[]),
+        localizer.t("language.source", &[("source", &source_label)]),
+        localizer.t("language.hint", &[]),
+        localizer.t("language.usage", &[]),
     );
-    (effective, body)
+    (localizer, body)
 }
 
-async fn language_card(
+fn language_card(
     bridge: &Arc<CoreRuntime>,
     scope: &str,
+    localizer: Localizer,
+    body: &str,
 ) -> larkline_kernel::domain::card::RenderedCard {
-    let (effective, body) = language_body(bridge, scope).await;
-    let title = t(effective, "language.title", &[]);
+    let title = localizer.t("language.title", &[]);
     let buttons = ["zh", "en", "reset"]
         .into_iter()
         .map(|code| {
             let action = format!("lang:{code}");
             let label = match code {
-                "zh" => t(effective, "language.button_zh", &[]),
-                "en" => t(effective, "language.button_en", &[]),
-                _ => t(effective, "language.button_reset", &[]),
+                "zh" => localizer.t("language.button_zh", &[]),
+                "en" => localizer.t("language.button_en", &[]),
+                _ => localizer.t("language.button_reset", &[]),
             };
             let token = bridge.callback_token_for(scope, &action);
             let value = json!({
@@ -60,17 +58,17 @@ async fn language_card(
                 "token": token,
             });
             let kind = match code {
-                "zh" if effective == DisplayLocale::Zh => "primary",
-                "en" if effective == DisplayLocale::En => "primary",
+                "zh" if localizer.locale() == DisplayLocale::Zh => "primary",
+                "en" if localizer.locale() == DisplayLocale::En => "primary",
                 _ => "default",
             };
             PanelCardButton::new(label, value, kind)
         })
         .collect::<Vec<_>>();
     bridge.cards.panel_card(&PanelCardInput {
-        locale: effective,
+        locale: localizer,
         title: &title,
-        markdown: &body,
+        markdown: body,
         buttons: &buttons,
     })
 }
@@ -81,11 +79,11 @@ pub(crate) async fn handle(
     args: &str,
 ) -> CommandOutcome {
     let scope = scope_key(message);
-    let (effective, _profile_default, _source) = bridge.display_locale_source(&scope).await;
+    let (localizer, body) = language_snapshot(bridge, &scope).await;
     let trimmed = args.trim();
     if trimmed.is_empty() {
-        let (_, body) = language_body(bridge, &scope).await;
-        return CommandOutcome::reply(body).with_card(language_card(bridge, &scope).await);
+        return CommandOutcome::reply(body.clone())
+            .with_card(language_card(bridge, &scope, localizer, &body));
     }
 
     let locale_change =
@@ -95,7 +93,7 @@ pub(crate) async fn handle(
             DisplayLocale::parse(trimmed).map(Some)
         };
     let Some(locale_change) = locale_change else {
-        return CommandOutcome::reply(t(effective, "language.invalid", &[("value", trimmed)]));
+        return CommandOutcome::reply(localizer.t("language.invalid", &[("value", trimmed)]));
     };
 
     if let Err(error) = super::update_scope_settings(bridge, &scope, |settings| {
@@ -103,34 +101,27 @@ pub(crate) async fn handle(
     })
     .await
     {
-        return CommandOutcome::reply(t(effective, "language.invalid", &[("value", &error)]));
+        return CommandOutcome::reply(localizer.t("language.invalid", &[("value", &error)]));
     }
-    let locale = bridge.display_locale_for_scope(&scope).await;
-    let (status, effect) = match locale_change {
+    let (localizer, body) = language_snapshot(bridge, &scope).await;
+    let (status, locale) = match locale_change {
         Some(locale) => (
-            t(
-                locale,
-                "language.updated",
-                &[("locale", locale.native_name())],
-            ),
-            CommandEffect::LanguageChanged {
-                scope: scope.clone(),
-                locale,
-            },
+            localizer.t("language.updated", &[("locale", localizer.native_name())]),
+            locale,
         ),
         None => (
-            t(
-                locale,
-                "language.reset",
-                &[("locale", locale.native_name())],
-            ),
-            CommandEffect::LanguageChanged {
-                scope: scope.clone(),
-                locale,
-            },
+            localizer.t("language.reset", &[("locale", localizer.native_name())]),
+            localizer.locale(),
         ),
     };
-    CommandOutcome::applied(status, effect).with_card(language_card(bridge, &scope).await)
+    CommandOutcome::applied(
+        status,
+        CommandEffect::LanguageChanged {
+            scope: scope.clone(),
+            locale,
+        },
+    )
+    .with_card(language_card(bridge, &scope, localizer, &body))
 }
 
 pub(crate) async fn handle_card_action(
@@ -150,11 +141,11 @@ pub(crate) async fn handle_card_action(
     })
     .await
     {
-        let locale = bridge.display_locale_for_scope(scope).await;
-        return Some(t(locale, "language.invalid", &[("value", &error)]));
+        let localizer = bridge.localizer_for_scope(scope).await;
+        return Some(localizer.t("language.invalid", &[("value", &error)]));
     }
-    let locale = bridge.display_locale_for_scope(scope).await;
-    let card = language_card(bridge, scope).await;
+    let (localizer, body) = language_snapshot(bridge, scope).await;
+    let card = language_card(bridge, scope, localizer, &body);
     let updated = if let Some(message_id) = card_context
         .and_then(|context| context.open_message_id.as_deref())
         .filter(|id| !id.is_empty())
@@ -172,15 +163,22 @@ pub(crate) async fn handle_card_action(
         let _ = crate::reply::send_card(&*bridge.transport, scope, chat_id, None, &card).await;
     }
     Some(match locale_change {
-        Some(locale) => t(
-            locale,
-            "language.updated",
-            &[("locale", locale.native_name())],
-        ),
-        None => t(
-            locale,
-            "language.reset",
-            &[("locale", locale.native_name())],
-        ),
+        Some(_) => localizer.t("language.updated", &[("locale", localizer.native_name())]),
+        None => localizer.t("language.reset", &[("locale", localizer.native_name())]),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locale_effect_preserves_concrete_locale() {
+        let localizer = Localizer::en();
+        assert_eq!(localizer.locale(), DisplayLocale::En);
+        assert_eq!(
+            localizer.t("language.updated", &[("locale", "English")]),
+            "Display language set to English."
+        );
+    }
 }

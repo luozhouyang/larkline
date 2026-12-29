@@ -91,7 +91,7 @@ impl CoreRuntime {
         }
         .encode();
         let cancel_token = self.callback_tokens().sign(&wizard.scope, &cancel_action);
-        let locale = self.display_locale_for_scope(&wizard.scope).await;
+        let locale = self.localizer_for_scope(&wizard.scope).await;
         Ok(self
             .cards
             .new_session_step1_card(&NewSessionStep1CardInput {
@@ -212,7 +212,7 @@ impl CoreRuntime {
         }
         .encode();
         let cancel_token = self.callback_tokens().sign(&wizard.scope, &cancel_action);
-        let locale = self.display_locale_for_scope(&wizard.scope).await;
+        let locale = self.localizer_for_scope(&wizard.scope).await;
         Ok(self
             .cards
             .new_session_step2_card(&NewSessionStep2CardInput {
@@ -238,7 +238,7 @@ impl CoreRuntime {
         wizard: &PendingWizard,
         error: &str,
     ) -> RenderedCard {
-        let locale = self.display_locale_for_scope(&wizard.scope).await;
+        let locale = self.localizer_for_scope(&wizard.scope).await;
         let retry_action = WizardAction::Retry {
             request_id: wizard.request_id.clone(),
         }
@@ -275,7 +275,7 @@ impl CoreRuntime {
         created: &NewSessionCreated,
         error: &str,
     ) -> RenderedCard {
-        let locale = self.display_locale_for_scope(&created.chat_id).await;
+        let locale = self.localizer_for_scope(&created.chat_id).await;
         let cwd_text = created.cwd.to_string_lossy().to_string();
         let summary = NewSessionSummaryCardInput {
             locale,
@@ -298,7 +298,7 @@ impl CoreRuntime {
         &self,
         created: &NewSessionCreated,
     ) -> RenderedCard {
-        let locale = self.display_locale_for_scope(&created.chat_id).await;
+        let locale = self.localizer_for_scope(&created.chat_id).await;
         let cwd_text = created.cwd.to_string_lossy().to_string();
         let summary = NewSessionSummaryCardInput {
             locale,
@@ -383,10 +383,10 @@ impl CoreRuntime {
             .new_session_broker()
             .mark_failed(&wizard.request_id, error.clone())
             .unwrap_or_else(|| wizard.clone());
-        let text = larkline_i18n::translate_text(
-            self.display_locale_for_scope(&updated.scope).await,
-            &format!("❌ 创建会话失败：{error}"),
-        );
+        let text = self
+            .localizer_for_scope(&updated.scope)
+            .await
+            .text(&format!("❌ 创建会话失败：{error}"));
         if let Err(send_error) = reply::send_text(
             &*self.transport,
             &updated.scope,
@@ -827,7 +827,7 @@ impl CoreRuntime {
             .cancel(request_id, operator, scope, &snapshot.chat_id)
         {
             Ok(removed) => {
-                let locale = self.display_locale_for_scope(&removed.scope).await;
+                let locale = self.localizer_for_scope(&removed.scope).await;
                 let card = self
                     .cards
                     .new_session_cancelled_card(locale, "未创建任何会话，也未写入设置。");
@@ -916,10 +916,10 @@ impl CoreRuntime {
                         wizard.error = Some(error.clone());
                         wizard
                     });
-                let text = larkline_i18n::translate_text(
-                    self.display_locale_for_scope(&updated.scope).await,
-                    &format!("⚠️ {error}"),
-                );
+                let text = self
+                    .localizer_for_scope(&updated.scope)
+                    .await
+                    .text(&format!("⚠️ {error}"));
                 if let Err(send_error) = reply::send_text(
                     &*self.transport,
                     &updated.scope,

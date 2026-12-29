@@ -240,12 +240,7 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
         channel.rest().base_url().to_string(),
     )));
 
-    let connecting = match locale {
-        larkline_i18n::DisplayLocale::Zh => "正在连接飞书长连接…（Ctrl-C 停止）",
-        larkline_i18n::DisplayLocale::En => {
-            "connecting to the Feishu long connection… (ctrl-c to stop)"
-        }
-    };
+    let connecting = larkline_i18n::Localizer::new(locale).t("cli.connecting", &[]);
     println!("\n{connecting}");
     let handler = {
         let runtime = Arc::clone(&runtime);

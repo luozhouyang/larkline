@@ -94,6 +94,7 @@ impl CoreRuntime {
             Arc::clone(&deps.worktrees),
             larkline_kernel::domain::ids::ProfileId::new(&deps.profile_name),
         ));
+        let locale_service = crate::locale::LocaleService::new(Arc::clone(&deps.scope_settings));
         let live_profile = deps.profile.clone();
         let profile_name = deps.profile_name.clone();
         let persisted_task_groups = deps
@@ -138,6 +139,7 @@ impl CoreRuntime {
             workspaces: deps.workspaces,
             projects: deps.projects,
             scope_settings: deps.scope_settings,
+            locale_service,
             agent_registry: deps.agent_registry,
             task_executor,
             task_groups: StdMutex::new(persisted_task_groups),
@@ -773,45 +775,26 @@ impl CoreRuntime {
 
     /// Display language configured as the profile default.
     pub fn profile_display_locale(&self) -> larkline_i18n::DisplayLocale {
-        self.live_profile().display_locale()
+        lock(&self.live_profile).display_locale()
     }
 
-    /// Effective display language for one scope: the scope override wins over
-    /// the profile default, which in turn defaults to Chinese.
-    pub async fn display_locale_for_scope(&self, scope: &str) -> larkline_i18n::DisplayLocale {
-        match self.scope_settings_store().get(scope).await {
-            Ok(Some(settings)) => settings
-                .display_locale
-                .unwrap_or_else(|| self.profile_display_locale()),
-            Ok(None) => self.profile_display_locale(),
-            Err(error) => {
-                tracing::warn!(%error, scope, "cannot load display locale; using profile default");
-                self.profile_display_locale()
-            }
-        }
+    /// Resolve the latest display language and source for one scope.
+    ///
+    /// Call this once at a command / card-render boundary and pass the returned
+    /// [`Localizer`](larkline_i18n::Localizer) through the rendering pipeline.
+    pub async fn locale_for_scope(&self, scope: &str) -> crate::locale::LocaleResolution {
+        self.locale_service
+            .resolve(scope, self.profile_display_locale())
+            .await
     }
 
-    /// Where the effective display language for `scope` came from.
-    pub async fn display_locale_source(
-        &self,
-        scope: &str,
-    ) -> (
-        larkline_i18n::DisplayLocale,
-        larkline_i18n::DisplayLocale,
-        &'static str,
-    ) {
-        let profile_default = self.profile_display_locale();
-        match self.scope_settings_store().get(scope).await {
-            Ok(Some(settings)) => {
-                if let Some(locale) = settings.display_locale {
-                    (locale, profile_default, "scope")
-                } else {
-                    (profile_default, profile_default, "profile")
-                }
-            }
-            Ok(None) => (profile_default, profile_default, "profile"),
-            Err(_) => (profile_default, profile_default, "profile"),
-        }
+    /// Resolved localizer for rendering text or cards for one scope.
+    ///
+    /// Resolve this once at a command or card-render boundary. The scope
+    /// settings repository is in-memory, so every call sees the latest
+    /// `/lang` / profile setting without stale cache state.
+    pub async fn localizer_for_scope(&self, scope: &str) -> larkline_i18n::Localizer {
+        self.locale_for_scope(scope).await.localizer
     }
 
     /// Idle watchdog for a run scope, in minutes.
@@ -1042,8 +1025,8 @@ impl CoreRuntime {
         }
 
         if let Some(outcome) = self.handle_command(&message, &text).await {
-            let locale = self.display_locale_for_scope(&scope).await;
-            let localized_reply = larkline_i18n::translate_text(locale, &outcome.reply);
+            let locale = self.localizer_for_scope(&scope).await;
+            let localized_reply = locale.text(&outcome.reply);
             // Boundary/location commands bypass the debounce queue and drop
             // anything waiting for this scope (TS: `pending.cancel(scope)`).
             // Non-interrupting `/session show|model|effort` keep queued
@@ -1070,10 +1053,7 @@ impl CoreRuntime {
                 // validation errors stay plain text so the caller sees the
                 // parser error immediately.
                 None if command != "/new" && !localized_reply.trim().is_empty() => {
-                    let title = larkline_i18n::translate_text(
-                        locale,
-                        crate::commands::command_card_title(command),
-                    );
+                    let title = locale.text(crate::commands::command_card_title(command));
                     let input = larkline_contract::presentation::cards::CommandCardInput {
                         command,
                         title: &title,

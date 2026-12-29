@@ -180,7 +180,7 @@ async fn bind_session(bridge: &Arc<TestBridge>, agent: AgentKind, id: &str) {
 
 #[test]
 fn help_lists_expanded_commands() {
-    let input = crate::commands::help::help_card_input(larkline_i18n::DisplayLocale::Zh);
+    let input = crate::commands::help::help_card_input(larkline_i18n::Localizer::zh());
     let commands: Vec<&str> = input
         .sections
         .iter()

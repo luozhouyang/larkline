@@ -528,8 +528,8 @@ pub fn resolve_summary_target(
 }
 
 /// `**会议纪要 · <title>**\n\n<answer>` — the IM summary body.
-pub fn format_summary(title: &str, answer: &str, locale: larkline_i18n::DisplayLocale) -> String {
-    let header = larkline_i18n::translate_text(locale, "**会议纪要");
+pub fn format_summary(title: &str, answer: &str, locale: larkline_i18n::Localizer) -> String {
+    let header = locale.text("**会议纪要");
     format!("{header} · {title}**\n\n{answer}")
 }
 

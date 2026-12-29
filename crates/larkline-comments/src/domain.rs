@@ -641,19 +641,17 @@ pub struct CommentAgentOutcome {
 pub fn comment_reply_text(
     outcome: &CommentAgentOutcome,
     agent_label: &str,
-    locale: larkline_i18n::DisplayLocale,
+    locale: larkline_i18n::Localizer,
 ) -> String {
     if outcome.timed_out {
-        return larkline_i18n::translate_text(locale, "本次评论任务已超时，请重新 @ 我。");
+        return locale.text("本次评论任务已超时，请重新 @ 我。");
     }
     let mut text = match outcome.error.as_deref() {
-        Some(error) => {
-            larkline_i18n::translate_text(locale, &format!("⚠️ {agent_label} 报错：{error}"))
-        }
+        Some(error) => locale.text(&format!("⚠️ {agent_label} 报错：{error}")),
         None => strip_markdown(outcome.answer.trim()),
     };
     if text.trim().is_empty() {
-        text = larkline_i18n::translate_text(locale, "（无回复内容）");
+        text = locale.text("（无回复内容）");
     }
     if text.chars().count() > REPLY_MAX_CHARS {
         let mut capped: String = text.chars().take(REPLY_MAX_CHARS - 1).collect();

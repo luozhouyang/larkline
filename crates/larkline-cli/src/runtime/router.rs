@@ -55,9 +55,9 @@ impl Runtime {
         let profile = self.core.live_profile();
         let config = larkline_meeting::domain::config_from_profile(&profile);
         let scope = larkline_core::run::scope_key(message);
-        let locale = self.core.display_locale_for_scope(&scope).await;
+        let locale = self.core.localizer_for_scope(&scope).await;
         if !config.enabled {
-            return larkline_i18n::translate_text(locale, MEETING_DISABLED_REPLY);
+            return locale.text(MEETING_DISABLED_REPLY);
         }
         let sender = if message.sender.open_id.is_empty() {
             message.sender_id.0.as_str()
@@ -66,10 +66,10 @@ impl Runtime {
         };
         if !self.core.can_run_admin_command(sender).await {
             tracing::info!(command = "/meeting", "admin-deny");
-            return larkline_i18n::translate_text(locale, MEETING_DENIED_REPLY);
+            return locale.text(MEETING_DENIED_REPLY);
         }
         if !self.start_meeting() {
-            return larkline_i18n::translate_text(locale, MEETING_NOT_READY_REPLY);
+            return locale.text(MEETING_NOT_READY_REPLY);
         }
         let text = message.text.trim();
         let command = text.split_whitespace().next().unwrap_or_default();

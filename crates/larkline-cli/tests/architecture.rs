@@ -451,3 +451,45 @@ fn kernel_source_does_not_reference_adapters_or_io() {
         }
     }
 }
+
+#[test]
+fn renderers_resolve_localizer_at_boundaries_not_raw_locale_helpers() {
+    let root = crate_dir("..").join("crates");
+    for crate_name in [
+        "larkline-core",
+        "larkline-contract",
+        "larkline-lark",
+        "larkline-comments",
+        "larkline-meeting",
+        "larkline-cli",
+    ] {
+        let mut stack = vec![crate_dir(crate_name).join("src")];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let text = fs::read_to_string(&path).unwrap();
+                for banned in [
+                    "larkline_i18n::translate_text(",
+                    "translate_text(",
+                    "larkline_i18n::t(",
+                    "display_locale_for_scope(",
+                ] {
+                    assert!(
+                        !text.contains(banned),
+                        "{} uses raw locale helper `{banned}`; resolve a Localizer at the boundary instead",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+    assert!(root.exists());
+}

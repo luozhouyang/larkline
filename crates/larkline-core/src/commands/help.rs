@@ -4,7 +4,7 @@
 //! renderer show compact collapsible sections instead of a single long text
 //! wall, while the plain-text fallback stays short.
 
-use larkline_i18n::{DisplayLocale, translate_text};
+use larkline_i18n::Localizer;
 
 use larkline_contract::presentation::cards::{HelpCardEntry, HelpCardInput, HelpCardSection};
 
@@ -17,7 +17,7 @@ fn entry(command: &str, usage: &str, description: &str) -> HelpCardEntry {
 }
 
 /// Structured command reference used by `/help`.
-pub(crate) fn help_card_input(locale: DisplayLocale) -> HelpCardInput {
+pub(crate) fn help_card_input(locale: Localizer) -> HelpCardInput {
     let mut input = HelpCardInput {
         title: "Larkline 命令帮助".to_string(),
         subtitle: "点击分类展开或收起。群聊中请使用 `@机器人 /命令`；管理类命令需要管理员权限。"
@@ -123,19 +123,17 @@ pub(crate) fn help_card_input(locale: DisplayLocale) -> HelpCardInput {
         ],
         locale,
     };
-    if locale != DisplayLocale::Zh {
-        input.title = translate_text(locale, &input.title);
-        input.subtitle = translate_text(locale, &input.subtitle);
-        for section in &mut input.sections {
-            section.title = translate_text(locale, &section.title);
-            for entry in &mut section.entries {
-                entry.description = translate_text(locale, &entry.description);
-                entry.usage = translate_text(locale, &entry.usage);
-            }
+    input.title = locale.text(&input.title);
+    input.subtitle = locale.text(&input.subtitle);
+    for section in &mut input.sections {
+        section.title = locale.text(&section.title);
+        for entry in &mut section.entries {
+            entry.description = locale.text(&entry.description);
+            entry.usage = locale.text(&entry.usage);
         }
-        for note in &mut input.notes {
-            *note = translate_text(locale, note);
-        }
+    }
+    for note in &mut input.notes {
+        *note = locale.text(note);
     }
     input
 }

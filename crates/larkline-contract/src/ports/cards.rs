@@ -1,6 +1,6 @@
 //! Semantic card renderer port implemented by platform adapters.
 
-use larkline_i18n::DisplayLocale;
+use larkline_i18n::Localizer;
 use larkline_kernel::domain::card::RenderedCard;
 
 use crate::model::view_model::ConversationView;
@@ -23,16 +23,12 @@ pub trait CardRenderer: Send + Sync {
         options: &CardRenderOptions,
     ) -> RenderedCard;
     fn permission_card(&self, input: &PermissionCardInput<'_>) -> RenderedCard;
-    fn permission_decided_card(
-        &self,
-        locale: DisplayLocale,
-        title: &str,
-        status: &str,
-    ) -> RenderedCard;
+    fn permission_decided_card(&self, locale: Localizer, title: &str, status: &str)
+    -> RenderedCard;
     fn question_card(&self, input: &QuestionCardInput<'_>) -> RenderedCard;
     fn question_decided_card(
         &self,
-        locale: DisplayLocale,
+        locale: Localizer,
         status: &str,
         answers: &[(String, String)],
     ) -> RenderedCard;
@@ -46,7 +42,7 @@ pub trait CardRenderer: Send + Sync {
         error: &str,
     ) -> RenderedCard;
     fn new_session_welcome_card(&self, input: &NewSessionSummaryCardInput<'_>) -> RenderedCard;
-    fn new_session_cancelled_card(&self, locale: DisplayLocale, message: &str) -> RenderedCard;
+    fn new_session_cancelled_card(&self, locale: Localizer, message: &str) -> RenderedCard;
     fn panel_card(&self, input: &PanelCardInput<'_>) -> RenderedCard;
 
     /// Render an ordinary command reply as a consistent result card.

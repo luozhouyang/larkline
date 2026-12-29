@@ -101,12 +101,12 @@ fn render_tool_card(
     status: &str,
     body: &str,
     running: bool,
-    locale: larkline_i18n::DisplayLocale,
+    locale: larkline_i18n::Localizer,
 ) -> larkline_kernel::domain::card::RenderedCard {
-    let status = larkline_i18n::translate_text(locale, status);
+    let status = locale.text(status);
     let mut markdown = format!(
         "**{kind}** `{display}`\n{}：{status}\n",
-        larkline_i18n::translate_text(locale, "状态")
+        locale.text("状态")
     );
     if !body.trim().is_empty() {
         markdown.push_str("```\n");
@@ -184,7 +184,7 @@ pub(super) async fn handle_tool_command(
     let chat_id = message.chat_id.0.clone();
     let source = message.message_id.0.clone();
     let kind = kind.to_string();
-    let locale = bridge.display_locale_for_scope(&scope).await;
+    let locale = bridge.localizer_for_scope(&scope).await;
     let initial = render_tool_card(
         &cards,
         &tokens,

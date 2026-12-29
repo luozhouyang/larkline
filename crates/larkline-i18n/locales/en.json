@@ -1276,5 +1276,6 @@
   "🧹 代码检查": "🧹 Lint",
   "🧹 会话已清理": "🧹 Session cleared",
   "🧾 Diff 摘要": "🧾 Diff summary",
-  "🩺 自检结果": "🩺 Diagnostics"
+  "🩺 自检结果": "🩺 Diagnostics",
+  "cli.connecting": "connecting to the Feishu long connection… (ctrl-c to stop)"
 }

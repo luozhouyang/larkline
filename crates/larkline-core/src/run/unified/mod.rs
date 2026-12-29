@@ -134,7 +134,7 @@ impl CoreRuntime {
                     .last()
                     .map(|message| message.text.clone())
                     .unwrap_or_default(),
-                locale: self.display_locale_for_scope(&scope).await,
+                locale: self.localizer_for_scope(&scope).await,
             },
         );
         if let Some(run) = cot.as_mut()
@@ -714,10 +714,9 @@ impl CoreRuntime {
                     &scope,
                     &chat_id,
                     Some(&last_message_id),
-                    larkline_i18n::translate_text(
-                        self.display_locale_for_scope(&scope).await,
-                        COT_DEGRADED_NOTICE,
-                    ),
+                    self.localizer_for_scope(&scope)
+                        .await
+                        .text(COT_DEGRADED_NOTICE),
                 )
                 .await;
             }
@@ -845,7 +844,7 @@ impl CoreRuntime {
             profile.agent_kind.display_name(),
             cwd_display(cwd)
         );
-        let locale = self.display_locale_for_scope(scope).await;
+        let locale = self.localizer_for_scope(scope).await;
         let card = self.cards.permission_card(&PermissionCardInput {
             locale,
             scope,
@@ -984,7 +983,7 @@ impl CoreRuntime {
             return Err(anyhow::anyhow!("{error}"));
         }
         durable_run.set_tracked_status(TurnStatus::WaitingForUserInput);
-        let locale = self.display_locale_for_scope(scope).await;
+        let locale = self.localizer_for_scope(scope).await;
         let mut selected: Vec<Vec<usize>> = vec![Vec::new(); request.questions.len()];
         let option_actions: Vec<Vec<(String, String)>> = request
             .questions
@@ -1205,7 +1204,7 @@ impl CoreRuntime {
         profile: &ProfileConfig,
         view: &ConversationView,
         started: Instant,
-        locale: larkline_i18n::DisplayLocale,
+        locale: larkline_i18n::Localizer,
     ) -> String {
         let status = match view.status {
             larkline_contract::model::view_model::ConversationStatus::Running => "⏳ 正在生成",
@@ -1243,7 +1242,7 @@ impl CoreRuntime {
         if let Some(output_tokens) = view.usage.output_tokens {
             parts.push(format!("输出：{output_tokens} tokens"));
         }
-        larkline_i18n::translate_text(locale, &parts.join(" · "))
+        locale.text(&parts.join(" · "))
     }
 
     fn markdown_card_options(
@@ -1251,7 +1250,7 @@ impl CoreRuntime {
         view: &ConversationView,
         started: Instant,
         stop: Option<(&str, &str)>,
-        locale: larkline_i18n::DisplayLocale,
+        locale: larkline_i18n::Localizer,
     ) -> CardRenderOptions {
         CardRenderOptions {
             show_reasoning: card_reasoning(profile),
@@ -1284,7 +1283,7 @@ impl CoreRuntime {
         stop: Option<(&str, &str)>,
         paused: bool,
     ) -> RenderedCard {
-        let locale = self.display_locale_for_scope(scope).await;
+        let locale = self.localizer_for_scope(scope).await;
         match format {
             CardFormat::Markdown => self.cards.render_markdown_card(
                 view,
@@ -1300,10 +1299,8 @@ impl CoreRuntime {
                     stop_value: stop.map(Self::stop_callback_value),
                     answer_element_id: Some(STREAMING_ELEMENT_ID.to_string()),
                     max_bytes: 0,
-                    summary_override: paused
-                        .then_some(larkline_i18n::translate_text(locale, "已暂停更新")),
-                    trailing_note: paused
-                        .then(|| larkline_i18n::translate_text(locale, STREAM_PAUSED_NOTE)),
+                    summary_override: paused.then_some(locale.text("已暂停更新")),
+                    trailing_note: paused.then(|| locale.text(STREAM_PAUSED_NOTE)),
                 };
                 let _ = scope;
                 self.cards.render_conversation_card(view, &options)
@@ -1357,7 +1354,7 @@ impl CoreRuntime {
         started: Instant,
         paused: bool,
     ) -> serde_json::Value {
-        let locale = self.display_locale_for_scope(scope).await;
+        let locale = self.localizer_for_scope(scope).await;
         match reply_mode {
             MessageReplyMode::Text => serde_json::json!({
                 "kind": "text",
@@ -1516,7 +1513,7 @@ impl CoreRuntime {
             }
         }
         // Fallback to direct delivery only if durable enqueue failed.
-        let locale = self.display_locale_for_scope(scope).await;
+        let locale = self.localizer_for_scope(scope).await;
         match reply_mode {
             MessageReplyMode::Text => reply::send_text(
                 &*self.transport,

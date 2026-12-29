@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use larkline_contract::model::settings::EffectiveSessionSettings;
 use larkline_contract::ports::agent::{AgentError, HeadlessAgentOutcome, HeadlessAgentRequest};
 use larkline_core::run::RunLimiter;
-use larkline_i18n::DisplayLocale;
+use larkline_i18n::Localizer;
 use larkline_kernel::config::AgentKind;
 
 use crate::domain::{MeetingActivityItem, MeetingConfig};
@@ -94,8 +94,8 @@ pub struct ImReplyTarget<'a> {
 /// Runtime services a meeting manager needs from the composition root.
 #[async_trait]
 pub trait MeetingHost: Send + Sync {
-    async fn display_locale(&self, _scope: &str) -> DisplayLocale {
-        DisplayLocale::Zh
+    async fn localizer(&self, _scope: &str) -> Localizer {
+        Localizer::default()
     }
     async fn headless_settings(&self, scope: &str) -> EffectiveSessionSettings;
     fn profile_name(&self) -> String;

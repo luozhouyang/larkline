@@ -65,8 +65,8 @@ pub(super) async fn handle_project(
     let mut lines = vec![format!("📁 项目上下文：`{}`", effective.cwd.display())];
     lines.extend(project_status_lines(&effective.cwd).await);
     let reply = lines.join("\n");
-    let locale = bridge.display_locale_for_scope(&scope).await;
-    let localized = larkline_i18n::translate_text(locale, &reply);
+    let locale = bridge.localizer_for_scope(&scope).await;
+    let localized = locale.text(&reply);
     let card = bridge.cards.panel_card(&PanelCardInput {
         locale,
         title: "项目上下文",
@@ -81,7 +81,7 @@ pub(super) async fn handle_diff(
     message: &InboundMessage,
 ) -> CommandOutcome {
     let scope = scope_key(message);
-    let locale = bridge.display_locale_for_scope(&scope).await;
+    let locale = bridge.localizer_for_scope(&scope).await;
     let effective = bridge.resolve_effective_settings(&scope, false).await;
     let cwd = effective.cwd;
     let branch = git_output(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
@@ -114,16 +114,13 @@ pub(super) async fn handle_diff(
         lines.push(format!("```\n{cached}\n```"));
     }
     if diff.trim().is_empty() {
-        lines.push(larkline_i18n::translate_text(locale, "没有未暂存的 diff。"));
+        lines.push(locale.text("没有未暂存的 diff。"));
     } else {
         let (shown, truncated) = truncate_output(&diff, DIFF_LIMIT);
         lines.push("diff:".to_string());
         lines.push(format!("```diff\n{shown}\n```"));
         if truncated {
-            lines.push(larkline_i18n::translate_text(
-                locale,
-                "（diff 较长，已截断；完整内容请在工作机运行 `git diff`。）",
-            ));
+            lines.push(locale.text("（diff 较长，已截断；完整内容请在工作机运行 `git diff`。）"));
         }
     }
     if !diff.trim().is_empty() {

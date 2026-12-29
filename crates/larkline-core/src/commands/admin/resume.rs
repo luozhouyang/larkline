@@ -257,9 +257,9 @@ fn render_resume_card(
     bridge: &Arc<CoreRuntime>,
     reply: &str,
     buttons: &[larkline_contract::presentation::cards::PanelCardButton],
-    locale: larkline_i18n::DisplayLocale,
+    locale: larkline_i18n::Localizer,
 ) -> larkline_kernel::domain::card::RenderedCard {
-    let localized = larkline_i18n::translate_text(locale, reply);
+    let localized = locale.text(reply);
     bridge
         .cards
         .panel_card(&larkline_contract::presentation::cards::PanelCardInput {
@@ -413,7 +413,7 @@ fn resume_list_outcome(
     bridge: &Arc<CoreRuntime>,
     reply: String,
     buttons: Vec<larkline_contract::presentation::cards::PanelCardButton>,
-    locale: larkline_i18n::DisplayLocale,
+    locale: larkline_i18n::Localizer,
 ) -> CommandOutcome {
     let card = render_resume_card(bridge, &reply, &buttons, locale);
     CommandOutcome::reply(reply).with_card(card)
@@ -436,7 +436,7 @@ async fn list_resume_filtered(
     query: Option<&str>,
 ) -> CommandOutcome {
     let scope = scope_key(message);
-    let locale = bridge.display_locale_for_scope(&scope).await;
+    let locale = bridge.localizer_for_scope(&scope).await;
     let (reply, buttons) = build_resume_page_filtered(bridge, &scope, limit, page, query).await;
     resume_list_outcome(bridge, reply, buttons, locale)
 }
@@ -504,7 +504,7 @@ impl CoreRuntime {
         if !self.tokens.verify(scope, action_name, token) {
             return None;
         }
-        let locale = self.display_locale_for_scope(scope).await;
+        let locale = self.localizer_for_scope(scope).await;
         match action_name {
             "resume_page" => {
                 let page = value

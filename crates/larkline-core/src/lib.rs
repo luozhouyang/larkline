@@ -10,6 +10,7 @@ pub mod cot;
 pub mod durable_runtime;
 pub mod events;
 pub mod keepalive;
+pub mod locale;
 pub mod metrics;
 pub mod new_session;
 pub mod outbox;

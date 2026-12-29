@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use larkline_contract::model::settings::EffectiveSessionSettings;
 use larkline_contract::ports::agent::{AgentError, HeadlessAgentOutcome, HeadlessAgentRequest};
 use larkline_core::run::RunLimiter;
-use larkline_i18n::DisplayLocale;
+use larkline_i18n::Localizer;
 use larkline_kernel::config::{AgentKind, ProfileConfig};
 
 use crate::domain::{Comment, CommentRef};
@@ -77,8 +77,8 @@ pub trait CommentGateway: Send + Sync {
 
 #[async_trait]
 pub trait CommentHost: Send + Sync {
-    async fn display_locale(&self, _scope: &str) -> DisplayLocale {
-        DisplayLocale::Zh
+    async fn localizer(&self, _scope: &str) -> Localizer {
+        Localizer::default()
     }
     fn live_profile(&self) -> ProfileConfig;
     fn profile_name(&self) -> String;
