@@ -2,10 +2,10 @@
 
 use std::path::PathBuf;
 
-use larkline_core::AgentKind;
-use larkline_core::domain::AgentCapabilities;
-use larkline_core::domain::ProviderId;
-use larkline_core::domain::runtime::{AgentTransport, ProviderDescriptor};
+use larkline_kernel::config::AgentKind;
+use larkline_kernel::domain::AgentCapabilities;
+use larkline_kernel::domain::ProviderId;
+use larkline_kernel::domain::runtime::{AgentTransport, ProviderDescriptor};
 
 use crate::native::codex::{
     CODEX_PROVIDER_ID, CodexNativeConfig, CodexNativeDriver, CodexNativeMode, codex_capabilities,

@@ -607,7 +607,7 @@ async fn ws_save_collision_and_remove_ownership_checks() {
 
 #[tokio::test]
 async fn resume_list_and_use_work_for_opencode_history() {
-    use crate::domain::action::{
+    use larkline_contract::model::action::{
         CardActionContext, CardActionEvent, CardActionOperator, CardActionPayload,
     };
     let root = tempfile::tempdir().unwrap();
@@ -933,10 +933,10 @@ async fn session_show_model_validation_and_doctor_expose_dynamic_options_and_run
 #[tokio::test]
 async fn maintenance_cleanup_updates_status_metrics_and_doctor() {
     use crate::application::retention::DurableCleanupPolicy;
-    use crate::domain::durable::OutboxEntry;
-    use crate::domain::durable::OutboxStatus;
-    use crate::ports::durable::OutboxRepository;
     use chrono::{Duration as ChronoDuration, Utc};
+    use larkline_contract::model::durable::OutboxEntry;
+    use larkline_contract::model::durable::OutboxStatus;
+    use larkline_contract::ports::durable::OutboxRepository;
     use larkline_kernel::domain::ProfileId;
 
     let root = tempfile::tempdir().unwrap();
@@ -1000,9 +1000,9 @@ async fn maintenance_cleanup_updates_status_metrics_and_doctor() {
 #[tokio::test]
 async fn maintenance_cleanup_batch_guard_skip_status_metrics_and_doctor() {
     use crate::application::retention::CleanupSkipReason;
-    use crate::domain::durable::{OutboxEntry, OutboxStatus};
-    use crate::ports::durable::OutboxRepository;
     use chrono::{Duration as ChronoDuration, Utc};
+    use larkline_contract::model::durable::{OutboxEntry, OutboxStatus};
+    use larkline_contract::ports::durable::OutboxRepository;
     use larkline_kernel::domain::ProfileId;
 
     let root = tempfile::tempdir().unwrap();

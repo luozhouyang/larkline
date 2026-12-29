@@ -11,14 +11,14 @@ use crate::application::commands::{CommandOutcome, handle};
 use crate::config::{Access, AgentKind, ProfileConfig, SecretInput, TenantBrand};
 use crate::domain::message::InboundMessage;
 use crate::domain::permission::{AccessMode, ClaudePermissionMode, RunPermissions};
-use crate::ports::agent::{
+use crate::test_support::{TestAgentAdapter, TestBridge};
+use larkline_contract::ports::agent::{
     AgentRuntimeSnapshot, AgentSessionSummary, SessionOperation, SessionOperationOutcome,
 };
-use crate::ports::agent_driver::{
+use larkline_contract::ports::agent_driver::{
     AgentDriver, AgentEventSink, AgentSessionHandle, ConfigSnapshot, DriverContext,
     ResumeSessionRequest, SendMessageRequest, SetConfigRequest, StartSessionRequest, TurnHandle,
 };
-use crate::test_support::{TestAgentAdapter, TestBridge};
 use larkline_kernel::domain::agent_event::{
     AgentEvent, AgentEventEnvelope, ContentBlock, UsageInfo,
 };

@@ -16,12 +16,12 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command as TokioCommand;
 
 use super::*;
-use crate::application::chat_task::ChatTaskGroup;
-use crate::application::presentation::cards::{PanelCardButton, PanelCardInput};
 use crate::application::task::SequentialTaskPlanner;
-use crate::ports::task::{
+use larkline_contract::model::ChatTaskGroup;
+use larkline_contract::ports::task::{
     AgentTaskRunner, AgentTaskState, AgentTaskStatus, TaskPlanRequest, TaskPlanner,
 };
+use larkline_contract::presentation::cards::{PanelCardButton, PanelCardInput};
 use larkline_kernel::domain::ids::{ProviderId, SessionId};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10 * 60);

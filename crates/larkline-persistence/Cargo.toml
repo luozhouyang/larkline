@@ -9,7 +9,7 @@ repository.workspace = true
 
 [dependencies]
 larkline-kernel = { path = "../larkline-kernel" }
-larkline-core = { path = "../larkline-core" }
+larkline-contract.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
@@ -30,4 +30,5 @@ hostname.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+larkline-core.workspace = true
 tempfile = "3"

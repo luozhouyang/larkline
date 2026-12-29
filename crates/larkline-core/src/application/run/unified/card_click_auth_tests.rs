@@ -1,14 +1,14 @@
 use super::*;
 use crate::config::{Access, AgentKind, ProfileConfig, ProfileMode, SecretInput, TenantBrand};
-use crate::domain::action::{
-    CardActionContext, CardActionEvent, CardActionOperator, CardActionPayload,
-};
-use crate::ports::callback::{
-    AGENT_CALLBACK_ACTION, CallbackAuthPort, CallbackExpected, CallbackPayload, CallbackRejection,
-};
-use crate::ports::owner::{OwnerDirectory, OwnerInfo};
 use crate::test_support::{FailingOwnerDirectory, TestBridge};
 use async_trait::async_trait;
+use larkline_contract::model::action::{
+    CardActionContext, CardActionEvent, CardActionOperator, CardActionPayload,
+};
+use larkline_contract::ports::callback::{
+    AGENT_CALLBACK_ACTION, CallbackAuthPort, CallbackExpected, CallbackPayload, CallbackRejection,
+};
+use larkline_contract::ports::owner::{OwnerDirectory, OwnerInfo};
 use serde_json::json;
 
 struct FixedOwner(Option<String>);

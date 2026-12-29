@@ -1,7 +1,7 @@
 use super::*;
 
 #[async_trait]
-impl larkline_core::ports::durable::DurableMaintenancePort for SqliteStore {
+impl larkline_contract::ports::durable::DurableMaintenancePort for SqliteStore {
     async fn cleanup_before(
         &self,
         session_cutoff: Option<DateTime<Utc>>,
@@ -10,7 +10,7 @@ impl larkline_core::ports::durable::DurableMaintenancePort for SqliteStore {
         operations_cutoff: Option<DateTime<Utc>>,
         delete_audit: bool,
         dry_run: bool,
-    ) -> Result<larkline_core::ports::durable::CleanupReport, RepositoryError> {
+    ) -> Result<larkline_contract::ports::durable::CleanupReport, RepositoryError> {
         let conn = self.lock_conn();
         super::super::maintenance::cleanup_before(
             &conn,
@@ -25,13 +25,13 @@ impl larkline_core::ports::durable::DurableMaintenancePort for SqliteStore {
 
     async fn verify_integrity(
         &self,
-    ) -> Result<larkline_core::ports::durable::IntegrityReport, RepositoryError> {
+    ) -> Result<larkline_contract::ports::durable::IntegrityReport, RepositoryError> {
         self.verify_integrity_sync()
     }
 
     async fn diagnostics(
         &self,
-    ) -> Result<larkline_core::ports::durable::MaintenanceDiagnostics, RepositoryError> {
+    ) -> Result<larkline_contract::ports::durable::MaintenanceDiagnostics, RepositoryError> {
         let conn = self.lock_conn();
         maintenance_diagnostics(&conn)
     }

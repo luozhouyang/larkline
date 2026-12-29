@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use crate::RestClient;
 use async_trait::async_trait;
-use larkline_core::ProfileConfig;
+use larkline_kernel::config::ProfileConfig;
 use tokio::sync::Mutex;
 
 /// How long a resolved owner (or a failed attempt) is trusted before the next
@@ -279,7 +279,7 @@ async fn lock<T>(mutex: &Mutex<T>) -> tokio::sync::MutexGuard<'_, T> {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use larkline_core::config::{Access, AgentKind};
+    use larkline_kernel::config::{Access, AgentKind};
     use serde_json::json;
 
     use async_trait::async_trait;

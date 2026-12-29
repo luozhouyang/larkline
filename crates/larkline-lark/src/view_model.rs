@@ -5,18 +5,18 @@
 //! CardKit 2.0 payloads; provider-native payloads, legacy run views and ACP
 //! wire types never enter the renderer.
 
-use larkline_core::application::presentation::{
-    CARD_MAX_BYTES, CardRenderOptions, MAX_CARD_TEXT_CHARS, conversation_summary,
-};
-use larkline_core::domain::redaction::redact_sensitive_text;
-use larkline_core::domain::text::mask_emails;
-use larkline_core::domain::view_model::{
+use larkline_contract::model::view_model::{
     ConversationStatus, ConversationView, InteractionView, MessagePart, ToolView, ToolViewStatus,
     UsageView,
+};
+use larkline_contract::presentation::{
+    CARD_MAX_BYTES, CardRenderOptions, MAX_CARD_TEXT_CHARS, conversation_summary,
 };
 use larkline_i18n::{DisplayLocale, localize_text};
 use larkline_kernel::domain::card::RenderedCard;
 use larkline_kernel::domain::interaction::{InteractionPayload, InteractionStatus};
+use larkline_kernel::domain::redaction::redact_sensitive_text;
+use larkline_kernel::domain::text::mask_emails;
 use larkline_kernel::domain::{ContentBlock, MessageRole};
 use serde_json::{Value, json};
 
@@ -891,7 +891,7 @@ pub fn has_visible_sections(view: &ConversationView) -> bool {
 mod tests {
     use super::*;
     use crate::streaming::STREAMING_ELEMENT_ID;
-    use larkline_core::domain::view_model::{
+    use larkline_contract::model::view_model::{
         ConversationStatus, ConversationView, MessageStatus, MessageView, ToolView, ToolViewStatus,
         UsageView,
     };
@@ -1324,7 +1324,7 @@ mod tests {
 #[cfg(test)]
 mod english_tests {
     use super::*;
-    use larkline_core::domain::view_model::{MessageStatus, MessageView};
+    use larkline_contract::model::view_model::{MessageStatus, MessageView};
     use larkline_kernel::domain::ids::{AgentSessionRecordId, SessionId};
 
     #[test]

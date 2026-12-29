@@ -2,8 +2,8 @@
 
 use async_trait::async_trait;
 
-use crate::domain::card::RenderedCard;
-use crate::domain::ids::MessageId;
+use larkline_kernel::domain::card::RenderedCard;
+use larkline_kernel::domain::ids::MessageId;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PlatformError {

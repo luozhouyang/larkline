@@ -7,10 +7,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use larkline_kernel::config::{AgentKind, ProfileConfig, RootConfig};
 
-use crate::domain::pending::LoadedPending;
-use crate::domain::project::ProjectEntry;
-use crate::domain::scope_session::SessionEntry;
-use crate::domain::scope_settings::ScopeSettings;
+use crate::model::pending::LoadedPending;
+use crate::model::project::ProjectEntry;
+use crate::model::scope_session::SessionEntry;
+use crate::model::scope_settings::ScopeSettings;
 
 /// Error returned by repository ports. Persistence adapters stringify their
 /// concrete I/O error type so the domain stays independent of persistence.

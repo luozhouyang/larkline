@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use larkline_core::TenantBrand;
+use larkline_kernel::config::TenantBrand;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 

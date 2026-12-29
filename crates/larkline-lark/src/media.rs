@@ -34,8 +34,8 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use lark_channel::media::{DownloadedResource, ResourceDescriptor, ResourceType};
-use larkline_core::ProfileConfig;
-use larkline_core::domain::message::PromptAttachment;
+use larkline_kernel::config::ProfileConfig;
+use larkline_kernel::domain::message::PromptAttachment;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt as _;

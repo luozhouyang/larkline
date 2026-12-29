@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
 
-use larkline_core::ports::durable::CleanupReport;
-use larkline_core::ports::repositories::RepositoryError;
+use larkline_contract::ports::durable::CleanupReport;
+use larkline_contract::ports::repositories::RepositoryError;
 
 use super::codec;
 
@@ -559,7 +559,7 @@ pub(crate) fn cleanup_before(
 /// Validate schema, SQLite quick_check, and orphan audit references.
 pub fn verify_integrity(
     conn: &Connection,
-) -> Result<larkline_core::ports::durable::IntegrityReport, RepositoryError> {
+) -> Result<larkline_contract::ports::durable::IntegrityReport, RepositoryError> {
     let validation = super::schema::validate(conn)
         .map_err(|error| RepositoryError::new(format!("schema validation: {error}")))?;
     let quick_check: String = conn
@@ -618,7 +618,7 @@ pub fn verify_integrity(
         "SELECT COUNT(*) FROM interaction_operations o \
          LEFT JOIN pending_interactions i ON i.id = o.interaction_id WHERE i.id IS NULL"
     );
-    Ok(larkline_core::ports::durable::IntegrityReport {
+    Ok(larkline_contract::ports::durable::IntegrityReport {
         schema_ok: validation.is_ok(),
         schema_version: validation.version,
         expected_schema_version: validation.expected_version,

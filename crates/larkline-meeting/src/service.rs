@@ -81,14 +81,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use larkline_contract::ports::agent::HeadlessAgentRequest;
 use larkline_core::application::run::{
     RUN_SLOT_TIMEOUT_REPLY, RUN_SLOT_WAIT, RUN_TIMEOUT, RunLimiter,
 };
-use larkline_core::domain::AgentErrorKind;
-use larkline_core::domain::permission::RunPermissions;
-use larkline_core::ports::agent::HeadlessAgentRequest;
 use larkline_kernel::config::ProfileConfig;
+use larkline_kernel::domain::AgentErrorKind;
 use larkline_kernel::domain::ProfileId;
+use larkline_kernel::domain::permission::RunPermissions;
 use serde_json::Value;
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinHandle;

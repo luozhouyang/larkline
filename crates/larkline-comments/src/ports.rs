@@ -5,9 +5,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use larkline_contract::model::settings::EffectiveSessionSettings;
+use larkline_contract::ports::agent::{AgentError, HeadlessAgentOutcome, HeadlessAgentRequest};
 use larkline_core::application::run::RunLimiter;
-use larkline_core::domain::settings::EffectiveSessionSettings;
-use larkline_core::ports::agent::{AgentError, HeadlessAgentOutcome, HeadlessAgentRequest};
 use larkline_kernel::config::{AgentKind, ProfileConfig};
 
 use crate::domain::{Comment, CommentRef};

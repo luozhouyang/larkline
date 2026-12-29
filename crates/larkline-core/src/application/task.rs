@@ -13,15 +13,16 @@ use larkline_kernel::domain::{
 };
 use tokio::sync::mpsc;
 
-use crate::domain::view_model::ConversationView;
-use crate::domain::workspace_policy::{WorkspaceAccess, WorkspaceLeaseManager, WorktreeSpec};
-use crate::ports::agent::AgentRuntime;
-use crate::ports::agent_driver::{AgentEventSink, DriverContext, SendMessageRequest};
-use crate::ports::task::{
+use crate::domain::workspace_policy::{WorkspaceAccess, WorkspaceLeaseManager};
+use larkline_contract::model::WorktreeSpec;
+use larkline_contract::model::view_model::ConversationView;
+use larkline_contract::ports::agent::AgentRuntime;
+use larkline_contract::ports::agent_driver::{AgentEventSink, DriverContext, SendMessageRequest};
+use larkline_contract::ports::task::{
     AgentTaskError, AgentTaskRunner, AgentTaskSpec, AgentTaskState, AgentTaskStatus,
     TaskPlanRequest, TaskPlanner,
 };
-use crate::ports::workspace::WorktreeManager;
+use larkline_contract::ports::workspace::WorktreeManager;
 
 /// Simple deterministic planner: splits explicit bullet/numbered goals into
 /// tasks; otherwise keeps the goal as one task. It is intentionally not an AI
@@ -84,7 +85,7 @@ struct TaskRecord {
 
 #[derive(Default)]
 struct TaskTable {
-    records: HashMap<crate::ports::task::TaskId, TaskRecord>,
+    records: HashMap<larkline_contract::ports::task::TaskId, TaskRecord>,
     next_id: u64,
 }
 
@@ -119,7 +120,11 @@ impl DriverTaskExecutor {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn update<F: FnOnce(&mut TaskRecord)>(&self, id: &crate::ports::task::TaskId, update: F) {
+    fn update<F: FnOnce(&mut TaskRecord)>(
+        &self,
+        id: &larkline_contract::ports::task::TaskId,
+        update: F,
+    ) {
         let mut table = self.lock();
         if let Some(record) = table.records.get_mut(id) {
             update(record);
@@ -136,7 +141,7 @@ impl AgentTaskRunner for DriverTaskExecutor {
         let (id, state) = {
             let mut table = self.lock();
             table.next_id += 1;
-            let id = crate::ports::task::TaskId(format!("task-{}", table.next_id));
+            let id = larkline_contract::ports::task::TaskId(format!("task-{}", table.next_id));
             let state = AgentTaskState {
                 id: id.clone(),
                 parent_session_id: spec.parent_session_id.clone(),
@@ -205,7 +210,7 @@ impl AgentTaskRunner for DriverTaskExecutor {
 
     async fn status(
         &self,
-        id: &crate::ports::task::TaskId,
+        id: &larkline_contract::ports::task::TaskId,
     ) -> Result<AgentTaskState, AgentTaskError> {
         self.lock()
             .records
@@ -216,7 +221,7 @@ impl AgentTaskRunner for DriverTaskExecutor {
 
     async fn wait(
         &self,
-        id: &crate::ports::task::TaskId,
+        id: &larkline_contract::ports::task::TaskId,
     ) -> Result<AgentTaskState, AgentTaskError> {
         loop {
             {
@@ -235,7 +240,7 @@ impl AgentTaskRunner for DriverTaskExecutor {
 
     async fn cancel(
         &self,
-        id: &crate::ports::task::TaskId,
+        id: &larkline_contract::ports::task::TaskId,
     ) -> Result<AgentTaskState, AgentTaskError> {
         let (state, cancel) = {
             let table = self.lock();
@@ -262,7 +267,7 @@ impl AgentTaskRunner for DriverTaskExecutor {
 
 fn cancel_for(
     tasks: &Arc<Mutex<TaskTable>>,
-    id: &crate::ports::task::TaskId,
+    id: &larkline_contract::ports::task::TaskId,
 ) -> Option<Arc<tokio::sync::Notify>> {
     tasks
         .lock()
@@ -274,7 +279,7 @@ fn cancel_for(
 
 fn update_task<F: FnOnce(&mut TaskRecord)>(
     tasks: &Arc<Mutex<TaskTable>>,
-    id: &crate::ports::task::TaskId,
+    id: &larkline_contract::ports::task::TaskId,
     update: F,
 ) {
     let mut table = tasks
@@ -315,7 +320,7 @@ async fn run_task(
     spec: &AgentTaskSpec,
     cancel: &Arc<tokio::sync::Notify>,
     tasks: &Arc<Mutex<TaskTable>>,
-    task_id: &crate::ports::task::TaskId,
+    task_id: &larkline_contract::ports::task::TaskId,
 ) -> Result<(AgentSessionRecordId, String), TaskFailure> {
     let kind = spec
         .provider_id
@@ -363,15 +368,17 @@ async fn run_task(
         cwd: workspace.clone(),
     };
     let session = driver
-        .start_session(crate::ports::agent_driver::StartSessionRequest {
-            context,
-            agent_session_id: agent_session_id.clone(),
-            cwd: workspace.clone(),
-            model: None,
-            effort: None,
-            permissions: larkline_kernel::domain::RunPermissions::default(),
-            event_sink: Arc::clone(&sink),
-        })
+        .start_session(
+            larkline_contract::ports::agent_driver::StartSessionRequest {
+                context,
+                agent_session_id: agent_session_id.clone(),
+                cwd: workspace.clone(),
+                model: None,
+                effort: None,
+                permissions: larkline_kernel::domain::RunPermissions::default(),
+                event_sink: Arc::clone(&sink),
+            },
+        )
         .await
         .map_err(|error| TaskFailure::Failed(error.message.clone()))?;
     update_task(tasks, task_id, |record| {
@@ -405,7 +412,7 @@ async fn run_task(
                 let _ = driver
                     .cancel_turn(
                         &session,
-                        &crate::ports::agent_driver::TurnHandle {
+                        &larkline_contract::ports::agent_driver::TurnHandle {
                             turn_id: turn_id.clone(),
                             session_id: session.session_id.clone(),
                             agent_session_id: session.agent_session_id.clone(),
@@ -517,10 +524,10 @@ impl std::fmt::Debug for DriverTaskExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::workspace_policy::WorktreeInfo;
-    use crate::ports::agent::{AgentRuntimeSnapshot, AgentSessionSummary};
-    use crate::ports::agent_driver::AgentSessionHandle;
     use crate::test_support::{FakeAgentRuntime, TestAgentAdapter};
+    use larkline_contract::model::WorktreeInfo;
+    use larkline_contract::ports::agent::{AgentRuntimeSnapshot, AgentSessionSummary};
+    use larkline_contract::ports::agent_driver::AgentSessionHandle;
     use larkline_kernel::config::{AgentKind, ProfileConfig};
     use larkline_kernel::domain::AgentCapabilities as Caps;
     use larkline_kernel::domain::agent_event::{AgentEventEnvelope, MessageRole};
@@ -541,7 +548,7 @@ mod tests {
         }
     }
     #[async_trait]
-    impl crate::ports::agent_driver::AgentDriver for TinyDriver {
+    impl larkline_contract::ports::agent_driver::AgentDriver for TinyDriver {
         async fn describe(&self) -> Result<ProviderDescriptor, AgentError> {
             Ok(ProviderDescriptor {
                 id: ProviderId::new(ProviderId::CLAUDE),
@@ -559,7 +566,7 @@ mod tests {
         }
         async fn start_session(
             &self,
-            request: crate::ports::agent_driver::StartSessionRequest,
+            request: larkline_contract::ports::agent_driver::StartSessionRequest,
         ) -> Result<AgentSessionHandle, AgentError> {
             self.sinks.lock().unwrap().insert(
                 request.context.session_id.clone(),
@@ -575,7 +582,7 @@ mod tests {
         }
         async fn resume_session(
             &self,
-            _r: crate::ports::agent_driver::ResumeSessionRequest,
+            _r: larkline_contract::ports::agent_driver::ResumeSessionRequest,
         ) -> Result<AgentSessionHandle, AgentError> {
             Err(AgentError::unsupported("no resume"))
         }
@@ -583,7 +590,7 @@ mod tests {
             &self,
             session: &AgentSessionHandle,
             request: SendMessageRequest,
-        ) -> Result<crate::ports::agent_driver::TurnHandle, AgentError> {
+        ) -> Result<larkline_contract::ports::agent_driver::TurnHandle, AgentError> {
             let sink = self
                 .sinks
                 .lock()
@@ -619,7 +626,7 @@ mod tests {
                 })
                 .await?;
             }
-            Ok(crate::ports::agent_driver::TurnHandle {
+            Ok(larkline_contract::ports::agent_driver::TurnHandle {
                 turn_id: request.turn_id,
                 session_id: session.session_id.clone(),
                 agent_session_id: session.agent_session_id.clone(),
@@ -628,16 +635,16 @@ mod tests {
         async fn cancel_turn(
             &self,
             _s: &AgentSessionHandle,
-            _t: &crate::ports::agent_driver::TurnHandle,
+            _t: &larkline_contract::ports::agent_driver::TurnHandle,
         ) -> Result<(), AgentError> {
             Ok(())
         }
         async fn set_config(
             &self,
             _s: &AgentSessionHandle,
-            _r: crate::ports::agent_driver::SetConfigRequest,
-        ) -> Result<crate::ports::agent_driver::ConfigSnapshot, AgentError> {
-            Ok(crate::ports::agent_driver::ConfigSnapshot {
+            _r: larkline_contract::ports::agent_driver::SetConfigRequest,
+        ) -> Result<larkline_contract::ports::agent_driver::ConfigSnapshot, AgentError> {
+            Ok(larkline_contract::ports::agent_driver::ConfigSnapshot {
                 options: Vec::new(),
             })
         }
@@ -667,7 +674,7 @@ mod tests {
         fn runtime_snapshot(&self, _p: Option<&Path>, _s: Option<&str>) -> AgentRuntimeSnapshot {
             AgentRuntimeSnapshot::default()
         }
-        fn driver(&self) -> Option<Arc<dyn crate::ports::agent_driver::AgentDriver>> {
+        fn driver(&self) -> Option<Arc<dyn larkline_contract::ports::agent_driver::AgentDriver>> {
             Some(self.0.clone())
         }
     }
@@ -682,7 +689,7 @@ mod tests {
         async fn create(
             &self,
             spec: &WorktreeSpec,
-        ) -> Result<WorktreeInfo, crate::ports::workspace::WorktreeError> {
+        ) -> Result<WorktreeInfo, larkline_contract::ports::workspace::WorktreeError> {
             self.created.lock().unwrap().push(spec.worktree.clone());
             Ok(WorktreeInfo {
                 path: spec.worktree.clone(),
@@ -693,10 +700,13 @@ mod tests {
         async fn list(
             &self,
             _repo: &Path,
-        ) -> Result<Vec<WorktreeInfo>, crate::ports::workspace::WorktreeError> {
+        ) -> Result<Vec<WorktreeInfo>, larkline_contract::ports::workspace::WorktreeError> {
             Ok(Vec::new())
         }
-        async fn remove(&self, path: &Path) -> Result<(), crate::ports::workspace::WorktreeError> {
+        async fn remove(
+            &self,
+            path: &Path,
+        ) -> Result<(), larkline_contract::ports::workspace::WorktreeError> {
             self.removed.lock().unwrap().push(path.to_path_buf());
             Ok(())
         }

@@ -6,7 +6,7 @@ use larkline_kernel::domain::ids::SessionId;
 use crate::application::commands::{ADMIN_DENIED_REPLY, CommandEffect, CommandOutcome};
 use crate::application::run::{CoreRuntime, message_sender_id, scope_key};
 use crate::domain::message::InboundMessage;
-use crate::ports::agent::SessionOperation;
+use larkline_contract::ports::agent::SessionOperation;
 
 async fn can_admin(bridge: &Arc<CoreRuntime>, message: &InboundMessage) -> bool {
     bridge

@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use larkline_cli::context::AppContext;
 use larkline_cli::runtime::build_runtime;
-use larkline_core::config::{AgentKind, ProfileConfig, RootConfig, SecretInput, TenantBrand};
+use larkline_kernel::config::{AgentKind, ProfileConfig, RootConfig, SecretInput, TenantBrand};
 use larkline_persistence::{AppPaths, SessionStore};
 use serde_json::json;
 

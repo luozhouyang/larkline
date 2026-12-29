@@ -38,14 +38,14 @@ use larkline_kernel::domain::{
 use larkline_kernel::ports::Clock;
 
 use crate::application::permissions::{expiry_response_for, interaction_deadline};
-use crate::domain::durable::{
+use larkline_contract::model::durable::{
     OutboxEntry, OutboxStatus, RecoverableTurn, RecoveryReport, StoredEvent, UnknownTurnReason,
 };
-use crate::ports::durable::{
+use larkline_contract::ports::durable::{
     AgentSessionRepository, DurableTransactionPort, EventRepository, InteractionRepository,
     OutboxRepository, TurnRepository, TurnTransition,
 };
-use crate::ports::repositories::RepositoryError;
+use larkline_contract::ports::repositories::RepositoryError;
 
 /// Provider-confirmed state for a turn that was active when larkline stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,7 +179,7 @@ impl RecoveryFinalReplyReconstructor for DefaultFinalReplyReconstructor {
 /// turn is parked in `Unknown` instead of fabricating a reply.
 fn validated_snapshot(
     snapshot: &serde_json::Value,
-    origin: &crate::domain::durable::TurnOrigin,
+    origin: &larkline_contract::model::durable::TurnOrigin,
 ) -> Option<serde_json::Value> {
     let obj = snapshot.as_object()?;
     let kind = obj.get("kind")?.as_str()?;
@@ -675,7 +675,7 @@ mod tests {
         turns: Mutex<Vec<Turn>>,
         agent_sessions: Mutex<Vec<AgentSession>>,
         interactions: Mutex<Vec<PendingInteraction>>,
-        outbox: Mutex<Vec<crate::domain::durable::OutboxEntry>>,
+        outbox: Mutex<Vec<larkline_contract::model::durable::OutboxEntry>>,
         inserted_turns: Mutex<usize>,
         enqueued_outbox: Mutex<usize>,
     }
@@ -986,7 +986,7 @@ mod tests {
     impl OutboxRepository for FakeState {
         async fn enqueue(
             &self,
-            entry: &crate::domain::durable::OutboxEntry,
+            entry: &larkline_contract::model::durable::OutboxEntry,
         ) -> Result<bool, RepositoryError> {
             *self.enqueued_outbox.lock().unwrap() += 1;
             self.outbox.lock().unwrap().push(entry.clone());
@@ -996,7 +996,8 @@ mod tests {
         async fn get(
             &self,
             id: &str,
-        ) -> Result<Option<crate::domain::durable::OutboxEntry>, RepositoryError> {
+        ) -> Result<Option<larkline_contract::model::durable::OutboxEntry>, RepositoryError>
+        {
             Ok(self
                 .outbox
                 .lock()
@@ -1010,7 +1011,7 @@ mod tests {
             &self,
             now: DateTime<Utc>,
             limit: usize,
-        ) -> Result<Vec<crate::domain::durable::OutboxEntry>, RepositoryError> {
+        ) -> Result<Vec<larkline_contract::model::durable::OutboxEntry>, RepositoryError> {
             let mut entries: Vec<_> = self
                 .outbox
                 .lock()
@@ -1027,7 +1028,8 @@ mod tests {
             &self,
             _id: &str,
             _now: DateTime<Utc>,
-        ) -> Result<Option<crate::domain::durable::OutboxEntry>, RepositoryError> {
+        ) -> Result<Option<larkline_contract::model::durable::OutboxEntry>, RepositoryError>
+        {
             Ok(None)
         }
 
@@ -1152,10 +1154,10 @@ mod tests {
 
     fn outbox_entry(
         id: &str,
-        status: crate::domain::durable::OutboxStatus,
+        status: larkline_contract::model::durable::OutboxStatus,
         next_attempt_at: Option<DateTime<Utc>>,
-    ) -> crate::domain::durable::OutboxEntry {
-        crate::domain::durable::OutboxEntry {
+    ) -> larkline_contract::model::durable::OutboxEntry {
+        larkline_contract::model::durable::OutboxEntry {
             id: id.to_string(),
             profile_id: ProfileId::new("bot"),
             conversation_id: None,
@@ -1216,17 +1218,17 @@ mod tests {
         state.outbox.lock().unwrap().extend([
             outbox_entry(
                 "outbox-due",
-                crate::domain::durable::OutboxStatus::Pending,
+                larkline_contract::model::durable::OutboxStatus::Pending,
                 None,
             ),
             outbox_entry(
                 "outbox-future",
-                crate::domain::durable::OutboxStatus::Retry,
+                larkline_contract::model::durable::OutboxStatus::Retry,
                 Some(now + ChronoDuration::seconds(30)),
             ),
             outbox_entry(
                 "outbox-sent",
-                crate::domain::durable::OutboxStatus::Sent,
+                larkline_contract::model::durable::OutboxStatus::Sent,
                 None,
             ),
         ]);
@@ -1421,16 +1423,16 @@ mod tests {
         state.outbox.lock().unwrap().extend([
             outbox_entry(
                 "outbox-stale-sending",
-                crate::domain::durable::OutboxStatus::Sending,
+                larkline_contract::model::durable::OutboxStatus::Sending,
                 Some(
                     now - ChronoDuration::seconds(
-                        crate::domain::durable::OUTBOX_SENDING_TIMEOUT_SECS + 1,
+                        larkline_contract::model::durable::OUTBOX_SENDING_TIMEOUT_SECS + 1,
                     ),
                 ),
             ),
             outbox_entry(
                 "outbox-fresh-sending",
-                crate::domain::durable::OutboxStatus::Sending,
+                larkline_contract::model::durable::OutboxStatus::Sending,
                 Some(now),
             ),
         ]);

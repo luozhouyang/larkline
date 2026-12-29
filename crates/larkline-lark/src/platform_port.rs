@@ -4,23 +4,23 @@ use async_trait::async_trait;
 use lark_channel::message::{MessageContent, MessageId as LarkMessageId, Recipient};
 use lark_channel::{Card, MediaUpload, MediaUploader};
 
-use larkline_core::domain::card::RenderedCard;
-use larkline_core::domain::cot::{CotCompleteReason, CotEvent, CotRef};
-use larkline_core::domain::ids::MessageId;
-use larkline_core::domain::message::ResourceDescriptor;
-use larkline_core::ports::callback::{
+use larkline_contract::model::cot::{CotCompleteReason, CotEvent, CotRef};
+use larkline_contract::ports::callback::{
     CallbackAuthPort, CallbackExpected, CallbackPayload, CallbackRejection, CallbackTokenPort,
 };
-use larkline_core::ports::chat::{ChatInfo, ChatProvisionError, ChatProvisioner};
-use larkline_core::ports::cot::{CotPortError, CotTransportPort};
-use larkline_core::ports::media::{
+use larkline_contract::ports::chat::{ChatInfo, ChatProvisionError, ChatProvisioner};
+use larkline_contract::ports::cot::{CotPortError, CotTransportPort};
+use larkline_contract::ports::media::{
     MediaAttachmentKind, MediaDecision, MediaRequiredness, MediaResolverPort, NormalizedAttachment,
 };
-use larkline_core::ports::owner::{OwnerDirectory, OwnerInfo};
-use larkline_core::ports::platform::{
+use larkline_contract::ports::owner::{OwnerDirectory, OwnerInfo};
+use larkline_contract::ports::platform::{
     PlatformError, PlatformPort, PlatformStream, ReactionPort, StreamTarget,
 };
 use larkline_kernel::config::ProfileConfig;
+use larkline_kernel::domain::card::RenderedCard;
+use larkline_kernel::domain::ids::MessageId;
+use larkline_kernel::domain::message::ResourceDescriptor;
 
 use crate::callback::{CallbackAuth, CallbackTokens};
 use crate::chat_provisioner::RestChatProvisioner;
@@ -402,7 +402,7 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
-    use larkline_core::domain::card::RenderedCard;
+    use larkline_kernel::domain::card::RenderedCard;
     use serde_json::{Value, json};
 
     struct CaptureStream {

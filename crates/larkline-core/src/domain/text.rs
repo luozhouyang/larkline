@@ -1,8 +1,8 @@
 //! Plain-text and Markdown rendering for unified conversation views.
 
+use larkline_contract::model::view_model::{ConversationStatus, ConversationView, ToolViewStatus};
 use larkline_i18n::{DisplayLocale, localize_text};
-
-use super::view_model::{ConversationStatus, ConversationView, ToolViewStatus};
+use larkline_kernel::domain::text::{mask_emails, truncate_chars};
 
 pub const DEFAULT_REASONING_MAX_CHARS: usize = 3_000;
 pub const DEFAULT_TEXT_MAX_CHARS: usize = 100_000;
@@ -137,42 +137,6 @@ pub fn render_text(view: &ConversationView, options: TextRenderOptions) -> Strin
     render_conversation_text(view, &options)
 }
 
-pub fn truncate_chars(value: &str, max: usize) -> String {
-    if value.chars().count() <= max {
-        value.to_string()
-    } else {
-        let mut out: String = value.chars().take(max).collect();
-        out.push('…');
-        out
-    }
-}
-
-pub fn mask_emails(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    for piece in input.split_inclusive(char::is_whitespace) {
-        let content_len = piece.find(char::is_whitespace).unwrap_or(piece.len());
-        let token = &piece[..content_len];
-        let whitespace = &piece[content_len..];
-        let trimmed = token.trim_end_matches(|c: char| ".,;:!)»」".contains(c));
-        let suffix = &token[trimmed.len()..];
-        if let Some((local, domain)) = trimmed.split_once('@')
-            && !local.is_empty()
-            && domain.contains('.')
-            && !domain.starts_with('.')
-        {
-            let prefix: String = local.chars().take(1).collect();
-            output.push_str(&prefix);
-            output.push_str("[at]");
-            output.push_str(domain);
-            output.push_str(suffix);
-        } else {
-            output.push_str(token);
-        }
-        output.push_str(whitespace);
-    }
-    output
-}
-
 fn quote_lines(text: &str) -> String {
     text.lines()
         .map(|line| format!("> {line}"))
@@ -180,7 +144,7 @@ fn quote_lines(text: &str) -> String {
         .join("\n")
 }
 
-fn summarize_tool_input(tool: &super::view_model::ToolView) -> String {
+fn summarize_tool_input(tool: &larkline_contract::model::view_model::ToolView) -> String {
     for key in [
         "command",
         "file_path",
@@ -191,7 +155,7 @@ fn summarize_tool_input(tool: &super::view_model::ToolView) -> String {
         "description",
     ] {
         if let Some(value) = tool.input.get(key).and_then(serde_json::Value::as_str) {
-            let redacted = crate::domain::redaction::redact_sensitive_text(value);
+            let redacted = larkline_kernel::domain::redaction::redact_sensitive_text(value);
             let compact = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
             return truncate_chars(&compact, 1_200);
         }
@@ -202,7 +166,7 @@ fn summarize_tool_input(tool: &super::view_model::ToolView) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::view_model::{ConversationView, MessageStatus, MessageView};
+    use larkline_contract::model::view_model::{ConversationView, MessageStatus, MessageView};
     use larkline_kernel::domain::{AgentSessionRecordId, MessageRole, SessionId};
 
     #[test]
@@ -212,10 +176,10 @@ mod tests {
             id: "m1".into(),
             role: MessageRole::Assistant,
             parts: vec![
-                crate::domain::view_model::MessagePart::Thinking {
+                larkline_contract::model::view_model::MessagePart::Thinking {
                     text: "plan".into(),
                 },
-                crate::domain::view_model::MessagePart::Text {
+                larkline_contract::model::view_model::MessagePart::Text {
                     text: "hello".into(),
                 },
             ],
@@ -238,10 +202,10 @@ mod tests {
             id: "m1".into(),
             role: MessageRole::Assistant,
             parts: vec![
-                crate::domain::view_model::MessagePart::Thinking {
+                larkline_contract::model::view_model::MessagePart::Thinking {
                     text: "plan".into(),
                 },
-                crate::domain::view_model::MessagePart::Text {
+                larkline_contract::model::view_model::MessagePart::Text {
                     text: "hello".into(),
                 },
             ],
@@ -249,19 +213,20 @@ mod tests {
             created_at: None,
             completed_at: None,
         });
-        view.tools.push(crate::domain::view_model::ToolView {
-            id: "t1".into(),
-            name: "bash".into(),
-            title: Some("Run tests".into()),
-            kind: Some("command".into()),
-            input: serde_json::json!({"command": "cargo test\n--all"}),
-            locations: vec![],
-            status: ToolViewStatus::Completed,
-            output: vec![],
-            is_error: false,
-            started_at: "2025-01-01T00:00:00Z".parse().unwrap(),
-            completed_at: None,
-        });
+        view.tools
+            .push(larkline_contract::model::view_model::ToolView {
+                id: "t1".into(),
+                name: "bash".into(),
+                title: Some("Run tests".into()),
+                kind: Some("command".into()),
+                input: serde_json::json!({"command": "cargo test\n--all"}),
+                locations: vec![],
+                status: ToolViewStatus::Completed,
+                output: vec![],
+                is_error: false,
+                started_at: "2025-01-01T00:00:00Z".parse().unwrap(),
+                completed_at: None,
+            });
         let rendered =
             render_conversation_text(&view, &TextRenderOptions::default().with_reasoning(true));
         let thinking = rendered.find("💭 思考过程").expect("thinking label");
@@ -272,10 +237,5 @@ mod tests {
             rendered.contains("**Run tests** — cargo test --all"),
             "{rendered}"
         );
-    }
-
-    #[test]
-    fn masks_email_addresses() {
-        assert_eq!(mask_emails("mail a@example.org."), "mail a[at]example.org.");
     }
 }

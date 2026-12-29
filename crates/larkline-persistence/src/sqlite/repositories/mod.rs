@@ -1,4 +1,4 @@
-//! Repository operations and `larkline_core::ports::durable` implementations
+//! Repository operations and `larkline_contract::ports::durable` implementations
 //! backed by SQLite.
 //!
 //! Free functions take `&Connection` so callers can compose multiple writes in
@@ -13,16 +13,16 @@ use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
-use larkline_core::domain::durable::{
+use larkline_contract::model::durable::{
     OUTBOX_SENDING_TIMEOUT_SECS, OutboxEntry, RecoverableTurn, StoredEvent,
 };
-use larkline_core::ports::durable::{
+use larkline_contract::ports::durable::{
     AgentSessionRepository, ConversationRepository, DurableTransactionPort, EventRepository,
     EventWriteResult, InteractionRepository, InteractionWriteResult, OutboxRepository,
     TurnFinalizeResult, TurnReconciliation, TurnRepository, TurnTransition,
     WorkspaceRecordRepository,
 };
-use larkline_core::ports::repositories::RepositoryError;
+use larkline_contract::ports::repositories::RepositoryError;
 
 use larkline_kernel::domain::agent_event::{AgentEvent, AgentEventEnvelope, NativeEventPayload};
 use larkline_kernel::domain::ids::{

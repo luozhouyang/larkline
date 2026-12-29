@@ -107,7 +107,7 @@ use hmac::{Hmac, Mac};
 use serde_json::Value;
 use sha2::Sha256;
 
-use larkline_core::ProfileConfig;
+use larkline_kernel::config::ProfileConfig;
 
 use crate::callback_store::{CallbackNonceStore, NO_EXPIRY, NonceEntry, NonceState};
 
@@ -117,7 +117,7 @@ type HmacSha256 = Hmac<Sha256>;
 /// `PREFIX`).
 pub const CALLBACK_TOKEN_PREFIX: &str = "bridge_cb.v1";
 
-pub use larkline_core::ports::callback::{
+pub use larkline_contract::ports::callback::{
     AGENT_CALLBACK_ACTION, BRIDGE_CALLBACK_MARKER, BRIDGE_TOKEN_FIELD,
 };
 
@@ -235,7 +235,9 @@ impl fmt::Debug for CallbackKey {
 
 // Decoded payload / expected / sign-input wire types live in core ports;
 // pure wire types are re-exported so existing imports keep working.
-pub use larkline_core::ports::callback::{CallbackExpected, CallbackPayload, CallbackRejection};
+pub use larkline_contract::ports::callback::{
+    CallbackExpected, CallbackPayload, CallbackRejection,
+};
 
 /// Input for [`CallbackAuth::sign`].
 #[derive(Debug, Clone, Default)]
@@ -699,7 +701,7 @@ fn base64url_decode(value: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use larkline_core::config::AgentKind;
+    use larkline_kernel::config::AgentKind;
     use serde_json::json;
 
     fn profile() -> ProfileConfig {

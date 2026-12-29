@@ -1,6 +1,6 @@
 //! Connection-control port for the long-connection host.
 
-use crate::domain::keepalive::ConnectionStatus;
+use crate::model::keepalive::ConnectionStatus;
 
 /// Host-side live connection status and manual reconnect trigger.
 ///

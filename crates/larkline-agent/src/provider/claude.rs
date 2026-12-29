@@ -2,11 +2,11 @@
 
 use std::path::PathBuf;
 
-use larkline_core::AgentKind;
-use larkline_core::domain::AgentCapabilities;
-use larkline_core::domain::ProviderId;
-use larkline_core::domain::permission::ClaudePermissionMode;
-use larkline_core::domain::runtime::{AgentTransport, ProviderDescriptor};
+use larkline_kernel::config::AgentKind;
+use larkline_kernel::domain::AgentCapabilities;
+use larkline_kernel::domain::ProviderId;
+use larkline_kernel::domain::permission::ClaudePermissionMode;
+use larkline_kernel::domain::runtime::{AgentTransport, ProviderDescriptor};
 
 use crate::native::claude::{
     CLAUDE_PROVIDER_ID, ClaudeNativeConfig, ClaudeNativeDriver, claude_capabilities,

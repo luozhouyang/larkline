@@ -2,7 +2,8 @@
 resolver = "3"
 members = [
     "crates/larkline-kernel",
-  "crates/larkline-core",
+    "crates/larkline-contract",
+    "crates/larkline-core",
   "crates/larkline-persistence",
   "crates/larkline-lark",
   "crates/larkline-agent",
@@ -21,6 +22,7 @@ repository = "https://github.com/luozhouyang/larkline"
 
 [workspace.dependencies]
 larkline-kernel = { path = "crates/larkline-kernel" }
+larkline-contract = { path = "crates/larkline-contract" }
 larkline-core = { path = "crates/larkline-core" }
 larkline-persistence = { path = "crates/larkline-persistence" }
 larkline-lark = { path = "crates/larkline-lark" }

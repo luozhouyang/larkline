@@ -55,7 +55,8 @@ use std::sync::Arc;
 
 use crate::config::{Access, AgentKind};
 use crate::domain::message::{ChatType, InboundMessage, MessageSenderType};
-use crate::{ScopeSettings, validate_project_name};
+use larkline_contract::model::ScopeSettings;
+use larkline_contract::model::project::validate_project_name;
 
 use crate::application::new_session::{NewSessionRequest, parse_new_session_args};
 use crate::application::run::{
@@ -444,7 +445,11 @@ async fn restore_named_alias(bridge: &CoreRuntime, key: &str, previous: Option<S
     }
 }
 
-async fn restore_project(bridge: &CoreRuntime, name: &str, previous: Option<crate::ProjectEntry>) {
+async fn restore_project(
+    bridge: &CoreRuntime,
+    name: &str,
+    previous: Option<larkline_contract::model::ProjectEntry>,
+) {
     let store = bridge.projects_store();
     let result = match previous {
         Some(entry) => store
@@ -509,7 +514,9 @@ pub(crate) fn runtime_status_label(started: Option<bool>) -> &'static str {
 }
 
 /// Render cached config options (`id=current`) for `/status` / `/doctor`.
-pub(crate) fn config_options_label(snapshot: &crate::ports::agent::AgentRuntimeSnapshot) -> String {
+pub(crate) fn config_options_label(
+    snapshot: &larkline_contract::ports::agent::AgentRuntimeSnapshot,
+) -> String {
     if snapshot.config_options.is_empty() {
         return "(未缓存)".to_string();
     }
@@ -522,7 +529,9 @@ pub(crate) fn config_options_label(snapshot: &crate::ports::agent::AgentRuntimeS
 }
 
 /// Render the runtime's current model/effort selection for status replies.
-pub(crate) fn runtime_config_label(snapshot: &crate::ports::agent::AgentRuntimeSnapshot) -> String {
+pub(crate) fn runtime_config_label(
+    snapshot: &larkline_contract::ports::agent::AgentRuntimeSnapshot,
+) -> String {
     let mut parts = Vec::new();
     if let Some(model) = snapshot.current_model.as_deref() {
         parts.push(format!("model={model}"));
@@ -538,7 +547,7 @@ pub(crate) fn runtime_config_label(snapshot: &crate::ports::agent::AgentRuntimeS
 }
 
 pub(crate) fn short_path_label(path: &Path, max_chars: usize) -> String {
-    crate::domain::text::truncate_chars(&path.to_string_lossy(), max_chars)
+    larkline_kernel::domain::text::truncate_chars(&path.to_string_lossy(), max_chars)
 }
 
 async fn context_status(bridge: &CoreRuntime, scope: &str, agent: AgentKind, cwd: &str) -> String {

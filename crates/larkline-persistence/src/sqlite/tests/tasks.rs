@@ -1,7 +1,7 @@
 use super::*;
 
-use larkline_core::application::chat_task::ChatTaskGroup;
-use larkline_core::ports::task::{AgentTaskState, AgentTaskStatus, ChatTaskRepository, TaskId};
+use larkline_contract::model::ChatTaskGroup;
+use larkline_contract::ports::task::{AgentTaskState, AgentTaskStatus, ChatTaskRepository, TaskId};
 use larkline_kernel::config::AgentKind;
 use larkline_kernel::domain::ProviderId;
 

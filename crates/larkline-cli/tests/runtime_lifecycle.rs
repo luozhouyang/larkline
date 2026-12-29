@@ -11,14 +11,14 @@ use std::sync::Arc;
 
 use larkline_agent::{DriverAgentRuntime, RuntimeLimits};
 use larkline_cli::runtime::worktree::GitWorktreeManager;
-use larkline_core::application::task::{DriverTaskExecutor, PlanExecutor};
-use larkline_core::config::{AgentKind, AgentsConfig, ProfileConfig};
-use larkline_core::ports::agent::AgentRuntime;
-use larkline_core::ports::agent_driver::{AgentEventSink, DriverContext, StartSessionRequest};
-use larkline_core::ports::task::{
+use larkline_contract::ports::agent::AgentRuntime;
+use larkline_contract::ports::agent_driver::{AgentEventSink, DriverContext, StartSessionRequest};
+use larkline_contract::ports::task::{
     AgentTaskRunner, AgentTaskSpec, AgentTaskStatus, TaskPlanRequest, TaskPlanner,
 };
-use larkline_core::ports::workspace::WorktreeManager;
+use larkline_contract::ports::workspace::WorktreeManager;
+use larkline_core::application::task::{DriverTaskExecutor, PlanExecutor};
+use larkline_kernel::config::{AgentKind, AgentsConfig, ProfileConfig};
 use larkline_kernel::domain::RunPermissions;
 use larkline_kernel::domain::ids::{
     AgentSessionRecordId, ConversationScopeId, ProfileId, ProviderId, SessionId, WorkspaceId,
@@ -33,8 +33,8 @@ fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
 
 async fn wait_state(
     executor: &DriverTaskExecutor,
-    id: &larkline_core::ports::task::TaskId,
-) -> larkline_core::ports::task::AgentTaskState {
+    id: &larkline_contract::ports::task::TaskId,
+) -> larkline_contract::ports::task::AgentTaskState {
     executor.wait(id).await.expect("task wait")
 }
 

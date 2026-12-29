@@ -21,7 +21,7 @@ use std::path::{Component, Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
-use larkline_core::domain::settings::profile_default_workspace;
+use larkline_contract::model::settings::profile_default_workspace;
 use larkline_kernel::config::{AgentKind, ProfileConfig};
 use larkline_kernel::domain::ids::{
     AgentSessionRecordId, ConversationScopeId, ProfileId, ProviderId, SessionId, WorkspaceId,
@@ -421,7 +421,7 @@ pub fn import_legacy_state(
     Ok(report)
 }
 
-fn import_err(error: larkline_core::ports::repositories::RepositoryError) -> CoreError {
+fn import_err(error: larkline_contract::ports::repositories::RepositoryError) -> CoreError {
     CoreError::Message(format!("sqlite legacy import: {error}"))
 }
 

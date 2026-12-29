@@ -1,7 +1,7 @@
 use super::*;
 
-use larkline_core::application::chat_task::ChatTaskGroup;
-use larkline_core::ports::task::{AgentTaskState, ChatTaskRepository};
+use larkline_contract::model::ChatTaskGroup;
+use larkline_contract::ports::task::{AgentTaskState, ChatTaskRepository};
 
 impl ChatTaskRepository for SqliteStore {
     fn save_group(&self, group: &ChatTaskGroup) -> Result<(), RepositoryError> {

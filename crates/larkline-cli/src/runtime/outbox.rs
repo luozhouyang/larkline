@@ -10,11 +10,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::Value;
 
+use larkline_contract::model::durable::OutboxEntry;
+use larkline_contract::ports::platform::PlatformPort;
 use larkline_core::application::outbox::{OutboxTransport, OutboxTransportError};
 use larkline_core::application::reply;
-use larkline_core::domain::card::RenderedCard;
-use larkline_core::domain::durable::OutboxEntry;
-use larkline_core::ports::platform::PlatformPort;
+use larkline_kernel::domain::card::RenderedCard;
 
 pub struct PlatformOutboxTransport {
     transport: Arc<dyn PlatformPort>,

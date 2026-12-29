@@ -6,8 +6,8 @@
 
 use std::sync::Arc;
 
-use larkline_core::AgentKind;
-use larkline_core::ports::agent_driver::AgentDriver;
+use larkline_contract::ports::agent_driver::AgentDriver;
+use larkline_kernel::config::AgentKind;
 use larkline_kernel::domain::{AgentError, AgentTransport, ProviderId};
 
 use crate::driver::{DriverBuildRequest, DriverRegistry, FnProviderFactory, ProviderFactory};

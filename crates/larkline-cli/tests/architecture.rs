@@ -6,7 +6,7 @@ fn crate_dir(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../").join(name)
 }
 
-fn dependencies(name: &str) -> BTreeSet<String> {
+fn dependencies_in(name: &str, sections: &[&str]) -> BTreeSet<String> {
     let manifest = crate_dir(name).join("Cargo.toml");
     let text = fs::read_to_string(&manifest).expect("read Cargo.toml");
     let mut in_deps = false;
@@ -14,7 +14,7 @@ fn dependencies(name: &str) -> BTreeSet<String> {
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
-            in_deps = line == "[dependencies]" || line == "[dev-dependencies]";
+            in_deps = sections.contains(&line);
             continue;
         }
         if in_deps
@@ -29,12 +29,21 @@ fn dependencies(name: &str) -> BTreeSet<String> {
     deps
 }
 
+fn dependencies(name: &str) -> BTreeSet<String> {
+    dependencies_in(name, &["[dependencies]", "[dev-dependencies]"])
+}
+
+fn normal_dependencies(name: &str) -> BTreeSet<String> {
+    dependencies_in(name, &["[dependencies]"])
+}
+
 #[test]
 fn final_workspace_has_expected_crates_and_no_bridge() {
     let expected = [
         "larkline-agent",
         "larkline-cli",
         "larkline-comments",
+        "larkline-contract",
         "larkline-core",
         "larkline-i18n",
         "larkline-kernel",
@@ -77,6 +86,7 @@ fn kernel_stays_pure() {
     let deps = dependencies("larkline-kernel");
     for banned in [
         "larkline-core",
+        "larkline-contract",
         "larkline-agent",
         "larkline-lark",
         "larkline-cli",
@@ -198,16 +208,33 @@ fn core_and_context_dependencies_stay_inward() {
             assert!(!deps.contains(banned), "{name} must not depend on {banned}");
         }
     }
+    let core_deps = normal_dependencies("larkline-core");
+    assert!(
+        core_deps.contains("larkline-contract"),
+        "core must depend on contract"
+    );
     for name in ["larkline-agent", "larkline-lark", "larkline-persistence"] {
-        let deps = dependencies(name);
-        assert!(deps.contains("larkline-core"), "{name} must depend on core");
+        let deps = normal_dependencies(name);
+        assert!(
+            deps.contains("larkline-contract"),
+            "{name} must depend on contract"
+        );
+        assert!(
+            deps.contains("larkline-kernel"),
+            "{name} must depend on kernel"
+        );
+        assert!(
+            !deps.contains("larkline-core"),
+            "{name} must not depend on core in production"
+        );
         for banned in ["larkline-bridge", "larkline-cli"] {
             assert!(!deps.contains(banned), "{name} must not depend on {banned}");
         }
     }
-    let cli_deps = dependencies("larkline-cli");
+    let cli_deps = normal_dependencies("larkline-cli");
     for required in [
         "larkline-kernel",
+        "larkline-contract",
         "larkline-core",
         "larkline-persistence",
         "larkline-agent",
@@ -216,6 +243,61 @@ fn core_and_context_dependencies_stay_inward() {
         "larkline-comments",
     ] {
         assert!(cli_deps.contains(required), "cli must compose {required}");
+    }
+}
+
+#[test]
+fn contract_stays_pure_and_depends_on_kernel() {
+    let deps = normal_dependencies("larkline-contract");
+    assert!(
+        deps.contains("larkline-kernel"),
+        "contract must depend on kernel"
+    );
+    for banned in [
+        "larkline-core",
+        "larkline-agent",
+        "larkline-lark",
+        "larkline-meeting",
+        "larkline-comments",
+        "larkline-persistence",
+        "larkline-cli",
+        "lark-channel",
+        "agent-client-protocol",
+        "reqwest",
+        "tokio",
+    ] {
+        assert!(
+            !deps.contains(banned),
+            "contract must not depend on {banned}"
+        );
+    }
+    let contract = crate_dir("larkline-contract");
+    let mut stack = vec![contract.join("src")];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let text = fs::read_to_string(path).unwrap();
+                for banned in [
+                    "larkline_core",
+                    "larkline_lark",
+                    "larkline_agent",
+                    "larkline_meeting",
+                    "larkline_comments",
+                    "larkline_persistence",
+                    "larkline_cli",
+                    "larkline_bridge",
+                ] {
+                    assert!(
+                        !text.contains(banned),
+                        "contract source references {banned}"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -263,6 +345,7 @@ fn kernel_source_does_not_reference_adapters_or_io() {
                     "larkline_lark",
                     "larkline_agent",
                     "larkline_core",
+                    "larkline_contract",
                     "larkline_meeting",
                     "larkline_comments",
                     "larkline_persistence",

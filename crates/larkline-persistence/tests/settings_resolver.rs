@@ -2,10 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
-use larkline_core::config::{AgentKind, ProfileConfig};
-use larkline_core::domain::scope_settings::ScopeSettings;
+use larkline_contract::model::scope_settings::ScopeSettings;
 use larkline_core::domain::settings::SettingsSources;
-use larkline_core::{AgentsConfig, Preferences, SessionDefaults};
+use larkline_kernel::config::{AgentKind, ProfileConfig};
+use larkline_kernel::config::{AgentsConfig, Preferences, SessionDefaults};
 use larkline_kernel::domain::capabilities::static_capabilities;
 use larkline_persistence::{
     ProjectStore, ScopeSettingsStore, SessionStore, WorkspaceStore, migrate_legacy_state,

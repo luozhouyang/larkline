@@ -16,35 +16,39 @@ use larkline_kernel::domain::message::InboundMessage;
 use crate::application::durable_runtime::DurableRuntime;
 use crate::application::outbox::{OutboxTransport, OutboxTransportError};
 use crate::application::owner::OwnerGate;
-use crate::application::presentation::cards::*;
 use crate::application::run::{CoreRuntime, CoreRuntimeDeps, RunLimiter};
-use crate::domain::cot::{CotCompleteReason, CotEvent, CotRef};
-use crate::domain::durable::{OutboxEntry, OutboxStatus, RecoverableTurn, StoredEvent, TurnOrigin};
 use crate::domain::ids::MessageId;
-use crate::domain::pending::LoadedPending;
-use crate::domain::project::ProjectEntry;
-use crate::domain::scope_session::SessionEntry;
-use crate::domain::scope_settings::ScopeSettings;
-use crate::ports::agent::{AgentError, AgentRuntime, AgentRuntimeSnapshot, AgentSessionSummary};
-use crate::ports::agent_driver::AgentDriver;
-use crate::ports::callback::{CallbackAuthPort, CallbackTokenPort};
-use crate::ports::cards::CardRenderer;
-use crate::ports::chat::{ChatInfo, ChatProvisionError, ChatProvisioner};
-use crate::ports::cot::{CotPortError, CotTransportPort};
-use crate::ports::durable::{
+use larkline_contract::model::cot::{CotCompleteReason, CotEvent, CotRef};
+use larkline_contract::model::durable::{
+    OutboxEntry, OutboxStatus, RecoverableTurn, StoredEvent, TurnOrigin,
+};
+use larkline_contract::model::pending::LoadedPending;
+use larkline_contract::model::project::ProjectEntry;
+use larkline_contract::model::scope_session::SessionEntry;
+use larkline_contract::model::scope_settings::ScopeSettings;
+use larkline_contract::ports::agent::{
+    AgentError, AgentRuntime, AgentRuntimeSnapshot, AgentSessionSummary,
+};
+use larkline_contract::ports::agent_driver::AgentDriver;
+use larkline_contract::ports::callback::{CallbackAuthPort, CallbackTokenPort};
+use larkline_contract::ports::cards::CardRenderer;
+use larkline_contract::ports::chat::{ChatInfo, ChatProvisionError, ChatProvisioner};
+use larkline_contract::ports::cot::{CotPortError, CotTransportPort};
+use larkline_contract::ports::durable::{
     AgentSessionRepository, CleanupReport, DurableMaintenancePort, DurableTransactionPort,
     EventRepository, EventWriteResult, InboundMessageRepository, InteractionRepository,
     InteractionWriteResult, OutboxRepository, TurnFinalizeResult, TurnRepository, TurnTransition,
 };
-use crate::ports::media::{MediaResolverPort, NormalizedAttachment};
-use crate::ports::owner::{OwnerDirectory, OwnerInfo};
-use crate::ports::platform::{
+use larkline_contract::ports::media::{MediaResolverPort, NormalizedAttachment};
+use larkline_contract::ports::owner::{OwnerDirectory, OwnerInfo};
+use larkline_contract::ports::platform::{
     PlatformError, PlatformPort, PlatformStream, ReactionPort, StreamTarget,
 };
-use crate::ports::repositories::{
+use larkline_contract::ports::repositories::{
     KeystoreStatus, PendingRepository, ProfileRepository, ProjectRepository, RepositoryError,
     ScopeSettingsRepository, SessionRepository, WorkspaceRepository,
 };
+use larkline_contract::presentation::cards::*;
 use larkline_kernel::domain::card::RenderedCard as CoreRenderedCard;
 use larkline_kernel::domain::{
     AgentError as KernelAgentError, AgentSession, AgentSessionRecordId, EventId, InteractionId,
@@ -155,7 +159,7 @@ impl TestSessionStore {
         let now = now_ms();
         agent_sessions.insert(
             agent,
-            crate::domain::scope_session::AgentSessionSlot {
+            larkline_contract::model::scope_session::AgentSessionSlot {
                 session_id: session_id.to_string(),
                 cwd: cwd.to_string(),
                 updated_at: now,
@@ -558,7 +562,7 @@ impl TestProjectStore {
         now_ms: u64,
     ) -> Result<(), RepositoryError> {
         let name = name.as_ref();
-        crate::domain::project::validate_project_name(name)
+        larkline_contract::model::project::validate_project_name(name)
             .map_err(|error| RepositoryError::new(error.to_string()))?;
         let path = path.as_ref();
         let realpath = realpath.as_ref();
@@ -1116,14 +1120,14 @@ fn empty_card() -> CoreRenderedCard {
 impl CardRenderer for TestCards {
     fn render_conversation_card(
         &self,
-        _view: &crate::domain::view_model::ConversationView,
+        _view: &larkline_contract::model::view_model::ConversationView,
         _options: &CardRenderOptions,
     ) -> CoreRenderedCard {
         empty_card()
     }
     fn render_markdown_card(
         &self,
-        _view: &crate::domain::view_model::ConversationView,
+        _view: &larkline_contract::model::view_model::ConversationView,
         _options: &CardRenderOptions,
     ) -> CoreRenderedCard {
         empty_card()
@@ -1193,13 +1197,15 @@ impl CardRenderer for TestCards {
 struct TestWorktrees;
 
 #[async_trait]
-impl crate::ports::workspace::WorktreeManager for TestWorktrees {
+impl larkline_contract::ports::workspace::WorktreeManager for TestWorktrees {
     async fn create(
         &self,
-        spec: &crate::domain::workspace_policy::WorktreeSpec,
-    ) -> Result<crate::domain::workspace_policy::WorktreeInfo, crate::ports::workspace::WorktreeError>
-    {
-        Ok(crate::domain::workspace_policy::WorktreeInfo {
+        spec: &larkline_contract::model::WorktreeSpec,
+    ) -> Result<
+        larkline_contract::model::WorktreeInfo,
+        larkline_contract::ports::workspace::WorktreeError,
+    > {
+        Ok(larkline_contract::model::WorktreeInfo {
             path: spec.worktree.clone(),
             branch: Some(spec.branch.clone()),
             head: None,
@@ -1210,8 +1216,8 @@ impl crate::ports::workspace::WorktreeManager for TestWorktrees {
         &self,
         _repository: &std::path::Path,
     ) -> Result<
-        Vec<crate::domain::workspace_policy::WorktreeInfo>,
-        crate::ports::workspace::WorktreeError,
+        Vec<larkline_contract::model::WorktreeInfo>,
+        larkline_contract::ports::workspace::WorktreeError,
     > {
         Ok(Vec::new())
     }
@@ -1219,7 +1225,7 @@ impl crate::ports::workspace::WorktreeManager for TestWorktrees {
     async fn remove(
         &self,
         _worktree: &std::path::Path,
-    ) -> Result<(), crate::ports::workspace::WorktreeError> {
+    ) -> Result<(), larkline_contract::ports::workspace::WorktreeError> {
         Ok(())
     }
 }
@@ -1285,8 +1291,8 @@ pub trait TestAgentAdapter: Send + Sync {
         _cwd: &Path,
         _native_session_id: Option<&str>,
         _model: Option<&str>,
-        operation: crate::ports::agent::SessionOperation,
-    ) -> Result<crate::ports::agent::SessionOperationOutcome, AgentError> {
+        operation: larkline_contract::ports::agent::SessionOperation,
+    ) -> Result<larkline_contract::ports::agent::SessionOperationOutcome, AgentError> {
         Err(AgentError::unsupported(format!(
             "{} test adapter does not support {:?}",
             self.kind().display_name(),
@@ -1392,8 +1398,8 @@ impl AgentRuntime for FakeAgentRuntime {
         cwd: &Path,
         native_session_id: Option<&str>,
         model: Option<&str>,
-        operation: crate::ports::agent::SessionOperation,
-    ) -> Result<crate::ports::agent::SessionOperationOutcome, AgentError> {
+        operation: larkline_contract::ports::agent::SessionOperation,
+    ) -> Result<larkline_contract::ports::agent::SessionOperationOutcome, AgentError> {
         if let Some(adapter) = self.override_for(kind) {
             return adapter
                 .session_operation(cwd, native_session_id, model, operation)

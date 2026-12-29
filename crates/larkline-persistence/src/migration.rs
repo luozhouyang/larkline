@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use larkline_core::domain::project::ProjectEntry;
+use larkline_contract::model::project::ProjectEntry;
 use larkline_kernel::config::ProfileConfig;
 
 use crate::project::ProjectStore;

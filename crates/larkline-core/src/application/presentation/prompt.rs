@@ -3,7 +3,7 @@
 use larkline_kernel::domain::message::PromptAttachment;
 use serde::Serialize;
 
-pub use crate::domain::prompt::{PromptContext, PromptMention};
+pub use larkline_contract::model::prompt::{PromptContext, PromptMention};
 
 pub fn build_agent_prompt(context: &PromptContext, user_input: &str) -> String {
     build_agent_prompt_with_attachments(context, user_input, &[])

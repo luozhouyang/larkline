@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn unknown_turns_can_be_listed_shown_and_conditionally_resolved() {
-    use larkline_core::ports::durable::TurnRepository;
+    use larkline_contract::ports::durable::TurnRepository;
 
     let store = SqliteStore::open_in_memory().unwrap();
     TurnRepository::insert(
@@ -110,7 +110,9 @@ async fn unknown_turns_can_be_listed_shown_and_conditionally_resolved() {
 
 #[tokio::test]
 async fn unknown_turn_reconciliation_audits_syncs_session_and_guards_completed() {
-    use larkline_core::ports::durable::{AgentSessionRepository, OutboxRepository, TurnRepository};
+    use larkline_contract::ports::durable::{
+        AgentSessionRepository, OutboxRepository, TurnRepository,
+    };
 
     let store = SqliteStore::open_in_memory().unwrap();
     AgentSessionRepository::upsert(
@@ -228,7 +230,7 @@ async fn unknown_turn_reconciliation_audits_syncs_session_and_guards_completed()
 
 #[tokio::test]
 async fn interaction_history_filters_by_status_since_and_offset() {
-    use larkline_core::ports::durable::InteractionRepository;
+    use larkline_contract::ports::durable::InteractionRepository;
     use larkline_kernel::domain::InteractionStatus;
 
     let store = SqliteStore::open_in_memory().unwrap();
@@ -273,7 +275,9 @@ async fn interaction_history_filters_by_status_since_and_offset() {
 
 #[tokio::test]
 async fn audited_interaction_resolution_rolls_back_on_audit_failure_and_commits() {
-    use larkline_core::ports::durable::{InteractionRepository, TurnRepository, TurnTransition};
+    use larkline_contract::ports::durable::{
+        InteractionRepository, TurnRepository, TurnTransition,
+    };
 
     let store = SqliteStore::open_in_memory().unwrap();
     let waiting = turn(

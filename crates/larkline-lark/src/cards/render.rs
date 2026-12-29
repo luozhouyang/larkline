@@ -5,14 +5,14 @@
 //! unified permission/question prompts and the `/new` session wizard/result
 //! cards.
 
-use larkline_core::application::presentation::cards::{
+use larkline_contract::model::view_model::ConversationView;
+use larkline_contract::presentation::cards::{
     CardRenderOptions, CommandCardInput, HelpCardInput, NewSessionCardButton,
     NewSessionErrorCardInput, NewSessionStep1CardInput, NewSessionStep2CardInput,
     NewSessionSummaryCardInput, PanelCardInput, PermissionCardInput, PermissionCardOption,
     QuestionCardInput,
 };
-use larkline_core::application::presentation::permission_option_label;
-use larkline_core::domain::view_model::ConversationView;
+use larkline_contract::presentation::permission_option_label;
 use larkline_i18n::{DisplayLocale, localize_text};
 use larkline_kernel::domain::card::RenderedCard;
 use larkline_kernel::domain::permission::PermissionOptionKind;
@@ -593,7 +593,7 @@ pub fn new_session_step1_card(input: &NewSessionStep1CardInput<'_>) -> Value {
         }),
         json!({
             "tag": "button",
-            "name": larkline_core::application::new_session::NEW_SESSION_FORM_NEXT_BUTTON,
+            "name": larkline_contract::presentation::NEW_SESSION_FORM_NEXT_BUTTON,
             "text": { "tag": "plain_text", "content": l("下一步 →") },
             "type": "primary",
             "form_action_type": "submit",
@@ -1056,7 +1056,7 @@ pub fn panel_card(input: &PanelCardInput<'_>) -> Value {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LarkCardRenderer;
 
-impl larkline_core::ports::cards::CardRenderer for LarkCardRenderer {
+impl larkline_contract::ports::cards::CardRenderer for LarkCardRenderer {
     fn render_conversation_card(
         &self,
         view: &ConversationView,

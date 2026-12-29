@@ -16,17 +16,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use larkline_agent::{DriverAgentRuntime, resolve_executable};
-use larkline_core::config::{
-    AgentKind, AgentsConfig, MessageReplyMode, Preferences, ProfileConfig, SessionDefaults,
-};
-use larkline_core::domain::action::{CardActionEvent, CardActionOperator, CardActionPayload};
-use larkline_core::domain::message::InboundMessage;
-use larkline_core::ports::durable::InteractionRepository;
+use larkline_contract::model::action::{CardActionEvent, CardActionOperator, CardActionPayload};
+use larkline_contract::ports::durable::InteractionRepository;
 use larkline_core::test_support::{
     RuntimeHarness, TestDurableStore, TestPlatform, TestSessionHandle,
     build_runtime_harness_with_store_and_sessions,
 };
+use larkline_kernel::config::{
+    AgentKind, AgentsConfig, MessageReplyMode, Preferences, ProfileConfig, SessionDefaults,
+};
 use larkline_kernel::domain::interaction::permission_action;
+use larkline_kernel::domain::message::InboundMessage;
 use larkline_kernel::domain::{InteractionPayload, PendingInteraction, PermissionOptionKind};
 use serde_json::json;
 

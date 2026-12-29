@@ -7,10 +7,10 @@
 
 use super::*;
 
-use crate::ports::agent_driver::{
+use chrono::Utc;
+use larkline_contract::ports::agent_driver::{
     AgentEventSink, AgentSessionHandle, DriverContext, SendMessageRequest,
 };
-use chrono::Utc;
 use larkline_kernel::domain::agent_event::{
     AgentEvent, AgentEventEnvelope, ContentBlock, ImageSource,
 };
@@ -88,7 +88,7 @@ impl CoreRuntime {
             .describe()
             .await
             .map_err(|error| anyhow::anyhow!("{error}"))?;
-        let origin = crate::domain::durable::TurnOrigin {
+        let origin = larkline_contract::model::durable::TurnOrigin {
             profile_id: ProfileId::new(&self.profile_name),
             scope: scope.clone(),
             chat_id: chat_id.clone(),
@@ -163,7 +163,7 @@ impl CoreRuntime {
         );
         view.provider_id = Some(durable_run.provider_id().clone());
         view.turn_id = Some(durable_run.turn_id().clone());
-        view.status = crate::domain::view_model::ConversationStatus::Running;
+        view.status = larkline_contract::model::view_model::ConversationStatus::Running;
         view.model = effective.model.clone();
         view.effort = effective.effort.clone();
 
@@ -223,7 +223,7 @@ impl CoreRuntime {
             cwd: cwd.clone(),
         };
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<AgentEventEnvelope>();
-        let sink: Arc<dyn crate::ports::agent_driver::AgentEventSink> =
+        let sink: Arc<dyn larkline_contract::ports::agent_driver::AgentEventSink> =
             Arc::new(ChannelEventSink { tx: event_tx });
         let mut run_permissions = RunPermissions::from_profile(&profile);
         if plan_mode {
@@ -237,16 +237,18 @@ impl CoreRuntime {
         }
         let session: AgentSessionHandle = if let Some(native_session_id) = resume.clone() {
             match descriptor
-                .resume_session(crate::ports::agent_driver::ResumeSessionRequest {
-                    context: context.clone(),
-                    agent_session_id: durable_run.agent_session_id().clone(),
-                    native_session_id,
-                    cwd: cwd.clone(),
-                    model: effective.model.clone(),
-                    effort: effective.effort.clone(),
-                    permissions: run_permissions,
-                    event_sink: Arc::clone(&sink),
-                })
+                .resume_session(
+                    larkline_contract::ports::agent_driver::ResumeSessionRequest {
+                        context: context.clone(),
+                        agent_session_id: durable_run.agent_session_id().clone(),
+                        native_session_id,
+                        cwd: cwd.clone(),
+                        model: effective.model.clone(),
+                        effort: effective.effort.clone(),
+                        permissions: run_permissions,
+                        event_sink: Arc::clone(&sink),
+                    },
+                )
                 .await
             {
                 Ok(session) => session,
@@ -256,15 +258,17 @@ impl CoreRuntime {
                         agent.display_name()
                     ));
                     match descriptor
-                        .start_session(crate::ports::agent_driver::StartSessionRequest {
-                            context: context.clone(),
-                            agent_session_id: durable_run.agent_session_id().clone(),
-                            cwd: cwd.clone(),
-                            model: effective.model.clone(),
-                            effort: effective.effort.clone(),
-                            permissions: run_permissions,
-                            event_sink: Arc::clone(&sink),
-                        })
+                        .start_session(
+                            larkline_contract::ports::agent_driver::StartSessionRequest {
+                                context: context.clone(),
+                                agent_session_id: durable_run.agent_session_id().clone(),
+                                cwd: cwd.clone(),
+                                model: effective.model.clone(),
+                                effort: effective.effort.clone(),
+                                permissions: run_permissions,
+                                event_sink: Arc::clone(&sink),
+                            },
+                        )
                         .await
                     {
                         Ok(session) => session,
@@ -324,15 +328,17 @@ impl CoreRuntime {
             }
         } else {
             match descriptor
-                .start_session(crate::ports::agent_driver::StartSessionRequest {
-                    context: context.clone(),
-                    agent_session_id: durable_run.agent_session_id().clone(),
-                    cwd: cwd.clone(),
-                    model: effective.model.clone(),
-                    effort: effective.effort.clone(),
-                    permissions: run_permissions,
-                    event_sink: Arc::clone(&sink),
-                })
+                .start_session(
+                    larkline_contract::ports::agent_driver::StartSessionRequest {
+                        context: context.clone(),
+                        agent_session_id: durable_run.agent_session_id().clone(),
+                        cwd: cwd.clone(),
+                        model: effective.model.clone(),
+                        effort: effective.effort.clone(),
+                        permissions: run_permissions,
+                        event_sink: Arc::clone(&sink),
+                    },
+                )
                 .await
             {
                 Ok(session) => session,
@@ -435,12 +441,13 @@ impl CoreRuntime {
             match tick {
                 RunTick::Interrupted => {
                     interrupted = true;
-                    view.status = crate::domain::view_model::ConversationStatus::Cancelled;
+                    view.status =
+                        larkline_contract::model::view_model::ConversationStatus::Cancelled;
                     view.push_notice("⏹ 已被中断");
                     let _ = descriptor
                         .cancel_turn(
                             &session,
-                            &crate::ports::agent_driver::TurnHandle {
+                            &larkline_contract::ports::agent_driver::TurnHandle {
                                 turn_id: durable_run.turn_id().clone(),
                                 session_id: session.session_id.clone(),
                                 agent_session_id: session.agent_session_id.clone(),
@@ -453,9 +460,10 @@ impl CoreRuntime {
                 RunTick::IdleTimeout => {
                     timed_out = true;
                     let minutes = watchdog.minutes().unwrap_or_default();
-                    view.status = crate::domain::view_model::ConversationStatus::Cancelled;
+                    view.status =
+                        larkline_contract::model::view_model::ConversationStatus::Cancelled;
                     view.push_notice(format!("⏱ {minutes} 分钟无响应，已自动终止"));
-                    let turn = crate::ports::agent_driver::TurnHandle {
+                    let turn = larkline_contract::ports::agent_driver::TurnHandle {
                         turn_id: durable_run.turn_id().clone(),
                         session_id: session.session_id.clone(),
                         agent_session_id: session.agent_session_id.clone(),
@@ -470,9 +478,10 @@ impl CoreRuntime {
                 }
                 RunTick::TimedOut => {
                     timed_out = true;
-                    view.status = crate::domain::view_model::ConversationStatus::Cancelled;
+                    view.status =
+                        larkline_contract::model::view_model::ConversationStatus::Cancelled;
                     view.push_notice("运行超时（30 分钟），已终止。");
-                    let turn = crate::ports::agent_driver::TurnHandle {
+                    let turn = larkline_contract::ports::agent_driver::TurnHandle {
                         turn_id: durable_run.turn_id().clone(),
                         session_id: session.session_id.clone(),
                         agent_session_id: session.agent_session_id.clone(),
@@ -755,7 +764,7 @@ impl CoreRuntime {
                 None,
             )
             .await;
-        view.status = crate::domain::view_model::ConversationStatus::Failed;
+        view.status = larkline_contract::model::view_model::ConversationStatus::Failed;
         view.error = Some(error.clone());
         view.push_notice(format!(
             "{} 启动失败：{}",
@@ -781,7 +790,7 @@ impl CoreRuntime {
         profile: &ProfileConfig,
         cwd: &str,
         session: &AgentSessionHandle,
-        driver: &dyn crate::ports::agent_driver::AgentDriver,
+        driver: &dyn larkline_contract::ports::agent_driver::AgentDriver,
         request: UnifiedPermissionRequest,
         started: Instant,
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<InteractionDecision>,
@@ -810,7 +819,7 @@ impl CoreRuntime {
             return Err(anyhow::anyhow!("{error}"));
         }
         durable_run.set_tracked_status(TurnStatus::WaitingForPermission);
-        let options: Vec<crate::application::presentation::PermissionCardOption> = request
+        let options: Vec<larkline_contract::presentation::PermissionCardOption> = request
             .options
             .iter()
             .enumerate()
@@ -822,7 +831,7 @@ impl CoreRuntime {
                     operator,
                 );
                 let token = self.tokens.sign(scope, &action);
-                crate::application::presentation::PermissionCardOption {
+                larkline_contract::presentation::PermissionCardOption {
                     option_index: index,
                     label: option.label.clone(),
                     kind: option.kind,
@@ -954,7 +963,7 @@ impl CoreRuntime {
         run_id: u64,
         profile: &ProfileConfig,
         session: &AgentSessionHandle,
-        driver: &dyn crate::ports::agent_driver::AgentDriver,
+        driver: &dyn larkline_contract::ports::agent_driver::AgentDriver,
         request: UnifiedQuestionRequest,
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<InteractionDecision>,
         interrupt: &Arc<RunInterrupt>,
@@ -1201,12 +1210,14 @@ impl CoreRuntime {
         locale: larkline_i18n::DisplayLocale,
     ) -> String {
         let status = match view.status {
-            crate::domain::view_model::ConversationStatus::Running => "⏳ 正在生成",
-            crate::domain::view_model::ConversationStatus::WaitingForInteraction => "⏳ 等待交互",
-            crate::domain::view_model::ConversationStatus::Completed => "✅ 已完成",
-            crate::domain::view_model::ConversationStatus::Failed => "❌ 失败",
-            crate::domain::view_model::ConversationStatus::Cancelled => "⏹ 已取消",
-            crate::domain::view_model::ConversationStatus::Idle => "空闲",
+            larkline_contract::model::view_model::ConversationStatus::Running => "⏳ 正在生成",
+            larkline_contract::model::view_model::ConversationStatus::WaitingForInteraction => {
+                "⏳ 等待交互"
+            }
+            larkline_contract::model::view_model::ConversationStatus::Completed => "✅ 已完成",
+            larkline_contract::model::view_model::ConversationStatus::Failed => "❌ 失败",
+            larkline_contract::model::view_model::ConversationStatus::Cancelled => "⏹ 已取消",
+            larkline_contract::model::view_model::ConversationStatus::Idle => "空闲",
         };
         let mut parts = vec![
             profile.agent_kind.display_name().to_string(),
@@ -1550,7 +1561,7 @@ impl CoreRuntime {
         &self,
     ) -> Result<
         crate::application::outbox::DispatchReport,
-        crate::ports::repositories::RepositoryError,
+        larkline_contract::ports::repositories::RepositoryError,
     > {
         self.outbox_dispatcher.dispatch_due().await
     }
@@ -1639,7 +1650,7 @@ struct ChannelEventSink {
 }
 
 #[async_trait]
-impl crate::ports::agent_driver::AgentEventSink for ChannelEventSink {
+impl larkline_contract::ports::agent_driver::AgentEventSink for ChannelEventSink {
     async fn publish(&self, event: AgentEventEnvelope) -> Result<(), AgentError> {
         self.tx
             .send(event)
@@ -1686,20 +1697,22 @@ fn permission_preview(request: &UnifiedPermissionRequest) -> String {
     if let Some(command) = request.command.as_deref() {
         parts.push(format!(
             "$ {}",
-            crate::domain::redaction::redact_sensitive_text(command)
+            larkline_kernel::domain::redaction::redact_sensitive_text(command)
         ));
     }
     if let Some(resource) = request.resource.as_deref() {
         parts.push(format!(
             "资源: {}",
-            crate::domain::redaction::redact_sensitive_text(resource)
+            larkline_kernel::domain::redaction::redact_sensitive_text(resource)
         ));
     }
     if let Some(description) = request.description.as_deref() {
-        parts.push(crate::domain::redaction::redact_sensitive_text(description));
+        parts.push(larkline_kernel::domain::redaction::redact_sensitive_text(
+            description,
+        ));
     }
     if parts.is_empty() {
-        parts.push(crate::domain::redaction::redact_sensitive_text(
+        parts.push(larkline_kernel::domain::redaction::redact_sensitive_text(
             &request.title,
         ));
     }
@@ -1714,9 +1727,12 @@ fn answer_only_view(view: &ConversationView) -> ConversationView {
         .filter(|message| message.role == larkline_kernel::domain::MessageRole::Assistant)
         .map(|message| {
             let mut message = message.clone();
-            message
-                .parts
-                .retain(|part| matches!(part, crate::domain::view_model::MessagePart::Text { .. }));
+            message.parts.retain(|part| {
+                matches!(
+                    part,
+                    larkline_contract::model::view_model::MessagePart::Text { .. }
+                )
+            });
             message
         })
         .filter(|message| !message.parts.is_empty())

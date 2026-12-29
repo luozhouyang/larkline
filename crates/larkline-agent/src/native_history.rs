@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
-use larkline_core::ports::agent::AgentSessionSummary;
+use larkline_contract::ports::agent::AgentSessionSummary;
 use serde_json::Value;
 
 const MAX_LINES_PER_FILE: usize = 120;
@@ -277,7 +277,7 @@ fn extract_title(value: Option<&Value>) -> Option<String> {
     if title.is_empty() {
         return None;
     }
-    let masked = larkline_core::domain::text::mask_emails(&title);
+    let masked = larkline_kernel::domain::text::mask_emails(&title);
     Some(masked.chars().take(80).collect())
 }
 

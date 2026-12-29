@@ -4,6 +4,8 @@
 
 use std::time::{Duration, SystemTime};
 
+pub use larkline_contract::model::keepalive::ConnectionStatus;
+
 /// Independent probe cadence (TS `KEEPALIVE_INTERVAL_MS`).
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 /// A gap larger than this since the previous tick means the machine slept
@@ -19,28 +21,6 @@ pub const DEAD_THRESHOLD: u32 = 3;
 /// Log "network unreachable" at most every this many ticks while it is down
 /// (TS `NETWORK_DOWN_LOG_EVERY`, roughly every 5 minutes).
 pub const NETWORK_DOWN_LOG_EVERY: u32 = 20;
-
-/// A snapshot of the connection, mirroring the TS `getConnectionStatus()`
-/// result closely enough for the watchdog.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConnectionStatus {
-    /// SDK state string; only `"connected"` is special-cased, as in the TS.
-    pub state: String,
-    pub reconnect_attempts: u32,
-}
-
-impl ConnectionStatus {
-    pub fn new(state: impl Into<String>, reconnect_attempts: u32) -> Self {
-        Self {
-            state: state.into(),
-            reconnect_attempts,
-        }
-    }
-
-    pub fn is_connected(&self) -> bool {
-        self.state == "connected"
-    }
-}
 
 /// Timing/filter phase of one timer tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

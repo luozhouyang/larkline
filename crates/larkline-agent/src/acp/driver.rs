@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
-use larkline_core::ports::agent_driver::{
+use larkline_contract::ports::agent_driver::{
     AgentDriver, AgentEventSink, AgentSessionHandle, ConfigSnapshot, DriverContext,
     ResumeSessionRequest, SendMessageRequest, SetConfigRequest, StartSessionRequest, TurnHandle,
 };
@@ -1631,7 +1631,7 @@ mod tests {
 
     use tokio::sync::{Notify, mpsc};
 
-    use larkline_core::ports::agent_driver::{AgentEventSink, DriverContext};
+    use larkline_contract::ports::agent_driver::{AgentEventSink, DriverContext};
     use larkline_kernel::domain::AgentEventEnvelope;
     use larkline_kernel::domain::{ConversationScopeId, ProfileId, SessionId, WorkspaceId};
 

@@ -46,7 +46,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use crate::ports::cot::CotTransportPort;
+use larkline_contract::ports::cot::CotTransportPort;
 use larkline_kernel::domain::agent_event::AgentEvent;
 use tokio::sync::{mpsc, oneshot};
 
@@ -55,8 +55,9 @@ pub use crate::domain::cot::{
     COT_TOOL_OUTPUT_MAX_CHARS, COT_UPDATE_THROTTLE, CotCompleteReason, CotEvent, CotEventType,
     CotPlan, CotRef, CotRunMode, CotRunParams, CotStream, CotTermination, CotToolStatus,
     FINAL_STEP_NAME, TOOL_FALLBACK_RESULT, UNDERSTAND_STEP_NAME, cot_brief_tool_title,
-    cot_tool_icon, now_ms,
+    cot_tool_icon,
 };
+pub use larkline_contract::model::cot::now_ms;
 
 #[derive(Default)]
 struct PublishState {

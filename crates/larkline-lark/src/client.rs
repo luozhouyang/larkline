@@ -33,11 +33,11 @@ impl Channel {
     pub fn new(
         app_id: impl Into<String>,
         app_secret: impl Into<String>,
-        tenant: larkline_core::TenantBrand,
+        tenant: larkline_kernel::config::TenantBrand,
     ) -> Self {
         let domain = match tenant {
-            larkline_core::TenantBrand::Feishu => Domain::Feishu,
-            larkline_core::TenantBrand::Lark => Domain::Lark,
+            larkline_kernel::config::TenantBrand::Feishu => Domain::Feishu,
+            larkline_kernel::config::TenantBrand::Lark => Domain::Lark,
         };
         let mut config = ChannelConfig::new(app_id, app_secret);
         config.domain = domain;
@@ -117,9 +117,9 @@ impl Channel {
 }
 
 /// Build the SDK domain value for a tenant.
-pub fn domain_for(tenant: larkline_core::TenantBrand) -> Domain {
+pub fn domain_for(tenant: larkline_kernel::config::TenantBrand) -> Domain {
     match tenant {
-        larkline_core::TenantBrand::Feishu => Domain::Feishu,
-        larkline_core::TenantBrand::Lark => Domain::Lark,
+        larkline_kernel::config::TenantBrand::Feishu => Domain::Feishu,
+        larkline_kernel::config::TenantBrand::Lark => Domain::Lark,
     }
 }

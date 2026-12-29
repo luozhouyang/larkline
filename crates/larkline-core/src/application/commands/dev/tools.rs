@@ -76,7 +76,7 @@ pub(super) async fn detect_tool_command(kind: &str, cwd: &Path) -> Option<(Strin
 }
 
 fn tool_stop_button(
-    tokens: &Arc<dyn crate::ports::callback::CallbackTokenPort>,
+    tokens: &Arc<dyn larkline_contract::ports::callback::CallbackTokenPort>,
     scope: &str,
 ) -> PanelCardButton {
     PanelCardButton::new(
@@ -93,8 +93,8 @@ fn tool_stop_button(
 
 #[allow(clippy::too_many_arguments)]
 fn render_tool_card(
-    cards: &Arc<dyn crate::ports::cards::CardRenderer>,
-    tokens: &Arc<dyn crate::ports::callback::CallbackTokenPort>,
+    cards: &Arc<dyn larkline_contract::ports::cards::CardRenderer>,
+    tokens: &Arc<dyn larkline_contract::ports::callback::CallbackTokenPort>,
     scope: &str,
     kind: &str,
     display: &str,
@@ -178,7 +178,8 @@ pub(super) async fn handle_tool_command(
     let display = format!("{program} {}", args.join(" ")).trim().to_string();
     let transport = Arc::clone(&bridge.transport);
     let cards = Arc::clone(&bridge.cards);
-    let tokens: Arc<dyn crate::ports::callback::CallbackTokenPort> = Arc::clone(&bridge.tokens);
+    let tokens: Arc<dyn larkline_contract::ports::callback::CallbackTokenPort> =
+        Arc::clone(&bridge.tokens);
     let scope_clone = scope.clone();
     let chat_id = message.chat_id.0.clone();
     let source = message.message_id.0.clone();

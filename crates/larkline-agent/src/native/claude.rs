@@ -3,19 +3,19 @@
 //! Preserves the existing Claude Code launch arguments, permission mode,
 //! approval control protocol, model/effort selection, session resume and
 //! image-in-prompt behavior while exposing them through the unified
-//! [`AgentDriver`](larkline_core::ports::agent_driver::AgentDriver) port.
+//! [`AgentDriver`](larkline_contract::ports::agent_driver::AgentDriver) port.
 
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 
-use larkline_core::AgentKind;
-use larkline_core::domain::AgentCapabilities;
-use larkline_core::domain::error::AgentErrorKind;
-use larkline_core::domain::permission::{ClaudePermissionMode, RunPermissions};
-use larkline_core::domain::runtime::{AgentTransport, ProviderDescriptor};
-use larkline_core::domain::{AgentError, ProviderId};
-use larkline_core::ports::agent_driver::DriverContext;
+use larkline_contract::ports::agent_driver::DriverContext;
+use larkline_kernel::config::AgentKind;
+use larkline_kernel::domain::AgentCapabilities;
+use larkline_kernel::domain::error::AgentErrorKind;
+use larkline_kernel::domain::permission::{ClaudePermissionMode, RunPermissions};
+use larkline_kernel::domain::runtime::{AgentTransport, ProviderDescriptor};
+use larkline_kernel::domain::{AgentError, ProviderId};
 
 use crate::claude::{ClaudeArgsInput, build_claude_args, user_message_json};
 use crate::event_context::EventContext;
@@ -118,7 +118,7 @@ impl ClaudeNativeConfig {
 /// Claude capability table; native-only protocol details are exposed through
 /// `native_extensions` instead of altering top-level semantics.
 pub fn claude_capabilities() -> AgentCapabilities {
-    let mut caps = larkline_core::domain::capabilities::static_capabilities(AgentKind::Claude);
+    let mut caps = larkline_kernel::domain::capabilities::static_capabilities(AgentKind::Claude);
     caps.native_extensions = vec![
         "claude.stream_json".into(),
         "claude.partial_messages".into(),
@@ -249,7 +249,7 @@ pub fn ensure_claude_transport(transport: AgentTransport) -> Result<(), AgentErr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use larkline_core::domain::permission::AccessMode;
+    use larkline_kernel::domain::permission::AccessMode;
 
     fn permissions(access: AccessMode) -> RunPermissions {
         RunPermissions {

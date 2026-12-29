@@ -6,7 +6,7 @@
 
 use larkline_i18n::{DisplayLocale, localize_text};
 
-use crate::application::presentation::cards::{HelpCardEntry, HelpCardInput, HelpCardSection};
+use larkline_contract::presentation::cards::{HelpCardEntry, HelpCardInput, HelpCardSection};
 
 fn entry(command: &str, usage: &str, description: &str) -> HelpCardEntry {
     HelpCardEntry {

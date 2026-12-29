@@ -411,7 +411,9 @@ async fn ps_lists_active_scopes_and_queued_batches() {
 
 #[tokio::test]
 async fn stop_button_callback_stops_active_run_and_rejects_bad_token() {
-    use crate::domain::action::{CardActionEvent, CardActionOperator, CardActionPayload};
+    use larkline_contract::model::action::{
+        CardActionEvent, CardActionOperator, CardActionPayload,
+    };
 
     let root = tempfile::tempdir().unwrap();
     let bridge = test_bridge(root.path(), admin_profile());
@@ -493,8 +495,8 @@ async fn reconnect_returns_guidance_instead_of_faking_a_restart() {
 
 #[tokio::test]
 async fn reconnect_uses_host_control_and_doctor_reports_connection_status() {
-    use crate::domain::keepalive::ConnectionStatus;
-    use crate::ports::connection::ConnectionControl;
+    use larkline_contract::model::keepalive::ConnectionStatus;
+    use larkline_contract::ports::connection::ConnectionControl;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct FakeControl {

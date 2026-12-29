@@ -958,7 +958,7 @@ exit 2
         let mut invalid = profile_with(AgentKind::Omp, vec![AgentKind::Omp]);
         invalid.agents.as_mut().unwrap().providers = Some(std::collections::BTreeMap::from([(
             AgentKind::Omp,
-            larkline_core::config::ProviderConfig {
+            larkline_kernel::config::ProviderConfig {
                 transport: Some("bogus".to_string()),
                 ..Default::default()
             },

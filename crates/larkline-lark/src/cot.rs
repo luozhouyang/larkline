@@ -34,7 +34,9 @@ pub const COT_CREATE_PATH: &str = "/open-apis/im/v1/message_cot?receive_id_type=
 /// Append endpoint (one batch of events per call).
 pub const COT_UPDATE_PATH: &str = "/open-apis/im/v1/message_cot";
 
-pub use larkline_core::domain::cot::{CotCompleteReason, CotEvent, CotEventType, CotRef, now_ms};
+pub use larkline_contract::model::cot::{
+    CotCompleteReason, CotEvent, CotEventType, CotRef, now_ms,
+};
 
 /// The three COT operations the publisher needs.
 ///

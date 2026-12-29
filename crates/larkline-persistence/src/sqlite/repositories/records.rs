@@ -565,7 +565,7 @@ impl AgentSessionRepository for SqliteStore {
 }
 
 #[async_trait]
-impl larkline_core::ports::durable::InboundMessageRepository for SqliteStore {
+impl larkline_contract::ports::durable::InboundMessageRepository for SqliteStore {
     async fn mark_seen(
         &self,
         message_id: &str,

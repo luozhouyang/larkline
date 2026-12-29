@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use larkline_core::ports::agent_driver::AgentDriver;
+use larkline_contract::ports::agent_driver::AgentDriver;
 use larkline_kernel::config::{AgentKind, ProfileConfig, ProviderConfig};
 use larkline_kernel::domain::{
     AgentError, AgentErrorKind, AgentTransport, ProfileId, ProviderId, RuntimeKey, WorkspaceId,
@@ -565,7 +565,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use larkline_core::ports::agent_driver::{
+    use larkline_contract::ports::agent_driver::{
         AgentSessionHandle, ConfigSnapshot, DriverContext, ResumeSessionRequest,
         SendMessageRequest, SetConfigRequest, StartSessionRequest, TurnHandle,
     };

@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use larkline_agent::DriverAgentRuntime;
+use larkline_contract::ports::task::{AgentTaskStatus, TaskPlanRequest};
+use larkline_contract::ports::workspace::WorktreeManager;
 use larkline_core::application::task::{DriverTaskExecutor, PlanExecutor, SequentialTaskPlanner};
-use larkline_core::ports::task::{AgentTaskStatus, TaskPlanRequest};
-use larkline_core::ports::workspace::WorktreeManager;
 use larkline_kernel::domain::ids::{ProfileId, ProviderId, SessionId};
 
 use crate::cli::{Cli, TaskArgs};
@@ -25,7 +25,7 @@ pub async fn execute(cli: &Cli, args: &TaskArgs) -> anyhow::Result<()> {
     let workspace = args
         .cwd
         .clone()
-        .or_else(|| larkline_core::domain::settings::profile_default_workspace(&profile))
+        .or_else(|| larkline_contract::model::settings::profile_default_workspace(&profile))
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     std::fs::create_dir_all(&workspace)
         .with_context(|| format!("create workspace {}", workspace.display()))?;

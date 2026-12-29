@@ -328,8 +328,8 @@ fn task_command_reports_provider_failure_with_nonzero_exit() {
 #[tokio::test]
 async fn db_outbox_commands_list_retry_and_purge_dead_letters() {
     use chrono::Utc;
-    use larkline_core::domain::durable::{OutboxEntry, OutboxStatus};
-    use larkline_core::ports::durable::OutboxRepository;
+    use larkline_contract::model::durable::{OutboxEntry, OutboxStatus};
+    use larkline_contract::ports::durable::OutboxRepository;
     use larkline_persistence::AppPaths;
     use larkline_persistence::sqlite::SqliteStore;
 
@@ -477,7 +477,7 @@ fn db_cleanup_command_reports_dry_run_and_cleanup_counts() {
 
 #[test]
 fn db_turns_command_lists_unknown_turn_and_resolves_conditionally() {
-    use larkline_core::ports::durable::TurnRepository;
+    use larkline_contract::ports::durable::TurnRepository;
     use larkline_kernel::domain::{AgentSessionRecordId, SessionId, Turn, TurnId, TurnStatus};
     use larkline_persistence::paths::AppPaths;
     use larkline_persistence::sqlite::SqliteStore;
@@ -589,7 +589,7 @@ fn db_turns_command_lists_unknown_turn_and_resolves_conditionally() {
 
 #[tokio::test]
 async fn db_interactions_commands_list_show_and_cancel_waiting_turn() {
-    use larkline_core::ports::durable::{
+    use larkline_contract::ports::durable::{
         DurableTransactionPort, InteractionRepository, TurnRepository,
     };
     use larkline_kernel::domain::{
@@ -650,7 +650,7 @@ async fn db_interactions_commands_list_show_and_cancel_waiting_turn() {
         responder_user_id: None,
         response: None,
     };
-    let wait = larkline_core::ports::durable::TurnTransition {
+    let wait = larkline_contract::ports::durable::TurnTransition {
         turn_id: turn.id.clone(),
         expected: TurnStatus::Running,
         next: TurnStatus::WaitingForUserInput,
@@ -729,8 +729,8 @@ async fn db_interactions_commands_list_show_and_cancel_waiting_turn() {
 #[tokio::test]
 async fn db_cleanup_all_profiles_prunes_each_store_and_verify_reports_ok() {
     use chrono::{Duration, Utc};
-    use larkline_core::domain::durable::{OutboxEntry, OutboxStatus};
-    use larkline_core::ports::durable::OutboxRepository;
+    use larkline_contract::model::durable::{OutboxEntry, OutboxStatus};
+    use larkline_contract::ports::durable::OutboxRepository;
     use larkline_persistence::AppPaths;
     use larkline_persistence::sqlite::SqliteStore;
 
@@ -841,8 +841,8 @@ async fn db_cleanup_all_profiles_prunes_each_store_and_verify_reports_ok() {
 
 #[tokio::test]
 async fn db_repair_dry_run_applies_and_verifies_orphans() {
-    use larkline_core::domain::durable::TurnOrigin;
-    use larkline_core::ports::durable::TurnRepository;
+    use larkline_contract::model::durable::TurnOrigin;
+    use larkline_contract::ports::durable::TurnRepository;
     use larkline_kernel::domain::{ProfileId, TurnId};
     use larkline_persistence::paths::AppPaths;
     use larkline_persistence::sqlite::SqliteStore;
@@ -914,7 +914,7 @@ async fn db_repair_dry_run_applies_and_verifies_orphans() {
 
 #[tokio::test]
 async fn db_interactions_list_filters_history_and_paginates() {
-    use larkline_core::ports::durable::InteractionRepository;
+    use larkline_contract::ports::durable::InteractionRepository;
     use larkline_kernel::domain::{
         AgentSessionRecordId, InteractionId, InteractionPayload, InteractionStatus,
         PendingInteraction, ProviderId, QuestionRequest, SessionId, TurnId,
@@ -1010,8 +1010,8 @@ async fn db_interactions_list_filters_history_and_paginates() {
 #[tokio::test]
 async fn db_cleanup_all_profiles_discovers_sqlite_profile_configs() {
     use chrono::Utc;
-    use larkline_core::domain::durable::{OutboxEntry, OutboxStatus};
-    use larkline_core::ports::durable::OutboxRepository;
+    use larkline_contract::model::durable::{OutboxEntry, OutboxStatus};
+    use larkline_contract::ports::durable::OutboxRepository;
     use larkline_persistence::paths::AppPaths;
     use larkline_persistence::sqlite::SqliteStore;
 
@@ -1074,8 +1074,8 @@ async fn db_cleanup_all_profiles_discovers_sqlite_profile_configs() {
 #[tokio::test]
 async fn db_repair_requires_maintenance_lease_and_all_profiles_skips_locked_profile() {
     use chrono::{Duration, Utc};
-    use larkline_core::domain::durable::{OutboxEntry, OutboxStatus};
-    use larkline_core::ports::durable::{DurableMaintenancePort, OutboxRepository};
+    use larkline_contract::model::durable::{OutboxEntry, OutboxStatus};
+    use larkline_contract::ports::durable::{DurableMaintenancePort, OutboxRepository};
     use larkline_persistence::AppPaths;
     use larkline_persistence::sqlite::SqliteStore;
 

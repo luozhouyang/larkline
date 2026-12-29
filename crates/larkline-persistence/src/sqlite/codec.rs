@@ -8,10 +8,10 @@ use larkline_kernel::domain::{
     AgentSessionStatus, AgentTransport, InteractionStatus, Resumability, SessionStatus, TurnStatus,
 };
 
-use larkline_core::domain::durable::OutboxStatus;
-use larkline_core::ports::repositories::RepositoryError;
+use larkline_contract::model::durable::OutboxStatus;
+use larkline_contract::ports::repositories::RepositoryError;
 
-pub use larkline_core::domain::redaction::{is_sensitive_key, redact_sensitive_text};
+pub use larkline_kernel::domain::redaction::{is_sensitive_key, redact_sensitive_text};
 
 /// Placeholder written in place of redacted secret values.
 pub const REDACTED: &str = "[REDACTED]";

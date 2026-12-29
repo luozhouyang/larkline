@@ -21,7 +21,7 @@ pub mod workspace;
 
 pub use error::{CoreError, Result};
 pub use keystore::Keystore;
-pub use larkline_core::domain::project::validate_project_name;
+pub use larkline_contract::model::project::validate_project_name;
 pub use lock::FileLock;
 pub use migration::{MigrateReport, ProjectConflict, migrate_legacy_state};
 pub use paths::AppPaths;
@@ -39,7 +39,7 @@ pub use store::{
 };
 pub use workspace::{ChatWorkspace, WorkspaceStore};
 
-impl larkline_core::domain::settings::WorkspaceView for WorkspaceStore {
+impl larkline_contract::model::settings::WorkspaceView for WorkspaceStore {
     fn cwd_for(&self, scope: &str) -> Option<&str> {
         WorkspaceStore::cwd_for(self, scope)
     }
@@ -49,14 +49,14 @@ impl larkline_core::domain::settings::WorkspaceView for WorkspaceStore {
     }
 }
 
-impl larkline_core::domain::settings::ProjectView for ProjectStore {
-    fn get(&self, name: &str) -> Option<&larkline_core::domain::project::ProjectEntry> {
+impl larkline_contract::model::settings::ProjectView for ProjectStore {
+    fn get(&self, name: &str) -> Option<&larkline_contract::model::project::ProjectEntry> {
         ProjectStore::get(self, name)
     }
 }
 
-impl larkline_core::domain::settings::ScopeSettingsView for ScopeSettingsStore {
-    fn get(&self, scope: &str) -> Option<&larkline_core::domain::scope_settings::ScopeSettings> {
+impl larkline_contract::model::settings::ScopeSettingsView for ScopeSettingsStore {
+    fn get(&self, scope: &str) -> Option<&larkline_contract::model::scope_settings::ScopeSettings> {
         ScopeSettingsStore::get(self, scope)
     }
 }

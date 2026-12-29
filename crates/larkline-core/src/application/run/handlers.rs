@@ -322,7 +322,7 @@ impl CoreRuntime {
 
     async fn handle_card_action_impl(self: &Arc<Self>, action: &CardActionEvent) -> Option<String> {
         let raw_name = action.action.raw.get("name").and_then(Value::as_str);
-        if raw_name == Some(crate::application::new_session::NEW_SESSION_FORM_NEXT_BUTTON)
+        if raw_name == Some(larkline_contract::presentation::NEW_SESSION_FORM_NEXT_BUTTON)
             && action
                 .action
                 .value

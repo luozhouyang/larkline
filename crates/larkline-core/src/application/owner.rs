@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use larkline_kernel::config::ProfileConfig;
 use tokio::sync::Mutex;
 
-use crate::ports::owner::OwnerDirectory;
+use larkline_contract::ports::owner::OwnerDirectory;
 
 pub const OWNER_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const OWNER_FETCH_TIMEOUT: Duration = Duration::from_secs(5);

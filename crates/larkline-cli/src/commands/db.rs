@@ -2,12 +2,12 @@
 
 use anyhow::Context as _;
 
-use larkline_core::application::retention::DurableCleanupPolicy;
-use larkline_core::domain::durable::OutboxStatus;
-use larkline_core::ports::durable::{
+use larkline_contract::model::durable::OutboxStatus;
+use larkline_contract::ports::durable::{
     CleanupReport, DurableMaintenancePort, InteractionRepository, OutboxRepository, TurnRepository,
     TurnTransition,
 };
+use larkline_core::application::retention::DurableCleanupPolicy;
 use larkline_core::{AgentError, TurnId, TurnStatus};
 use larkline_persistence::sqlite::{SqliteStore, import_legacy_state};
 

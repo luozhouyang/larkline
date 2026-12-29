@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 
-use larkline_core::domain::workspace_policy::{WorktreeInfo, WorktreeSpec};
-use larkline_core::ports::workspace::{WorktreeError, WorktreeManager};
+use larkline_contract::model::workspace_policy::{WorktreeInfo, WorktreeSpec};
+use larkline_contract::ports::workspace::{WorktreeError, WorktreeManager};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GitWorktreeManager;

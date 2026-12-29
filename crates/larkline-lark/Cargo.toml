@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-larkline-core.workspace = true
+larkline-contract.workspace = true
 larkline-meeting.workspace = true
 larkline-comments.workspace = true
  larkline-kernel.workspace = true

@@ -119,7 +119,9 @@ async fn language_command_sets_scope_override_and_resets_to_profile_default() {
 
 #[tokio::test]
 async fn language_command_card_buttons_switch_language() {
-    use crate::domain::action::{CardActionEvent, CardActionOperator, CardActionPayload};
+    use larkline_contract::model::action::{
+        CardActionEvent, CardActionOperator, CardActionPayload,
+    };
     let root = tempfile::tempdir().unwrap();
     let bridge = test_bridge(root.path(), plain_profile());
     let shown = dispatch(&bridge, &p2p("/lang"), "/lang").await;

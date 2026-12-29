@@ -19,22 +19,22 @@ use larkline_kernel::domain::interaction::{
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
-use larkline_core::AgentKind;
-use larkline_core::domain::AgentCapabilities;
-use larkline_core::domain::agent_event::{
-    AgentEvent as UnifiedEvent, ContentBlock, MessageRole, NativeEventPayload, ToolInfo,
-    ToolResult, UsageInfo,
-};
-use larkline_core::domain::error::AgentErrorKind;
-use larkline_core::domain::ids::{
-    AgentSessionRecordId, InteractionId, ProviderId, SessionId, TurnId,
-};
-use larkline_core::domain::permission::PermissionOptionKind;
-use larkline_core::domain::runtime::{AgentTransport, ProviderDescriptor};
-use larkline_core::ports::agent_driver::{
+use larkline_contract::ports::agent_driver::{
     AgentDriver, AgentEventSink, AgentSessionHandle, ConfigSnapshot, DriverContext,
     ResumeSessionRequest, SendMessageRequest, SetConfigRequest, StartSessionRequest, TurnHandle,
 };
+use larkline_kernel::config::AgentKind;
+use larkline_kernel::domain::AgentCapabilities;
+use larkline_kernel::domain::agent_event::{
+    AgentEvent as UnifiedEvent, ContentBlock, MessageRole, NativeEventPayload, ToolInfo,
+    ToolResult, UsageInfo,
+};
+use larkline_kernel::domain::error::AgentErrorKind;
+use larkline_kernel::domain::ids::{
+    AgentSessionRecordId, InteractionId, ProviderId, SessionId, TurnId,
+};
+use larkline_kernel::domain::permission::PermissionOptionKind;
+use larkline_kernel::domain::runtime::{AgentTransport, ProviderDescriptor};
 
 use super::{NativeEnvelopeEmitter, SpawnedProcess, build_config_snapshot, render_prompt};
 
@@ -149,11 +149,11 @@ impl PiNativeConfig {
 
 /// Static capability snapshot for the Pi RPC integration.
 pub fn pi_capabilities() -> AgentCapabilities {
-    let mut caps = larkline_core::domain::capabilities::static_capabilities(AgentKind::Pi);
+    let mut caps = larkline_kernel::domain::capabilities::static_capabilities(AgentKind::Pi);
     caps.available = true;
     caps.unavailable_reason = None;
     caps.streaming = true;
-    caps.thinking = larkline_core::domain::capabilities::CapabilitySupport::Supported;
+    caps.thinking = larkline_kernel::domain::capabilities::CapabilitySupport::Supported;
     caps.tool_updates = true;
     caps.permission_requests = true;
     caps.user_questions = true;
@@ -858,7 +858,7 @@ fn prepare_pi_prompt(
             continue;
         };
         match source {
-            larkline_core::domain::agent_event::ImageSource::File { path, media_type } => {
+            larkline_kernel::domain::agent_event::ImageSource::File { path, media_type } => {
                 let bytes = std::fs::read(path).map_err(|error| {
                     larkline_kernel::domain::AgentError::with_kind(
                         AgentErrorKind::InvalidState,
@@ -881,7 +881,7 @@ fn prepare_pi_prompt(
                         .unwrap_or_else(|| infer_mime_type(std::path::Path::new(path))),
                 });
             }
-            larkline_core::domain::agent_event::ImageSource::Base64 { media_type, data } => {
+            larkline_kernel::domain::agent_event::ImageSource::Base64 { media_type, data } => {
                 let decoded = base64::engine::general_purpose::STANDARD
                     .decode(data)
                     .map_err(|error| {
@@ -901,7 +901,7 @@ fn prepare_pi_prompt(
                     mime_type: media_type.clone(),
                 });
             }
-            larkline_core::domain::agent_event::ImageSource::Url { .. } => {
+            larkline_kernel::domain::agent_event::ImageSource::Url { .. } => {
                 // URL images are deliberately not fetched by the driver.
             }
         }
@@ -1803,7 +1803,7 @@ pub fn driver(config: PiNativeConfig) -> PiNativeDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use larkline_core::domain::agent_event::ImageSource;
+    use larkline_kernel::domain::agent_event::ImageSource;
     use larkline_kernel::domain::interaction::QuestionAnswer;
 
     #[test]

@@ -5,8 +5,8 @@ impl CoreRuntime {
     /// driver, persisting its events/turn and auto-declining interactions.
     pub async fn run_headless(
         &self,
-        request: crate::ports::agent::HeadlessAgentRequest,
-    ) -> Result<crate::ports::agent::HeadlessAgentOutcome, AgentError> {
+        request: larkline_contract::ports::agent::HeadlessAgentRequest,
+    ) -> Result<larkline_contract::ports::agent::HeadlessAgentOutcome, AgentError> {
         let driver = self
             .agent_registry
             .driver(request.kind, Some(&request.cwd))
@@ -48,45 +48,51 @@ impl CoreRuntime {
             .filter(|value| !value.trim().is_empty())
         {
             match driver
-                .resume_session(crate::ports::agent_driver::ResumeSessionRequest {
-                    context: context.clone(),
-                    agent_session_id: durable_run.agent_session_id().clone(),
-                    native_session_id: native,
-                    cwd: request.cwd.clone(),
-                    model: request.model.clone(),
-                    effort: request.effort.clone(),
-                    permissions: request.permissions,
-                    event_sink: Arc::clone(&sink),
-                })
+                .resume_session(
+                    larkline_contract::ports::agent_driver::ResumeSessionRequest {
+                        context: context.clone(),
+                        agent_session_id: durable_run.agent_session_id().clone(),
+                        native_session_id: native,
+                        cwd: request.cwd.clone(),
+                        model: request.model.clone(),
+                        effort: request.effort.clone(),
+                        permissions: request.permissions,
+                        event_sink: Arc::clone(&sink),
+                    },
+                )
                 .await
             {
                 Ok(session) => session,
                 Err(error) if error.kind == Some(AgentErrorKind::Unsupported) => {
                     driver
-                        .start_session(crate::ports::agent_driver::StartSessionRequest {
-                            context,
-                            agent_session_id: durable_run.agent_session_id().clone(),
-                            cwd: request.cwd.clone(),
-                            model: request.model.clone(),
-                            effort: request.effort.clone(),
-                            permissions: request.permissions,
-                            event_sink: Arc::clone(&sink),
-                        })
+                        .start_session(
+                            larkline_contract::ports::agent_driver::StartSessionRequest {
+                                context,
+                                agent_session_id: durable_run.agent_session_id().clone(),
+                                cwd: request.cwd.clone(),
+                                model: request.model.clone(),
+                                effort: request.effort.clone(),
+                                permissions: request.permissions,
+                                event_sink: Arc::clone(&sink),
+                            },
+                        )
                         .await?
                 }
                 Err(error) => return Err(error),
             }
         } else {
             driver
-                .start_session(crate::ports::agent_driver::StartSessionRequest {
-                    context,
-                    agent_session_id: durable_run.agent_session_id().clone(),
-                    cwd: request.cwd.clone(),
-                    model: request.model.clone(),
-                    effort: request.effort.clone(),
-                    permissions: request.permissions,
-                    event_sink: Arc::clone(&sink),
-                })
+                .start_session(
+                    larkline_contract::ports::agent_driver::StartSessionRequest {
+                        context,
+                        agent_session_id: durable_run.agent_session_id().clone(),
+                        cwd: request.cwd.clone(),
+                        model: request.model.clone(),
+                        effort: request.effort.clone(),
+                        permissions: request.permissions,
+                        event_sink: Arc::clone(&sink),
+                    },
+                )
                 .await?
         };
         let mut content = vec![ContentBlock::text(request.prompt.clone())];
@@ -196,7 +202,7 @@ impl CoreRuntime {
             .await;
         durable_run.finish(status, error.as_ref()).await;
         driver.end_session(&session).await.ok();
-        Ok(crate::ports::agent::HeadlessAgentOutcome {
+        Ok(larkline_contract::ports::agent::HeadlessAgentOutcome {
             answer: view.best_answer(),
             native_session_id,
             usage: UsageInfo {

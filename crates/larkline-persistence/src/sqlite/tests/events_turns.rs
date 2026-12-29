@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn events_list_by_session_orders_by_occurred_at_across_agent_sessions() {
-    use larkline_core::ports::durable::EventRepository;
+    use larkline_contract::ports::durable::EventRepository;
     let store = SqliteStore::open_in_memory().unwrap();
     let base = AgentEventEnvelope {
         event_id: EventId::new("evt-agent1-seq1"),
@@ -50,7 +50,7 @@ async fn events_list_by_session_orders_by_occurred_at_across_agent_sessions() {
 
 #[tokio::test]
 async fn outbox_dead_letters_list_requeue_and_purge() {
-    use larkline_core::ports::durable::OutboxRepository;
+    use larkline_contract::ports::durable::OutboxRepository;
     let store = SqliteStore::open_in_memory().unwrap();
     let dead = outbox_entry(
         "dead-1",
@@ -118,7 +118,7 @@ async fn outbox_dead_letters_list_requeue_and_purge() {
 
 #[tokio::test]
 async fn event_and_turn_transition_are_atomic_across_failure_and_restart() {
-    use larkline_core::ports::durable::{
+    use larkline_contract::ports::durable::{
         DurableTransactionPort, EventRepository, TurnRepository, TurnTransition,
     };
 
@@ -198,7 +198,7 @@ async fn event_and_turn_transition_are_atomic_across_failure_and_restart() {
 
 #[tokio::test]
 async fn interaction_and_turn_waiting_transition_are_atomic_across_failure_and_restart() {
-    use larkline_core::ports::durable::{
+    use larkline_contract::ports::durable::{
         DurableTransactionPort, InteractionRepository, TurnRepository, TurnTransition,
     };
 
@@ -348,7 +348,7 @@ async fn interaction_and_turn_waiting_transition_are_atomic_across_failure_and_r
 
 #[tokio::test]
 async fn final_turn_and_reply_outbox_commit_atomically_across_failure_and_restart() {
-    use larkline_core::ports::durable::{
+    use larkline_contract::ports::durable::{
         DurableTransactionPort, OutboxRepository, TurnRepository, TurnTransition,
     };
 

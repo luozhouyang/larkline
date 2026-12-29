@@ -128,7 +128,7 @@ pub(crate) fn get_outbox(
 
 pub(crate) fn recent_outbox(
     conn: &Connection,
-    status: Option<larkline_core::domain::durable::OutboxStatus>,
+    status: Option<larkline_contract::model::durable::OutboxStatus>,
     limit: usize,
 ) -> Result<Vec<OutboxEntry>, RepositoryError> {
     let limit = limit.min(i64::MAX as usize) as i64;
@@ -362,7 +362,7 @@ impl OutboxRepository for SqliteStore {
 
     async fn recent(
         &self,
-        status: Option<larkline_core::domain::durable::OutboxStatus>,
+        status: Option<larkline_contract::model::durable::OutboxStatus>,
         limit: usize,
     ) -> Result<Vec<OutboxEntry>, RepositoryError> {
         let conn = self.lock_conn();

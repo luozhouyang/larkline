@@ -11,8 +11,8 @@ use chrono::{DateTime, Utc};
 
 use larkline_kernel::config::ProfileConfig;
 
-use crate::ports::durable::{CleanupReport, EventRepository, RetentionPolicy};
-use crate::ports::repositories::RepositoryError;
+use larkline_contract::ports::durable::{CleanupReport, EventRepository, RetentionPolicy};
+use larkline_contract::ports::repositories::RepositoryError;
 
 /// Default number of days non-critical events are retained.
 pub const DEFAULT_EVENT_RETENTION_DAYS: u64 = 30;
@@ -241,7 +241,7 @@ mod tests {
 
     #[tokio::test]
     async fn pruning_removes_old_non_critical_events_and_keeps_critical() {
-        use crate::ports::durable::EventRepository;
+        use larkline_contract::ports::durable::EventRepository;
         use larkline_kernel::domain::agent_event::MessageRole;
 
         let store = Arc::new(TestDurableStore::default());
@@ -315,7 +315,7 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_policy_does_not_prune() {
-        use crate::ports::durable::EventRepository;
+        use larkline_contract::ports::durable::EventRepository;
 
         let store = Arc::new(TestDurableStore::default());
         EventRepository::append(

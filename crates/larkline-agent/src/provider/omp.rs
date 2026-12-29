@@ -7,10 +7,10 @@
 
 use std::path::PathBuf;
 
-use larkline_core::AgentKind;
-use larkline_core::domain::AgentCapabilities;
-use larkline_core::domain::ProviderId;
-use larkline_core::domain::runtime::{AgentTransport, ProviderDescriptor};
+use larkline_kernel::config::AgentKind;
+use larkline_kernel::domain::AgentCapabilities;
+use larkline_kernel::domain::ProviderId;
+use larkline_kernel::domain::runtime::{AgentTransport, ProviderDescriptor};
 
 use crate::acp::driver::AcpDriver;
 use crate::acp::runtime::AcpLaunchSpec;
@@ -265,7 +265,7 @@ mod tests {
         assert_eq!(caps.agent, AgentKind::Omp);
         assert_eq!(
             caps.thinking,
-            larkline_core::domain::capabilities::CapabilitySupport::Unknown
+            larkline_kernel::domain::capabilities::CapabilitySupport::Unknown
         );
         assert!(!caps.permission_requests);
         assert!(caps.native_extensions.contains(&"omp.experimental".into()));

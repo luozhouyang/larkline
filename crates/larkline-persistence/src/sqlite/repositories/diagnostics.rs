@@ -40,7 +40,7 @@ pub struct StoreDiagnostics {
     pub maintenance_last_summary: Option<String>,
     pub maintenance_lease_owner: Option<String>,
     pub maintenance_lease_until: Option<String>,
-    pub maintenance_tasks: Vec<larkline_core::ports::durable::MaintenanceTaskDiagnostics>,
+    pub maintenance_tasks: Vec<larkline_contract::ports::durable::MaintenanceTaskDiagnostics>,
 }
 
 /// One operator action recorded against an outbox entry.
@@ -65,7 +65,7 @@ pub struct InteractionOperation {
 
 fn load_maintenance_tasks(
     conn: &Connection,
-) -> Result<Vec<larkline_core::ports::durable::MaintenanceTaskDiagnostics>, RepositoryError> {
+) -> Result<Vec<larkline_contract::ports::durable::MaintenanceTaskDiagnostics>, RepositoryError> {
     let mut stmt = conn
         .prepare(
             "SELECT id, last_run_at, last_success, last_summary, last_duration_ms \
@@ -88,7 +88,7 @@ fn load_maintenance_tasks(
     Ok(rows
         .into_iter()
         .map(|(task, last_run_at, success, summary, duration_ms)| {
-            larkline_core::ports::durable::MaintenanceTaskDiagnostics {
+            larkline_contract::ports::durable::MaintenanceTaskDiagnostics {
                 task,
                 last_run_at,
                 last_success: success.map(|value| value != 0),
@@ -197,16 +197,18 @@ pub(crate) fn store_diagnostics(conn: &Connection) -> Result<StoreDiagnostics, R
         .map(|(id, error_json, stored_reason)| {
             let reason = stored_reason
                 .as_deref()
-                .and_then(larkline_core::domain::durable::parse_unknown_reason)
+                .and_then(larkline_contract::model::durable::parse_unknown_reason)
                 .map(|reason| reason.as_str().to_string())
                 .or_else(|| {
                     error_json
                         .as_deref()
                         .and_then(|raw| serde_json::from_str::<AgentError>(raw).ok())
                         .map(|error| {
-                            larkline_core::domain::durable::classify_unknown_reason(&error.message)
-                                .as_str()
-                                .to_string()
+                            larkline_contract::model::durable::classify_unknown_reason(
+                                &error.message,
+                            )
+                            .as_str()
+                            .to_string()
                         })
                 })
                 .unwrap_or_else(|| "other".to_string());
@@ -314,7 +316,7 @@ pub(crate) fn store_diagnostics(conn: &Connection) -> Result<StoreDiagnostics, R
 /// Storage-level maintenance diagnostics for in-chat doctor.
 pub(crate) fn maintenance_diagnostics(
     conn: &Connection,
-) -> Result<larkline_core::ports::durable::MaintenanceDiagnostics, RepositoryError> {
+) -> Result<larkline_contract::ports::durable::MaintenanceDiagnostics, RepositoryError> {
     let journal_mode: String = conn
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))
         .map_err(repo_err)?;
@@ -362,7 +364,7 @@ pub(crate) fn maintenance_diagnostics(
         .optional()
         .map_err(repo_err)?
         .unwrap_or((None, None));
-    Ok(larkline_core::ports::durable::MaintenanceDiagnostics {
+    Ok(larkline_contract::ports::durable::MaintenanceDiagnostics {
         database_bytes,
         wal_bytes,
         page_count,

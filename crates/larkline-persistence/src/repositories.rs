@@ -8,11 +8,11 @@ use async_trait::async_trait;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::Mutex;
 
-use larkline_core::domain::pending::LoadedPending;
-use larkline_core::domain::project::ProjectEntry;
-use larkline_core::domain::scope_session::SessionEntry;
-use larkline_core::domain::scope_settings::ScopeSettings;
-use larkline_core::ports::repositories::{
+use larkline_contract::model::pending::LoadedPending;
+use larkline_contract::model::project::ProjectEntry;
+use larkline_contract::model::scope_session::SessionEntry;
+use larkline_contract::model::scope_settings::ScopeSettings;
+use larkline_contract::ports::repositories::{
     KeystoreStatus, PendingRepository, ProfileRepository, ProjectRepository, RepositoryError,
     ScopeSettingsRepository, SessionRepository, WorkspaceRepository,
 };

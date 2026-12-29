@@ -6,10 +6,10 @@ use larkline_i18n::{DisplayLocale, t};
 use serde_json::json;
 
 use crate::application::commands::{CommandEffect, CommandOutcome};
-use crate::application::presentation::cards::{PanelCardButton, PanelCardInput};
 use crate::application::run::{CoreRuntime, scope_key};
-use crate::domain::action::CardActionContext;
 use crate::domain::message::InboundMessage;
+use larkline_contract::model::action::CardActionContext;
+use larkline_contract::presentation::cards::{PanelCardButton, PanelCardInput};
 
 async fn language_body(bridge: &Arc<CoreRuntime>, scope: &str) -> (DisplayLocale, String) {
     let (effective, profile_default, source) = bridge.display_locale_source(scope).await;

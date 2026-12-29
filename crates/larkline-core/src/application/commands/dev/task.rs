@@ -238,8 +238,8 @@ fn render_task_card(
 }
 
 fn render_task_card_with(
-    cards: &Arc<dyn crate::ports::cards::CardRenderer>,
-    tokens: &Arc<dyn crate::ports::callback::CallbackTokenPort>,
+    cards: &Arc<dyn larkline_contract::ports::cards::CardRenderer>,
+    tokens: &Arc<dyn larkline_contract::ports::callback::CallbackTokenPort>,
     group: &ChatTaskGroup,
     states: &[AgentTaskState],
     locale: larkline_i18n::DisplayLocale,
@@ -309,7 +309,7 @@ fn render_task_card_with(
 
 async fn task_states_for(
     executor: &Arc<crate::application::task::DriverTaskExecutor>,
-    ids: &[crate::ports::task::TaskId],
+    ids: &[larkline_contract::ports::task::TaskId],
 ) -> Vec<AgentTaskState> {
     let mut states = Vec::with_capacity(ids.len());
     for id in ids {
@@ -323,7 +323,7 @@ async fn task_states_for(
 pub(super) async fn spawn_task_group(
     bridge: &Arc<CoreRuntime>,
     group: ChatTaskGroup,
-    specs: Vec<crate::ports::task::AgentTaskSpec>,
+    specs: Vec<larkline_contract::ports::task::AgentTaskSpec>,
 ) -> Result<ChatTaskGroup, String> {
     let mut task_ids = Vec::with_capacity(specs.len());
     let mut initial_states = Vec::with_capacity(specs.len());
@@ -750,7 +750,7 @@ async fn apply_task_result(
     task_id: &str,
 ) -> String {
     let state = match executor
-        .status(&crate::ports::task::TaskId(task_id.to_string()))
+        .status(&larkline_contract::ports::task::TaskId(task_id.to_string()))
         .await
     {
         Ok(state) => state,
@@ -787,7 +787,7 @@ async fn revert_task_result(
     task_id: &str,
 ) -> String {
     let state = match executor
-        .status(&crate::ports::task::TaskId(task_id.to_string()))
+        .status(&larkline_contract::ports::task::TaskId(task_id.to_string()))
         .await
     {
         Ok(state) => state,

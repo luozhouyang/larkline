@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn legacy_import_dry_run_validates_then_imports_without_touching_files() {
-    use larkline_core::ports::durable::{
+    use larkline_contract::ports::durable::{
         AgentSessionRepository, ConversationRepository, WorkspaceRecordRepository,
     };
     let dir = tempfile::tempdir().unwrap();

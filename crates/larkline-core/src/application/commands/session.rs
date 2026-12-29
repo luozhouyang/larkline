@@ -397,7 +397,7 @@ pub(super) async fn handle_session_agent(
 pub(super) async fn best_effort_apply_opencode(
     bridge: &Arc<CoreRuntime>,
     scope: &str,
-    settings: &crate::domain::settings::EffectiveSessionSettings,
+    settings: &larkline_contract::model::settings::EffectiveSessionSettings,
     model: Option<&str>,
     effort: Option<&str>,
 ) {

@@ -11,9 +11,9 @@ use larkline_kernel::domain::interaction::{
 use larkline_kernel::domain::permission::PermissionOptionKind;
 use larkline_kernel::domain::{InteractionStatus, PendingInteraction};
 
-use crate::ports::durable::InteractionRepository;
-use crate::ports::owner::AdminPolicy;
-use crate::ports::repositories::RepositoryError;
+use larkline_contract::ports::durable::InteractionRepository;
+use larkline_contract::ports::owner::AdminPolicy;
+use larkline_contract::ports::repositories::RepositoryError;
 
 const BASE_MS: i64 = 1_700_000_000_000;
 
@@ -996,8 +996,10 @@ async fn allow_once_never_pairs_with_allow_always_provider_option() {
 
 #[tokio::test]
 async fn transactional_permission_and_question_track_waiting_turn_states() {
-    use crate::ports::durable::{DurableTransactionPort, InteractionRepository, TurnRepository};
     use crate::test_support::TestDurableStore;
+    use larkline_contract::ports::durable::{
+        DurableTransactionPort, InteractionRepository, TurnRepository,
+    };
     use larkline_kernel::domain::Turn;
 
     let store = Arc::new(TestDurableStore::default());

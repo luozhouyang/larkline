@@ -1,6 +1,5 @@
 //! Application services (use cases) and their orchestration.
 
-pub mod chat_task;
 pub mod commands;
 pub mod cot;
 pub mod durable_runtime;

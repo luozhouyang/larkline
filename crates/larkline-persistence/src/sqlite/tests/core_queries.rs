@@ -23,7 +23,7 @@ fn schema_migration_creates_tables_and_is_idempotent() {
 
 #[tokio::test]
 async fn reopen_persists_all_record_types() {
-    use larkline_core::ports::durable::{
+    use larkline_contract::ports::durable::{
         AgentSessionRepository, ConversationRepository, WorkspaceRecordRepository,
     };
     let dir = tempfile::tempdir().unwrap();
@@ -56,14 +56,14 @@ async fn reopen_persists_all_record_types() {
         )
         .await
         .unwrap();
-        larkline_core::ports::durable::TurnRepository::insert(
+        larkline_contract::ports::durable::TurnRepository::insert(
             &store,
             &turn("turn-1", "key-1", 1, TurnStatus::Running),
         )
         .await
         .unwrap();
         assert!(
-            larkline_core::ports::durable::EventRepository::append(
+            larkline_contract::ports::durable::EventRepository::append(
                 &store,
                 &event_envelope("event-1", 1, "hello"),
                 ts(2)
@@ -71,14 +71,14 @@ async fn reopen_persists_all_record_types() {
             .await
             .unwrap()
         );
-        larkline_core::ports::durable::InteractionRepository::insert(
+        larkline_contract::ports::durable::InteractionRepository::insert(
             &store,
             &interaction("interaction-1", "turn-1", Some(ts(600))),
         )
         .await
         .unwrap();
         assert!(
-            larkline_core::ports::durable::OutboxRepository::enqueue(
+            larkline_contract::ports::durable::OutboxRepository::enqueue(
                 &store,
                 &outbox_entry(
                     "outbox-1",
@@ -136,21 +136,23 @@ async fn reopen_persists_all_record_types() {
         AgentSessionStatus::Active
     );
     let stored_turn =
-        larkline_core::ports::durable::TurnRepository::get(&reopened, &TurnId::new("turn-1"))
+        larkline_contract::ports::durable::TurnRepository::get(&reopened, &TurnId::new("turn-1"))
             .await
             .unwrap()
             .unwrap();
     assert_eq!(stored_turn.status, TurnStatus::Running);
     assert_eq!(stored_turn.idempotency_key, "key-1");
-    let stored_event =
-        larkline_core::ports::durable::EventRepository::get(&reopened, &EventId::new("event-1"))
-            .await
-            .unwrap()
-            .unwrap();
+    let stored_event = larkline_contract::ports::durable::EventRepository::get(
+        &reopened,
+        &EventId::new("event-1"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(stored_event.envelope.sequence, 1);
     assert_eq!(stored_event.persisted_at, ts(2));
     assert_eq!(
-        larkline_core::ports::durable::InteractionRepository::get(
+        larkline_contract::ports::durable::InteractionRepository::get(
             &reopened,
             &InteractionId::new("interaction-1")
         )
@@ -160,17 +162,18 @@ async fn reopen_persists_all_record_types() {
         .status,
         InteractionStatus::Pending
     );
-    let stored_outbox = larkline_core::ports::durable::OutboxRepository::get(&reopened, "outbox-1")
-        .await
-        .unwrap()
-        .unwrap();
+    let stored_outbox =
+        larkline_contract::ports::durable::OutboxRepository::get(&reopened, "outbox-1")
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(stored_outbox.status, OutboxStatus::Pending);
     assert_eq!(stored_outbox.payload, json!({"card": "update"}));
 }
 
 #[tokio::test]
 async fn turn_insert_is_idempotent_by_key_and_sequence_conditional() {
-    use larkline_core::ports::durable::TurnRepository;
+    use larkline_contract::ports::durable::TurnRepository;
     let store = SqliteStore::open_in_memory().unwrap();
     let first = turn("turn-1", "idem-1", 1, TurnStatus::Created);
     store.insert(&first).await.unwrap();
@@ -301,7 +304,7 @@ async fn turn_insert_is_idempotent_by_key_and_sequence_conditional() {
 
 #[tokio::test]
 async fn event_append_is_idempotent_by_agent_session_sequence() {
-    use larkline_core::ports::durable::EventRepository;
+    use larkline_contract::ports::durable::EventRepository;
     let store = SqliteStore::open_in_memory().unwrap();
     let event = event_envelope("event-1", 1, "hello");
     assert!(store.append(&event, ts(10)).await.unwrap());
@@ -343,7 +346,7 @@ async fn event_append_is_idempotent_by_agent_session_sequence() {
 
 #[tokio::test]
 async fn event_retention_prunes_non_critical_events() {
-    use larkline_core::ports::durable::EventRepository;
+    use larkline_contract::ports::durable::EventRepository;
     let store = SqliteStore::open_in_memory().unwrap();
     let delta = event_envelope("event-delta", 1, "delta");
     assert!(store.append(&delta, ts(10)).await.unwrap());
@@ -372,7 +375,7 @@ async fn event_retention_prunes_non_critical_events() {
 
 #[tokio::test]
 async fn interactions_resolve_conditionally_cancel_and_expire() {
-    use larkline_core::ports::durable::InteractionRepository;
+    use larkline_contract::ports::durable::InteractionRepository;
     let store = SqliteStore::open_in_memory().unwrap();
     store
         .insert(&interaction("i-pending", "turn-1", Some(ts(100))))
@@ -506,7 +509,7 @@ async fn interactions_resolve_conditionally_cancel_and_expire() {
 
 #[tokio::test]
 async fn outbox_enqueue_due_claim_retry_and_dead_letter() {
-    use larkline_core::ports::durable::OutboxRepository;
+    use larkline_contract::ports::durable::OutboxRepository;
     let store = SqliteStore::open_in_memory().unwrap();
     let entry = outbox_entry(
         "outbox-1",

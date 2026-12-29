@@ -37,9 +37,11 @@ use larkline_kernel::domain::{
 };
 use larkline_kernel::ports::{Clock, SystemClock};
 
-use crate::ports::durable::{DurableTransactionPort, InteractionRepository, TurnTransition};
-use crate::ports::owner::AdminPolicy;
-use crate::ports::repositories::RepositoryError;
+use larkline_contract::ports::durable::{
+    DurableTransactionPort, InteractionRepository, TurnTransition,
+};
+use larkline_contract::ports::owner::AdminPolicy;
+use larkline_contract::ports::repositories::RepositoryError;
 
 /// Default lifetime of a pending permission / question interaction.
 pub const DEFAULT_INTERACTION_TIMEOUT_SECS: i64 = 5 * 60;

@@ -29,8 +29,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use larkline_agent::{DriverAgentRuntime, RecordingEventSink, resolve_executable};
-use larkline_core::ports::agent::AgentRuntime;
-use larkline_core::ports::agent_driver::{
+use larkline_contract::ports::agent::AgentRuntime;
+use larkline_contract::ports::agent_driver::{
     AgentDriver, AgentSessionHandle, DriverContext, ResumeSessionRequest, SendMessageRequest,
     StartSessionRequest, TurnHandle,
 };

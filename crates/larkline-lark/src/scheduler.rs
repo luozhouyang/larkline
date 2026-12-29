@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use larkline_core::domain::view_model::ConversationView;
+use larkline_contract::model::view_model::ConversationView;
 
 /// Feishu force-finalizes a CardKit entity around ten minutes after creation.
 /// Roll over well before that boundary so the final frame still lands.
@@ -500,7 +500,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use larkline_core::domain::view_model::{
+    use larkline_contract::model::view_model::{
         ConversationStatus, InteractionView, MessagePart, MessageStatus, MessageView, ToolView,
         ToolViewStatus,
     };

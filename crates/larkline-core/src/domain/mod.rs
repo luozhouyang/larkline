@@ -1,38 +1,23 @@
 //! Platform-agnostic domain types, policies and state machines.
 
-pub mod action;
 pub use larkline_kernel::domain::*;
 pub use larkline_kernel::domain::{capabilities, card, ids, message, permission};
-pub mod chat;
 pub mod command;
 pub mod cot;
-pub mod durable;
 pub mod keepalive;
 pub mod new_session;
 pub mod path;
-pub mod pending;
 pub mod policy;
-pub mod project;
-pub mod prompt;
 pub mod queue;
-pub mod redaction;
 pub mod run_limit;
-pub mod scope_session;
-pub mod scope_settings;
 pub mod settings;
 pub mod text;
-pub mod view_model;
 pub mod workspace_alias;
 pub mod workspace_policy;
 
-pub use action::{CallbackError, CardActionEvent, PlatformRawEvent};
-pub use chat::CreatedChat;
 pub use command::{
     SessionCommand, canonical_command, is_admin_command, is_owned_command, new_chat_alias_args,
     parse_session, parse_session_agent, preserves_pending,
-};
-pub use durable::{
-    OutboxEntry, OutboxStatus, RecoverableTurn, RecoveryReport, SessionBundle, StoredEvent,
 };
 pub use new_session::{
     BrokerRejection, MAX_GROUP_NAME_CHARS, NEW_SESSION_ACTION_PREFIX, NEW_SESSION_USAGE,
@@ -44,23 +29,9 @@ pub use new_session::{
 pub use path::{
     expand_tilde_with_home, home_directory, validate_cd_target, validate_cd_target_with_home,
 };
-pub use pending::{LoadedPending, PendingLoadStats};
 pub use policy::{PolicyMention, PolicyMessage, allowed as message_allowed, require_mention};
-pub use project::ProjectEntry;
 pub use queue::{PendingQueue, PushOutcome, QueueLimits};
-pub use redaction::redact_sensitive_text;
 pub use run_limit::{MAX_CONCURRENT_RUNS, RunQuota};
-pub use scope_session::{ScopeSession, SessionEntry};
-pub use scope_settings::ScopeSettings;
-pub use settings::{
-    EffectiveSessionSettings, SettingsSources, profile_default_workspace,
-    resolve_effective_settings,
-};
-pub use text::{
-    DEFAULT_REASONING_MAX_CHARS, DEFAULT_TEXT_MAX_CHARS, TextFormat, TextRenderOptions,
-    mask_emails, render_conversation_text, render_text,
-};
 pub use workspace_policy::{
     WorkspaceAccess, WorkspaceConcurrencyPolicy, WorkspaceLease, WorkspaceLeaseManager,
-    WorktreeInfo, WorktreeSpec,
 };

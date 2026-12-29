@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn outbox_stale_sending_is_reclaimed_and_concurrent_claim_single_winner() {
-    use larkline_core::ports::durable::OutboxRepository;
+    use larkline_contract::ports::durable::OutboxRepository;
     let store = SqliteStore::open_in_memory().unwrap();
     let entry = outbox_entry(
         "outbox-stale",
@@ -79,7 +79,7 @@ async fn outbox_stale_sending_is_reclaimed_and_concurrent_claim_single_winner() 
 
 #[tokio::test]
 async fn event_and_outbox_payloads_scrub_secrets_before_sqlite() {
-    use larkline_core::ports::durable::{EventRepository, OutboxRepository};
+    use larkline_contract::ports::durable::{EventRepository, OutboxRepository};
     let store = SqliteStore::open_in_memory().unwrap();
 
     let event = event_envelope(
@@ -159,11 +159,11 @@ async fn event_and_outbox_payloads_scrub_secrets_before_sqlite() {
 
 #[tokio::test]
 async fn durable_runtime_bridge_writes_live_turn_and_unified_events() {
-    use larkline_core::application::durable_runtime::{BeginRun, DurableRuntime};
-    use larkline_core::ports::durable::{
+    use larkline_contract::ports::durable::{
         AgentSessionRepository, EventRepository, InboundMessageRepository, InteractionRepository,
         OutboxRepository, TurnRepository,
     };
+    use larkline_core::application::durable_runtime::{BeginRun, DurableRuntime};
     use larkline_kernel::config::AgentKind;
     use larkline_kernel::domain::agent_event::{AgentEvent, AgentEventEnvelope};
     use larkline_kernel::domain::{AgentTransport, EventId};
@@ -284,7 +284,7 @@ async fn durable_runtime_bridge_writes_live_turn_and_unified_events() {
 #[tokio::test]
 async fn inbound_message_mark_seen_is_idempotent() {
     use chrono::Utc;
-    use larkline_core::ports::durable::InboundMessageRepository;
+    use larkline_contract::ports::durable::InboundMessageRepository;
     let store = SqliteStore::open_in_memory().unwrap();
     assert!(store.mark_seen("om_1", "oc_1", Utc::now()).await.unwrap());
     assert!(
@@ -296,7 +296,9 @@ async fn inbound_message_mark_seen_is_idempotent() {
 
 #[test]
 fn diagnostics_reports_schema_counts_without_async() {
-    use larkline_core::ports::durable::{InteractionRepository, OutboxRepository, TurnRepository};
+    use larkline_contract::ports::durable::{
+        InteractionRepository, OutboxRepository, TurnRepository,
+    };
     let store = SqliteStore::open_in_memory().unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {

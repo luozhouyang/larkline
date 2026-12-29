@@ -4,7 +4,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{CallbackError, CardActionEvent, PlatformRawEvent};
+use crate::model::{CallbackError, CardActionEvent, PlatformRawEvent};
 
 /// Action name bound into tokens for agent-rendered buttons.
 pub const AGENT_CALLBACK_ACTION: &str = "agent_callback";

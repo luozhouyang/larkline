@@ -10,7 +10,7 @@ use std::sync::Arc;
 use larkline_kernel::domain::agent_event::AgentEventEnvelope;
 use larkline_kernel::domain::ids::AgentSessionRecordId;
 
-use crate::domain::view_model::{ConversationView, FoldOutcome, ViewModelError};
+use larkline_contract::model::view_model::{ConversationView, FoldOutcome, ViewModelError};
 
 /// Result of folding one envelope into an aggregated view.
 #[derive(Debug, Clone, PartialEq)]
@@ -180,7 +180,7 @@ mod tests {
         assert_eq!(stale.outcome, FoldOutcome::Stale);
         assert_eq!(
             stale.view.status,
-            crate::domain::view_model::ConversationStatus::Running
+            larkline_contract::model::view_model::ConversationStatus::Running
         );
 
         let hidden = aggregator.apply(&envelope(4, AgentEvent::Native)).unwrap();
@@ -191,7 +191,7 @@ mod tests {
 
     #[test]
     fn folds_turn_status_transitions_through_aggregator() {
-        use crate::domain::view_model::ConversationStatus;
+        use larkline_contract::model::view_model::ConversationStatus;
 
         let mut aggregator = EventAggregator::new();
         let started = aggregator

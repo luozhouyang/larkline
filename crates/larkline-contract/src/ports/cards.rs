@@ -3,12 +3,12 @@
 use larkline_i18n::DisplayLocale;
 use larkline_kernel::domain::card::RenderedCard;
 
-use crate::application::presentation::cards::{
+use crate::model::view_model::ConversationView;
+use crate::presentation::cards::{
     CardRenderOptions, CommandCardInput, HelpCardInput, NewSessionErrorCardInput,
     NewSessionStep1CardInput, NewSessionStep2CardInput, NewSessionSummaryCardInput, PanelCardInput,
     PermissionCardInput, QuestionCardInput,
 };
-use crate::domain::view_model::ConversationView;
 
 /// Renders application models into adapter-owned CardKit payloads.
 pub trait CardRenderer: Send + Sync {

@@ -7,12 +7,12 @@ use lark_channel::message::{
     MessageChatType, MessageMention as LarkMention, MessageSenderInfo as LarkSender,
     MessageSenderType as LarkSenderType, NormalizedMessage,
 };
-use larkline_core::domain::action::{
+use larkline_contract::model::action::{
     CardActionContext, CardActionEvent, CardActionOperator as CoreOperator,
     CardActionPayload as CorePayload,
 };
-use larkline_core::domain::ids::{ChatId, MessageId, OpenId};
-use larkline_core::domain::message::{
+use larkline_kernel::domain::ids::{ChatId, MessageId, OpenId};
+use larkline_kernel::domain::message::{
     ChatType, InboundMessage, MessageMention, MessageSenderInfo, MessageSenderType,
     ResourceDescriptor, ResourceType,
 };

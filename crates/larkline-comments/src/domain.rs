@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use larkline_core::domain::prompt::PromptContext;
+use larkline_contract::model::prompt::PromptContext;
 use larkline_kernel::config::ProfileConfig;
 
 /// A comment on a cloud-doc file, as addressed by the drive comment API.

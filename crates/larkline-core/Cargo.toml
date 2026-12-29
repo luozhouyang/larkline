@@ -8,7 +8,8 @@ license.workspace = true
 repository.workspace = true
 
  [dependencies]
- larkline-kernel = { path = "../larkline-kernel" }
+larkline-kernel = { path = "../larkline-kernel" }
+larkline-contract.workspace = true
 larkline-i18n.workspace = true
 serde.workspace = true
 serde_json.workspace = true

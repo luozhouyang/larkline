@@ -587,7 +587,7 @@ fn new_session_and_interaction_cards_mask_email_addresses() {
 
 #[test]
 fn panel_card_renders_markdown_and_callback_buttons() {
-    use larkline_core::application::presentation::cards::PanelCardButton;
+    use larkline_contract::presentation::cards::PanelCardButton;
     let buttons = vec![PanelCardButton::new(
         "取消任务",
         json!({
@@ -618,9 +618,7 @@ fn panel_card_renders_markdown_and_callback_buttons() {
 
 #[test]
 fn help_card_renders_collapsible_sections_and_concise_entries() {
-    use larkline_core::application::presentation::cards::{
-        HelpCardEntry, HelpCardInput, HelpCardSection,
-    };
+    use larkline_contract::presentation::cards::{HelpCardEntry, HelpCardInput, HelpCardSection};
 
     let input = HelpCardInput {
         locale: larkline_i18n::DisplayLocale::Zh,
@@ -686,7 +684,7 @@ fn help_card_renders_collapsible_sections_and_concise_entries() {
 
 #[test]
 fn command_card_formats_command_header_and_bullet_lists() {
-    use larkline_core::application::presentation::cards::CommandCardInput;
+    use larkline_contract::presentation::cards::CommandCardInput;
 
     let card = command_card(&CommandCardInput {
         locale: larkline_i18n::DisplayLocale::Zh,

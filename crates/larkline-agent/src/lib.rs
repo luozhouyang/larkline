@@ -3,8 +3,8 @@
 //! The bridge never embeds an agent. It spawns locally installed provider
 //! CLIs, translates their native or ACP wire protocols directly into unified
 //! [`larkline_kernel::domain::agent_event::AgentEvent`] values, and exposes
-//! them through the provider-neutral [`larkline_core::ports::agent_driver::AgentDriver`]
-//! and [`larkline_core::ports::agent::AgentRuntime`] ports.
+//! them through the provider-neutral [`larkline_contract::ports::agent_driver::AgentDriver`]
+//! and [`larkline_contract::ports::agent::AgentRuntime`] ports.
 
 pub use agent_client_protocol as acp_sdk;
 

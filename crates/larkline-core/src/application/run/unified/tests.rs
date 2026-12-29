@@ -1,8 +1,8 @@
 use super::*;
-use crate::ports::agent_driver::{
+use crate::test_support::{TestAgentAdapter, TestBridge};
+use larkline_contract::ports::agent_driver::{
     AgentSessionHandle, ConfigSnapshot, SetConfigRequest, StartSessionRequest,
 };
-use crate::test_support::{TestAgentAdapter, TestBridge};
 use larkline_kernel::config::{AgentKind, Preferences, ProfileConfig};
 use larkline_kernel::domain::agent_event::{AgentEvent as Event, MessageRole};
 use larkline_kernel::domain::interaction::{PermissionOption, QuestionOption, UserQuestion};
@@ -44,7 +44,7 @@ impl EchoDriver {
 }
 
 #[async_trait]
-impl crate::ports::agent_driver::AgentDriver for EchoDriver {
+impl larkline_contract::ports::agent_driver::AgentDriver for EchoDriver {
     async fn describe(&self) -> Result<ProviderDescriptor, AgentError> {
         Ok(ProviderDescriptor {
             id: ProviderId::new(ProviderId::CLAUDE),
@@ -81,7 +81,7 @@ impl crate::ports::agent_driver::AgentDriver for EchoDriver {
     }
     async fn resume_session(
         &self,
-        _request: crate::ports::agent_driver::ResumeSessionRequest,
+        _request: larkline_contract::ports::agent_driver::ResumeSessionRequest,
     ) -> Result<AgentSessionHandle, AgentError> {
         Err(AgentError::unsupported(
             "resume not implemented by test driver",
@@ -97,7 +97,7 @@ impl crate::ports::agent_driver::AgentDriver for EchoDriver {
         &self,
         session: &AgentSessionHandle,
         request: SendMessageRequest,
-    ) -> Result<crate::ports::agent_driver::TurnHandle, AgentError> {
+    ) -> Result<larkline_contract::ports::agent_driver::TurnHandle, AgentError> {
         // Emit synchronously into the unbounded sink; the run loop reads
         // them after send_message returns.
         let sink = self
@@ -131,7 +131,7 @@ impl crate::ports::agent_driver::AgentDriver for EchoDriver {
                 })
                 .await?;
             }
-            return Ok(crate::ports::agent_driver::TurnHandle {
+            return Ok(larkline_contract::ports::agent_driver::TurnHandle {
                 turn_id: request.turn_id,
                 session_id: session.session_id.clone(),
                 agent_session_id: session.agent_session_id.clone(),
@@ -167,7 +167,7 @@ impl crate::ports::agent_driver::AgentDriver for EchoDriver {
             })
             .await?;
         }
-        Ok(crate::ports::agent_driver::TurnHandle {
+        Ok(larkline_contract::ports::agent_driver::TurnHandle {
             turn_id: request.turn_id,
             session_id: session.session_id.clone(),
             agent_session_id: session.agent_session_id.clone(),
@@ -176,7 +176,7 @@ impl crate::ports::agent_driver::AgentDriver for EchoDriver {
     async fn cancel_turn(
         &self,
         _session: &AgentSessionHandle,
-        _turn: &crate::ports::agent_driver::TurnHandle,
+        _turn: &larkline_contract::ports::agent_driver::TurnHandle,
     ) -> Result<(), AgentError> {
         Ok(())
     }
@@ -213,17 +213,17 @@ impl TestAgentAdapter for EchoAdapter {
     async fn list_sessions(
         &self,
         _cwd: &Path,
-    ) -> Result<Vec<crate::ports::agent::AgentSessionSummary>, AgentError> {
+    ) -> Result<Vec<larkline_contract::ports::agent::AgentSessionSummary>, AgentError> {
         Ok(Vec::new())
     }
     fn runtime_snapshot(
         &self,
         _project: Option<&Path>,
         _session_id: Option<&str>,
-    ) -> crate::ports::agent::AgentRuntimeSnapshot {
-        crate::ports::agent::AgentRuntimeSnapshot::default()
+    ) -> larkline_contract::ports::agent::AgentRuntimeSnapshot {
+        larkline_contract::ports::agent::AgentRuntimeSnapshot::default()
     }
-    fn driver(&self) -> Option<Arc<dyn crate::ports::agent_driver::AgentDriver>> {
+    fn driver(&self) -> Option<Arc<dyn larkline_contract::ports::agent_driver::AgentDriver>> {
         Some(self.0.clone())
     }
 }
@@ -375,7 +375,7 @@ impl InteractionDriver {
 }
 
 #[async_trait]
-impl crate::ports::agent_driver::AgentDriver for InteractionDriver {
+impl larkline_contract::ports::agent_driver::AgentDriver for InteractionDriver {
     async fn describe(&self) -> Result<ProviderDescriptor, AgentError> {
         Ok(ProviderDescriptor {
             id: ProviderId::new(ProviderId::CLAUDE),
@@ -412,7 +412,7 @@ impl crate::ports::agent_driver::AgentDriver for InteractionDriver {
     }
     async fn resume_session(
         &self,
-        _request: crate::ports::agent_driver::ResumeSessionRequest,
+        _request: larkline_contract::ports::agent_driver::ResumeSessionRequest,
     ) -> Result<AgentSessionHandle, AgentError> {
         Err(AgentError::unsupported(
             "resume not implemented by test driver",
@@ -422,7 +422,7 @@ impl crate::ports::agent_driver::AgentDriver for InteractionDriver {
         &self,
         session: &AgentSessionHandle,
         request: SendMessageRequest,
-    ) -> Result<crate::ports::agent_driver::TurnHandle, AgentError> {
+    ) -> Result<larkline_contract::ports::agent_driver::TurnHandle, AgentError> {
         self.turns
             .lock()
             .unwrap()
@@ -465,7 +465,7 @@ impl crate::ports::agent_driver::AgentDriver for InteractionDriver {
                 self.started.notify_one();
             }
         }
-        Ok(crate::ports::agent_driver::TurnHandle {
+        Ok(larkline_contract::ports::agent_driver::TurnHandle {
             turn_id: request.turn_id,
             session_id: session.session_id.clone(),
             agent_session_id: session.agent_session_id.clone(),
@@ -474,7 +474,7 @@ impl crate::ports::agent_driver::AgentDriver for InteractionDriver {
     async fn cancel_turn(
         &self,
         _session: &AgentSessionHandle,
-        _turn: &crate::ports::agent_driver::TurnHandle,
+        _turn: &larkline_contract::ports::agent_driver::TurnHandle,
     ) -> Result<(), AgentError> {
         self.canceled
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -558,17 +558,17 @@ impl TestAgentAdapter for InteractionAdapter {
     async fn list_sessions(
         &self,
         _cwd: &Path,
-    ) -> Result<Vec<crate::ports::agent::AgentSessionSummary>, AgentError> {
+    ) -> Result<Vec<larkline_contract::ports::agent::AgentSessionSummary>, AgentError> {
         Ok(Vec::new())
     }
     fn runtime_snapshot(
         &self,
         _project: Option<&Path>,
         _session_id: Option<&str>,
-    ) -> crate::ports::agent::AgentRuntimeSnapshot {
-        crate::ports::agent::AgentRuntimeSnapshot::default()
+    ) -> larkline_contract::ports::agent::AgentRuntimeSnapshot {
+        larkline_contract::ports::agent::AgentRuntimeSnapshot::default()
     }
-    fn driver(&self) -> Option<Arc<dyn crate::ports::agent_driver::AgentDriver>> {
+    fn driver(&self) -> Option<Arc<dyn larkline_contract::ports::agent_driver::AgentDriver>> {
         Some(self.0.clone())
     }
 }
@@ -610,7 +610,7 @@ fn test_message(id: &str, chat: &str) -> InboundMessage {
 
 #[tokio::test]
 async fn unified_run_roundtrips_permission_and_question_and_persists_status() {
-    use crate::ports::durable::InteractionRepository;
+    use larkline_contract::ports::durable::InteractionRepository;
 
     let root = tempfile::tempdir().unwrap();
     let (bridge, driver) = interaction_bridge(root.path(), InteractionMode::Permission);
@@ -921,7 +921,7 @@ async fn duplicate_idempotency_turn_is_rejected() {
 }
 #[tokio::test]
 async fn unified_run_retries_transient_outbox_failure_without_losing_reply() {
-    use crate::ports::durable::OutboxRepository;
+    use larkline_contract::ports::durable::OutboxRepository;
 
     let root = tempfile::tempdir().unwrap();
     let mut profile = ProfileConfig::new(
@@ -1004,7 +1004,7 @@ async fn unified_run_retries_transient_outbox_failure_without_losing_reply() {
 async fn unified_runtime_store_recovery_marks_inflight_unknown_without_replay() {
     use crate::application::durable_runtime::{BeginRun, DurableRuntime};
     use crate::application::recovery::{RecoveryManager, UnknownProviderInspector};
-    use crate::ports::durable::{
+    use larkline_contract::ports::durable::{
         AgentSessionRepository, EventRepository, InboundMessageRepository, InteractionRepository,
         OutboxRepository, TurnRepository,
     };
@@ -1185,11 +1185,11 @@ fn card_metadata_note_includes_agent_elapsed_model_effort_and_output_tokens() {
         agent_kind: AgentKind::Claude,
         ..ProfileConfig::default()
     };
-    let mut view = crate::domain::view_model::ConversationView::new(
+    let mut view = larkline_contract::model::view_model::ConversationView::new(
         SessionId::new("sess-meta"),
         AgentSessionRecordId::new("agent-meta"),
     );
-    view.status = crate::domain::view_model::ConversationStatus::Completed;
+    view.status = larkline_contract::model::view_model::ConversationStatus::Completed;
     view.model = Some("opencode-go/deepseek-v4.1-flash".into());
     view.effort = Some("high".into());
     view.usage.output_tokens = Some(1234);
@@ -1235,11 +1235,11 @@ fn english_card_metadata_note_is_localized() {
         agent_kind: AgentKind::Claude,
         ..ProfileConfig::default()
     };
-    let mut view = crate::domain::view_model::ConversationView::new(
+    let mut view = larkline_contract::model::view_model::ConversationView::new(
         SessionId::new("sess-meta-en"),
         AgentSessionRecordId::new("agent-meta-en"),
     );
-    view.status = crate::domain::view_model::ConversationStatus::Completed;
+    view.status = larkline_contract::model::view_model::ConversationStatus::Completed;
     view.model = Some("deepseek-v4.1-flash".into());
     view.effort = Some("high".into());
     view.usage.output_tokens = Some(1234);

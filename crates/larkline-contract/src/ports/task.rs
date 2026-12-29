@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use larkline_kernel::domain::{AgentSessionRecordId, ProviderId, SessionId, TurnId};
 
-use crate::application::chat_task::ChatTaskGroup;
+use crate::model::chat_task::ChatTaskGroup;
 use crate::ports::repositories::RepositoryError;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

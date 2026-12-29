@@ -16,8 +16,8 @@ use serde_json::Value;
 
 use crate::atomic::write_atomic;
 use crate::error::{CoreError, Result};
-use larkline_core::domain::project::ProjectEntry;
-pub use larkline_core::domain::project::{MAX_PROJECT_NAME_CHARS, is_valid_project_name};
+use larkline_contract::model::project::ProjectEntry;
+pub use larkline_contract::model::project::{MAX_PROJECT_NAME_CHARS, is_valid_project_name};
 
 #[derive(Debug, Clone, Default)]
 pub struct ProjectStore {
@@ -93,7 +93,7 @@ impl ProjectStore {
         let name = name.as_ref();
         let path = path.as_ref();
         let realpath = realpath.as_ref();
-        larkline_core::domain::project::validate_project_name(name)
+        larkline_contract::model::project::validate_project_name(name)
             .map_err(|error| CoreError::Message(error.to_string()))?;
         validate_project_path("path", path)?;
         validate_project_path("realpath", realpath)?;

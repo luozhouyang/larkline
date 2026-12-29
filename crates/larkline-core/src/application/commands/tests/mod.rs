@@ -135,8 +135,8 @@ use async_trait::async_trait;
 use crate::domain::capabilities::{
     AgentAvailability, AgentCapabilities, default_option, option, static_capabilities,
 };
-use crate::ports::agent::{AgentError, AgentRuntimeSnapshot, AgentSessionSummary};
 use crate::test_support::TestAgentAdapter;
+use larkline_contract::ports::agent::{AgentError, AgentRuntimeSnapshot, AgentSessionSummary};
 use larkline_kernel::domain::ConfigOption;
 
 struct FakeOpenCodeAdapter {

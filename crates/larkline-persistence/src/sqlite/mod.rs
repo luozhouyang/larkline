@@ -102,8 +102,8 @@ impl SqliteStore {
         operations_cutoff: Option<chrono::DateTime<chrono::Utc>>,
         delete_audit: bool,
     ) -> std::result::Result<
-        larkline_core::ports::durable::CleanupReport,
-        larkline_core::ports::repositories::RepositoryError,
+        larkline_contract::ports::durable::CleanupReport,
+        larkline_contract::ports::repositories::RepositoryError,
     > {
         let conn = self.lock_conn();
         maintenance::cleanup_before(

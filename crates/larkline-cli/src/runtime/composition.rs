@@ -12,25 +12,25 @@ use larkline_agent::{
 };
 use larkline_comments::CommentService;
 use larkline_comments::ports::{CommentGateway, CommentHost};
-use larkline_core::application::outbox::OutboxTransport;
-use larkline_core::application::owner::OwnerGate;
-use larkline_core::application::run::{CoreRuntime, CoreRuntimeDeps, RunLimiter, ScopeStopHook};
-use larkline_core::domain::message::InboundMessage;
-use larkline_core::domain::permission::RunPermissions;
-use larkline_core::domain::settings::EffectiveSessionSettings;
-use larkline_core::ports::agent::{AgentError, AgentRuntime};
-use larkline_core::ports::callback::{CallbackAuthPort, CallbackTokenPort};
-use larkline_core::ports::cards::CardRenderer;
-use larkline_core::ports::chat::ChatProvisioner;
-use larkline_core::ports::cot::CotTransportPort;
-use larkline_core::ports::media::MediaResolverPort;
-use larkline_core::ports::owner::OwnerDirectory;
-use larkline_core::ports::platform::{PlatformPort, ReactionPort};
-use larkline_core::ports::repositories::{
+use larkline_contract::model::settings::EffectiveSessionSettings;
+use larkline_contract::ports::agent::{AgentError, AgentRuntime};
+use larkline_contract::ports::callback::{CallbackAuthPort, CallbackTokenPort};
+use larkline_contract::ports::cards::CardRenderer;
+use larkline_contract::ports::chat::ChatProvisioner;
+use larkline_contract::ports::cot::CotTransportPort;
+use larkline_contract::ports::media::MediaResolverPort;
+use larkline_contract::ports::owner::OwnerDirectory;
+use larkline_contract::ports::platform::{PlatformPort, ReactionPort};
+use larkline_contract::ports::repositories::{
     PendingRepository, ProfileRepository, ProjectRepository, ScopeSettingsRepository,
     SessionRepository, WorkspaceRepository,
 };
+use larkline_core::application::outbox::OutboxTransport;
+use larkline_core::application::owner::OwnerGate;
+use larkline_core::application::run::{CoreRuntime, CoreRuntimeDeps, RunLimiter, ScopeStopHook};
 use larkline_kernel::config::{AgentKind, ProfileConfig};
+use larkline_kernel::domain::message::InboundMessage;
+use larkline_kernel::domain::permission::RunPermissions;
 use larkline_lark::RestClient;
 use larkline_lark::callback::{CallbackAuth, CallbackTokens};
 use larkline_lark::chat_provisioner::RestChatProvisioner;
@@ -172,7 +172,7 @@ impl Runtime {
         &self,
     ) -> Result<
         larkline_core::application::retention::RetentionReport,
-        larkline_core::ports::repositories::RepositoryError,
+        larkline_contract::ports::repositories::RepositoryError,
     > {
         self.core.prune_expired_events().await
     }
@@ -182,8 +182,8 @@ impl Runtime {
         delete_audit: bool,
         dry_run: bool,
     ) -> Result<
-        Option<larkline_core::ports::durable::CleanupReport>,
-        larkline_core::ports::repositories::RepositoryError,
+        Option<larkline_contract::ports::durable::CleanupReport>,
+        larkline_contract::ports::repositories::RepositoryError,
     > {
         self.core.cleanup_durable(delete_audit, dry_run).await
     }
@@ -249,13 +249,13 @@ impl Runtime {
 
     /// Run startup recovery over the durable store when SQLite is available.
     /// Unknown turns are never replayed; pending interactions are closed.
-    pub async fn recover_durable(&self) -> Option<larkline_core::domain::RecoveryReport> {
-        use larkline_core::application::recovery::{
-            ProviderTurnInspector, RecoveryManager, UnknownProviderInspector,
-        };
-        use larkline_core::ports::durable::{
+    pub async fn recover_durable(&self) -> Option<larkline_contract::model::RecoveryReport> {
+        use larkline_contract::ports::durable::{
             AgentSessionRepository, DurableTransactionPort, EventRepository, InteractionRepository,
             OutboxRepository, TurnRepository,
+        };
+        use larkline_core::application::recovery::{
+            ProviderTurnInspector, RecoveryManager, UnknownProviderInspector,
         };
         let store = self.durable.clone();
         let turns: Arc<dyn TurnRepository> = store.clone();
@@ -351,8 +351,8 @@ impl MeetingHost for CoreMeetingHost {
 
     async fn run_headless(
         &self,
-        request: larkline_core::ports::agent::HeadlessAgentRequest,
-    ) -> Result<larkline_core::ports::agent::HeadlessAgentOutcome, AgentError> {
+        request: larkline_contract::ports::agent::HeadlessAgentRequest,
+    ) -> Result<larkline_contract::ports::agent::HeadlessAgentOutcome, AgentError> {
         self.runtime.run_headless(request).await
     }
 
@@ -436,8 +436,8 @@ impl CommentHost for CoreCommentHost {
 
     async fn run_headless(
         &self,
-        request: larkline_core::ports::agent::HeadlessAgentRequest,
-    ) -> Result<larkline_core::ports::agent::HeadlessAgentOutcome, AgentError> {
+        request: larkline_contract::ports::agent::HeadlessAgentRequest,
+    ) -> Result<larkline_contract::ports::agent::HeadlessAgentOutcome, AgentError> {
         self.runtime.run_headless(request).await
     }
 
@@ -467,7 +467,7 @@ pub fn build_runtime(
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("profile {} has no app credentials", ctx.profile_name()))?;
 
-    let default_dir = larkline_core::domain::settings::profile_default_workspace(&profile)
+    let default_dir = larkline_contract::model::settings::profile_default_workspace(&profile)
         .unwrap_or_else(|| {
             if !cwd.as_os_str().is_empty() {
                 cwd.clone()
@@ -609,7 +609,7 @@ pub fn build_runtime(
     let agent_registry: Arc<dyn AgentRuntime> = agent_runtime;
 
     let durable = {
-        use larkline_core::ports::durable::{
+        use larkline_contract::ports::durable::{
             AgentSessionRepository, EventRepository, InboundMessageRepository,
             InteractionRepository, OutboxRepository, TurnRepository,
         };
@@ -635,7 +635,7 @@ pub fn build_runtime(
     let run_limit = Arc::new(RunLimiter::new(profile.max_concurrent_runs()));
     tracing::info!(cap = run_limit.cap(), "global agent run concurrency cap");
 
-    let worktrees: Arc<dyn larkline_core::ports::workspace::WorktreeManager> =
+    let worktrees: Arc<dyn larkline_contract::ports::workspace::WorktreeManager> =
         Arc::new(crate::runtime::worktree::GitWorktreeManager::new());
     let core = Arc::new(CoreRuntime::new(CoreRuntimeDeps {
         transport,

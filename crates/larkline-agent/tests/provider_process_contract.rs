@@ -13,8 +13,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use larkline_agent::{DriverAgentRuntime, RecordingEventSink};
-use larkline_core::ports::agent::AgentRuntime;
-use larkline_core::ports::agent_driver::{DriverContext, ResumeSessionRequest, SendMessageRequest};
+use larkline_contract::ports::agent::AgentRuntime;
+use larkline_contract::ports::agent_driver::{
+    DriverContext, ResumeSessionRequest, SendMessageRequest,
+};
 use larkline_kernel::config::{AgentKind, AgentsConfig, ProfileConfig, ProviderConfig};
 use larkline_kernel::domain::agent_event::{AgentEvent, ContentBlock};
 use larkline_kernel::domain::interaction::{PermissionDecision, QuestionAnswer, QuestionResponse};
@@ -161,15 +163,17 @@ fi
     let runtime_id = runtime.runtime_manager().runtime_ids()[0].clone();
     let sink = Arc::new(RecordingEventSink::default());
     let handle = driver
-        .start_session(larkline_core::ports::agent_driver::StartSessionRequest {
-            context: context("session-claude", temp.path()),
-            agent_session_id: AgentSessionRecordId::new("agent-claude"),
-            cwd: temp.path().to_path_buf(),
-            model: None,
-            effort: None,
-            permissions: permissions_workspace(),
-            event_sink: sink.clone(),
-        })
+        .start_session(
+            larkline_contract::ports::agent_driver::StartSessionRequest {
+                context: context("session-claude", temp.path()),
+                agent_session_id: AgentSessionRecordId::new("agent-claude"),
+                cwd: temp.path().to_path_buf(),
+                model: None,
+                effort: None,
+                permissions: permissions_workspace(),
+                event_sink: sink.clone(),
+            },
+        )
         .await
         .expect("start session");
     assert_eq!(
@@ -281,15 +285,17 @@ async fn claude_process_contract_reports_nonzero_exit_without_terminal_event() {
         .unwrap();
     let sink = Arc::new(RecordingEventSink::default());
     let handle = driver
-        .start_session(larkline_core::ports::agent_driver::StartSessionRequest {
-            context: context("session-claude-crash", temp.path()),
-            agent_session_id: AgentSessionRecordId::new("agent-claude-crash"),
-            cwd: temp.path().to_path_buf(),
-            model: None,
-            effort: None,
-            permissions: permissions_workspace(),
-            event_sink: sink.clone(),
-        })
+        .start_session(
+            larkline_contract::ports::agent_driver::StartSessionRequest {
+                context: context("session-claude-crash", temp.path()),
+                agent_session_id: AgentSessionRecordId::new("agent-claude-crash"),
+                cwd: temp.path().to_path_buf(),
+                model: None,
+                effort: None,
+                permissions: permissions_workspace(),
+                event_sink: sink.clone(),
+            },
+        )
         .await
         .unwrap();
     driver
@@ -340,15 +346,17 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":3,"output_tokens
         .expect("codex driver");
     let sink = Arc::new(RecordingEventSink::default());
     let handle = driver
-        .start_session(larkline_core::ports::agent_driver::StartSessionRequest {
-            context: context("session-codex", temp.path()),
-            agent_session_id: AgentSessionRecordId::new("agent-codex"),
-            cwd: temp.path().to_path_buf(),
-            model: None,
-            effort: None,
-            permissions: RunPermissions::default(),
-            event_sink: sink.clone(),
-        })
+        .start_session(
+            larkline_contract::ports::agent_driver::StartSessionRequest {
+                context: context("session-codex", temp.path()),
+                agent_session_id: AgentSessionRecordId::new("agent-codex"),
+                cwd: temp.path().to_path_buf(),
+                model: None,
+                effort: None,
+                permissions: RunPermissions::default(),
+                event_sink: sink.clone(),
+            },
+        )
         .await
         .expect("start session");
     driver
@@ -395,15 +403,17 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":3,"output_tokens
         .unwrap();
     let crash_sink = Arc::new(RecordingEventSink::default());
     let crash_handle = crash_driver
-        .start_session(larkline_core::ports::agent_driver::StartSessionRequest {
-            context: context("session-codex-crash", temp.path()),
-            agent_session_id: AgentSessionRecordId::new("agent-codex-crash"),
-            cwd: temp.path().to_path_buf(),
-            model: None,
-            effort: None,
-            permissions: RunPermissions::default(),
-            event_sink: crash_sink.clone(),
-        })
+        .start_session(
+            larkline_contract::ports::agent_driver::StartSessionRequest {
+                context: context("session-codex-crash", temp.path()),
+                agent_session_id: AgentSessionRecordId::new("agent-codex-crash"),
+                cwd: temp.path().to_path_buf(),
+                model: None,
+                effort: None,
+                permissions: RunPermissions::default(),
+                event_sink: crash_sink.clone(),
+            },
+        )
         .await
         .unwrap();
     crash_driver
@@ -622,18 +632,20 @@ async fn acp_process_contract_roundtrips_permission_for_opencode_and_omp() {
         let runtime_id = runtime.runtime_manager().runtime_ids()[0].clone();
         let sink = Arc::new(RecordingEventSink::default());
         let handle = driver
-            .start_session(larkline_core::ports::agent_driver::StartSessionRequest {
-                context: context(&format!("session-{}", kind.binary_name()), temp.path()),
-                agent_session_id: AgentSessionRecordId::new(format!(
-                    "agent-{}",
-                    kind.binary_name()
-                )),
-                cwd: temp.path().to_path_buf(),
-                model: None,
-                effort: None,
-                permissions: permissions_workspace(),
-                event_sink: sink.clone(),
-            })
+            .start_session(
+                larkline_contract::ports::agent_driver::StartSessionRequest {
+                    context: context(&format!("session-{}", kind.binary_name()), temp.path()),
+                    agent_session_id: AgentSessionRecordId::new(format!(
+                        "agent-{}",
+                        kind.binary_name()
+                    )),
+                    cwd: temp.path().to_path_buf(),
+                    model: None,
+                    effort: None,
+                    permissions: permissions_workspace(),
+                    event_sink: sink.clone(),
+                },
+            )
             .await
             .expect("start ACP session");
         assert_eq!(
@@ -711,15 +723,17 @@ async fn acp_process_contract_cancels_inflight_prompt() {
         .unwrap();
     let sink = Arc::new(RecordingEventSink::default());
     let handle = driver
-        .start_session(larkline_core::ports::agent_driver::StartSessionRequest {
-            context: context("session-acp-cancel", temp.path()),
-            agent_session_id: AgentSessionRecordId::new("agent-acp-cancel"),
-            cwd: temp.path().to_path_buf(),
-            model: None,
-            effort: None,
-            permissions: permissions_workspace(),
-            event_sink: sink.clone(),
-        })
+        .start_session(
+            larkline_contract::ports::agent_driver::StartSessionRequest {
+                context: context("session-acp-cancel", temp.path()),
+                agent_session_id: AgentSessionRecordId::new("agent-acp-cancel"),
+                cwd: temp.path().to_path_buf(),
+                model: None,
+                effort: None,
+                permissions: permissions_workspace(),
+                event_sink: sink.clone(),
+            },
+        )
         .await
         .unwrap();
     let turn = driver
@@ -776,15 +790,17 @@ printf '{"id":%s,"result":{"session_id":"omp-sess-1","ok":true}}\n' "$prompt_id"
     let runtime_id = runtime.runtime_manager().runtime_ids()[0].clone();
     let sink = Arc::new(RecordingEventSink::default());
     let handle = driver
-        .start_session(larkline_core::ports::agent_driver::StartSessionRequest {
-            context: context("session-omp", temp.path()),
-            agent_session_id: AgentSessionRecordId::new("agent-omp"),
-            cwd: temp.path().to_path_buf(),
-            model: None,
-            effort: None,
-            permissions: permissions_workspace(),
-            event_sink: sink.clone(),
-        })
+        .start_session(
+            larkline_contract::ports::agent_driver::StartSessionRequest {
+                context: context("session-omp", temp.path()),
+                agent_session_id: AgentSessionRecordId::new("agent-omp"),
+                cwd: temp.path().to_path_buf(),
+                model: None,
+                effort: None,
+                permissions: permissions_workspace(),
+                event_sink: sink.clone(),
+            },
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -961,15 +977,17 @@ done
         .expect("Pi RPC driver");
     let sink = Arc::new(RecordingEventSink::default());
     let handle = driver
-        .start_session(larkline_core::ports::agent_driver::StartSessionRequest {
-            context: context("session-pi", temp.path()),
-            agent_session_id: AgentSessionRecordId::new("agent-pi"),
-            cwd: temp.path().to_path_buf(),
-            model: Some("mock/mock-model".to_string()),
-            effort: None,
-            permissions: permissions_workspace(),
-            event_sink: sink.clone(),
-        })
+        .start_session(
+            larkline_contract::ports::agent_driver::StartSessionRequest {
+                context: context("session-pi", temp.path()),
+                agent_session_id: AgentSessionRecordId::new("agent-pi"),
+                cwd: temp.path().to_path_buf(),
+                model: Some("mock/mock-model".to_string()),
+                effort: None,
+                permissions: permissions_workspace(),
+                event_sink: sink.clone(),
+            },
+        )
         .await
         .expect("start Pi RPC session");
     assert_eq!(handle.native_session_id.as_deref(), Some("pi-session-1"));
@@ -992,16 +1010,18 @@ done
     })
     .await;
     let resumed = driver
-        .resume_session(larkline_core::ports::agent_driver::ResumeSessionRequest {
-            context: context("session-pi-resumed", temp.path()),
-            agent_session_id: AgentSessionRecordId::new("agent-pi-resumed"),
-            native_session_id: "pi-session-1".to_string(),
-            cwd: temp.path().to_path_buf(),
-            model: None,
-            effort: None,
-            permissions: permissions_workspace(),
-            event_sink: sink.clone(),
-        })
+        .resume_session(
+            larkline_contract::ports::agent_driver::ResumeSessionRequest {
+                context: context("session-pi-resumed", temp.path()),
+                agent_session_id: AgentSessionRecordId::new("agent-pi-resumed"),
+                native_session_id: "pi-session-1".to_string(),
+                cwd: temp.path().to_path_buf(),
+                model: None,
+                effort: None,
+                permissions: permissions_workspace(),
+                event_sink: sink.clone(),
+            },
+        )
         .await
         .expect("resume Pi RPC session");
     assert_eq!(resumed.native_session_id.as_deref(), Some("pi-session-1"));
@@ -1052,15 +1072,17 @@ done
         .expect("Pi RPC driver");
     let sink = Arc::new(RecordingEventSink::default());
     let handle = driver
-        .start_session(larkline_core::ports::agent_driver::StartSessionRequest {
-            context: context("session-pi-ui", temp.path()),
-            agent_session_id: AgentSessionRecordId::new("agent-pi-ui"),
-            cwd: temp.path().to_path_buf(),
-            model: Some("mock/mock-model".to_string()),
-            effort: None,
-            permissions: permissions_workspace(),
-            event_sink: sink.clone(),
-        })
+        .start_session(
+            larkline_contract::ports::agent_driver::StartSessionRequest {
+                context: context("session-pi-ui", temp.path()),
+                agent_session_id: AgentSessionRecordId::new("agent-pi-ui"),
+                cwd: temp.path().to_path_buf(),
+                model: Some("mock/mock-model".to_string()),
+                effort: None,
+                permissions: permissions_workspace(),
+                event_sink: sink.clone(),
+            },
+        )
         .await
         .expect("start Pi UI session");
     driver
@@ -1154,15 +1176,17 @@ done
         .expect("Pi RPC driver");
     let sink = Arc::new(RecordingEventSink::default());
     let handle = driver
-        .start_session(larkline_core::ports::agent_driver::StartSessionRequest {
-            context: context("session-pi-image", temp.path()),
-            agent_session_id: AgentSessionRecordId::new("agent-pi-image"),
-            cwd: temp.path().to_path_buf(),
-            model: Some("mock/mock-model".to_string()),
-            effort: None,
-            permissions: permissions_workspace(),
-            event_sink: sink.clone(),
-        })
+        .start_session(
+            larkline_contract::ports::agent_driver::StartSessionRequest {
+                context: context("session-pi-image", temp.path()),
+                agent_session_id: AgentSessionRecordId::new("agent-pi-image"),
+                cwd: temp.path().to_path_buf(),
+                model: Some("mock/mock-model".to_string()),
+                effort: None,
+                permissions: permissions_workspace(),
+                event_sink: sink.clone(),
+            },
+        )
         .await
         .expect("start Pi image session");
     driver

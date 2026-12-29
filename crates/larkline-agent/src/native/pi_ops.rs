@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use larkline_core::ports::agent::{SessionOperation, SessionOperationOutcome};
+use larkline_contract::ports::agent::{SessionOperation, SessionOperationOutcome};
 use larkline_kernel::domain::AgentError;
 use larkline_kernel::domain::agent_event::UsageInfo;
 use larkline_kernel::domain::error::AgentErrorKind;

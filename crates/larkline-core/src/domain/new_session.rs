@@ -8,15 +8,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::AgentKind;
 use crate::domain::capabilities::AgentOption;
-use crate::domain::chat::CreatedChat;
 use crate::domain::path::validate_cd_target;
+use larkline_contract::model::chat::CreatedChat;
 
 /// Prefix of every wizard card callback action.
 pub const NEW_SESSION_ACTION_PREFIX: &str = "new_session:";
-/// Form-submit button name used by the step 1 card. Form buttons in CardKit
-/// 2.0 submit through `form_action_type=submit` and omit the callback value,
-/// so the handler routes by this name plus the card message id.
-pub const NEW_SESSION_FORM_NEXT_BUTTON: &str = "new_session_next";
 /// Stable usage hint shown by the parser and command errors.
 pub const NEW_SESSION_USAGE: &str = "用法：/new [群名] [--project <项目名|路径>] [--agent <claude|codex|opencode>] [--model <模型>] [--effort <思考强度>]";
 /// Maximum group-name length accepted by the wizard/parser.

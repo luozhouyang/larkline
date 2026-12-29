@@ -209,8 +209,8 @@ fn resume_buttons(
     has_next: bool,
     session_ids: &[String],
     query: Option<&str>,
-) -> Vec<crate::application::presentation::cards::PanelCardButton> {
-    use crate::application::presentation::cards::PanelCardButton;
+) -> Vec<larkline_contract::presentation::cards::PanelCardButton> {
+    use larkline_contract::presentation::cards::PanelCardButton;
     let page_extra = |page: usize| {
         let mut value = serde_json::json!({ "page": page, "limit": limit });
         if let Some(query) = query.filter(|query| !query.trim().is_empty()) {
@@ -256,13 +256,13 @@ fn resume_buttons(
 fn render_resume_card(
     bridge: &Arc<CoreRuntime>,
     reply: &str,
-    buttons: &[crate::application::presentation::cards::PanelCardButton],
+    buttons: &[larkline_contract::presentation::cards::PanelCardButton],
     locale: larkline_i18n::DisplayLocale,
 ) -> crate::domain::card::RenderedCard {
     let localized = larkline_i18n::localize_text(locale, reply);
     bridge
         .cards
-        .panel_card(&crate::application::presentation::cards::PanelCardInput {
+        .panel_card(&larkline_contract::presentation::cards::PanelCardInput {
             locale,
             title: "历史会话",
             markdown: &localized,
@@ -278,7 +278,7 @@ pub(crate) async fn build_resume_page_filtered(
     query: Option<&str>,
 ) -> (
     String,
-    Vec<crate::application::presentation::cards::PanelCardButton>,
+    Vec<larkline_contract::presentation::cards::PanelCardButton>,
 ) {
     let effective = bridge.resolve_effective_settings(scope, false).await;
     let agent = effective.agent;
@@ -412,7 +412,7 @@ pub(crate) async fn build_resume_page_filtered(
 fn resume_list_outcome(
     bridge: &Arc<CoreRuntime>,
     reply: String,
-    buttons: Vec<crate::application::presentation::cards::PanelCardButton>,
+    buttons: Vec<larkline_contract::presentation::cards::PanelCardButton>,
     locale: larkline_i18n::DisplayLocale,
 ) -> CommandOutcome {
     let card = render_resume_card(bridge, &reply, &buttons, locale);
@@ -446,7 +446,7 @@ pub(crate) async fn handle_resume_card_action(
     scope: &str,
     action: &str,
     value: &serde_json::Map<String, serde_json::Value>,
-    _card_context: Option<&crate::domain::action::CardActionContext>,
+    _card_context: Option<&larkline_contract::model::action::CardActionContext>,
 ) -> Option<String> {
     match action {
         "resume_page" => {
@@ -476,11 +476,11 @@ impl CoreRuntime {
     /// reliably in both private chats and groups.
     pub async fn followup_card_for_resume_callback(
         self: &Arc<Self>,
-        action: &crate::domain::action::CardActionEvent,
+        action: &larkline_contract::model::action::CardActionEvent,
     ) -> Option<crate::domain::card::RenderedCard> {
         let value = action.action.value.as_object()?;
         if value
-            .get(crate::ports::callback::BRIDGE_CALLBACK_MARKER)
+            .get(larkline_contract::ports::callback::BRIDGE_CALLBACK_MARKER)
             .and_then(serde_json::Value::as_bool)
             != Some(true)
         {
@@ -558,7 +558,10 @@ impl CoreRuntime {
 
 pub(crate) fn sanitize_session_title(title: &str) -> String {
     let collapsed = title.split_whitespace().collect::<Vec<_>>().join(" ");
-    crate::domain::text::truncate_chars(&crate::domain::text::mask_emails(&collapsed), 80)
+    larkline_kernel::domain::text::truncate_chars(
+        &larkline_kernel::domain::text::mask_emails(&collapsed),
+        80,
+    )
 }
 
 pub(crate) fn format_session_time(millis: i64) -> String {

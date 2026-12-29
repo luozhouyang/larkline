@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use async_trait::async_trait;
-use larkline_core::ports::agent_driver::{
+use larkline_contract::ports::agent_driver::{
     AgentDriver, AgentSessionHandle, ConfigSnapshot, DriverContext, ResumeSessionRequest,
     SendMessageRequest, SetConfigRequest, StartSessionRequest, TurnHandle,
 };

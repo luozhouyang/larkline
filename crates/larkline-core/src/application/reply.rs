@@ -2,7 +2,7 @@
 
 use crate::domain::card::RenderedCard;
 use crate::domain::ids::MessageId;
-use crate::ports::platform::{
+use larkline_contract::ports::platform::{
     PlatformError, PlatformPort, PlatformStream, StreamTarget, StreamUpdate,
 };
 

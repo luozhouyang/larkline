@@ -158,23 +158,6 @@ impl WorkspaceLeaseManager {
     }
 }
 
-/// Optional Git Worktree isolation contract. No production executor is wired
-/// yet; providers/orchestrators can opt into it without changing session APIs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorktreeSpec {
-    pub repository: PathBuf,
-    pub worktree: PathBuf,
-    pub branch: String,
-    pub base_ref: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorktreeInfo {
-    pub path: PathBuf,
-    pub branch: Option<String>,
-    pub head: Option<String>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

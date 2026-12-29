@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 
-use crate::domain::workspace_policy::{WorktreeInfo, WorktreeSpec};
+use crate::model::workspace_policy::{WorktreeInfo, WorktreeSpec};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WorktreeError {

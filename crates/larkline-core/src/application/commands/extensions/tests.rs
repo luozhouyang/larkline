@@ -8,11 +8,11 @@ use serde_json::json;
 use crate::application::commands::{CommandEffect, CommandOutcome, handle};
 use crate::config::{Access, AgentKind, ProfileConfig, SecretInput, TenantBrand};
 use crate::domain::message::InboundMessage;
-use crate::ports::agent::{
+use crate::test_support::{TestAgentAdapter, TestBridge};
+use larkline_contract::ports::agent::{
     AgentRuntimeSnapshot, AgentSessionSummary, SessionOperation, SessionOperationOutcome,
 };
-use crate::ports::durable::{EventRepository, TurnRepository};
-use crate::test_support::{TestAgentAdapter, TestBridge};
+use larkline_contract::ports::durable::{EventRepository, TurnRepository};
 use larkline_kernel::domain::agent_event::{AgentEvent, AgentEventEnvelope};
 use larkline_kernel::domain::{
     AgentAvailability, AgentCapabilities, AgentError, AgentErrorKind, AgentSessionRecordId,
@@ -539,7 +539,7 @@ async fn fork_switches_scope_and_undo_reports_provider_limitations() {
         .await
         .set(
             "oc_1",
-            crate::domain::scope_settings::ScopeSettings {
+            larkline_contract::model::scope_settings::ScopeSettings {
                 cwd: Some(cwd.to_string_lossy().to_string()),
                 agent_id: Some(AgentKind::Pi),
                 ..Default::default()

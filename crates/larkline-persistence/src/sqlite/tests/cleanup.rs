@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn cleanup_prunes_expired_sessions_and_settled_outbox_with_audit_choice() {
-    use larkline_core::ports::durable::{
+    use larkline_contract::ports::durable::{
         AgentSessionRepository, DurableMaintenancePort, EventRepository, InteractionRepository,
         OutboxRepository, TurnRepository,
     };
@@ -21,7 +21,7 @@ async fn cleanup_prunes_expired_sessions_and_settled_outbox_with_audit_choice() 
     TurnRepository::save_origin(
         &store,
         &old_turn.id,
-        &larkline_core::domain::durable::TurnOrigin {
+        &larkline_contract::model::durable::TurnOrigin {
             profile_id: ProfileId::new("claude"),
             scope: "chat-1".to_string(),
             chat_id: "chat-1".to_string(),
@@ -309,7 +309,7 @@ async fn cleanup_prunes_expired_sessions_and_settled_outbox_with_audit_choice() 
 
 #[tokio::test]
 async fn cleanup_removes_messages_top_sessions_and_inbound_for_fully_expired_sessions() {
-    use larkline_core::ports::durable::{
+    use larkline_contract::ports::durable::{
         AgentSessionRepository, DurableMaintenancePort, EventRepository, InteractionRepository,
         OutboxRepository, TurnRepository,
     };
@@ -452,7 +452,7 @@ async fn cleanup_removes_messages_top_sessions_and_inbound_for_fully_expired_ses
 
 #[tokio::test]
 async fn cleanup_retains_session_parents_and_removes_orphans_only_when_deleting_audit() {
-    use larkline_core::ports::durable::{
+    use larkline_contract::ports::durable::{
         AgentSessionRepository, DurableMaintenancePort, EventRepository, TurnRepository,
     };
 

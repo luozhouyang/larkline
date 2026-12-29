@@ -82,7 +82,7 @@ async fn resume_uses_the_effective_agent_for_use_and_list() {
 
 #[tokio::test]
 async fn new_session_wizard_next_form_callback_advances_to_step2() {
-    use crate::domain::action::{
+    use larkline_contract::model::action::{
         CardActionContext, CardActionEvent, CardActionOperator, CardActionPayload,
     };
 
@@ -182,7 +182,7 @@ async fn at_bot_new_sends_wizard_card() {
 
 #[tokio::test]
 async fn new_session_wizard_agent_callback_switches_agent_and_returns_updated_card() {
-    use crate::domain::action::{
+    use larkline_contract::model::action::{
         CardActionContext, CardActionEvent, CardActionOperator, CardActionPayload,
     };
 

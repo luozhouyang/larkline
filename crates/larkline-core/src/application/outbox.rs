@@ -17,7 +17,7 @@
 //!   prevents duplicate enqueue.
 //! * **Crash recovery**: a row left in `sending` by a crash between claim and
 //!   `mark_sent`/`mark_retry` is treated as due again after
-//!   [`OUTBOX_SENDING_TIMEOUT_SECS`](crate::domain::durable::OUTBOX_SENDING_TIMEOUT_SECS)
+//!   [`OUTBOX_SENDING_TIMEOUT_SECS`](larkline_contract::model::durable::OUTBOX_SENDING_TIMEOUT_SECS)
 //!   and atomically reclaimed by exactly one dispatcher.
 //! * **Retry/backoff**: retryable failures schedule the next attempt with
 //!   exponential backoff capped by the config. Permanent failures and entries
@@ -35,9 +35,9 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use larkline_kernel::ports::{Clock, SystemClock};
 
 use crate::application::metrics::RuntimeMetrics;
-use crate::domain::durable::OutboxEntry;
-use crate::ports::durable::OutboxRepository;
-use crate::ports::repositories::RepositoryError;
+use larkline_contract::model::durable::OutboxEntry;
+use larkline_contract::ports::durable::OutboxRepository;
+use larkline_contract::ports::repositories::RepositoryError;
 
 /// Failure reported by an [`OutboxTransport`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -324,7 +324,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicI64, Ordering};
 
-    use crate::domain::durable::{OUTBOX_SENDING_TIMEOUT_SECS, OutboxStatus};
+    use larkline_contract::model::durable::{OUTBOX_SENDING_TIMEOUT_SECS, OutboxStatus};
 
     use chrono::TimeZone;
     use larkline_kernel::domain::{ConversationScopeId, ProfileId};

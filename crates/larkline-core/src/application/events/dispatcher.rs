@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use larkline_kernel::domain::agent_event::AgentEventEnvelope;
 use larkline_kernel::domain::ids::{AgentSessionRecordId, SessionId};
 
-use crate::domain::view_model::{ConversationView, FoldOutcome, ViewModelError};
+use larkline_contract::model::view_model::{ConversationView, FoldOutcome, ViewModelError};
 
 use super::aggregator::EventAggregator;
 

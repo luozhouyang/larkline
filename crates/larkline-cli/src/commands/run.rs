@@ -184,7 +184,7 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
     // The constructor restored the persisted queue but does not spawn tasks;
     // the runtime is live here, so start the driver now.
     runtime.core.resume_pending();
-    let connection_control: Arc<dyn larkline_core::ports::connection::ConnectionControl> =
+    let connection_control: Arc<dyn larkline_contract::ports::connection::ConnectionControl> =
         tracker.clone();
     runtime.core.set_connection_control(connection_control);
 

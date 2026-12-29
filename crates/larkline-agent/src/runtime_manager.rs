@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use chrono::{DateTime, Utc};
 use tokio::sync::broadcast;
 
-use larkline_core::ports::agent_driver::{AgentDriver, DriverContext};
+use larkline_contract::ports::agent_driver::{AgentDriver, DriverContext};
 use larkline_kernel::domain::{
     AgentCapabilities, AgentError, AgentErrorKind, AgentSessionRecordId, ProviderId,
     ProviderSnapshot, RuntimeHealth, RuntimeId, RuntimeKey, SessionId, TurnId, TurnStatus,

@@ -8,7 +8,7 @@
 
 use crate::{RestClient, RestError};
 use async_trait::async_trait;
-use larkline_core::ports::chat::ChatProvisionError;
+use larkline_contract::ports::chat::ChatProvisionError;
 use serde_json::{Value, json};
 
 /// Path of the Feishu create-chat endpoint.
@@ -20,7 +20,7 @@ pub const CREATE_CHAT_PATH: &str = "/open-apis/im/v1/chats";
 /// the URL and `RestClient::post` forwards it through `request(Method::POST, ..)`.
 pub const CREATE_CHAT_PATH_WITH_QUERY: &str = "/open-apis/im/v1/chats?user_id_type=open_id";
 
-pub use larkline_core::domain::chat::CreatedChat;
+pub use larkline_contract::model::chat::CreatedChat;
 
 /// Creates the Feishu group chat backing a new session.
 #[async_trait]

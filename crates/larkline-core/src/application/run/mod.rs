@@ -97,32 +97,31 @@ use crate::application::outbox::{OutboxDispatcher, OutboxTransport};
 use crate::application::owner::OwnerGate;
 use crate::application::permissions::PermissionManager;
 use crate::application::policy;
-use crate::application::presentation::{
-    CardRenderOptions, PermissionCardInput, QuestionCardInput, build_agent_prompt_with_attachments,
-};
+use crate::application::presentation::build_agent_prompt_with_attachments;
 use crate::application::reply;
-use crate::domain::action::CardActionEvent;
 use crate::domain::card::RenderedCard;
 use crate::domain::message::{ChatType, InboundMessage, MessageSenderInfo, MessageSenderType};
 use crate::domain::permission::RunPermissions;
-use crate::domain::prompt::{PromptContext, PromptMention};
 use crate::domain::queue::{PendingQueue, QueueLimits};
-use crate::domain::settings::EffectiveSessionSettings;
 use crate::domain::text::{TextFormat, TextRenderOptions, render_conversation_text};
-use crate::domain::view_model::ConversationView;
-use crate::ports::agent::AgentRuntime;
-use crate::ports::callback::{CallbackAuthPort, CallbackExpected, CallbackTokenPort};
-use crate::ports::connection::ConnectionControl;
-use crate::ports::cot::CotTransportPort;
-use crate::ports::media::{
+use larkline_contract::model::action::CardActionEvent;
+use larkline_contract::model::prompt::{PromptContext, PromptMention};
+use larkline_contract::model::settings::EffectiveSessionSettings;
+use larkline_contract::model::view_model::ConversationView;
+use larkline_contract::ports::agent::AgentRuntime;
+use larkline_contract::ports::callback::{CallbackAuthPort, CallbackExpected, CallbackTokenPort};
+use larkline_contract::ports::connection::ConnectionControl;
+use larkline_contract::ports::cot::CotTransportPort;
+use larkline_contract::ports::media::{
     MediaAttachmentKind as AttachmentKind, MediaDecision as AttachmentDecision, MediaResolverPort,
     NormalizedAttachment, to_prompt_attachments,
 };
-use crate::ports::platform::{PlatformPort, PlatformStream, ReactionPort};
-use crate::ports::repositories::{
+use larkline_contract::ports::platform::{PlatformPort, PlatformStream, ReactionPort};
+use larkline_contract::ports::repositories::{
     PendingRepository, ProfileRepository, ProjectRepository, ScopeSettingsRepository,
     SessionRepository, WorkspaceRepository,
 };
+use larkline_contract::presentation::{CardRenderOptions, PermissionCardInput, QuestionCardInput};
 use larkline_kernel::config::{
     AgentKind, MessageReplyMode, Preferences, ProfileConfig, ProfileMode, ReasoningDisplay,
     TenantBrand,
@@ -183,11 +182,11 @@ const MAX_PENDING_PER_SCOPE: usize = 100;
 const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Marker the bridge (and bridge-aware agents) put on callback button values.
-const BRIDGE_CALLBACK_MARKER: &str = crate::ports::callback::BRIDGE_CALLBACK_MARKER;
+const BRIDGE_CALLBACK_MARKER: &str = larkline_contract::ports::callback::BRIDGE_CALLBACK_MARKER;
 /// Token field of an agent-rendered callback button.
-const BRIDGE_TOKEN_FIELD: &str = crate::ports::callback::BRIDGE_TOKEN_FIELD;
+const BRIDGE_TOKEN_FIELD: &str = larkline_contract::ports::callback::BRIDGE_TOKEN_FIELD;
 /// Action bound into v1 tokens for agent-rendered callbacks.
-const AGENT_CALLBACK_ACTION: &str = crate::ports::callback::AGENT_CALLBACK_ACTION;
+const AGENT_CALLBACK_ACTION: &str = larkline_contract::ports::callback::AGENT_CALLBACK_ACTION;
 
 /// Reply for a `/config set` from a sender outside the admin gate.
 const CONFIG_DENIED_REPLY: &str = "❌ 只有管理员可以修改配置。";
@@ -237,50 +236,51 @@ pub trait ScopeStopHook: Send + Sync {
 
 pub struct CoreRuntime {
     /// Outbound message/card transport port.
-    pub transport: Arc<dyn crate::ports::platform::PlatformPort>,
+    pub transport: Arc<dyn larkline_contract::ports::platform::PlatformPort>,
     /// Adapter-owned card renderer.
-    pub cards: Arc<dyn crate::ports::cards::CardRenderer>,
+    pub cards: Arc<dyn larkline_contract::ports::cards::CardRenderer>,
     /// Working-reaction calls.
-    pub reaction_transport: Arc<dyn crate::ports::platform::ReactionPort>,
+    pub reaction_transport: Arc<dyn larkline_contract::ports::platform::ReactionPort>,
     pub profile: ProfileConfig,
     pub agent_binary: PathBuf,
     pub bot_open_id: Option<String>,
     pub bot_name: Option<String>,
-    pub(crate) profile_repo: Arc<dyn crate::ports::repositories::ProfileRepository>,
+    pub(crate) profile_repo: Arc<dyn larkline_contract::ports::repositories::ProfileRepository>,
     pub(crate) profile_name: String,
     pub(crate) default_workspace_dir: PathBuf,
-    pub(crate) tokens: Arc<dyn crate::ports::callback::CallbackTokenPort>,
+    pub(crate) tokens: Arc<dyn larkline_contract::ports::callback::CallbackTokenPort>,
     /// Unified permission/question manager backed by durable interactions.
     pub(crate) permissions: Arc<PermissionManager>,
     /// At-least-once platform effect dispatcher.
     pub(crate) outbox_dispatcher: Arc<OutboxDispatcher>,
     /// Verifier for agent-rendered card callbacks.
-    pub(crate) callback_auth: Option<Arc<dyn crate::ports::callback::CallbackAuthPort>>,
+    pub(crate) callback_auth: Option<Arc<dyn larkline_contract::ports::callback::CallbackAuthPort>>,
     /// Live profile used by the run flow.
     pub(crate) live_profile: StdMutex<ProfileConfig>,
     /// Global cap on concurrent runs.
     pub(crate) run_limit: Arc<RunLimiter>,
     /// Cached application-owner lookup used by the admin command gate.
     pub(crate) owner: OwnerGate,
-    pub(crate) sessions: Arc<dyn crate::ports::repositories::SessionRepository>,
-    pub(crate) workspaces: Arc<dyn crate::ports::repositories::WorkspaceRepository>,
-    pub(crate) projects: Arc<dyn crate::ports::repositories::ProjectRepository>,
-    pub(crate) scope_settings: Arc<dyn crate::ports::repositories::ScopeSettingsRepository>,
-    pub(crate) agent_registry: Arc<dyn crate::ports::agent::AgentRuntime>,
+    pub(crate) sessions: Arc<dyn larkline_contract::ports::repositories::SessionRepository>,
+    pub(crate) workspaces: Arc<dyn larkline_contract::ports::repositories::WorkspaceRepository>,
+    pub(crate) projects: Arc<dyn larkline_contract::ports::repositories::ProjectRepository>,
+    pub(crate) scope_settings:
+        Arc<dyn larkline_contract::ports::repositories::ScopeSettingsRepository>,
+    pub(crate) agent_registry: Arc<dyn larkline_contract::ports::agent::AgentRuntime>,
     /// Chat-command subagent task runner.
     pub(crate) task_executor: Arc<crate::application::task::DriverTaskExecutor>,
     /// Background task groups created by `/task`.
-    pub(crate) task_groups: StdMutex<HashMap<String, crate::application::chat_task::ChatTaskGroup>>,
+    pub(crate) task_groups: StdMutex<HashMap<String, larkline_contract::model::ChatTaskGroup>>,
     /// Durable persistence for `/task` groups and subagent states.
-    pub(crate) chat_tasks: Arc<dyn crate::ports::task::ChatTaskRepository>,
+    pub(crate) chat_tasks: Arc<dyn larkline_contract::ports::task::ChatTaskRepository>,
     /// Active local tool commands started by `/test`, `/build` or `/lint`.
     pub(crate) tool_runs: Arc<StdMutex<HashMap<String, tokio::task::AbortHandle>>>,
     /// Creates Feishu group chats for `/new` sessions.
-    pub(crate) chat_provisioner: Arc<dyn crate::ports::chat::ChatProvisioner>,
+    pub(crate) chat_provisioner: Arc<dyn larkline_contract::ports::chat::ChatProvisioner>,
     /// In-memory `/new` wizard state keyed by request id.
     pub(crate) new_session_wizards: Arc<crate::application::new_session::NewSessionBroker>,
     /// Inbound attachment resolver port.
-    pub(crate) media: Arc<dyn crate::ports::media::MediaResolverPort>,
+    pub(crate) media: Arc<dyn larkline_contract::ports::media::MediaResolverPort>,
     /// Live run per scope. A run keeps its scope's pending queue blocked.
     active: StdMutex<HashMap<String, ActiveRun>>,
     /// Debounced per-scope message queue (pure structure; no timers inside).
@@ -295,7 +295,7 @@ pub struct CoreRuntime {
     /// Per-scope session generation.
     pub(crate) run_generations: StdMutex<HashMap<String, u64>>,
     /// Transport for COT process messages.
-    pub(crate) cot_transport: Arc<dyn crate::ports::cot::CotTransportPort>,
+    pub(crate) cot_transport: Arc<dyn larkline_contract::ports::cot::CotTransportPort>,
     /// Wall-clock length of one configured idle-timeout minute.
     pub(crate) idle_timeout_unit: Duration,
     /// How long one progress card stays updatable before rollover.
@@ -308,7 +308,7 @@ pub struct CoreRuntime {
     pub(crate) workspace_leases: crate::domain::workspace_policy::WorkspaceLeaseManager,
     /// Durable copy of the pending queue.
     pub(crate) pending_store:
-        Arc<dyn crate::ports::repositories::PendingRepository<InboundMessage>>,
+        Arc<dyn larkline_contract::ports::repositories::PendingRepository<InboundMessage>>,
     /// Messages restored from pending.json at startup.
     pub(crate) restored_pending: AtomicUsize,
     /// How long one permission prompt waits for a user decision.
@@ -956,7 +956,7 @@ fn markdown_final_body(
 
 /// Profile-configured default cwd (`workspaces.default`), shared with the
 /// effective-settings resolver in `session_settings`.
-pub(crate) use crate::domain::settings::profile_default_workspace;
+pub(crate) use larkline_contract::model::settings::profile_default_workspace;
 
 pub(crate) use crate::domain::command::{CONFIG_USAGE, PreferenceEdit, parse_config_set};
 pub(crate) use crate::domain::path::validate_cd_target;

@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use larkline_core::ports::agent::SessionOperation;
+use larkline_contract::ports::agent::SessionOperation;
 
 use super::{PiNativeConfig, execute};
 

@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 
-use crate::domain::cot::{CotCompleteReason, CotEvent, CotRef};
+use crate::model::cot::{CotCompleteReason, CotEvent, CotRef};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]

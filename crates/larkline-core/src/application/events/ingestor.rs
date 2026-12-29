@@ -21,8 +21,8 @@ use larkline_kernel::domain::agent_event::{AgentEvent, AgentEventEnvelope};
 use larkline_kernel::domain::error::AgentError;
 use larkline_kernel::domain::ids::{AgentSessionRecordId, EventId};
 
-use crate::ports::agent_driver::AgentEventSink;
-use crate::ports::durable::{DurableTransactionPort, EventRepository, TurnTransition};
+use larkline_contract::ports::agent_driver::AgentEventSink;
+use larkline_contract::ports::durable::{DurableTransactionPort, EventRepository, TurnTransition};
 
 use super::ownership::{EventOwnership, OwnershipViolation};
 
@@ -384,8 +384,8 @@ mod tests {
     use larkline_kernel::domain::interaction::{PermissionKind, PermissionRequest};
     use serde_json::json;
 
-    use crate::domain::durable::StoredEvent;
-    use crate::ports::repositories::RepositoryError;
+    use larkline_contract::model::durable::StoredEvent;
+    use larkline_contract::ports::repositories::RepositoryError;
 
     #[derive(Debug, Default)]
     struct FakeRepoState {

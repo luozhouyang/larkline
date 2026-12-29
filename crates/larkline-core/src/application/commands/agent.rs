@@ -415,10 +415,10 @@ mod tests {
     use crate::application::commands::handle;
     use crate::config::{Access, AgentsConfig};
     use crate::domain::capabilities::AgentAvailability;
-    use crate::domain::scope_settings::ScopeSettings;
-    use crate::ports::agent::{AgentError, AgentRuntimeSnapshot, AgentSessionSummary};
     use crate::test_support::{TestAgentAdapter, TestBridge};
     use async_trait::async_trait;
+    use larkline_contract::model::scope_settings::ScopeSettings;
+    use larkline_contract::ports::agent::{AgentError, AgentRuntimeSnapshot, AgentSessionSummary};
     use serde_json::json;
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};

@@ -7,13 +7,13 @@ use std::time::Duration;
 use larkline_core::application::run::{
     RUN_SLOT_TIMEOUT_REPLY, RUN_SLOT_WAIT, RUN_TIMEOUT, ReactionState,
 };
-use larkline_core::domain::permission::RunPermissions;
+use larkline_kernel::domain::permission::RunPermissions;
 use serde_json::Value;
 
 use crate::domain::*;
 use crate::ports::{CommentGateway, CommentHost};
-use larkline_core::domain::AgentErrorKind;
-use larkline_core::ports::agent::HeadlessAgentRequest;
+use larkline_contract::ports::agent::HeadlessAgentRequest;
+use larkline_kernel::domain::AgentErrorKind;
 use larkline_kernel::domain::ProfileId;
 
 const TYPING: &str = "Typing";

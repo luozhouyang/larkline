@@ -197,7 +197,7 @@ pub(crate) fn mutate_access(
                     Some(path) => format!("profile {profile_name} not found in {}", path.display()),
                     None => format!("profile {profile_name} not found in configuration"),
                 };
-                crate::ports::repositories::RepositoryError::new(message)
+                larkline_contract::ports::repositories::RepositoryError::new(message)
             })?;
             let access = profile.access.get_or_insert_with(Access::default);
             if let Some(mutate) = mutate.take() {

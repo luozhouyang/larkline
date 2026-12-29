@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::sync::Mutex as StdMutex;
 
 use async_trait::async_trait;
-use larkline_core::config::Access;
-use larkline_core::domain::settings::EffectiveSessionSettings;
-use larkline_core::ports::agent::{AgentError, HeadlessAgentOutcome, HeadlessAgentRequest};
+use larkline_contract::model::settings::EffectiveSessionSettings;
+use larkline_contract::ports::agent::{AgentError, HeadlessAgentOutcome, HeadlessAgentRequest};
+use larkline_kernel::config::Access;
 use larkline_kernel::config::AgentKind;
 use larkline_kernel::domain::UsageInfo;
 use serde_json::json;

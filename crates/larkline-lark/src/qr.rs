@@ -35,7 +35,7 @@
 
 use std::time::{Duration, Instant};
 
-use larkline_core::TenantBrand;
+use larkline_kernel::config::TenantBrand;
 use reqwest::{Client, Url};
 use serde_json::Value;
 use tokio::sync::watch;

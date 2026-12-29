@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn conversation_and_workspace_upserts_and_queries() {
-    use larkline_core::ports::durable::{ConversationRepository, WorkspaceRecordRepository};
+    use larkline_contract::ports::durable::{ConversationRepository, WorkspaceRecordRepository};
     let store = SqliteStore::open_in_memory().unwrap();
     let mut conv = conversation("conv-1", "oc_1", None);
     ConversationRepository::upsert(&store, &conv).await.unwrap();
@@ -57,7 +57,7 @@ async fn conversation_and_workspace_upserts_and_queries() {
 
 #[tokio::test]
 async fn agent_session_find_resumable_prefers_latest() {
-    use larkline_core::ports::durable::AgentSessionRepository;
+    use larkline_contract::ports::durable::AgentSessionRepository;
     let store = SqliteStore::open_in_memory().unwrap();
     let mut older = agent_session("agent-old", AgentSessionStatus::Idle);
     older.native_session_id = Some("native-old".to_string());

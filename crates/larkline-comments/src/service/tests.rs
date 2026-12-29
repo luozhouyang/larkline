@@ -1,11 +1,11 @@
 use super::*;
 use std::sync::Arc;
 
-use larkline_core::ProfileConfig;
+use larkline_contract::model::settings::EffectiveSessionSettings;
+use larkline_contract::ports::agent::{AgentError, HeadlessAgentOutcome, HeadlessAgentRequest};
 use larkline_core::application::run::RunLimiter;
-use larkline_core::config::{Access, AgentKind};
-use larkline_core::domain::settings::EffectiveSessionSettings;
-use larkline_core::ports::agent::{AgentError, HeadlessAgentOutcome, HeadlessAgentRequest};
+use larkline_kernel::config::ProfileConfig;
+use larkline_kernel::config::{Access, AgentKind};
 use larkline_kernel::domain::UsageInfo;
 use serde_json::json;
 

@@ -173,9 +173,9 @@ mod tests {
 
 use serde::Serialize;
 
-pub use larkline_core::domain::prompt::{PromptContext, PromptMention};
+pub use larkline_contract::model::prompt::{PromptContext, PromptMention};
 
-pub use larkline_core::domain::message::PromptAttachment;
+pub use larkline_kernel::domain::message::PromptAttachment;
 
 /// Build the per-message prompt. `<`/`>`/`&` are escaped so the injected JSON
 /// can never be confused for the XML-ish section tags.

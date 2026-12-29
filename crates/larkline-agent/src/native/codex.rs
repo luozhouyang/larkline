@@ -4,7 +4,7 @@
 //! (read-only / workspace-write) and `codex exec --json` otherwise. This
 //! module models that choice explicitly with [`CodexNativeMode`], preserves
 //! the approval/sandbox/model/effort/resume behavior and exposes the driver
-//! through the unified [`AgentDriver`](larkline_core::ports::agent_driver::AgentDriver)
+//! through the unified [`AgentDriver`](larkline_contract::ports::agent_driver::AgentDriver)
 //! port.
 
 use std::collections::{HashMap, VecDeque};
@@ -14,7 +14,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::Value;
 
-use larkline_core::ports::agent_driver::DriverContext;
+use larkline_contract::ports::agent_driver::DriverContext;
 use larkline_kernel::config::AgentKind;
 use larkline_kernel::domain::agent_event::AgentEvent;
 use larkline_kernel::domain::error::AgentErrorKind;

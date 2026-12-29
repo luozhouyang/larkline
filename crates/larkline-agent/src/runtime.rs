@@ -14,11 +14,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use async_trait::async_trait;
 
 use crate::runtime_manager::{AgentRuntimeManager, RuntimeLimits};
-use larkline_core::ports::agent::{
+use larkline_contract::ports::agent::{
     AgentRuntime, AgentRuntimeSnapshot, AgentSessionSummary, SessionOperation,
     SessionOperationOutcome,
 };
-use larkline_core::ports::agent_driver::{
+use larkline_contract::ports::agent_driver::{
     AgentDriver, AgentEventSink, AgentSessionHandle, ConfigSnapshot, DriverContext,
     ResumeSessionRequest, SendMessageRequest, SetConfigRequest, StartSessionRequest, TurnHandle,
 };

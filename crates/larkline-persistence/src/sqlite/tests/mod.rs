@@ -11,10 +11,10 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use serde_json::json;
 
+use larkline_contract::model::durable::{OUTBOX_SENDING_TIMEOUT_SECS, OutboxEntry, OutboxStatus};
 use larkline_core::application::recovery::{
     ProviderTurnInspector, ProviderTurnState, RecoveryManager,
 };
-use larkline_core::domain::durable::{OUTBOX_SENDING_TIMEOUT_SECS, OutboxEntry, OutboxStatus};
 use larkline_kernel::domain::agent_event::{AgentEvent, AgentEventEnvelope};
 use larkline_kernel::domain::ids::{
     AgentSessionRecordId, ConversationScopeId, EventId, InteractionId, ProfileId, ProviderId,
@@ -173,7 +173,7 @@ struct MapInspector {
 impl ProviderTurnInspector for MapInspector {
     async fn inspect(
         &self,
-        turn: &larkline_core::domain::durable::RecoverableTurn,
+        turn: &larkline_contract::model::durable::RecoverableTurn,
     ) -> ProviderTurnState {
         self.states
             .get(&turn.turn.id)
@@ -198,17 +198,17 @@ impl larkline_core::application::recovery::RecoveryFinalReplyReconstructor
 {
     async fn reconstruct(
         &self,
-        turn: &larkline_core::domain::RecoverableTurn,
-        _events: &[larkline_core::domain::StoredEvent],
+        turn: &larkline_contract::model::RecoverableTurn,
+        _events: &[larkline_contract::model::StoredEvent],
         terminal: &larkline_core::application::recovery::PersistedTerminalEvent,
-    ) -> Option<larkline_core::domain::OutboxEntry> {
+    ) -> Option<larkline_contract::model::OutboxEntry> {
         if !matches!(
             terminal,
             larkline_core::application::recovery::PersistedTerminalEvent::Completed
         ) {
             return None;
         }
-        Some(larkline_core::domain::OutboxEntry {
+        Some(larkline_contract::model::OutboxEntry {
             id: format!("outbox-final-{}", turn.turn.id.as_str()),
             profile_id: ProfileId::new("test"),
             conversation_id: None,

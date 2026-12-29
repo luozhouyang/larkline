@@ -15,19 +15,21 @@ mod wizard;
 
 use std::path::{Path, PathBuf};
 
-use crate::domain::action::CardActionContext;
+use larkline_contract::model::action::CardActionContext;
 
 use crate::domain::card::RenderedCard;
 
 use crate::domain::message::InboundMessage;
 
-use crate::{AgentKind, ScopeSettings, is_valid_project_name, validate_project_name};
+use larkline_contract::model::ScopeSettings;
+use larkline_contract::model::project::{is_valid_project_name, validate_project_name};
+use larkline_kernel::config::AgentKind;
 
 use serde_json::Value;
 
-use crate::application::presentation::{
-    NewSessionCardButton, NewSessionErrorCardInput, NewSessionStep1CardInput,
-    NewSessionStep2CardInput, NewSessionSummaryCardInput,
+use larkline_contract::presentation::{
+    NEW_SESSION_FORM_NEXT_BUTTON, NewSessionCardButton, NewSessionErrorCardInput,
+    NewSessionStep1CardInput, NewSessionStep2CardInput, NewSessionSummaryCardInput,
 };
 
 use crate::application::reply;
@@ -36,13 +38,13 @@ use crate::application::run::{CoreRuntime, message_sender_id, scope_key};
 
 use crate::domain::capabilities::{default_option, normalize_selection_value, validate_selection};
 
-use crate::domain::chat::CreatedChat;
+use larkline_contract::model::chat::CreatedChat;
 
 pub use crate::domain::new_session::{
     BrokerRejection, DEFAULT_OPTION_ACTION_VALUE, MAX_GROUP_NAME_CHARS, NEW_SESSION_ACTION_PREFIX,
-    NEW_SESSION_FORM_NEXT_BUTTON, NEW_SESSION_USAGE, NewSessionArgs, NewSessionBroker,
-    PendingWizard, WizardAction, WizardState, WizardStep, agent_action_value, default_group_name,
-    is_new_session_action, next_request_id, now_millis, validate_group_name,
+    NEW_SESSION_USAGE, NewSessionArgs, NewSessionBroker, PendingWizard, WizardAction, WizardState,
+    WizardStep, agent_action_value, default_group_name, is_new_session_action, next_request_id,
+    now_millis, validate_group_name,
 };
 
 /// One raw argument token span plus its unquoted value.
@@ -586,7 +588,7 @@ impl CoreRuntime {
     /// submits and every `/new` wizard action (project/agent/model/effort/back).
     pub async fn followup_card_for_wizard_callback(
         &self,
-        action: &crate::domain::action::CardActionEvent,
+        action: &larkline_contract::model::action::CardActionEvent,
     ) -> Option<RenderedCard> {
         let raw_name = action.action.raw.get("name").and_then(Value::as_str);
         let value_action = action.action.value.get("action").and_then(Value::as_str);
@@ -611,7 +613,7 @@ impl CoreRuntime {
     /// Backwards-compatible helper for the form-submit callback path.
     pub async fn followup_card_for_form_submit(
         &self,
-        action: &crate::domain::action::CardActionEvent,
+        action: &larkline_contract::model::action::CardActionEvent,
     ) -> Option<RenderedCard> {
         self.followup_card_for_wizard_callback(action).await
     }

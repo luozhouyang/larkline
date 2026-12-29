@@ -16,7 +16,7 @@ use chrono::Utc;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use larkline_core::ports::agent_driver::{
+use larkline_contract::ports::agent_driver::{
     AgentDriver, AgentEventSink, AgentSessionHandle, ConfigSnapshot, DriverContext,
     ResumeSessionRequest, SendMessageRequest, SetConfigRequest, StartSessionRequest, TurnHandle,
 };

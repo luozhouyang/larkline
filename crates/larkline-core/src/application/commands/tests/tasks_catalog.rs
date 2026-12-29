@@ -73,6 +73,42 @@ async fn coding_workflow_commands_are_control_plane_and_project_aware() {
     );
     let ci = dispatch(&other, &group("/ci"), "/ci").await;
     assert!(ci.reply.contains("不是可用的 Git 仓库"), "{}", ci.reply);
+
+    let pr_no_args = dispatch(&bridge, &group("/pr"), "/pr").await;
+    assert!(
+        pr_no_args.reply.contains("没有配置 git remote"),
+        "{}",
+        pr_no_args.reply
+    );
+    let pr_create = dispatch(&bridge, &group("/pr create demo"), "/pr create demo").await;
+    assert!(
+        pr_create.reply.contains("没有配置 git remote"),
+        "{}",
+        pr_create.reply
+    );
+    let pr_outside = dispatch(&other, &group("/pr"), "/pr").await;
+    assert!(
+        pr_outside.reply.contains("当前目录不是可用的 Git 仓库"),
+        "{}",
+        pr_outside.reply
+    );
+
+    let empty = tempfile::tempdir().unwrap();
+    let no_tool = test_bridge(empty.path(), plain_profile());
+    no_tool
+        .workspace_store()
+        .lock()
+        .await
+        .set("oc_1", empty.path())
+        .unwrap();
+    for command in ["/test", "/build", "/lint"] {
+        let outcome = dispatch(&no_tool, &group(command), command).await;
+        assert!(
+            outcome.reply.contains("未在") && outcome.reply.contains("识别到"),
+            "{command}: {}",
+            outcome.reply
+        );
+    }
 }
 
 #[tokio::test]
@@ -100,10 +136,12 @@ async fn resume_lists_local_session_catalog_for_saved_sessions() {
 #[tokio::test]
 async fn persisted_task_group_is_loaded_and_interrupted_states_marked_failed() {
     use crate::SessionId;
-    use crate::application::chat_task::ChatTaskGroup;
-    use crate::ports::task::{AgentTaskState, AgentTaskStatus, ChatTaskRepository, TaskId};
     use crate::test_support::{
         FakeAgentRuntime, TestDurableStore, TestPlatform, build_runtime_harness_with_store,
+    };
+    use larkline_contract::model::ChatTaskGroup;
+    use larkline_contract::ports::task::{
+        AgentTaskState, AgentTaskStatus, ChatTaskRepository, TaskId,
     };
     use larkline_kernel::domain::ids::ProviderId;
 
@@ -180,6 +218,95 @@ async fn persisted_task_group_is_loaded_and_interrupted_states_marked_failed() {
     );
     let states = durable.load_states(&group.id).unwrap();
     assert_eq!(states[0].status, AgentTaskStatus::Failed);
+}
+
+#[tokio::test]
+async fn resume_search_page_buttons_preserve_query_and_limit() {
+    use larkline_contract::model::action::{
+        CardActionContext, CardActionEvent, CardActionOperator, CardActionPayload,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let bridge = test_bridge(root.path(), admin_profile());
+    let cwd = root.path().join("catalog-search-paged");
+    fs::create_dir_all(&cwd).unwrap();
+    let cwd_text = cwd.canonicalize().unwrap().to_string_lossy().to_string();
+    bridge
+        .scope_settings_store()
+        .lock()
+        .await
+        .set(
+            "oc_1",
+            ScopeSettings {
+                cwd: Some(cwd_text),
+                agent_id: Some(AgentKind::Opencode),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    bridge
+        .agent_registry()
+        .register(Arc::new(FakeOpenCodeAdapter {
+            sessions: vec![
+                fake_summary_with_source(
+                    "alpha-1",
+                    Some("Alpha One"),
+                    Some(3_000),
+                    Some("opencode"),
+                ),
+                fake_summary_with_source(
+                    "alpha-2",
+                    Some("Alpha Two"),
+                    Some(2_000),
+                    Some("opencode"),
+                ),
+                fake_summary_with_source("beta-1", Some("Beta"), Some(1_000), Some("opencode")),
+            ],
+            list_error: None,
+            snapshot: fake_runtime_snapshot(false),
+        }));
+
+    let (page_one, buttons) =
+        super::build_resume_page_filtered(&bridge.core, "oc_1", 1, 1, Some("Alpha")).await;
+    assert!(page_one.contains("搜索：`Alpha`"), "{page_one}");
+    assert!(page_one.contains("alpha-1"), "{page_one}");
+    assert!(!page_one.contains("alpha-2"), "{page_one}");
+    let next = buttons
+        .iter()
+        .find(|button| button.label == "下一页")
+        .expect("next page button for search results");
+    assert_eq!(
+        next.value.get("limit").and_then(serde_json::Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        next.value.get("query").and_then(serde_json::Value::as_str),
+        Some("Alpha")
+    );
+    let action = CardActionEvent {
+        operator: CardActionOperator::default(),
+        action: CardActionPayload {
+            value: next.value.clone(),
+            form_value: None,
+            raw: serde_json::json!({}),
+        },
+        card_context: Some(CardActionContext {
+            open_chat_id: Some("oc_1".into()),
+            ..CardActionContext::default()
+        }),
+        raw: serde_json::json!({}),
+    };
+    assert!(
+        bridge
+            .core
+            .followup_card_for_resume_callback(&action)
+            .await
+            .is_some(),
+        "search page callback ack must carry the second page card"
+    );
+    let (page_two, _) =
+        super::build_resume_page_filtered(&bridge.core, "oc_1", 1, 2, Some("Alpha")).await;
+    assert!(page_two.contains("alpha-2"), "{page_two}");
+    assert!(!page_two.contains("beta-1"), "{page_two}");
 }
 
 #[tokio::test]
@@ -266,10 +393,12 @@ async fn resume_catalog_merges_local_and_native_entries_with_search() {
 #[tokio::test]
 async fn task_retry_creates_new_persisted_group_and_rejects_stale_retry() {
     use crate::SessionId;
-    use crate::application::chat_task::ChatTaskGroup;
-    use crate::ports::task::{AgentTaskState, AgentTaskStatus, ChatTaskRepository, TaskId};
     use crate::test_support::{
         FakeAgentRuntime, TestDurableStore, TestPlatform, build_runtime_harness_with_store,
+    };
+    use larkline_contract::model::ChatTaskGroup;
+    use larkline_contract::ports::task::{
+        AgentTaskState, AgentTaskStatus, ChatTaskRepository, TaskId,
     };
     use larkline_kernel::domain::ids::ProviderId;
 
@@ -366,10 +495,12 @@ async fn task_retry_creates_new_persisted_group_and_rejects_stale_retry() {
 #[tokio::test]
 async fn task_groups_are_isolated_by_profile_and_cancel_persists_terminal_state() {
     use crate::SessionId;
-    use crate::application::chat_task::ChatTaskGroup;
-    use crate::ports::task::{AgentTaskState, AgentTaskStatus, ChatTaskRepository, TaskId};
     use crate::test_support::{
         FakeAgentRuntime, TestDurableStore, TestPlatform, build_runtime_harness_with_store,
+    };
+    use larkline_contract::model::ChatTaskGroup;
+    use larkline_contract::ports::task::{
+        AgentTaskState, AgentTaskStatus, ChatTaskRepository, TaskId,
     };
     use larkline_kernel::domain::ids::ProviderId;
 

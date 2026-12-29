@@ -5,12 +5,17 @@ use std::path::Path;
 
 use larkline_kernel::config::ProfileConfig;
 
-use crate::domain::project::ProjectEntry;
-use crate::domain::scope_settings::ScopeSettings;
 use crate::domain::settings::{
-    EffectiveSessionSettings, ProjectView, ScopeSettingsView, SettingsSources, WorkspaceView,
+    SettingsSources, resolve_effective_settings as resolve_from_sources,
 };
-use crate::ports::repositories::{ProjectRepository, ScopeSettingsRepository, WorkspaceRepository};
+use larkline_contract::model::project::ProjectEntry;
+use larkline_contract::model::scope_settings::ScopeSettings;
+use larkline_contract::model::settings::{
+    EffectiveSessionSettings, ProjectView, ScopeSettingsView, WorkspaceView,
+};
+use larkline_contract::ports::repositories::{
+    ProjectRepository, ScopeSettingsRepository, WorkspaceRepository,
+};
 
 struct WorkspaceSnapshot {
     cwd: Option<String>,
@@ -87,5 +92,5 @@ pub async fn resolve_effective_settings(
         &settings,
         default_workspace_dir,
     );
-    sources.resolve(scope, headless, None)
+    resolve_from_sources(&sources, scope, headless, None)
 }

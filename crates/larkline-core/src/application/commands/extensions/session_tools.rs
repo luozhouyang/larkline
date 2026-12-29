@@ -6,7 +6,7 @@ use crate::application::commands::session::{handle_session_effort, handle_sessio
 use crate::application::commands::{ADMIN_DENIED_REPLY, CommandOutcome};
 use crate::application::run::{CoreRuntime, message_sender_id, scope_key};
 use crate::domain::message::InboundMessage;
-use crate::ports::agent::SessionOperation;
+use larkline_contract::ports::agent::SessionOperation;
 
 async fn require_admin(bridge: &Arc<CoreRuntime>, message: &InboundMessage) -> bool {
     bridge
@@ -109,7 +109,7 @@ async fn provider_stats(
     agent: crate::config::AgentKind,
     cwd: &std::path::Path,
     model: Option<&str>,
-) -> Option<crate::ports::agent::SessionOperationOutcome> {
+) -> Option<larkline_contract::ports::agent::SessionOperationOutcome> {
     let cwd_text = cwd.to_string_lossy();
     let session_id = latest_session_id(bridge, scope, agent, &cwd_text).await?;
     bridge

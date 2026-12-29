@@ -11,7 +11,7 @@ use larkline_kernel::domain::{
     ProviderId, SessionId, Turn, TurnId, TurnStatus, Workspace, WorkspaceId,
 };
 
-use crate::domain::durable::{OutboxEntry, RecoverableTurn, StoredEvent};
+use crate::model::durable::{OutboxEntry, RecoverableTurn, StoredEvent};
 use crate::ports::repositories::RepositoryError;
 
 #[async_trait]
@@ -81,7 +81,7 @@ pub trait TurnRepository: Send + Sync {
     async fn save_origin(
         &self,
         id: &TurnId,
-        origin: &crate::domain::durable::TurnOrigin,
+        origin: &crate::model::durable::TurnOrigin,
     ) -> Result<(), RepositoryError> {
         let _ = (id, origin);
         Ok(())
@@ -91,7 +91,7 @@ pub trait TurnRepository: Send + Sync {
     async fn origin(
         &self,
         id: &TurnId,
-    ) -> Result<Option<crate::domain::durable::TurnOrigin>, RepositoryError> {
+    ) -> Result<Option<crate::model::durable::TurnOrigin>, RepositoryError> {
         let _ = id;
         Ok(None)
     }
@@ -272,7 +272,7 @@ pub trait OutboxRepository: Send + Sync {
     /// List outbox rows newest first, optionally filtered by status.
     async fn recent(
         &self,
-        status: Option<crate::domain::durable::OutboxStatus>,
+        status: Option<crate::model::durable::OutboxStatus>,
         limit: usize,
     ) -> Result<Vec<OutboxEntry>, RepositoryError> {
         let _ = (status, limit);

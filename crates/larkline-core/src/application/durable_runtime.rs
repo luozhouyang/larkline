@@ -24,14 +24,14 @@ use crate::application::events::{
     ingestor::{BackpressureStatus, EventIngestor},
     ownership::EventOwnership,
 };
-use crate::domain::durable::OutboxEntry;
-use crate::domain::view_model::ConversationView;
-use crate::ports::durable::{
+use larkline_contract::model::durable::OutboxEntry;
+use larkline_contract::model::view_model::ConversationView;
+use larkline_contract::ports::durable::{
     AgentSessionRepository, DurableMaintenancePort, DurableTransactionPort, EventRepository,
     InboundMessageRepository, InteractionRepository, OutboxRepository, TurnRepository,
     TurnTransition,
 };
-use crate::ports::repositories::RepositoryError;
+use larkline_contract::ports::repositories::RepositoryError;
 
 /// Map a provider failure to its durable terminal status. A confirmed process
 /// exit is an unconfirmable/crashed turn (`Unknown`, replay-blocked) rather
@@ -79,7 +79,7 @@ pub struct DurableDiagnostics {
     pub unknown_turn_ids: Vec<String>,
     pub unknown_turn_reasons: Vec<String>,
     pub dead_letter_recent: Vec<String>,
-    pub maintenance: crate::ports::durable::MaintenanceDiagnostics,
+    pub maintenance: larkline_contract::ports::durable::MaintenanceDiagnostics,
 }
 
 impl DurableRuntime {
@@ -202,9 +202,11 @@ impl DurableRuntime {
                 let reason = match structured_reasons.get(id) {
                     Some(reason) => reason.clone(),
                     None => match self.turns.get(id).await? {
-                        Some(turn) => crate::domain::durable::classify_unknown_turn(&turn)
-                            .as_str()
-                            .to_string(),
+                        Some(turn) => {
+                            larkline_contract::model::durable::classify_unknown_turn(&turn)
+                                .as_str()
+                                .to_string()
+                        }
                         None => "missing_turn".to_string(),
                     },
                 };
@@ -231,7 +233,7 @@ impl DurableRuntime {
             .collect();
         let maintenance = match self.maintenance.as_ref() {
             Some(maintenance) => maintenance.diagnostics().await?,
-            None => crate::ports::durable::MaintenanceDiagnostics::default(),
+            None => larkline_contract::ports::durable::MaintenanceDiagnostics::default(),
         };
         Ok(DurableDiagnostics {
             outbox_pending,
@@ -273,7 +275,7 @@ impl DurableRuntime {
             aggregate_version: 1,
             destination: destination.to_string(),
             payload,
-            status: crate::domain::durable::OutboxStatus::Pending,
+            status: larkline_contract::model::durable::OutboxStatus::Pending,
             attempts: 0,
             next_attempt_at: None,
             last_error: None,
@@ -302,7 +304,7 @@ impl DurableRuntime {
             aggregate_version: 1,
             destination: destination.to_string(),
             payload,
-            status: crate::domain::durable::OutboxStatus::Pending,
+            status: larkline_contract::model::durable::OutboxStatus::Pending,
             attempts: 0,
             next_attempt_at: None,
             last_error: None,
@@ -345,7 +347,7 @@ impl DurableRuntime {
         cwd: PathBuf,
         idempotency_key: &str,
         interaction_timeout: std::time::Duration,
-        origin: Option<crate::domain::durable::TurnOrigin>,
+        origin: Option<larkline_contract::model::durable::TurnOrigin>,
     ) -> Result<BeginRun, RepositoryError> {
         if let Some(existing) = self.turns.find_by_idempotency_key(idempotency_key).await? {
             return Ok(BeginRun::Duplicate(existing));
@@ -719,9 +721,11 @@ pub enum EventPipelineError {
 #[cfg(test)]
 mod diagnostics_tests {
     use super::*;
-    use crate::domain::durable::{OutboxEntry, OutboxStatus};
-    use crate::ports::durable::{InteractionRepository, OutboxRepository, TurnRepository};
     use crate::test_support::TestDurableStore;
+    use larkline_contract::model::durable::{OutboxEntry, OutboxStatus};
+    use larkline_contract::ports::durable::{
+        InteractionRepository, OutboxRepository, TurnRepository,
+    };
     use larkline_kernel::domain::interaction::{
         InteractionPayload, PermissionKind, PermissionRequest,
     };
@@ -849,7 +853,7 @@ mod diagnostics_tests {
     #[tokio::test]
     async fn process_exit_maps_to_unknown_and_final_failed_does_not_overwrite() {
         use crate::application::durable_runtime::{BeginRun, DurableRuntime};
-        use crate::ports::durable::TurnRepository;
+        use larkline_contract::ports::durable::TurnRepository;
         use larkline_kernel::domain::agent_event::AgentEvent;
         use larkline_kernel::domain::{AgentError, AgentErrorKind, AgentTransport, TurnId};
 

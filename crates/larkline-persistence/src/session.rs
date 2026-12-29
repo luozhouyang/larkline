@@ -17,7 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub use larkline_core::domain::scope_session::SessionEntry;
+pub use larkline_contract::model::scope_session::SessionEntry;
 
 use crate::atomic::write_atomic;
 use crate::error::{CoreError, Result};
@@ -141,7 +141,7 @@ impl SessionStore {
         let now = now_ms();
         agent_sessions.insert(
             agent,
-            larkline_core::domain::scope_session::AgentSessionSlot {
+            larkline_contract::model::scope_session::AgentSessionSlot {
                 session_id: session_id.to_string(),
                 cwd: cwd.to_string(),
                 updated_at: now,

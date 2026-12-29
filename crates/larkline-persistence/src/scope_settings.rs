@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use crate::atomic::write_atomic;
 use crate::error::{CoreError, Result};
-pub use larkline_core::domain::scope_settings::ScopeSettings;
+pub use larkline_contract::model::scope_settings::ScopeSettings;
 
 #[derive(Debug, Clone, Default)]
 pub struct ScopeSettingsStore {

@@ -336,7 +336,7 @@ pub(crate) fn list_recoverable_turns(
                 Some(chat_id),
                 Some(source_message_id),
                 Some(reply_mode),
-            ) => Some(larkline_core::domain::durable::TurnOrigin {
+            ) => Some(larkline_contract::model::durable::TurnOrigin {
                 profile_id: ProfileId::new(profile_id),
                 scope,
                 chat_id,
@@ -690,7 +690,7 @@ impl TurnRepository for SqliteStore {
     async fn save_origin(
         &self,
         id: &TurnId,
-        origin: &larkline_core::domain::durable::TurnOrigin,
+        origin: &larkline_contract::model::durable::TurnOrigin,
     ) -> Result<(), RepositoryError> {
         let conn = self.lock_conn();
         conn.execute(
@@ -716,7 +716,7 @@ impl TurnRepository for SqliteStore {
     async fn origin(
         &self,
         id: &TurnId,
-    ) -> Result<Option<larkline_core::domain::durable::TurnOrigin>, RepositoryError> {
+    ) -> Result<Option<larkline_contract::model::durable::TurnOrigin>, RepositoryError> {
         let conn = self.lock_conn();
         let row: Option<(String, String, String, String, String)> = conn
             .query_row(
@@ -737,7 +737,7 @@ impl TurnRepository for SqliteStore {
             .map_err(repo_err)?;
         Ok(row.map(
             |(profile_id, scope, chat_id, source_message_id, reply_mode)| {
-                larkline_core::domain::durable::TurnOrigin {
+                larkline_contract::model::durable::TurnOrigin {
                     profile_id: ProfileId::new(profile_id),
                     scope,
                     chat_id,

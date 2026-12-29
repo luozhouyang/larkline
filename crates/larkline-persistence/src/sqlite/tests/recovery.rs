@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn recovery_manager_on_sqlite_never_replays_prompts() {
-    use larkline_core::ports::durable::{
+    use larkline_contract::ports::durable::{
         AgentSessionRepository, InteractionRepository, OutboxRepository, TurnRepository,
     };
 
@@ -185,11 +185,11 @@ async fn recovery_manager_on_sqlite_never_replays_prompts() {
 
 #[tokio::test]
 async fn recovery_blocks_replay_when_terminal_event_written_before_finalization() {
-    use larkline_core::application::recovery::{RecoveryManager, UnknownProviderInspector};
-    use larkline_core::ports::durable::{
+    use larkline_contract::ports::durable::{
         AgentSessionRepository, EventRepository, InteractionRepository, OutboxRepository,
         TurnRepository,
     };
+    use larkline_core::application::recovery::{RecoveryManager, UnknownProviderInspector};
 
     let store = SqliteStore::open_in_memory().unwrap();
     AgentSessionRepository::upsert(
@@ -247,13 +247,13 @@ async fn recovery_blocks_replay_when_terminal_event_written_before_finalization(
 
 #[tokio::test]
 async fn recovery_reconstructs_completed_terminal_crash_window_atomically() {
+    use larkline_contract::ports::durable::{
+        AgentSessionRepository, DurableTransactionPort, EventRepository, InteractionRepository,
+        OutboxRepository, TurnRepository,
+    };
     use larkline_core::application::recovery::{
         PersistedTerminalEvent, RecoveryFinalReplyReconstructor, RecoveryManager,
         UnknownProviderInspector,
-    };
-    use larkline_core::ports::durable::{
-        AgentSessionRepository, DurableTransactionPort, EventRepository, InteractionRepository,
-        OutboxRepository, TurnRepository,
     };
 
     let store = SqliteStore::open_in_memory().unwrap();
@@ -327,11 +327,11 @@ async fn recovery_reconstructs_completed_terminal_crash_window_atomically() {
 
 #[tokio::test]
 async fn recovery_reconciles_failed_and_cancelled_terminal_events_without_replaying() {
-    use larkline_core::application::recovery::{RecoveryManager, UnknownProviderInspector};
-    use larkline_core::ports::durable::{
+    use larkline_contract::ports::durable::{
         AgentSessionRepository, EventRepository, InteractionRepository, OutboxRepository,
         TurnRepository,
     };
+    use larkline_core::application::recovery::{RecoveryManager, UnknownProviderInspector};
 
     let store = SqliteStore::open_in_memory().unwrap();
     AgentSessionRepository::upsert(
@@ -417,13 +417,13 @@ async fn recovery_reconciles_failed_and_cancelled_terminal_events_without_replay
 
 #[tokio::test]
 async fn recovery_reconstructs_deterministic_final_reply_from_origin_and_events() {
-    use larkline_core::application::recovery::{
-        DefaultFinalReplyReconstructor, RecoveryManager, UnknownProviderInspector,
-    };
-    use larkline_core::domain::durable::TurnOrigin;
-    use larkline_core::ports::durable::{
+    use larkline_contract::model::durable::TurnOrigin;
+    use larkline_contract::ports::durable::{
         AgentSessionRepository, EventRepository, InteractionRepository, OutboxRepository,
         TurnRepository,
+    };
+    use larkline_core::application::recovery::{
+        DefaultFinalReplyReconstructor, RecoveryManager, UnknownProviderInspector,
     };
     use larkline_kernel::domain::MessageRole;
     use larkline_kernel::domain::ProfileId;

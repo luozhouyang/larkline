@@ -9,7 +9,9 @@ pub mod ids;
 pub mod interaction;
 pub mod message;
 pub mod permission;
+pub mod redaction;
 pub mod runtime;
+pub mod text;
 
 pub use agent_event::{
     AgentDiff, AgentEventEnvelope, AgentPlan, ConfigOption, ConfigOptionChoice, ContentBlock,
@@ -44,8 +46,10 @@ pub use message::{
 pub use permission::{
     AccessMode, ClaudePermissionMode, PermissionOptionKind, RunPermissions, clamp_access,
 };
+pub use redaction::{is_sensitive_key, redact_sensitive_text};
 pub use runtime::{
     AgentSession, AgentSessionStatus, AgentTransport, Conversation, Message, MessageSource,
     ProviderDescriptor, ProviderSnapshot, Resumability, RuntimeHealth, RuntimeKey, Session,
     SessionStatus, Turn, TurnStatus, Workspace,
 };
+pub use text::{mask_emails, truncate_chars};

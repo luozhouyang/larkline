@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use larkline_comments::domain::is_file_comment_event;
-use larkline_core::domain::action::CardActionEvent;
-use larkline_core::domain::message::InboundMessage;
+use larkline_contract::model::action::CardActionEvent;
+use larkline_kernel::domain::message::InboundMessage;
 use larkline_meeting::ports::ImReplyTarget;
 use larkline_meeting::{MEETING_DENIED_REPLY, MEETING_DISABLED_REPLY, MEETING_NOT_READY_REPLY};
 use serde_json::Value;

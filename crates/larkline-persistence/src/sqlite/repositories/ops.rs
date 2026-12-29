@@ -4,7 +4,7 @@ impl SqliteStore {
     /// Synchronous integrity check used by CLI doctor and `db verify`.
     pub fn verify_integrity_sync(
         &self,
-    ) -> Result<larkline_core::ports::durable::IntegrityReport, RepositoryError> {
+    ) -> Result<larkline_contract::ports::durable::IntegrityReport, RepositoryError> {
         let conn = self.lock_conn();
         super::super::maintenance::verify_integrity(&conn)
     }

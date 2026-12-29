@@ -11,8 +11,8 @@ struct TestDurableData {
     outbox: Vec<OutboxEntry>,
     agent_sessions: HashMap<AgentSessionRecordId, AgentSession>,
     inbound: HashSet<String>,
-    chat_task_groups: HashMap<String, crate::application::chat_task::ChatTaskGroup>,
-    chat_task_states: HashMap<String, Vec<crate::ports::task::AgentTaskState>>,
+    chat_task_groups: HashMap<String, larkline_contract::model::ChatTaskGroup>,
+    chat_task_states: HashMap<String, Vec<larkline_contract::ports::task::AgentTaskState>>,
 }
 
 #[derive(Default)]
@@ -820,8 +820,8 @@ impl DurableMaintenancePort for TestDurableStore {
         let is_old_settled = |entry: &OutboxEntry| {
             matches!(
                 entry.status,
-                crate::domain::durable::OutboxStatus::Sent
-                    | crate::domain::durable::OutboxStatus::DeadLetter
+                larkline_contract::model::durable::OutboxStatus::Sent
+                    | larkline_contract::model::durable::OutboxStatus::DeadLetter
             ) && outbox_cutoff.is_some_and(|cutoff| entry.created_at < cutoff)
         };
         let outbox_candidates = data
@@ -840,10 +840,10 @@ impl DurableMaintenancePort for TestDurableStore {
         })
     }
 }
-impl crate::ports::task::ChatTaskRepository for TestDurableStore {
+impl larkline_contract::ports::task::ChatTaskRepository for TestDurableStore {
     fn save_group(
         &self,
-        group: &crate::application::chat_task::ChatTaskGroup,
+        group: &larkline_contract::model::ChatTaskGroup,
     ) -> Result<(), RepositoryError> {
         self.lock()
             .chat_task_groups
@@ -851,16 +851,14 @@ impl crate::ports::task::ChatTaskRepository for TestDurableStore {
         Ok(())
     }
 
-    fn load_groups(
-        &self,
-    ) -> Result<Vec<crate::application::chat_task::ChatTaskGroup>, RepositoryError> {
+    fn load_groups(&self) -> Result<Vec<larkline_contract::model::ChatTaskGroup>, RepositoryError> {
         Ok(self.lock().chat_task_groups.values().cloned().collect())
     }
 
     fn save_states(
         &self,
         group_id: &str,
-        states: &[crate::ports::task::AgentTaskState],
+        states: &[larkline_contract::ports::task::AgentTaskState],
     ) -> Result<(), RepositoryError> {
         self.lock()
             .chat_task_states
@@ -871,7 +869,7 @@ impl crate::ports::task::ChatTaskRepository for TestDurableStore {
     fn load_states(
         &self,
         group_id: &str,
-    ) -> Result<Vec<crate::ports::task::AgentTaskState>, RepositoryError> {
+    ) -> Result<Vec<larkline_contract::ports::task::AgentTaskState>, RepositoryError> {
         Ok(self
             .lock()
             .chat_task_states

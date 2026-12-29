@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn verify_integrity_reports_schema_quick_check_and_orphans() {
-    use larkline_core::ports::durable::DurableMaintenancePort;
+    use larkline_contract::ports::durable::DurableMaintenancePort;
 
     let store = SqliteStore::open_in_memory().unwrap();
     let clean = store.verify_integrity().await.unwrap();
@@ -69,8 +69,8 @@ async fn verify_integrity_reports_schema_quick_check_and_orphans() {
 
 #[tokio::test]
 async fn maintenance_lease_blocks_concurrent_owner_and_records_result() {
-    use larkline_core::ports::durable::AgentSessionRepository;
-    use larkline_core::ports::durable::DurableMaintenancePort;
+    use larkline_contract::ports::durable::AgentSessionRepository;
+    use larkline_contract::ports::durable::DurableMaintenancePort;
 
     let store = SqliteStore::open_in_memory().unwrap();
     assert!(
@@ -167,7 +167,7 @@ async fn outbox_operations_audit_requires_operator_and_reason() {
 
 #[tokio::test]
 async fn verify_detects_missing_indexes_and_repair_restores_them() {
-    use larkline_core::ports::durable::DurableMaintenancePort;
+    use larkline_contract::ports::durable::DurableMaintenancePort;
 
     let store = SqliteStore::open_in_memory().unwrap();
     {
@@ -199,7 +199,7 @@ async fn verify_detects_missing_indexes_and_repair_restores_them() {
 
 #[tokio::test]
 async fn maintenance_lease_is_exclusive_and_diagnostics_report_lease_and_storage() {
-    use larkline_core::ports::durable::DurableMaintenancePort;
+    use larkline_contract::ports::durable::DurableMaintenancePort;
 
     let store = SqliteStore::open_in_memory().unwrap();
     assert!(
@@ -236,7 +236,7 @@ async fn maintenance_lease_is_exclusive_and_diagnostics_report_lease_and_storage
 
 #[tokio::test]
 async fn maintenance_tasks_record_duration_and_result_per_task() {
-    use larkline_core::ports::durable::DurableMaintenancePort;
+    use larkline_contract::ports::durable::DurableMaintenancePort;
 
     let store = SqliteStore::open_in_memory().unwrap();
     assert!(store.acquire_maintenance_lease("owner", 60).await.unwrap());
@@ -272,7 +272,7 @@ async fn maintenance_tasks_record_duration_and_result_per_task() {
 
 #[tokio::test]
 async fn v5_to_current_migration_and_missing_table_recreation_restore_integrity() {
-    use larkline_core::ports::durable::DurableMaintenancePort;
+    use larkline_contract::ports::durable::DurableMaintenancePort;
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("runtime.sqlite3");
@@ -321,7 +321,7 @@ async fn v5_to_current_migration_and_missing_table_recreation_restore_integrity(
 
 #[tokio::test]
 async fn maintenance_lease_renewal_and_expiry_work_across_connections() {
-    use larkline_core::ports::durable::DurableMaintenancePort;
+    use larkline_contract::ports::durable::DurableMaintenancePort;
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("runtime.sqlite3");

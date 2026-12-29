@@ -6,9 +6,9 @@ use serde_json::Value;
 use larkline_i18n::DisplayLocale;
 use larkline_kernel::domain::permission::PermissionOptionKind;
 
-use crate::application::presentation::CARD_MAX_BYTES;
+use crate::presentation::CARD_MAX_BYTES;
 
-/// Options for rendering a unified [`ConversationView`](crate::domain::view_model::ConversationView) card.
+/// Options for rendering a unified [`ConversationView`](crate::model::view_model::ConversationView) card.
 #[derive(Debug, Clone)]
 pub struct CardRenderOptions {
     pub show_reasoning: bool,

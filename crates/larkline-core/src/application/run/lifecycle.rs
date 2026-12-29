@@ -3,7 +3,7 @@ use super::*;
 /// Dependencies injected by the CLI composition root into the core runtime.
 pub struct CoreRuntimeDeps {
     pub transport: Arc<dyn PlatformPort>,
-    pub cards: Arc<dyn crate::ports::cards::CardRenderer>,
+    pub cards: Arc<dyn larkline_contract::ports::cards::CardRenderer>,
     pub reaction_transport: Arc<dyn ReactionPort>,
     pub cot_transport: Arc<dyn CotTransportPort>,
     pub profile: ProfileConfig,
@@ -22,8 +22,8 @@ pub struct CoreRuntimeDeps {
     pub projects: Arc<dyn ProjectRepository>,
     pub scope_settings: Arc<dyn ScopeSettingsRepository>,
     pub agent_registry: Arc<dyn AgentRuntime>,
-    pub worktrees: Arc<dyn crate::ports::workspace::WorktreeManager>,
-    pub chat_provisioner: Arc<dyn crate::ports::chat::ChatProvisioner>,
+    pub worktrees: Arc<dyn larkline_contract::ports::workspace::WorktreeManager>,
+    pub chat_provisioner: Arc<dyn larkline_contract::ports::chat::ChatProvisioner>,
     pub media: Arc<dyn MediaResolverPort>,
     pub pending_store: Arc<dyn PendingRepository<InboundMessage>>,
     /// SQLite-backed durable runtime repositories.
@@ -31,7 +31,7 @@ pub struct CoreRuntimeDeps {
     /// Transport used by the at-least-once outbox dispatcher.
     pub outbox_transport: Arc<dyn OutboxTransport>,
     /// Persisted chat-created task groups and subagent states.
-    pub chat_tasks: Arc<dyn crate::ports::task::ChatTaskRepository>,
+    pub chat_tasks: Arc<dyn larkline_contract::ports::task::ChatTaskRepository>,
 }
 
 impl CoreRuntime {
@@ -260,12 +260,14 @@ impl CoreRuntime {
     /// `/reconnect`.
     pub fn set_connection_control(
         &self,
-        control: Arc<dyn crate::ports::connection::ConnectionControl>,
+        control: Arc<dyn larkline_contract::ports::connection::ConnectionControl>,
     ) {
         *lock(&self.connection_control) = Some(control);
     }
 
-    pub fn connection_status(&self) -> Option<crate::domain::keepalive::ConnectionStatus> {
+    pub fn connection_status(
+        &self,
+    ) -> Option<larkline_contract::model::keepalive::ConnectionStatus> {
         lock(&self.connection_control)
             .as_ref()
             .and_then(|control| control.connection_status())
@@ -311,7 +313,7 @@ impl CoreRuntime {
         Arc::clone(&self.agent_registry)
     }
 
-    pub fn chat_provisioner(&self) -> Arc<dyn crate::ports::chat::ChatProvisioner> {
+    pub fn chat_provisioner(&self) -> Arc<dyn larkline_contract::ports::chat::ChatProvisioner> {
         Arc::clone(&self.chat_provisioner)
     }
 
@@ -343,7 +345,7 @@ impl CoreRuntime {
         &self,
     ) -> Result<
         crate::application::retention::RetentionReport,
-        crate::ports::repositories::RepositoryError,
+        larkline_contract::ports::repositories::RepositoryError,
     > {
         let policy = self.event_retention_policy();
         let result = crate::application::retention::prune_expired_events(
@@ -381,8 +383,8 @@ impl CoreRuntime {
         delete_audit: bool,
         dry_run: bool,
     ) -> Result<
-        Option<crate::ports::durable::CleanupReport>,
-        crate::ports::repositories::RepositoryError,
+        Option<larkline_contract::ports::durable::CleanupReport>,
+        larkline_contract::ports::repositories::RepositoryError,
     > {
         use crate::application::retention::CleanupSkipReason;
 
@@ -509,7 +511,7 @@ impl CoreRuntime {
     /// Run one non-blocking WAL checkpoint through the maintenance port.
     pub async fn checkpoint_wal_passive(
         &self,
-    ) -> Result<Option<()>, crate::ports::repositories::RepositoryError> {
+    ) -> Result<Option<()>, larkline_contract::ports::repositories::RepositoryError> {
         let Some(maintenance) = self.durable.maintenance() else {
             return Ok(None);
         };
@@ -534,8 +536,8 @@ impl CoreRuntime {
     pub async fn verify_durable_integrity(
         &self,
     ) -> Result<
-        Option<crate::ports::durable::IntegrityReport>,
-        crate::ports::repositories::RepositoryError,
+        Option<larkline_contract::ports::durable::IntegrityReport>,
+        larkline_contract::ports::repositories::RepositoryError,
     > {
         let Some(maintenance) = self.durable.maintenance() else {
             return Ok(None);
@@ -544,7 +546,7 @@ impl CoreRuntime {
     }
 
     /// Record startup recovery outcome in process metrics.
-    pub fn record_recovery(&self, report: &crate::domain::durable::RecoveryReport) {
+    pub fn record_recovery(&self, report: &larkline_contract::model::durable::RecoveryReport) {
         self.metrics.recovery_outcome(
             report.recovered_turns,
             report.terminal_event_turns,
@@ -559,11 +561,11 @@ impl CoreRuntime {
     ) -> (
         Result<
             crate::application::retention::RetentionReport,
-            crate::ports::repositories::RepositoryError,
+            larkline_contract::ports::repositories::RepositoryError,
         >,
         Result<
-            Option<crate::ports::durable::CleanupReport>,
-            crate::ports::repositories::RepositoryError,
+            Option<larkline_contract::ports::durable::CleanupReport>,
+            larkline_contract::ports::repositories::RepositoryError,
         >,
     ) {
         let events = self.prune_expired_events().await;
@@ -586,11 +588,11 @@ impl CoreRuntime {
     ) -> (
         Result<
             crate::application::retention::RetentionReport,
-            crate::ports::repositories::RepositoryError,
+            larkline_contract::ports::repositories::RepositoryError,
         >,
         Result<
-            Option<crate::ports::durable::CleanupReport>,
-            crate::ports::repositories::RepositoryError,
+            Option<larkline_contract::ports::durable::CleanupReport>,
+            larkline_contract::ports::repositories::RepositoryError,
         >,
     ) {
         let events = self.prune_expired_events().await;
@@ -604,7 +606,7 @@ impl CoreRuntime {
         &self,
     ) -> Result<
         crate::application::durable_runtime::DurableDiagnostics,
-        crate::ports::repositories::RepositoryError,
+        larkline_contract::ports::repositories::RepositoryError,
     > {
         self.durable.diagnostics().await
     }
@@ -616,7 +618,7 @@ impl CoreRuntime {
         cwd: &std::path::Path,
         profile: &ProfileConfig,
     ) -> Result<String, larkline_kernel::domain::AgentError> {
-        use crate::ports::agent_driver::{
+        use larkline_contract::ports::agent_driver::{
             AgentEventSink, DriverContext, SendMessageRequest, StartSessionRequest,
         };
         use larkline_kernel::domain::agent_event::{AgentEvent, AgentEventEnvelope};
@@ -897,7 +899,7 @@ impl CoreRuntime {
         self.profile_repo
             .with_config_lock(&mut |root| {
                 let profile = root.profiles.get_mut(&profile_name).ok_or_else(|| {
-                    crate::ports::repositories::RepositoryError::new(format!(
+                    larkline_contract::ports::repositories::RepositoryError::new(format!(
                         "unknown profile: {profile_name}"
                     ))
                 })?;
@@ -1080,7 +1082,7 @@ impl CoreRuntime {
                         locale,
                         crate::application::commands::command_card_title(command),
                     );
-                    let input = crate::application::presentation::cards::CommandCardInput {
+                    let input = larkline_contract::presentation::cards::CommandCardInput {
                         command,
                         title: &title,
                         body: &localized_reply,
@@ -1655,7 +1657,7 @@ impl CoreRuntime {
     }
 }
 
-fn cleanup_report_total(report: &crate::ports::durable::CleanupReport) -> usize {
+fn cleanup_report_total(report: &larkline_contract::ports::durable::CleanupReport) -> usize {
     report.sessions
         + report.top_level_sessions
         + report.turns

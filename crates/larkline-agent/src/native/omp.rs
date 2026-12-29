@@ -6,7 +6,7 @@
 //!
 //! The public protocol shape implemented here is intentionally permissive:
 //! line-delimited JSON objects are classified into responses, server requests
-//! and events, then mapped to unified [`AgentEvent`](larkline_core::domain::agent_event::AgentEvent)
+//! and events, then mapped to unified [`AgentEvent`](larkline_kernel::domain::agent_event::AgentEvent)
 //! values. Unknown events are preserved as `Native` payloads instead of being
 //! dropped.
 
@@ -20,27 +20,27 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::event_context::EventContext;
-use larkline_core::AgentKind;
-use larkline_core::domain::AgentCapabilities;
-use larkline_core::domain::AgentError;
-use larkline_core::domain::agent_event::{
+use larkline_contract::ports::agent_driver::{
+    AgentDriver, AgentEventSink, AgentSessionHandle, ConfigSnapshot, DriverContext,
+    ResumeSessionRequest, SendMessageRequest, SetConfigRequest, StartSessionRequest, TurnHandle,
+};
+use larkline_kernel::config::AgentKind;
+use larkline_kernel::domain::AgentCapabilities;
+use larkline_kernel::domain::AgentError;
+use larkline_kernel::domain::agent_event::{
     AgentEvent as UnifiedEvent, ContentBlock, MessageRole, NativeEventPayload, ToolInfo,
     ToolResult, UsageInfo,
 };
-use larkline_core::domain::error::AgentErrorKind;
-use larkline_core::domain::ids::{
+use larkline_kernel::domain::error::AgentErrorKind;
+use larkline_kernel::domain::ids::{
     AgentSessionRecordId, InteractionId, ProviderId, SessionId, TurnId,
-};
-use larkline_core::domain::permission::{PermissionOptionKind, RunPermissions};
-use larkline_core::domain::runtime::{AgentTransport, ProviderDescriptor};
-use larkline_core::ports::agent_driver::{
-    AgentDriver, AgentEventSink, AgentSessionHandle, ConfigSnapshot, DriverContext,
-    ResumeSessionRequest, SendMessageRequest, SetConfigRequest, StartSessionRequest, TurnHandle,
 };
 use larkline_kernel::domain::interaction::{
     PermissionDecision, PermissionKind, PermissionOption, PermissionRequest, QuestionOption,
     QuestionRequest, QuestionResponse, UserQuestion,
 };
+use larkline_kernel::domain::permission::{PermissionOptionKind, RunPermissions};
+use larkline_kernel::domain::runtime::{AgentTransport, ProviderDescriptor};
 
 use super::{NativeEnvelopeEmitter, SpawnedProcess, build_config_snapshot, render_prompt};
 
@@ -127,11 +127,11 @@ impl OmpNativeConfig {
 /// require a confirmed protocol contract stay disabled or unknown rather
 /// than claiming ACP/Pi parity.
 pub fn omp_capabilities() -> AgentCapabilities {
-    let mut caps = larkline_core::domain::capabilities::static_capabilities(AgentKind::Omp);
+    let mut caps = larkline_kernel::domain::capabilities::static_capabilities(AgentKind::Omp);
     caps.available = true;
     caps.unavailable_reason = None;
     caps.streaming = true;
-    caps.thinking = larkline_core::domain::capabilities::CapabilitySupport::Unknown;
+    caps.thinking = larkline_kernel::domain::capabilities::CapabilitySupport::Unknown;
     caps.tool_updates = true;
     caps.permission_requests = false;
     caps.user_questions = false;
@@ -2070,7 +2070,7 @@ fn omp_question_decline_frame(raw_id: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use larkline_core::domain::agent_event::AgentEvent as UnifiedEvent;
+    use larkline_kernel::domain::agent_event::AgentEvent as UnifiedEvent;
 
     fn context() -> EventContext {
         EventContext::new("s1", "a1", "t1", "omp")
@@ -2104,7 +2104,7 @@ mod tests {
         assert_eq!(caps.agent, AgentKind::Omp);
         assert_eq!(
             caps.thinking,
-            larkline_core::domain::capabilities::CapabilitySupport::Unknown
+            larkline_kernel::domain::capabilities::CapabilitySupport::Unknown
         );
         assert!(caps.streaming);
         assert!(caps.tool_updates);

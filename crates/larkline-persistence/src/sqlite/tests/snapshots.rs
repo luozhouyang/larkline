@@ -2,12 +2,12 @@ use super::*;
 
 #[tokio::test]
 async fn recovery_prefers_persisted_snapshot_for_card_and_records_structured_reason() {
+    use larkline_contract::model::durable::{TurnOrigin, UnknownTurnReason};
+    use larkline_contract::ports::durable::{
+        AgentSessionRepository, EventRepository, OutboxRepository, TurnRepository,
+    };
     use larkline_core::application::recovery::{
         DefaultFinalReplyReconstructor, RecoveryManager, UnknownProviderInspector,
-    };
-    use larkline_core::domain::durable::{TurnOrigin, UnknownTurnReason};
-    use larkline_core::ports::durable::{
-        AgentSessionRepository, EventRepository, OutboxRepository, TurnRepository,
     };
     use larkline_kernel::domain::ProfileId;
     use larkline_kernel::domain::agent_event::AgentEvent;
@@ -94,12 +94,12 @@ async fn recovery_prefers_persisted_snapshot_for_card_and_records_structured_rea
 
 #[tokio::test]
 async fn recovery_rejects_corrupt_snapshot_and_accepts_valid_card_update_snapshot() {
+    use larkline_contract::model::durable::{TurnOrigin, UnknownTurnReason};
+    use larkline_contract::ports::durable::{
+        AgentSessionRepository, EventRepository, OutboxRepository, TurnRepository,
+    };
     use larkline_core::application::recovery::{
         DefaultFinalReplyReconstructor, UnknownProviderInspector,
-    };
-    use larkline_core::domain::durable::{TurnOrigin, UnknownTurnReason};
-    use larkline_core::ports::durable::{
-        AgentSessionRepository, EventRepository, OutboxRepository, TurnRepository,
     };
     use larkline_kernel::domain::ProfileId;
 

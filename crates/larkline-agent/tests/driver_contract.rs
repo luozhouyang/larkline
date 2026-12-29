@@ -12,8 +12,8 @@ use larkline_agent::{
     DriverAgentRuntime, DriverBuildRequest, DriverRegistry, FakeAgentDriver, FnProviderFactory,
     NativeLineDriver, RecordingEventSink,
 };
-use larkline_core::ports::agent::AgentRuntime;
-use larkline_core::ports::agent_driver::{
+use larkline_contract::ports::agent::AgentRuntime;
+use larkline_contract::ports::agent_driver::{
     AgentDriver, DriverContext, SendMessageRequest, StartSessionRequest,
 };
 use larkline_kernel::config::{AgentKind, AgentsConfig, ProfileConfig, ProviderConfig};

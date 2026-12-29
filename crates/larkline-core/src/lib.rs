@@ -6,7 +6,6 @@
 
 pub mod application;
 pub mod domain;
-pub mod ports;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -15,10 +14,6 @@ pub use config::{
     AgentKind, AgentsConfig, MessageReplyMode, Preferences, ProfileConfig, ProviderConfig,
     RootConfig, SecretInput, SecretRef, SessionDefaults, TenantBrand,
 };
-pub use domain::project::{
-    MAX_PROJECT_NAME_CHARS, ProjectNameError, is_valid_project_name, validate_project_name,
-};
-pub use domain::{CallbackError, CardActionEvent, PlatformRawEvent, ProjectEntry, ScopeSettings};
 pub use larkline_kernel::config;
 pub use larkline_kernel::domain::{
     AccessMode, AgentAvailability, AgentCapabilities, AgentError, AgentEventEnvelope, AgentOption,
@@ -29,10 +24,6 @@ pub use larkline_kernel::domain::{
     PermissionKind, ProviderDescriptor, ProviderId, RunPermissions, RuntimeId, RuntimeKey,
     ScopeKey, SelectionError, SessionId, TurnId, TurnStatus, ValidatedSelection, clamp_access,
     static_capabilities, static_models, validate_selection,
-};
-pub use ports::agent_driver::{
-    AgentDriver, AgentEventSink, AgentSessionHandle, ConfigSnapshot, DriverContext,
-    ResumeSessionRequest, SendMessageRequest, SetConfigRequest, StartSessionRequest, TurnHandle,
 };
 
 /// Crate version, embedded at compile time.

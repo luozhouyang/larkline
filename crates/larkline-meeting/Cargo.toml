@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 larkline-kernel = { path = "../larkline-kernel" }
+larkline-contract.workspace = true
 larkline-core = { path = "../larkline-core" }
 serde.workspace = true
 serde_json.workspace = true
