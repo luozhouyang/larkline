@@ -1219,7 +1219,7 @@ impl CoreRuntime {
             );
         }
         let source_locale = self.display_locale_for_scope(&resolved.source_scope).await;
-        let source_text = larkline_i18n::localize_text(
+        let source_text = larkline_i18n::translate_text(
             source_locale,
             &format!(
                 "✅ 已创建新会话「{}」（群 ID：{}）\n项目：{}\nAgent：{}\n模型：{}\n思考强度：{}",

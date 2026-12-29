@@ -66,7 +66,7 @@ pub(super) async fn handle_project(
     lines.extend(project_status_lines(&effective.cwd).await);
     let reply = lines.join("\n");
     let locale = bridge.display_locale_for_scope(&scope).await;
-    let localized = larkline_i18n::localize_text(locale, &reply);
+    let localized = larkline_i18n::translate_text(locale, &reply);
     let card = bridge.cards.panel_card(&PanelCardInput {
         locale,
         title: "项目上下文",
@@ -114,13 +114,13 @@ pub(super) async fn handle_diff(
         lines.push(format!("```\n{cached}\n```"));
     }
     if diff.trim().is_empty() {
-        lines.push(larkline_i18n::localize_text(locale, "没有未暂存的 diff。"));
+        lines.push(larkline_i18n::translate_text(locale, "没有未暂存的 diff。"));
     } else {
         let (shown, truncated) = truncate_output(&diff, DIFF_LIMIT);
         lines.push("diff:".to_string());
         lines.push(format!("```diff\n{shown}\n```"));
         if truncated {
-            lines.push(larkline_i18n::localize_text(
+            lines.push(larkline_i18n::translate_text(
                 locale,
                 "（diff 较长，已截断；完整内容请在工作机运行 `git diff`。）",
             ));

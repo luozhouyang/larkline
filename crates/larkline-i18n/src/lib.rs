@@ -1,9 +1,10 @@
 //! Small, dependency-light display localization layer.
 //!
 //! `larkline-i18n` owns two related concerns:
-//! * a keyed catalog for new UI code (`t`);
-//! * a legacy phrase catalog used while older command handlers are migrated
-//!   from hard-coded Chinese replies to structured message keys.
+//! * a keyed message catalog (`t`) backed by `locales/zh.json` and
+//!   `locales/en.json`;
+//! * source-text phrase entries in the same locale resources for message
+//!   boundaries that still receive rendered Chinese UI text.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -50,14 +51,20 @@ static ZH_CATALOG: LazyLock<HashMap<String, String>> =
     LazyLock::new(|| parse_catalog(include_str!("../locales/zh.json")));
 static EN_CATALOG: LazyLock<HashMap<String, String>> =
     LazyLock::new(|| parse_catalog(include_str!("../locales/en.json")));
-static LEGACY_PHRASES: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
-    let raw = include_str!("../locales/en_legacy.json");
-    let map: HashMap<String, String> = serde_json::from_str(raw).unwrap_or_default();
-    let mut phrases: Vec<(String, String)> = map.into_iter().collect();
+static SOURCE_PHRASES: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
+    let mut phrases: Vec<(String, String)> = EN_CATALOG
+        .iter()
+        .filter(|(source, target)| source.chars().any(is_han) && source != target)
+        .map(|(source, target)| (source.clone(), target.clone()))
+        .collect();
     // Longest match first so complete sentences win over short fragments.
     phrases.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
     phrases
 });
+
+fn is_han(c: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&c)
+}
 
 fn parse_catalog(source: &str) -> HashMap<String, String> {
     serde_json::from_str(source).unwrap_or_default()
@@ -81,22 +88,20 @@ fn interpolate(template: &str, args: &[(&str, &str)]) -> String {
     out
 }
 
-/// Localize a legacy Chinese-authored reply/title/UI string.
+/// Translate Larkline-authored UI text using the registered locale resources.
 ///
 /// Only use this for strings authored by Larkline itself. Never pass model
 /// output, tool output, user text, file contents or provider errors here.
-pub fn localize_text(locale: DisplayLocale, text: &str) -> String {
+pub fn translate_text(locale: DisplayLocale, text: &str) -> String {
     if locale == DisplayLocale::Zh || text.is_empty() {
         return text.to_string();
     }
     let mut out = text.to_string();
-    for (source, target) in LEGACY_PHRASES.iter() {
+    for (source, target) in SOURCE_PHRASES.iter() {
         if out.contains(source.as_str()) {
             out = out.replace(source.as_str(), target.as_str());
         }
     }
-    // English UI uses ASCII punctuation for the sentence punctuation left
-    // around dynamic values by the legacy Chinese templates.
     out = out
         .replace('（', " (")
         .replace('）', ")")
@@ -145,12 +150,12 @@ mod tests {
     }
 
     #[test]
-    fn legacy_translation_is_noop_for_zh() {
+    fn source_translation_is_noop_for_zh() {
         assert_eq!(
-            localize_text(DisplayLocale::Zh, "当前 cwd：/tmp"),
+            translate_text(DisplayLocale::Zh, "当前 cwd：/tmp"),
             "当前 cwd：/tmp"
         );
-        assert!(localize_text(DisplayLocale::En, "当前 cwd：/tmp").contains("Current cwd"));
+        assert!(translate_text(DisplayLocale::En, "当前 cwd：/tmp").contains("Current cwd"));
     }
 
     #[test]
@@ -162,8 +167,8 @@ mod tests {
     }
 
     #[test]
-    fn english_legacy_translation_keeps_handles_and_removes_known_chinese() {
-        let translated = localize_text(
+    fn english_source_translation_keeps_handles_and_removes_known_chinese() {
+        let translated = translate_text(
             DisplayLocale::En,
             "✓ 会话模型已更新为 `gpt-5`（下一次运行生效，未中断当前任务）",
         );

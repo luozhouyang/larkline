@@ -103,10 +103,10 @@ fn render_tool_card(
     running: bool,
     locale: larkline_i18n::DisplayLocale,
 ) -> larkline_kernel::domain::card::RenderedCard {
-    let status = larkline_i18n::localize_text(locale, status);
+    let status = larkline_i18n::translate_text(locale, status);
     let mut markdown = format!(
         "**{kind}** `{display}`\n{}：{status}\n",
-        larkline_i18n::localize_text(locale, "状态")
+        larkline_i18n::translate_text(locale, "状态")
     );
     if !body.trim().is_empty() {
         markdown.push_str("```\n");

@@ -259,7 +259,7 @@ fn render_resume_card(
     buttons: &[larkline_contract::presentation::cards::PanelCardButton],
     locale: larkline_i18n::DisplayLocale,
 ) -> larkline_kernel::domain::card::RenderedCard {
-    let localized = larkline_i18n::localize_text(locale, reply);
+    let localized = larkline_i18n::translate_text(locale, reply);
     bridge
         .cards
         .panel_card(&larkline_contract::presentation::cards::PanelCardInput {

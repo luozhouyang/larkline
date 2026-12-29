@@ -134,6 +134,7 @@ impl CoreRuntime {
                     .last()
                     .map(|message| message.text.clone())
                     .unwrap_or_default(),
+                locale: self.display_locale_for_scope(&scope).await,
             },
         );
         if let Some(run) = cot.as_mut()
@@ -713,7 +714,10 @@ impl CoreRuntime {
                     &scope,
                     &chat_id,
                     Some(&last_message_id),
-                    COT_DEGRADED_NOTICE,
+                    larkline_i18n::translate_text(
+                        self.display_locale_for_scope(&scope).await,
+                        COT_DEGRADED_NOTICE,
+                    ),
                 )
                 .await;
             }
@@ -1239,7 +1243,7 @@ impl CoreRuntime {
         if let Some(output_tokens) = view.usage.output_tokens {
             parts.push(format!("输出：{output_tokens} tokens"));
         }
-        larkline_i18n::localize_text(locale, &parts.join(" · "))
+        larkline_i18n::translate_text(locale, &parts.join(" · "))
     }
 
     fn markdown_card_options(
@@ -1297,9 +1301,9 @@ impl CoreRuntime {
                     answer_element_id: Some(STREAMING_ELEMENT_ID.to_string()),
                     max_bytes: 0,
                     summary_override: paused
-                        .then_some(larkline_i18n::localize_text(locale, "已暂停更新")),
+                        .then_some(larkline_i18n::translate_text(locale, "已暂停更新")),
                     trailing_note: paused
-                        .then(|| larkline_i18n::localize_text(locale, STREAM_PAUSED_NOTE)),
+                        .then(|| larkline_i18n::translate_text(locale, STREAM_PAUSED_NOTE)),
                 };
                 let _ = scope;
                 self.cards.render_conversation_card(view, &options)

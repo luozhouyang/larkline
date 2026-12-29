@@ -383,7 +383,7 @@ impl CoreRuntime {
             .new_session_broker()
             .mark_failed(&wizard.request_id, error.clone())
             .unwrap_or_else(|| wizard.clone());
-        let text = larkline_i18n::localize_text(
+        let text = larkline_i18n::translate_text(
             self.display_locale_for_scope(&updated.scope).await,
             &format!("❌ 创建会话失败：{error}"),
         );
@@ -916,7 +916,7 @@ impl CoreRuntime {
                         wizard.error = Some(error.clone());
                         wizard
                     });
-                let text = larkline_i18n::localize_text(
+                let text = larkline_i18n::translate_text(
                     self.display_locale_for_scope(&updated.scope).await,
                     &format!("⚠️ {error}"),
                 );

@@ -83,6 +83,7 @@ use std::time::Duration;
 
 use larkline_contract::ports::agent::HeadlessAgentRequest;
 use larkline_core::run::{RUN_SLOT_TIMEOUT_REPLY, RUN_SLOT_WAIT, RUN_TIMEOUT, RunLimiter};
+use larkline_i18n::{DisplayLocale, translate_text};
 use larkline_kernel::config::ProfileConfig;
 use larkline_kernel::domain::AgentErrorKind;
 use larkline_kernel::domain::ProfileId;
@@ -720,7 +721,12 @@ impl MeetingService {
                 let manager = Arc::clone(self);
                 let meeting_id = meeting_id.to_string();
                 tokio::spawn(async move {
-                    manager.send_meeting_text(&meeting_id, text).await;
+                    let locale = manager
+                        .host
+                        .display_locale(&meeting_scope_id(&meeting_id))
+                        .await;
+                    let text = translate_text(locale, text);
+                    manager.send_meeting_text(&meeting_id, &text).await;
                 });
                 continue;
             }
@@ -736,7 +742,12 @@ impl MeetingService {
                 let manager = Arc::clone(self);
                 let meeting_id = meeting_id.to_string();
                 tokio::spawn(async move {
-                    manager.send_meeting_text(&meeting_id, &busy).await;
+                    let locale = manager
+                        .host
+                        .display_locale(&meeting_scope_id(&meeting_id))
+                        .await;
+                    let text = translate_text(locale, &busy);
+                    manager.send_meeting_text(&meeting_id, &text).await;
                 });
             }
         }
@@ -777,7 +788,9 @@ impl MeetingService {
     async fn execute_answer(self: Arc<Self>, plan: AnswerPlan) {
         let Some(snapshot) = self.snapshot(&plan.meeting_id) else {
             if let AnswerDelivery::Caller(sender) = plan.deliver {
-                let _ = sender.send("会议已结束。".to_string());
+                let locale_scope = meeting_scope_id(&plan.meeting_id);
+                let locale = self.host.display_locale(&locale_scope).await;
+                let _ = sender.send(translate_text(locale, "会议已结束。"));
             }
             return;
         };
@@ -789,13 +802,15 @@ impl MeetingService {
             plan.asked_by.as_deref(),
         );
         let scope = meeting_scope_id(&snapshot.meeting_id);
+        let locale_scope = snapshot.origin_chat_id.as_deref().unwrap_or(&scope);
+        let locale: DisplayLocale = self.host.display_locale(locale_scope).await;
         let answer = self.run_agent(&scope, prompt).await;
         let answer = answer.trim().to_string();
 
         match plan.deliver {
             AnswerDelivery::Caller(sender) => {
                 let answer = if answer.is_empty() {
-                    "（没有产生回答）".to_string()
+                    translate_text(locale, "（没有产生回答）")
                 } else {
                     answer
                 };
@@ -839,6 +854,7 @@ impl MeetingService {
         prompt: String,
         slot_wait: Duration,
     ) -> String {
+        let locale = self.host.display_locale(scope).await;
         let _permit = match self.run_limit.as_ref() {
             Some(limiter) => match limiter.acquire_within(slot_wait).await {
                 Some(permit) => Some(permit),
@@ -848,7 +864,7 @@ impl MeetingService {
                         timeout_ms = slot_wait.as_millis(),
                         "meeting run timed out waiting for a global run slot"
                     );
-                    return RUN_SLOT_TIMEOUT_REPLY.to_string();
+                    return translate_text(locale, RUN_SLOT_TIMEOUT_REPLY);
                 }
             },
             None => None,
@@ -881,13 +897,13 @@ impl MeetingService {
             "starting meeting run"
         );
         match tokio::time::timeout(RUN_TIMEOUT, self.host.run_headless(request)).await {
-            Err(_) => "运行超时（30 分钟），已终止。".to_string(),
+            Err(_) => translate_text(locale, "运行超时（30 分钟），已终止。"),
             Ok(Err(error)) => {
                 tracing::warn!(scope, error = %error, "meeting agent run failed");
                 if error.kind == Some(AgentErrorKind::Timeout) {
-                    "运行超时（30 分钟），已终止。".to_string()
+                    translate_text(locale, "运行超时（30 分钟），已终止。")
                 } else {
-                    format!("无法启动 agent：{}", error.message)
+                    translate_text(locale, &format!("无法启动 agent：{}", error.message))
                 }
             }
             Ok(Ok(outcome)) => {
@@ -959,9 +975,10 @@ impl MeetingService {
             if answer.is_empty() {
                 return;
             }
+            let locale = manager.host.display_locale(&summary_target.to).await;
             manager
                 .host
-                .send_im_text(&summary_target.to, &format_summary(&title, &answer))
+                .send_im_text(&summary_target.to, &format_summary(&title, &answer, locale))
                 .await;
             tracing::info!(
                 meeting_id = %snapshot.meeting_id,
@@ -1020,54 +1037,67 @@ impl MeetingService {
         chat_id: &str,
         reply_target: ImReplyTarget<'_>,
     ) -> String {
+        let locale_scope = reply_target.scope.unwrap_or(chat_id);
+        let locale = self.host.display_locale(locale_scope).await;
         let (sub, rest) = split_command(args);
         match sub {
-            "" | "status" => self.status_text(),
+            "" | "status" => translate_text(locale, &self.status_text()),
             "join" => {
                 let meeting_no = strip_whitespace(rest);
                 if !is_meeting_no(&meeting_no) {
-                    return "用法：`/meeting join <9位会议号>`（只接受 9 位纯数字，不是会议链接）"
-                        .to_string();
+                    return translate_text(
+                        locale,
+                        "用法：`/meeting join <9位会议号>`（只接受 9 位纯数字，不是会议链接）",
+                    );
                 }
                 match self.join(&meeting_no, Some(chat_id)).await {
                     Ok(outcome) => {
                         if outcome.already_joined {
-                            return format!(
-                                "已经在会议 **{}** 里了（会议号 {}）。\n`/meeting notes` 总结 · `/meeting leave` 离会",
-                                outcome.session.title(),
-                                outcome.session.meeting_no
+                            return translate_text(
+                                locale,
+                                &format!(
+                                    "已经在会议 **{}** 里了（会议号 {}）。\n`/meeting notes` 总结 · `/meeting leave` 离会",
+                                    outcome.session.title(),
+                                    outcome.session.meeting_no
+                                ),
                             );
                         }
-                        format!(
-                            "✅ 已入会 **{}**\n会议号 {} · 会中发 `{} 你的问题` 可以问我\n`/meeting notes` 总结 · `/meeting leave` 离会",
-                            outcome.session.title(),
-                            outcome.session.meeting_no,
-                            self.config.trigger
+                        translate_text(
+                            locale,
+                            &format!(
+                                "✅ 已入会 **{}**\n会议号 {} · 会中发 `{} 你的问题` 可以问我\n`/meeting notes` 总结 · `/meeting leave` 离会",
+                                outcome.session.title(),
+                                outcome.session.meeting_no,
+                                self.config.trigger
+                            ),
                         )
                     }
-                    Err(err) => format!("入会失败：{err}"),
+                    Err(err) => translate_text(locale, &format!("入会失败：{err}")),
                 }
             }
             "leave" => match self.pick(chat_id, rest) {
                 Ok(session) => {
                     self.leave(&session.meeting_id).await;
-                    format!("✅ 已离会（会议号 {}）", session.meeting_no)
+                    translate_text(
+                        locale,
+                        &format!("✅ 已离会（会议号 {}）", session.meeting_no),
+                    )
                 }
-                Err(message) => message,
+                Err(message) => translate_text(locale, &message),
             },
             "transcript" => match self.pick(chat_id, rest) {
-                Ok(session) => self.transcript_text(&session),
-                Err(message) => message,
+                Ok(session) => translate_text(locale, &self.transcript_text(&session)),
+                Err(message) => translate_text(locale, &message),
             },
             "stop" => match self.pick(chat_id, rest) {
                 Ok(session) => {
                     if self.interrupt(&session.meeting_id) {
-                        "✅ 已中断该会议的当前任务。".to_string()
+                        translate_text(locale, "✅ 已中断该会议的当前任务。")
                     } else {
-                        "该会议当前没有正在执行的任务。".to_string()
+                        translate_text(locale, "该会议当前没有正在执行的任务。")
                     }
                 }
-                Err(message) => message,
+                Err(message) => translate_text(locale, &message),
             },
             "notes" | "ask" => {
                 let question = if sub == "notes" {
@@ -1076,11 +1106,11 @@ impl MeetingService {
                     rest.trim().to_string()
                 };
                 if question.is_empty() {
-                    return "用法：`/meeting ask <问题>`".to_string();
+                    return translate_text(locale, "用法：`/meeting ask <问题>`");
                 }
                 let session = match self.pick(chat_id, if sub == "notes" { rest } else { "" }) {
                     Ok(session) => session,
-                    Err(message) => return message,
+                    Err(message) => return translate_text(locale, &message),
                 };
                 // Immediate acknowledgement: the run itself can take minutes,
                 // and this command is detached from the event loop.
@@ -1088,11 +1118,14 @@ impl MeetingService {
                     .send_im_text_reply(
                         chat_id,
                         reply_target,
-                        if sub == "notes" {
-                            "正在总结会议…"
-                        } else {
-                            "正在思考…"
-                        },
+                        &translate_text(
+                            locale,
+                            if sub == "notes" {
+                                "正在总结会议…"
+                            } else {
+                                "正在思考…"
+                            },
+                        ),
                     )
                     .await;
                 let (sender, receiver) = oneshot::channel();
@@ -1104,22 +1137,24 @@ impl MeetingService {
                     deliver: AnswerDelivery::Caller(sender),
                 };
                 if let Err(busy) = self.spawn_answer(plan) {
-                    return busy;
+                    return translate_text(locale, &busy);
                 }
                 match receiver.await {
                     Ok(answer) => answer,
-                    Err(_) => "任务已被中断。".to_string(),
+                    Err(_) => translate_text(locale, "任务已被中断。"),
                 }
             }
-            _ => "用法：\n\
+            _ => translate_text(
+                locale,
+                "用法：\n\
                  `/meeting` — 状态\n\
                  `/meeting join <9位会议号>` — 让 bot 入会\n\
                  `/meeting leave [会议号]` — 离会\n\
                  `/meeting notes [会议号]` — 基于字幕做纪要（只发给你）\n\
                  `/meeting stop [会议号]` — 中断该会议卡住的任务\n\
                  `/meeting transcript [会议号]` — 看 agent 实际拿到的字幕上下文\n\
-                 `/meeting ask <问题>` — 带会议上下文提问"
-                .to_string(),
+                 `/meeting ask <问题>` — 带会议上下文提问",
+            ),
         }
     }
 

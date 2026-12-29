@@ -122,6 +122,7 @@ struct FakeHost {
     replies: StdMutex<Vec<FakeReply>>,
     gate: StdMutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     response: StdMutex<Option<String>>,
+    locale: StdMutex<larkline_i18n::DisplayLocale>,
 }
 
 impl FakeHost {
@@ -143,10 +144,18 @@ impl FakeHost {
     fn replies(&self) -> Vec<(String, Option<String>, Option<String>, String)> {
         lock(&self.replies).clone()
     }
+
+    fn set_locale(&self, locale: larkline_i18n::DisplayLocale) {
+        *lock(&self.locale) = locale;
+    }
 }
 
 #[async_trait]
 impl MeetingHost for FakeHost {
+    async fn display_locale(&self, _scope: &str) -> larkline_i18n::DisplayLocale {
+        *lock(&self.locale)
+    }
+
     fn profile_name(&self) -> String {
         "test".to_string()
     }
@@ -1349,7 +1358,7 @@ async fn join_failure_surfaces_the_not_in_gray_hint() {
 fn scope_ids_are_meeting_scoped() {
     assert_eq!(meeting_scope_id("70001"), "meeting:70001");
     assert_eq!(
-        format_summary("周会", "纪要"),
+        format_summary("周会", "纪要", larkline_i18n::DisplayLocale::Zh),
         "**会议纪要 · 周会**\n\n纪要"
     );
 }
@@ -1543,4 +1552,40 @@ async fn ask_acknowledgement_uses_the_topic_reply_target() {
     assert_eq!(scope.as_deref(), Some("oc_origin:omt_1"));
     assert_eq!(parent.as_deref(), Some("om_1"));
     assert!(text.contains("正在思考"), "got {text:?}");
+}
+
+#[tokio::test]
+async fn meeting_replies_localize_to_english() {
+    let api = Arc::new(FakeApi::new());
+    api.push_join(Ok(JoinResult {
+        topic: Some("Weekly sync".to_string()),
+        ..join_result("70001", "123456789")
+    }));
+    let host = Arc::new(FakeHost::default());
+    host.set_locale(larkline_i18n::DisplayLocale::En);
+    let manager = manager(
+        MeetingConfig::default(),
+        Arc::clone(&api),
+        Arc::clone(&host),
+    );
+
+    let joined = manager
+        .handle_command("join 123456789", "ou_admin", "oc_origin")
+        .await;
+    let status = manager.handle_command("", "ou_admin", "oc_origin").await;
+    let transcript = manager
+        .handle_command("transcript", "ou_admin", "oc_origin")
+        .await;
+    for text in [&joined, &status, &transcript] {
+        assert!(
+            !text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+            "meeting reply still contains Chinese: {text}"
+        );
+    }
+    assert!(joined.contains("Joined"), "{joined}");
+    assert!(status.contains("Tracking"), "{status}");
+    assert!(
+        transcript.contains("transcript buffer is empty"),
+        "{transcript}"
+    );
 }

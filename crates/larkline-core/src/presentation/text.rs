@@ -1,7 +1,7 @@
 //! Plain-text and Markdown rendering for unified conversation views.
 
 use larkline_contract::model::view_model::{ConversationStatus, ConversationView, ToolViewStatus};
-use larkline_i18n::{DisplayLocale, localize_text};
+use larkline_i18n::{DisplayLocale, translate_text};
 use larkline_kernel::domain::text::{mask_emails, truncate_chars};
 
 pub const DEFAULT_REASONING_MAX_CHARS: usize = 3_000;
@@ -59,7 +59,7 @@ pub fn render_conversation_text(view: &ConversationView, options: &TextRenderOpt
     if options.reasoning {
         let reasoning = truncate_chars(view.reasoning_text().trim(), options.reasoning_max_chars);
         if !reasoning.is_empty() {
-            let label = localize_text(locale, "💭 思考过程");
+            let label = translate_text(locale, "💭 思考过程");
             sections.push(match options.format {
                 TextFormat::Markdown => format!("> **{label}**\n{}", quote_lines(&reasoning)),
                 TextFormat::Plain => format!("{label}：\n{reasoning}"),
@@ -68,7 +68,7 @@ pub fn render_conversation_text(view: &ConversationView, options: &TextRenderOpt
     }
 
     if options.show_tool_calls && !view.tools.is_empty() {
-        let mut lines = vec![format!("🔧 **{}**", localize_text(locale, "工具调用"))];
+        let mut lines = vec![format!("🔧 **{}**", translate_text(locale, "工具调用"))];
         for tool in &view.tools {
             let marker = match tool.status {
                 ToolViewStatus::Running => "⏳",
@@ -103,13 +103,13 @@ pub fn render_conversation_text(view: &ConversationView, options: &TextRenderOpt
     }
     match view.status {
         ConversationStatus::Running => {
-            sections.push(localize_text(locale, "⏳ 正在生成…").to_string())
+            sections.push(translate_text(locale, "⏳ 正在生成…").to_string())
         }
         ConversationStatus::WaitingForInteraction => {
-            sections.push(localize_text(locale, "⏳ 等待用户处理交互…").to_string())
+            sections.push(translate_text(locale, "⏳ 等待用户处理交互…").to_string())
         }
         ConversationStatus::Cancelled => {
-            sections.push(localize_text(locale, "⏹ 已取消").to_string())
+            sections.push(translate_text(locale, "⏹ 已取消").to_string())
         }
         _ => {}
     }
@@ -124,7 +124,7 @@ pub fn render_conversation_text(view: &ConversationView, options: &TextRenderOpt
         return String::new();
     }
     if text.chars().count() > options.max_chars {
-        let suffix = localize_text(locale, TRUNCATION_SUFFIX);
+        let suffix = translate_text(locale, TRUNCATION_SUFFIX);
         let keep = options.max_chars.saturating_sub(suffix.chars().count());
         let mut capped: String = text.chars().take(keep).collect();
         capped.push_str(&suffix);

@@ -54,8 +54,10 @@ impl Runtime {
     async fn handle_meeting_command(self: &Arc<Self>, message: &InboundMessage) -> String {
         let profile = self.core.live_profile();
         let config = larkline_meeting::domain::config_from_profile(&profile);
+        let scope = larkline_core::run::scope_key(message);
+        let locale = self.core.display_locale_for_scope(&scope).await;
         if !config.enabled {
-            return MEETING_DISABLED_REPLY.to_string();
+            return larkline_i18n::translate_text(locale, MEETING_DISABLED_REPLY);
         }
         let sender = if message.sender.open_id.is_empty() {
             message.sender_id.0.as_str()
@@ -64,12 +66,11 @@ impl Runtime {
         };
         if !self.core.can_run_admin_command(sender).await {
             tracing::info!(command = "/meeting", "admin-deny");
-            return MEETING_DENIED_REPLY.to_string();
+            return larkline_i18n::translate_text(locale, MEETING_DENIED_REPLY);
         }
         if !self.start_meeting() {
-            return MEETING_NOT_READY_REPLY.to_string();
+            return larkline_i18n::translate_text(locale, MEETING_NOT_READY_REPLY);
         }
-        let scope = larkline_core::run::scope_key(message);
         let text = message.text.trim();
         let command = text.split_whitespace().next().unwrap_or_default();
         let args = text.get(command.len()..).unwrap_or_default().trim();

@@ -528,8 +528,9 @@ pub fn resolve_summary_target(
 }
 
 /// `**会议纪要 · <title>**\n\n<answer>` — the IM summary body.
-pub fn format_summary(title: &str, answer: &str) -> String {
-    format!("**会议纪要 · {title}**\n\n{answer}")
+pub fn format_summary(title: &str, answer: &str, locale: larkline_i18n::DisplayLocale) -> String {
+    let header = larkline_i18n::translate_text(locale, "**会议纪要");
+    format!("{header} · {title}**\n\n{answer}")
 }
 
 /// Nested `meeting` object shared by join and event payloads.

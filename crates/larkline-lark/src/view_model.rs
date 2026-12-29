@@ -12,7 +12,7 @@ use larkline_contract::model::view_model::{
 use larkline_contract::presentation::{
     CARD_MAX_BYTES, CardRenderOptions, MAX_CARD_TEXT_CHARS, conversation_summary,
 };
-use larkline_i18n::{DisplayLocale, localize_text};
+use larkline_i18n::{DisplayLocale, translate_text};
 use larkline_kernel::domain::card::RenderedCard;
 use larkline_kernel::domain::interaction::{InteractionPayload, InteractionStatus};
 use larkline_kernel::domain::redaction::redact_sensitive_text;
@@ -88,7 +88,7 @@ fn render_adaptive_card(
         options.max_bytes
     };
     let locale = options.locale;
-    let title = localize_text(locale, &conversation_title(view));
+    let title = translate_text(locale, &conversation_title(view));
     let summary = options.summary_override.as_deref().unwrap_or(&title);
 
     let mut last = Value::Null;
@@ -240,7 +240,7 @@ fn build_elements(
         }
         if !thinking.is_empty() {
             elements.push(collapsible_panel(
-                localize_text(locale, "💭 思考过程"),
+                translate_text(locale, "💭 思考过程"),
                 expanded,
                 vec![markdown(truncate_section(
                     &thinking.join("\n\n"),
@@ -288,7 +288,7 @@ fn build_elements(
         let content = if markdown_mode {
             joined
         } else {
-            format!("{}\n{joined}", localize_text(locale, "**回答**"))
+            format!("{}\n{joined}", translate_text(locale, "**回答**"))
         };
         let mut element = markdown(truncate_chars(&content, MAX_CARD_TEXT_CHARS));
         if let Some(id) = options
@@ -302,9 +302,9 @@ fn build_elements(
     }
 
     if let Some(plan) = &view.plan {
-        let mut lines = vec![localize_text(locale, "**计划**")];
+        let mut lines = vec![translate_text(locale, "**计划**")];
         if plan.steps.is_empty() {
-            lines.push(localize_text(locale, "（暂无步骤）"));
+            lines.push(translate_text(locale, "（暂无步骤）"));
         }
         for step in &plan.steps {
             let marker = match step.status.as_str() {
@@ -320,20 +320,26 @@ fn build_elements(
     }
 
     if let Some(diff) = &view.diff {
-        let mut lines = vec![localize_text(locale, "**变更**")];
+        let mut lines = vec![translate_text(locale, "**变更**")];
         if diff.files.is_empty() {
-            lines.push(localize_text(locale, "（无文件变更）"));
+            lines.push(translate_text(locale, "（无文件变更）"));
         }
         for file in &diff.files {
             let added = file.new_text.lines().count();
             match &file.old_text {
-                Some(old) => lines.push(format!(
-                    "- `{}`（{} → {} 行）",
-                    file.path,
-                    old.lines().count(),
-                    added
+                Some(old) => lines.push(translate_text(
+                    locale,
+                    &format!(
+                        "- `{}`（{} → {} 行）",
+                        file.path,
+                        old.lines().count(),
+                        added
+                    ),
                 )),
-                None => lines.push(format!("- `{}`（新增 {} 行）", file.path, added)),
+                None => lines.push(translate_text(
+                    locale,
+                    &format!("- `{}`（新增 {} 行）", file.path, added),
+                )),
             }
         }
         elements.push(markdown(lines.join("\n")));
@@ -342,13 +348,13 @@ fn build_elements(
     if !markdown_mode && view.usage.has_data() {
         elements.push(markdown(format!(
             "{}\n{}",
-            localize_text(locale, "**用量**"),
+            translate_text(locale, "**用量**"),
             render_usage(&view.usage, locale)
         )));
     }
 
     if !view.interactions.is_empty() {
-        let mut lines = vec![localize_text(locale, "**交互**")];
+        let mut lines = vec![translate_text(locale, "**交互**")];
         for interaction in &view.interactions {
             lines.push(render_interaction(interaction, locale));
         }
@@ -356,7 +362,7 @@ fn build_elements(
     }
 
     if !view.notices.is_empty() {
-        let mut lines = vec![localize_text(locale, "**提示**")];
+        let mut lines = vec![translate_text(locale, "**提示**")];
         for notice in &view.notices {
             lines.push(format!("- {notice}"));
         }
@@ -366,7 +372,7 @@ fn build_elements(
     if let Some(error) = &view.error {
         elements.push(markdown(format!(
             "{}\n{}",
-            localize_text(locale, "**错误**"),
+            translate_text(locale, "**错误**"),
             error.message
         )));
     }
@@ -416,7 +422,7 @@ fn build_elements(
     }
 
     if elements.is_empty() {
-        elements.push(notation(localize_text(locale, "（暂无内容）")));
+        elements.push(notation(translate_text(locale, "（暂无内容）")));
     }
     elements
 }
@@ -450,7 +456,7 @@ fn notation(content: impl Into<String>) -> Value {
 fn stop_button(value: Value, locale: DisplayLocale) -> Value {
     json!({
         "tag": "button",
-        "text": { "tag": "plain_text", "content": localize_text(locale, "⏹ 终止") },
+        "text": { "tag": "plain_text", "content": translate_text(locale, "⏹ 终止") },
         "type": "danger",
         "behaviors": [{ "type": "callback", "value": value }]
     })
@@ -465,7 +471,7 @@ fn empty_state_text(status: ConversationStatus, locale: DisplayLocale) -> String
         ConversationStatus::Cancelled => "⏹ 已取消，未返回内容",
         ConversationStatus::Idle => "（暂无内容）",
     };
-    localize_text(locale, text)
+    translate_text(locale, text)
 }
 
 fn streaming_state_text(status: ConversationStatus, locale: DisplayLocale) -> String {
@@ -473,7 +479,7 @@ fn streaming_state_text(status: ConversationStatus, locale: DisplayLocale) -> St
         ConversationStatus::WaitingForInteraction => "⏳ 等待用户处理交互…",
         _ => "⏳ 正在生成…",
     };
-    localize_text(locale, text)
+    translate_text(locale, text)
 }
 
 fn terminal_state_text(status: ConversationStatus, locale: DisplayLocale) -> String {
@@ -483,23 +489,23 @@ fn terminal_state_text(status: ConversationStatus, locale: DisplayLocale) -> Str
         ConversationStatus::Cancelled => "⏹ 已取消",
         _ => "",
     };
-    localize_text(locale, text)
+    translate_text(locale, text)
 }
 
 fn with_role(role: MessageRole, content: &str, locale: DisplayLocale) -> String {
     match role {
         MessageRole::Assistant => content.to_string(),
-        MessageRole::User => format!("{}\n{content}", localize_text(locale, "**用户**")),
-        MessageRole::System => format!("{}\n{content}", localize_text(locale, "**系统**")),
-        MessageRole::Tool => format!("{}\n{content}", localize_text(locale, "**工具**")),
+        MessageRole::User => format!("{}\n{content}", translate_text(locale, "**用户**")),
+        MessageRole::System => format!("{}\n{content}", translate_text(locale, "**系统**")),
+        MessageRole::Tool => format!("{}\n{content}", translate_text(locale, "**工具**")),
     }
 }
 
 fn render_tool(tool: &ToolView, compact: bool, locale: DisplayLocale) -> String {
     let (icon, status) = match tool.status {
-        ToolViewStatus::Running => ("⏳", localize_text(locale, "运行中")),
-        ToolViewStatus::Completed => ("✅", localize_text(locale, "完成")),
-        ToolViewStatus::Error => ("❌", localize_text(locale, "失败")),
+        ToolViewStatus::Running => ("⏳", translate_text(locale, "运行中")),
+        ToolViewStatus::Completed => ("✅", translate_text(locale, "完成")),
+        ToolViewStatus::Error => ("❌", translate_text(locale, "失败")),
     };
     let name = single_line(&tool.name, 80);
     let mut out = format!("**{icon} {name}**");
@@ -520,7 +526,7 @@ fn render_tool(tool: &ToolView, compact: bool, locale: DisplayLocale) -> String 
     if let Some((input, lang)) = tool_input_code(tool, input_limit, compact) {
         out.push_str(&format!(
             "\n{}\n{}",
-            localize_text(locale, "**输入**"),
+            translate_text(locale, "**输入**"),
             fenced_code(&input, lang)
         ));
     }
@@ -532,14 +538,14 @@ fn render_tool(tool: &ToolView, compact: bool, locale: DisplayLocale) -> String 
     if let Some((output, lang)) = tool_output_code(tool, output_limit, compact, locale) {
         out.push_str(&format!(
             "\n{}\n{}",
-            localize_text(locale, "**输出**"),
+            translate_text(locale, "**输出**"),
             fenced_code(&output, lang)
         ));
     } else if tool.is_error {
         out.push_str(&format!(
             "\n{}\n```plain_text\n{}\n```",
-            localize_text(locale, "**输出**"),
-            localize_text(locale, "执行失败")
+            translate_text(locale, "**输出**"),
+            translate_text(locale, "执行失败")
         ));
     }
     out
@@ -653,25 +659,25 @@ fn fenced_code(content: &str, lang: &str) -> String {
 fn render_usage(usage: &UsageView, locale: DisplayLocale) -> String {
     let mut parts = Vec::new();
     if let Some(value) = usage.input_tokens {
-        parts.push(format!("{} {value}", localize_text(locale, "输入")));
+        parts.push(format!("{} {value}", translate_text(locale, "输入")));
     }
     if let Some(value) = usage.output_tokens {
-        parts.push(format!("{} {value}", localize_text(locale, "输出")));
+        parts.push(format!("{} {value}", translate_text(locale, "输出")));
     }
     if let Some(value) = usage.cached_input_tokens {
-        parts.push(format!("{} {value}", localize_text(locale, "缓存")));
+        parts.push(format!("{} {value}", translate_text(locale, "缓存")));
     }
     if let Some(value) = usage.reasoning_output_tokens {
-        parts.push(format!("{} {value}", localize_text(locale, "推理")));
+        parts.push(format!("{} {value}", translate_text(locale, "推理")));
     }
     if let Some(cost) = usage.cost_usd {
-        parts.push(format!("{} ${cost:.4}", localize_text(locale, "费用")));
+        parts.push(format!("{} ${cost:.4}", translate_text(locale, "费用")));
     }
     parts.join(" · ")
 }
 
 fn render_interaction(interaction: &InteractionView, locale: DisplayLocale) -> String {
-    let status = localize_text(
+    let status = translate_text(
         locale,
         match interaction.status {
             InteractionStatus::Pending => "⏳ 等待中",
@@ -686,7 +692,7 @@ fn render_interaction(interaction: &InteractionView, locale: DisplayLocale) -> S
         InteractionPayload::Permission(request) => {
             let mut lines = vec![format!(
                 "- {status} {}: {}",
-                localize_text(locale, "**权限请求**"),
+                translate_text(locale, "**权限请求**"),
                 single_line(&request.title, 160)
             )];
             if let Some(description) = &request.description {
@@ -695,14 +701,14 @@ fn render_interaction(interaction: &InteractionView, locale: DisplayLocale) -> S
             if let Some(resource) = &request.resource {
                 lines.push(format!(
                     "  {}: `{}`",
-                    localize_text(locale, "资源"),
+                    translate_text(locale, "资源"),
                     single_line(resource, 160)
                 ));
             }
             if let Some(command) = &request.command {
                 lines.push(format!(
                     "  {}: `{}`",
-                    localize_text(locale, "命令"),
+                    translate_text(locale, "命令"),
                     single_line(command, 160)
                 ));
             }
@@ -713,14 +719,14 @@ fn render_interaction(interaction: &InteractionView, locale: DisplayLocale) -> S
                     .map(|option| option.label.as_str())
                     .collect::<Vec<_>>()
                     .join(" / ");
-                lines.push(format!("  {}: {labels}", localize_text(locale, "选项")));
+                lines.push(format!("  {}: {labels}", translate_text(locale, "选项")));
             }
             lines.join("\n")
         }
         InteractionPayload::Question(request) => {
             let mut lines = vec![format!(
                 "- {status} {}: {}",
-                localize_text(locale, "**用户提问**"),
+                translate_text(locale, "**用户提问**"),
                 single_line(&request.title, 160)
             )];
             for question in &request.questions {
@@ -750,15 +756,15 @@ fn content_block_text(block: &ContentBlock, locale: DisplayLocale) -> Option<Str
         ContentBlock::Text { text } => Some(text.clone()),
         ContentBlock::Image { alt, .. } => Some(match alt {
             Some(alt) if !alt.is_empty() => {
-                format!("{}: {alt}]", localize_text(locale, "[图片"))
+                format!("{}: {alt}]", translate_text(locale, "[图片"))
             }
-            _ => localize_text(locale, "[图片]"),
+            _ => translate_text(locale, "[图片]"),
         }),
         ContentBlock::Resource { uri, .. } => {
-            Some(format!("{} {uri}", localize_text(locale, "[资源]")))
+            Some(format!("{} {uri}", translate_text(locale, "[资源]")))
         }
         ContentBlock::File { name, .. } => {
-            Some(format!("{} {name}", localize_text(locale, "[文件]")))
+            Some(format!("{} {name}", translate_text(locale, "[文件]")))
         }
         ContentBlock::Json { value } => Some(format!(
             "`{}`",
@@ -792,7 +798,7 @@ fn truncate_section(value: &str, max_chars: usize, locale: DisplayLocale) -> Str
     if value.chars().count() <= max_chars {
         value.to_string()
     } else {
-        let suffix = localize_text(locale, SECTION_TRUNCATION_SUFFIX);
+        let suffix = translate_text(locale, SECTION_TRUNCATION_SUFFIX);
         let suffix_len = suffix.chars().count();
         let keep = max_chars.saturating_sub(suffix_len);
         let mut out: String = value.chars().take(keep).collect();
@@ -813,7 +819,7 @@ fn json_len(value: &Value) -> usize {
 /// (such as a pathological terminal notice) are only shrunk when nothing else
 /// remains. Buttons and note elements are never candidates.
 fn trim_answer_text(value: Value, cap: usize, locale: DisplayLocale) -> Value {
-    let suffix = localize_text(locale, CARD_TRUNCATION_SUFFIX);
+    let suffix = translate_text(locale, CARD_TRUNCATION_SUFFIX);
     let mut value = value;
     for _ in 0..128 {
         let len = json_len(&value);

@@ -310,7 +310,7 @@ impl CoreRuntime {
             Some(scope) if !scope.is_empty() => self.display_locale_for_scope(scope).await,
             _ => self.profile_display_locale(),
         };
-        Some(larkline_i18n::localize_text(locale, &status))
+        Some(larkline_i18n::translate_text(locale, &status))
     }
 
     async fn handle_card_action_impl(self: &Arc<Self>, action: &CardActionEvent) -> Option<String> {

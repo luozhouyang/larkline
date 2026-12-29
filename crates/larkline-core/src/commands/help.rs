@@ -4,7 +4,7 @@
 //! renderer show compact collapsible sections instead of a single long text
 //! wall, while the plain-text fallback stays short.
 
-use larkline_i18n::{DisplayLocale, localize_text};
+use larkline_i18n::{DisplayLocale, translate_text};
 
 use larkline_contract::presentation::cards::{HelpCardEntry, HelpCardInput, HelpCardSection};
 
@@ -124,17 +124,17 @@ pub(crate) fn help_card_input(locale: DisplayLocale) -> HelpCardInput {
         locale,
     };
     if locale != DisplayLocale::Zh {
-        input.title = localize_text(locale, &input.title);
-        input.subtitle = localize_text(locale, &input.subtitle);
+        input.title = translate_text(locale, &input.title);
+        input.subtitle = translate_text(locale, &input.subtitle);
         for section in &mut input.sections {
-            section.title = localize_text(locale, &section.title);
+            section.title = translate_text(locale, &section.title);
             for entry in &mut section.entries {
-                entry.description = localize_text(locale, &entry.description);
-                entry.usage = localize_text(locale, &entry.usage);
+                entry.description = translate_text(locale, &entry.description);
+                entry.usage = translate_text(locale, &entry.usage);
             }
         }
         for note in &mut input.notes {
-            *note = localize_text(locale, note);
+            *note = translate_text(locale, note);
         }
     }
     input

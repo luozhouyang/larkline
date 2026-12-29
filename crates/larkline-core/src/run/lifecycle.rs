@@ -1043,7 +1043,7 @@ impl CoreRuntime {
 
         if let Some(outcome) = self.handle_command(&message, &text).await {
             let locale = self.display_locale_for_scope(&scope).await;
-            let localized_reply = larkline_i18n::localize_text(locale, &outcome.reply);
+            let localized_reply = larkline_i18n::translate_text(locale, &outcome.reply);
             // Boundary/location commands bypass the debounce queue and drop
             // anything waiting for this scope (TS: `pending.cancel(scope)`).
             // Non-interrupting `/session show|model|effort` keep queued
@@ -1070,7 +1070,7 @@ impl CoreRuntime {
                 // validation errors stay plain text so the caller sees the
                 // parser error immediately.
                 None if command != "/new" && !localized_reply.trim().is_empty() => {
-                    let title = larkline_i18n::localize_text(
+                    let title = larkline_i18n::translate_text(
                         locale,
                         crate::commands::command_card_title(command),
                     );

@@ -381,14 +381,14 @@ fn reply_text_strips_markdown_and_caps_at_2000_chars() {
         ..Default::default()
     };
     assert_eq!(
-        comment_reply_text(&outcome, "Claude Code"),
+        comment_reply_text(&outcome, "Claude Code", larkline_i18n::DisplayLocale::Zh),
         "标题\n粗体 和 斜体 以及 代码\n列表\n引用\nfn main() {}"
     );
     let long = CommentAgentOutcome {
         answer: "x".repeat(2_500),
         ..Default::default()
     };
-    let text = comment_reply_text(&long, "Claude Code");
+    let text = comment_reply_text(&long, "Claude Code", larkline_i18n::DisplayLocale::Zh);
     assert_eq!(text.chars().count(), 2_000);
     assert!(text.ends_with('…'));
 }
@@ -400,11 +400,15 @@ fn reply_text_handles_errors_and_empty_answers() {
         ..Default::default()
     };
     assert_eq!(
-        comment_reply_text(&error, "Claude Code"),
+        comment_reply_text(&error, "Claude Code", larkline_i18n::DisplayLocale::Zh),
         "⚠️ Claude Code 报错：boom"
     );
     assert_eq!(
-        comment_reply_text(&CommentAgentOutcome::default(), "Codex"),
+        comment_reply_text(
+            &CommentAgentOutcome::default(),
+            "Codex",
+            larkline_i18n::DisplayLocale::Zh,
+        ),
         "（无回复内容）"
     );
     let timeout = CommentAgentOutcome {
@@ -412,9 +416,35 @@ fn reply_text_handles_errors_and_empty_answers() {
         ..Default::default()
     };
     assert_eq!(
-        comment_reply_text(&timeout, "Claude Code"),
+        comment_reply_text(&timeout, "Claude Code", larkline_i18n::DisplayLocale::Zh),
         "本次评论任务已超时，请重新 @ 我。"
     );
+}
+
+#[test]
+fn reply_text_localizes_static_errors_and_fallbacks_to_english() {
+    let error = CommentAgentOutcome {
+        error: Some("boom".into()),
+        ..Default::default()
+    };
+    let timeout = CommentAgentOutcome {
+        timed_out: true,
+        ..Default::default()
+    };
+    for text in [
+        comment_reply_text(&error, "Claude Code", larkline_i18n::DisplayLocale::En),
+        comment_reply_text(
+            &CommentAgentOutcome::default(),
+            "Codex",
+            larkline_i18n::DisplayLocale::En,
+        ),
+        comment_reply_text(&timeout, "Claude Code", larkline_i18n::DisplayLocale::En),
+    ] {
+        assert!(
+            !text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+            "comment reply still contains Chinese: {text}"
+        );
+    }
 }
 
 #[test]
@@ -655,7 +685,7 @@ async fn comment_run_releases_its_slot_when_the_agent_cannot_start() {
     let view = service
         .run_comment_agent_with_wait(&event, &mention, &thread_scope, Duration::from_millis(100))
         .await;
-    let reply = comment_reply_text(&view, "Claude Code");
+    let reply = comment_reply_text(&view, "Claude Code", larkline_i18n::DisplayLocale::Zh);
     assert!(
         reply.contains("无法启动") || reply.contains("报错"),
         "spawn failure should surface: {reply}"
@@ -675,7 +705,7 @@ async fn comment_run_times_out_with_a_user_visible_slot_message() {
     let view = service
         .run_comment_agent_with_wait(&event, &mention, &thread_scope, Duration::from_millis(25))
         .await;
-    let reply = comment_reply_text(&view, "Claude Code");
+    let reply = comment_reply_text(&view, "Claude Code", larkline_i18n::DisplayLocale::Zh);
     assert!(reply.contains("并发任务"), "{reply}");
     assert!(reply.contains("超时"), "{reply}");
     assert_eq!(host.limiter.active(), 1, "the held slot is untouched");

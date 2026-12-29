@@ -938,7 +938,7 @@ fn text_final_body(
 ) -> String {
     let body = render_conversation_text(view, &text_render_options(profile, locale));
     if body.trim().is_empty() {
-        larkline_i18n::localize_text(locale, "（没有输出）")
+        larkline_i18n::translate_text(locale, "（没有输出）")
     } else {
         body
     }
@@ -951,7 +951,7 @@ fn markdown_final_body(
 ) -> String {
     let body = render_conversation_text(view, &markdown_render_options(profile, locale));
     if body.trim().is_empty() {
-        larkline_i18n::localize_text(locale, "（没有输出）")
+        larkline_i18n::translate_text(locale, "（没有输出）")
     } else {
         body
     }

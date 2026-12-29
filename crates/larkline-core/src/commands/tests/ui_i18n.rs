@@ -186,7 +186,7 @@ async fn english_command_replies_and_help_use_english_labels() {
     dispatch(&bridge, &p2p("/lang en"), "/lang en").await;
 
     let session = dispatch(&bridge, &p2p("/session show"), "/session show").await;
-    let localized = larkline_i18n::localize_text(larkline_i18n::DisplayLocale::En, &session.reply);
+    let localized = larkline_i18n::translate_text(larkline_i18n::DisplayLocale::En, &session.reply);
     assert!(localized.contains("Current session"), "{localized}");
 
     let help = crate::commands::help::help_card_input(larkline_i18n::DisplayLocale::En);
@@ -258,7 +258,7 @@ async fn english_localizes_representative_command_replies() {
     ] {
         let outcome = dispatch(&bridge, &p2p(command), command).await;
         let localized =
-            larkline_i18n::localize_text(larkline_i18n::DisplayLocale::En, &outcome.reply);
+            larkline_i18n::translate_text(larkline_i18n::DisplayLocale::En, &outcome.reply);
         assert!(
             !localized.chars().any(is_han),
             "{command} still contains Chinese: {localized}"

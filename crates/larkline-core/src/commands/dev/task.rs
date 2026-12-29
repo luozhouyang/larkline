@@ -228,7 +228,7 @@ fn render_task_card(
             "default",
         ));
     }
-    let markdown = larkline_i18n::localize_text(locale, &task_card_markdown(group, states));
+    let markdown = larkline_i18n::translate_text(locale, &task_card_markdown(group, states));
     bridge.cards.panel_card(&PanelCardInput {
         locale,
         title: "任务进度",
@@ -298,7 +298,7 @@ fn render_task_card_with(
             "default",
         ));
     }
-    let markdown = larkline_i18n::localize_text(locale, &task_card_markdown(group, states));
+    let markdown = larkline_i18n::translate_text(locale, &task_card_markdown(group, states));
     cards.panel_card(&PanelCardInput {
         locale,
         title: "任务进度",
@@ -456,7 +456,7 @@ pub(super) async fn handle_task(
             }
             let reply = lines.join("\n");
             let locale = bridge.display_locale_for_scope(&scope).await;
-            let localized = larkline_i18n::localize_text(locale, &reply);
+            let localized = larkline_i18n::translate_text(locale, &reply);
             let card = bridge.cards.panel_card(&PanelCardInput {
                 locale,
                 title: "后台任务",
@@ -489,7 +489,7 @@ pub(super) async fn handle_task(
             }
             let reply = lines.join("\n");
             let locale = bridge.display_locale_for_scope(&scope).await;
-            let localized = larkline_i18n::localize_text(locale, &reply);
+            let localized = larkline_i18n::translate_text(locale, &reply);
             let card = bridge.cards.panel_card(&PanelCardInput {
                 locale,
                 title: "任务详情",
@@ -668,7 +668,7 @@ pub(crate) async fn handle_card_action(
     value: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<String> {
     let locale = bridge.display_locale_for_scope(scope).await;
-    let l = |s: String| larkline_i18n::localize_text(locale, &s);
+    let l = |s: String| larkline_i18n::translate_text(locale, &s);
     let group_id = value.get("group_id").and_then(serde_json::Value::as_str)?;
     let group = bridge
         .task_groups
@@ -711,7 +711,7 @@ pub(crate) async fn handle_card_action(
                     &group_clone.scope,
                     &group_clone.chat_id,
                     group_clone.source_message_id.as_deref(),
-                    larkline_i18n::localize_text(locale, &result),
+                    larkline_i18n::translate_text(locale, &result),
                 )
                 .await;
             });
@@ -734,7 +734,7 @@ pub(crate) async fn handle_card_action(
                     &group_clone.scope,
                     &group_clone.chat_id,
                     group_clone.source_message_id.as_deref(),
-                    larkline_i18n::localize_text(locale, &result),
+                    larkline_i18n::translate_text(locale, &result),
                 )
                 .await;
             });
