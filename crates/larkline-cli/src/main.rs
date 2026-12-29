@@ -27,8 +27,15 @@ async fn dispatch(cli: Cli) -> anyhow::Result<()> {
     match &cli.command {
         Commands::Run(args) => commands::run::execute(&cli, args).await,
         Commands::Doctor(args) => {
-            let ctx = AppContext::load(&cli)?;
-            commands::doctor::execute(&ctx, args.strict, args.json)
+            let strict = args.strict;
+            let json = args.json;
+            // Doctor runs bounded blocking work (ACP initialize probes, SQLite
+            // checks) via a private runtime. Run it outside the async worker so
+            // `block_on` does not panic inside the dispatch runtime.
+            tokio::task::block_in_place(|| {
+                let ctx = AppContext::load(&cli)?;
+                commands::doctor::execute(&ctx, strict, json)
+            })
         }
         Commands::Onboard(args) => commands::onboard::execute(&cli, args).await,
         Commands::Profile(args) => commands::profile::execute(&cli, args),

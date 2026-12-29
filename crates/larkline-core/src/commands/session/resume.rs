@@ -788,6 +788,15 @@ pub fn parse_resume(args: &str) -> ResumeCommand {
         }
         return ResumeCommand::List { limit: 5 };
     }
+    if sub == "list" {
+        let limit = rest
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|limit| (1..=20).contains(limit))
+            .unwrap_or(5);
+        return ResumeCommand::List { limit };
+    }
     match sub.parse::<u32>() {
         Ok(n) if (1..=20).contains(&n) => ResumeCommand::List { limit: n as usize },
         Ok(_) => ResumeCommand::List { limit: 5 },

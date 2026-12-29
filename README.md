@@ -215,6 +215,13 @@ cargo test --workspace
 ./target/release/larkline doctor
 ```
 
+Validate real provider CLIs and the command surface against a local OpenAI-compatible proxy (installs missing preset CLIs, creates isolated temp configs, runs ACP handshakes, real turns, and the command probe):
+
+```bash
+bash scripts/real-agent-check.sh --help
+bash scripts/real-agent-check.sh
+```
+
 Rust 1.88 or newer is required. CI runs tests on macOS, Ubuntu, and Windows; formatting and clippy run on Linux. Releases are tag-driven (`v*`): build static musl Linux x86_64/aarch64, macOS universal (Developer ID signing/notarization once Apple secrets are configured), and Windows x86_64, then publish assets with `SHA256SUMS`.
 
 ## License

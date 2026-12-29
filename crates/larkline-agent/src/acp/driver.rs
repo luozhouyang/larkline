@@ -85,6 +85,9 @@ struct RuntimeSlot {
 
 struct DriverState {
     sessions: StdMutex<SessionRegistry>,
+    /// Setup response for native sessions still loaded in the current ACP
+    /// process after a local `end_session` (which is per-turn, not close).
+    loaded_sessions: StdMutex<HashMap<String, Value>>,
     pending: StdMutex<HashMap<String, PendingInteraction>>,
     next_interaction_id: AtomicU64,
     version: StdMutex<Option<String>>,
@@ -225,6 +228,7 @@ impl AcpDriver {
     pub fn with_connector(spec: AcpLaunchSpec, connector: Arc<dyn AcpRuntimeConnector>) -> Self {
         let state = Arc::new(DriverState {
             sessions: StdMutex::new(SessionRegistry::default()),
+            loaded_sessions: StdMutex::new(HashMap::new()),
             pending: StdMutex::new(HashMap::new()),
             next_interaction_id: AtomicU64::new(0),
             version: StdMutex::new(None),
@@ -597,11 +601,12 @@ impl AgentDriver for AcpDriver {
             .map_err(acp_error_to_agent_error)?;
         let native_session_id = response.session_id.0.to_string();
         let response_value = serde_json::to_value(&response).unwrap_or(Value::Null);
+        let cached_response = response_value.clone();
         let handle = self
             .register_session(
                 request.context,
                 request.agent_session_id,
-                native_session_id,
+                native_session_id.clone(),
                 response_value,
                 request.event_sink,
                 SessionSetup {
@@ -632,6 +637,7 @@ impl AgentDriver for AcpDriver {
             self.unregister_session(&entry);
             return Err(error);
         }
+        lock(&self.state.loaded_sessions).insert(native_session_id, cached_response);
         Ok(handle)
     }
 
@@ -646,7 +652,15 @@ impl AgentDriver for AcpDriver {
             Some(&native_session_id),
         )?;
         let (runtime, initialize) = self.ensure_runtime(Some(request.cwd.clone())).await?;
-        let response_value = if initialize.supports_resume() {
+        let already_loaded = lock(&self.state.loaded_sessions)
+            .get(&native_session_id)
+            .cloned();
+        let response_value = if let Some(cached) = already_loaded {
+            // The per-turn end_session removed only local bookkeeping. The
+            // ACP process still has this session loaded, and providers such as
+            // Copilot reject a second session/resume for a loaded session.
+            cached
+        } else if initialize.supports_resume() {
             match runtime
                 .resume_session(native_session_id.clone(), request.cwd.clone())
                 .await
@@ -679,11 +693,12 @@ impl AgentDriver for AcpDriver {
                 "ACP agent does not advertise session/resume or session/load",
             ));
         };
+        let cached_response = response_value.clone();
         let handle = self
             .register_session(
                 request.context,
                 request.agent_session_id,
-                native_session_id,
+                native_session_id.clone(),
                 response_value,
                 request.event_sink,
                 SessionSetup {
@@ -714,6 +729,7 @@ impl AgentDriver for AcpDriver {
             self.unregister_session(&entry);
             return Err(error);
         }
+        lock(&self.state.loaded_sessions).insert(native_session_id, cached_response);
         Ok(handle)
     }
 
@@ -1119,11 +1135,13 @@ impl AgentDriver for AcpDriver {
             let mut pending = lock(&self.state.pending);
             pending.clear();
         }
+        lock(&self.state.loaded_sessions).clear();
         let sessions: Vec<Arc<SessionEntry>> = {
             let mut registry = lock(&self.state.sessions);
             let entries = registry.by_logical.values().cloned().collect();
             registry.by_logical.clear();
             registry.by_native.clear();
+            registry.by_agent.clear();
             entries
         };
         for entry in sessions {
@@ -2138,6 +2156,7 @@ mod tests {
         closed: StdMutex<bool>,
         mode_calls: StdMutex<Vec<(String, String)>>,
         close_calls: StdMutex<Vec<String>>,
+        resume_calls: StdMutex<Vec<String>>,
     }
 
     impl FakeRuntime {
@@ -2178,6 +2197,7 @@ mod tests {
                 closed: StdMutex::new(false),
                 mode_calls: StdMutex::new(Vec::new()),
                 close_calls: StdMutex::new(Vec::new()),
+                resume_calls: StdMutex::new(Vec::new()),
             }
         }
 
@@ -2223,9 +2243,10 @@ mod tests {
 
         async fn resume_session(
             &self,
-            _session_id: String,
+            session_id: String,
             _cwd: PathBuf,
         ) -> Result<crate::acp::protocol::ResumeSessionResponse, AcpError> {
+            lock(&self.resume_calls).push(session_id);
             Ok(Default::default())
         }
 
@@ -2631,6 +2652,42 @@ mod tests {
         async fn publish(&self, _event: AgentEventEnvelope) -> Result<(), AgentError> {
             Err(AgentError::new("test sink unavailable"))
         }
+    }
+
+    #[tokio::test]
+    async fn resume_reattaches_a_session_still_loaded_in_the_acp_process() {
+        let (driver, runtime, _) = driver_with_fake();
+        let handle = start(&driver, Arc::new(RecordingSink::default())).await;
+        let native_id = handle.native_session_id.clone().expect("native id");
+        driver.end_session(&handle).await.expect("end session");
+
+        let resumed = driver
+            .resume_session(ResumeSessionRequest {
+                context: DriverContext {
+                    session_id: SessionId::new("session-reattached"),
+                    ..context()
+                },
+                agent_session_id: AgentSessionRecordId::new("agent-reattached"),
+                native_session_id: native_id,
+                cwd: PathBuf::from("/tmp/workspace"),
+                model: None,
+                effort: None,
+                permissions: Default::default(),
+                event_sink: Arc::new(RecordingSink::default()),
+            })
+            .await
+            .expect("reattach still-loaded session");
+        assert_eq!(
+            resumed.native_session_id.as_deref(),
+            Some("native-session-1")
+        );
+        assert!(
+            lock(&runtime.resume_calls).is_empty(),
+            "reattach must not call session/resume again for a loaded session"
+        );
+        let details = driver.runtime_details().await;
+        assert_eq!(details.modes.current.as_deref(), Some("build"));
+        assert_eq!(details.config_options.len(), 1);
     }
 
     #[tokio::test]

@@ -215,6 +215,13 @@ cargo test --workspace
 ./target/release/larkline doctor
 ```
 
+使用本地 OpenAI 兼容 proxy 验证真实 provider CLI 与命令面（缺失的预设 CLI 会自动安装，配置写到临时目录，依次执行 ACP 握手、真实对话和命令探测）：
+
+```bash
+bash scripts/real-agent-check.sh --help
+bash scripts/real-agent-check.sh
+```
+
 需要 Rust 1.88 或更新版本。CI 在 macOS、Ubuntu 和 Windows 上运行测试；格式检查和 clippy 在 Linux 上运行。发布由 `v*` tag 触发：构建静态 musl 的 Linux x86_64/aarch64、macOS Universal（配置 Apple secrets 后执行 Developer ID 签名和 notarize）以及 Windows x86_64，并上传带 `SHA256SUMS` 的产物。
 
 ## 许可
