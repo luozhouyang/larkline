@@ -222,7 +222,7 @@ pub fn scope_key(message: &InboundMessage) -> String {
 /// Card callbacks carry only the chat id, while a topic run's stop button is
 /// signed with the full `${chatId}:${threadId}` scope, so the click check has
 /// to accept both shapes without letting a different chat through.
-fn scope_belongs_to_chat(scope: &str, chat_id: &str) -> bool {
+pub(crate) fn scope_belongs_to_chat(scope: &str, chat_id: &str) -> bool {
     scope == chat_id
         || scope
             .strip_prefix(chat_id)

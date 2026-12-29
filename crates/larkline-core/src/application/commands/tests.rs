@@ -792,10 +792,14 @@ async fn resume_use_persists_the_session_and_interrupts_the_live_run() {
         Some("sess-direct")
     );
 
-    // List mode is p2p-only and cannot read history in this build.
+    // List mode returns the interactive resume card in groups as well.
     let group_list = dispatch(&bridge, &group("/resume"), "/resume").await;
     assert!(
-        group_list.reply.contains("群聊中不展示历史会话详情"),
+        group_list.card.is_some(),
+        "group /resume must return an interactive card"
+    );
+    assert!(
+        group_list.reply.contains("sess-dir") && group_list.reply.contains("恢复"),
         "{}",
         group_list.reply
     );
@@ -2950,6 +2954,9 @@ fn fake_runtime_snapshot(running: bool) -> AgentRuntimeSnapshot {
 
 #[tokio::test]
 async fn resume_list_and_use_work_for_opencode_history() {
+    use crate::domain::action::{
+        CardActionContext, CardActionEvent, CardActionOperator, CardActionPayload,
+    };
     let root = tempfile::tempdir().unwrap();
     let bridge = test_bridge(root.path(), admin_profile());
     let cwd = root.path().join("oc-history");
@@ -3015,6 +3022,14 @@ async fn resume_list_and_use_work_for_opencode_history() {
         .iter()
         .find(|button| button.label == "下一页")
         .expect("next-page button");
+    assert_eq!(
+        next_button
+            .value
+            .get("limit")
+            .and_then(|value| value.as_u64()),
+        Some(2),
+        "page callback must preserve the requested page size"
+    );
     let page_result = super::handle_resume_card_action(
         &bridge.core,
         "oc_1",
@@ -3024,6 +3039,27 @@ async fn resume_list_and_use_work_for_opencode_history() {
     )
     .await;
     assert_eq!(page_result.as_deref(), Some("已加载第 2 页"));
+    let page_action = CardActionEvent {
+        operator: CardActionOperator::default(),
+        action: CardActionPayload {
+            value: next_button.value.clone(),
+            form_value: None,
+            raw: json!({}),
+        },
+        card_context: Some(CardActionContext {
+            open_chat_id: Some("oc_1".into()),
+            ..CardActionContext::default()
+        }),
+        raw: json!({}),
+    };
+    assert!(
+        bridge
+            .core
+            .followup_card_for_resume_callback(&page_action)
+            .await
+            .is_some(),
+        "page callback ack must carry updated resume card"
+    );
     let (page_two, page_two_buttons) =
         super::admin::build_resume_page_filtered(&bridge.core, "oc_1", 2, 2, None).await;
     assert!(page_two.contains("ses_c"), "{page_two}");
@@ -3035,7 +3071,11 @@ async fn resume_list_and_use_work_for_opencode_history() {
 
     let group_list = dispatch(&bridge, &group("/resume"), "/resume").await;
     assert!(
-        group_list.reply.contains("群聊中不展示历史会话详情"),
+        group_list.card.is_some(),
+        "group /resume must return an interactive card"
+    );
+    assert!(
+        group_list.reply.contains("ses_a") && group_list.reply.contains("恢复"),
         "{}",
         group_list.reply
     );
@@ -3072,6 +3112,31 @@ async fn resume_list_and_use_work_for_opencode_history() {
             .await
             .resume_for_agent("oc_1", AgentKind::Opencode, &cwd_text),
         Some("ses_a")
+    );
+    let use_button = page_buttons
+        .iter()
+        .find(|button| button.label.contains("ses_a"))
+        .expect("restore button for ses_a");
+    let use_action = CardActionEvent {
+        operator: CardActionOperator::default(),
+        action: CardActionPayload {
+            value: use_button.value.clone(),
+            form_value: None,
+            raw: json!({}),
+        },
+        card_context: Some(CardActionContext {
+            open_chat_id: Some("oc_1".into()),
+            ..CardActionContext::default()
+        }),
+        raw: json!({}),
+    };
+    assert!(
+        bridge
+            .core
+            .followup_card_for_resume_callback(&use_action)
+            .await
+            .is_some(),
+        "resume callback ack must carry confirmation card"
     );
 }
 

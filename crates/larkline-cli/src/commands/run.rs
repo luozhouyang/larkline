@@ -297,10 +297,19 @@ async fn dispatch_channel_event(
             if let Some(status) = status.as_deref() {
                 tracing::info!(%status, "card action handled");
             }
-            let followup = runtime
+            let followup = match runtime
                 .core
                 .followup_card_for_wizard_callback(&action)
-                .await;
+                .await
+            {
+                Some(card) => Some(card),
+                None => {
+                    runtime
+                        .core
+                        .followup_card_for_resume_callback(&action)
+                        .await
+                }
+            };
             card_action_response(status, followup)
                 .to_websocket_ack()
                 .unwrap_or_else(|error| {

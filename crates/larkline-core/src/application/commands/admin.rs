@@ -915,13 +915,14 @@ fn resume_buttons(
     bridge: &Arc<CoreRuntime>,
     scope: &str,
     page: usize,
+    limit: usize,
     has_next: bool,
     session_ids: &[String],
     query: Option<&str>,
 ) -> Vec<crate::application::presentation::cards::PanelCardButton> {
     use crate::application::presentation::cards::PanelCardButton;
     let page_extra = |page: usize| {
-        let mut value = serde_json::json!({ "page": page, "limit": 5 });
+        let mut value = serde_json::json!({ "page": page, "limit": limit });
         if let Some(query) = query.filter(|query| !query.trim().is_empty()) {
             value["query"] = serde_json::Value::String(query.trim().to_string());
         }
@@ -942,7 +943,7 @@ fn resume_buttons(
             "default",
         ));
     }
-    for session_id in session_ids.iter().take(5) {
+    for session_id in session_ids.iter().take(limit) {
         let label = if session_id.chars().count() > 12 {
             format!("恢复 {}…", session_id.chars().take(8).collect::<String>())
         } else {
@@ -1101,9 +1102,18 @@ pub(super) async fn build_resume_page_filtered(
         }
     }
     let has_next = page.saturating_mul(limit) < total;
-    let buttons = resume_buttons(bridge, scope, page, has_next, &page_session_ids, query);
+    let total_pages = if total == 0 { 1 } else { total.div_ceil(limit) };
+    let buttons = resume_buttons(
+        bridge,
+        scope,
+        page,
+        limit,
+        has_next,
+        &page_session_ids,
+        query,
+    );
     lines.push(format!(
-        "第 {page} 页；用 `/resume page {}` 翻页，或点击按钮恢复会话。",
+        "第 {page}/{total_pages} 页；用 `/resume page {}` 翻页，或点击按钮恢复会话。",
         page + 1
     ));
     (lines.join("\n"), buttons)
@@ -1112,13 +1122,9 @@ pub(super) async fn build_resume_page_filtered(
 fn resume_list_outcome(
     bridge: &Arc<CoreRuntime>,
     reply: String,
-    private_chat: bool,
     buttons: Vec<crate::application::presentation::cards::PanelCardButton>,
     locale: larkline_i18n::DisplayLocale,
 ) -> CommandOutcome {
-    if !private_chat {
-        return CommandOutcome::reply(reply);
-    }
     let card = render_resume_card(bridge, &reply, &buttons, locale);
     CommandOutcome::reply(reply).with_card(card)
 }
@@ -1140,15 +1146,9 @@ async fn list_resume_filtered(
     query: Option<&str>,
 ) -> CommandOutcome {
     let scope = scope_key(message);
-    let private_chat = message.chat_type == ChatType::P2p;
-    if !private_chat {
-        return CommandOutcome::reply(
-            "群聊中不展示历史会话详情。请私聊 bot 使用 `/resume` 查看和选择历史会话。",
-        );
-    }
     let locale = bridge.display_locale_for_scope(&scope).await;
     let (reply, buttons) = build_resume_page_filtered(bridge, &scope, limit, page, query).await;
-    resume_list_outcome(bridge, reply, private_chat, buttons, locale)
+    resume_list_outcome(bridge, reply, buttons, locale)
 }
 
 pub(crate) async fn handle_resume_card_action(
@@ -1156,7 +1156,7 @@ pub(crate) async fn handle_resume_card_action(
     scope: &str,
     action: &str,
     value: &serde_json::Map<String, serde_json::Value>,
-    card_context: Option<&crate::domain::action::CardActionContext>,
+    _card_context: Option<&crate::domain::action::CardActionContext>,
 ) -> Option<String> {
     match action {
         "resume_page" => {
@@ -1165,39 +1165,6 @@ pub(crate) async fn handle_resume_card_action(
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(1)
                 .max(1) as usize;
-            let limit = value
-                .get("limit")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(5)
-                .clamp(1, 20) as usize;
-            let query = value.get("query").and_then(serde_json::Value::as_str);
-            let locale = bridge.display_locale_for_scope(scope).await;
-            let (reply, buttons) =
-                build_resume_page_filtered(bridge, scope, limit, page, query).await;
-            let card = render_resume_card(bridge, &reply, &buttons, locale);
-            let updated = if let Some(message_id) = card_context
-                .and_then(|context| context.open_message_id.as_deref())
-                .filter(|id| !id.is_empty())
-            {
-                bridge
-                    .transport
-                    .update_card_message(message_id, &card)
-                    .await
-                    .is_ok()
-            } else {
-                false
-            };
-            if !updated {
-                let chat_id = scope.split(':').next().unwrap_or(scope);
-                let _ = crate::application::reply::send_card(
-                    &*bridge.transport,
-                    scope,
-                    chat_id,
-                    None,
-                    &card,
-                )
-                .await;
-            }
             Some(format!("已加载第 {page} 页"))
         }
         "resume_use" => {
@@ -1210,6 +1177,92 @@ pub(crate) async fn handle_resume_card_action(
             }
         }
         _ => None,
+    }
+}
+
+impl CoreRuntime {
+    /// Follow-up card for `/resume` pagination and selection callbacks.
+    /// The CLI includes this card in the Feishu callback ACK so the list updates
+    /// reliably in both private chats and groups.
+    pub async fn followup_card_for_resume_callback(
+        self: &Arc<Self>,
+        action: &crate::domain::action::CardActionEvent,
+    ) -> Option<crate::domain::card::RenderedCard> {
+        let value = action.action.value.as_object()?;
+        if value
+            .get(crate::ports::callback::BRIDGE_CALLBACK_MARKER)
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+        {
+            return None;
+        }
+        let action_name = value.get("action").and_then(serde_json::Value::as_str)?;
+        if action_name != "resume_page" && action_name != "resume_use" {
+            return None;
+        }
+        let scope = value.get("scope").and_then(serde_json::Value::as_str)?;
+        if let Some(clicked_chat) = action
+            .card_context
+            .as_ref()
+            .and_then(|context| context.open_chat_id.as_deref())
+            .filter(|chat| !chat.is_empty())
+            && !crate::application::run::scope_belongs_to_chat(scope, clicked_chat)
+        {
+            return None;
+        }
+        let token = value.get("token").and_then(serde_json::Value::as_str)?;
+        if !self.tokens.verify(scope, action_name, token) {
+            return None;
+        }
+        let locale = self.display_locale_for_scope(scope).await;
+        match action_name {
+            "resume_page" => {
+                let page = value
+                    .get("page")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(1)
+                    .max(1) as usize;
+                let limit = value
+                    .get("limit")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(5)
+                    .clamp(1, 20) as usize;
+                let query = value.get("query").and_then(serde_json::Value::as_str);
+                let (reply, buttons) =
+                    build_resume_page_filtered(self, scope, limit, page, query).await;
+                Some(render_resume_card(self, &reply, &buttons, locale))
+            }
+            "resume_use" => {
+                let session_id = normalize_session_id(
+                    value
+                        .get("session_id")
+                        .and_then(serde_json::Value::as_str)?,
+                )
+                .ok()?;
+                let effective = self.resolve_effective_settings(scope, false).await;
+                let cwd = effective.cwd.to_string_lossy().into_owned();
+                let bound = self
+                    .sessions
+                    .raw(scope)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|entry| {
+                        entry
+                            .resume_for_agent(effective.agent, &cwd)
+                            .map(str::to_string)
+                    });
+                if bound.as_deref() != Some(session_id.as_str()) {
+                    return None;
+                }
+                let reply = format!(
+                    "✅ 已恢复会话\n\n会话：`{session_id}`\nAgent：{}\n目录：`{cwd}`\n\n请继续发送下一条消息。",
+                    effective.agent.display_name()
+                );
+                Some(render_resume_card(self, &reply, &[], locale))
+            }
+            _ => None,
+        }
     }
 }
 
