@@ -13,6 +13,7 @@ pub mod owner;
 pub mod platform;
 pub mod repositories;
 pub mod task;
+pub mod time;
 pub mod workspace;
 
 pub use agent::{

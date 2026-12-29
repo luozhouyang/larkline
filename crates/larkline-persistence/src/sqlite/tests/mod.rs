@@ -184,7 +184,7 @@ impl ProviderTurnInspector for MapInspector {
 
 struct FixedClock(i64);
 
-impl larkline_kernel::ports::Clock for FixedClock {
+impl larkline_contract::ports::time::Clock for FixedClock {
     fn now_ms(&self) -> i64 {
         self.0
     }

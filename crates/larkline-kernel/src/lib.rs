@@ -1,5 +1,4 @@
-//! Shared pure kernel types and runtime ports.
+//! Shared pure kernel types.
 
 pub mod config;
 pub mod domain;
-pub mod ports;

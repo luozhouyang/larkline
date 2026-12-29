@@ -215,7 +215,7 @@ async fn recovery_blocks_replay_when_terminal_event_written_before_finalization(
         Arc::new(store.clone()),
         Arc::new(store.clone()),
         Arc::new(UnknownProviderInspector),
-        Arc::new(larkline_kernel::ports::SystemClock),
+        Arc::new(larkline_contract::ports::time::SystemClock),
     )
     .with_events(Arc::new(store.clone()));
     let report = manager.recover().await.unwrap();
@@ -287,7 +287,7 @@ async fn recovery_reconstructs_completed_terminal_crash_window_atomically() {
         Arc::new(store.clone()),
         Arc::new(store.clone()),
         Arc::new(UnknownProviderInspector),
-        Arc::new(larkline_kernel::ports::SystemClock),
+        Arc::new(larkline_contract::ports::time::SystemClock),
     )
     .with_events(Arc::new(store.clone()))
     .with_policy(larkline_kernel::config::RecoveryPolicy::Reconcile)
@@ -382,7 +382,7 @@ async fn recovery_reconciles_failed_and_cancelled_terminal_events_without_replay
         Arc::new(store.clone()),
         Arc::new(store.clone()),
         Arc::new(UnknownProviderInspector),
-        Arc::new(larkline_kernel::ports::SystemClock),
+        Arc::new(larkline_contract::ports::time::SystemClock),
     )
     .with_events(Arc::new(store.clone()))
     .with_policy(larkline_kernel::config::RecoveryPolicy::Reconcile);
@@ -507,7 +507,7 @@ async fn recovery_reconstructs_deterministic_final_reply_from_origin_and_events(
         Arc::new(store.clone()),
         Arc::new(store.clone()),
         Arc::new(UnknownProviderInspector),
-        Arc::new(larkline_kernel::ports::SystemClock),
+        Arc::new(larkline_contract::ports::time::SystemClock),
     )
     .with_events(Arc::new(store.clone()))
     .with_policy(larkline_kernel::config::RecoveryPolicy::Reconcile)

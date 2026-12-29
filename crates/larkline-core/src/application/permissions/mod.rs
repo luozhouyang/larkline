@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
+use larkline_contract::ports::time::{Clock, SystemClock};
 use larkline_kernel::domain::interaction::{
     InteractionPayload, InteractionResponse, InteractionStatus, PendingInteraction,
     PermissionDecision, PermissionKind, PermissionOption, PermissionRequest, QuestionRequest,
@@ -35,7 +36,6 @@ use larkline_kernel::domain::permission::PermissionOptionKind;
 use larkline_kernel::domain::{
     AgentSessionRecordId, InteractionId, ProviderId, SessionId, TurnId, TurnStatus,
 };
-use larkline_kernel::ports::{Clock, SystemClock};
 
 use larkline_contract::ports::durable::{
     DurableTransactionPort, InteractionRepository, TurnTransition,

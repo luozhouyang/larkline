@@ -64,7 +64,7 @@ async fn recovery_prefers_persisted_snapshot_for_card_and_records_structured_rea
         Arc::new(store.clone()),
         Arc::new(store.clone()),
         Arc::new(UnknownProviderInspector),
-        Arc::new(larkline_kernel::ports::SystemClock),
+        Arc::new(larkline_contract::ports::time::SystemClock),
     )
     .with_events(Arc::new(store.clone()))
     .with_policy(larkline_kernel::config::RecoveryPolicy::Reconcile)
@@ -197,7 +197,7 @@ async fn recovery_rejects_corrupt_snapshot_and_accepts_valid_card_update_snapsho
         Arc::new(store.clone()),
         Arc::new(store.clone()),
         Arc::new(UnknownProviderInspector),
-        Arc::new(larkline_kernel::ports::SystemClock),
+        Arc::new(larkline_contract::ports::time::SystemClock),
     )
     .with_events(Arc::new(store.clone()))
     .with_policy(larkline_kernel::config::RecoveryPolicy::Reconcile)

@@ -29,13 +29,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
+use larkline_contract::ports::time::Clock;
 use larkline_kernel::config::RecoveryPolicy;
 use larkline_kernel::domain::agent_event::AgentEvent;
 use larkline_kernel::domain::{
     AgentError, AgentErrorKind, AgentSession, AgentSessionStatus, InteractionResponse,
     InteractionStatus, SessionId, TurnStatus,
 };
-use larkline_kernel::ports::Clock;
 
 use crate::application::permissions::{expiry_response_for, interaction_deadline};
 use larkline_contract::model::durable::{

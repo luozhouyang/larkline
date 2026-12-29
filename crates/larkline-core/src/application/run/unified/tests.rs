@@ -1060,7 +1060,7 @@ async fn unified_runtime_store_recovery_marks_inflight_unknown_without_replay() 
         outbox,
         agent_sessions,
         Arc::new(UnknownProviderInspector),
-        Arc::new(larkline_kernel::ports::SystemClock),
+        Arc::new(larkline_contract::ports::time::SystemClock),
     );
     let report = recovery.recover().await.unwrap();
     assert_eq!(report.unknown_turns, 1);

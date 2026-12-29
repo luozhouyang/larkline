@@ -103,6 +103,20 @@ fn kernel_stays_pure() {
 }
 
 #[test]
+fn ports_belong_to_contract_not_kernel() {
+    assert!(
+        !crate_dir("larkline-kernel").join("src/ports").exists(),
+        "kernel must stay free of adapter/infrastructure ports"
+    );
+    assert!(
+        crate_dir("larkline-contract")
+            .join("src/ports/time.rs")
+            .exists(),
+        "time port must live in larkline-contract"
+    );
+}
+
+#[test]
 fn core_application_module_exists() {
     assert!(
         crate_dir("larkline-core")

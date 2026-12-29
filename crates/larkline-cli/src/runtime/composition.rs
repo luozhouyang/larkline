@@ -273,7 +273,7 @@ impl Runtime {
             outbox,
             agent_sessions,
             inspector,
-            Arc::new(larkline_kernel::ports::SystemClock),
+            Arc::new(larkline_contract::ports::time::SystemClock),
         )
         .with_events(events)
         .with_policy(policy)

@@ -32,7 +32,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 
-use larkline_kernel::ports::{Clock, SystemClock};
+use larkline_contract::ports::time::{Clock, SystemClock};
 
 use crate::application::metrics::RuntimeMetrics;
 use larkline_contract::model::durable::OutboxEntry;
