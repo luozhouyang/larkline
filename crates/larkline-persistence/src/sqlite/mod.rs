@@ -47,7 +47,10 @@ pub use legacy::{
     LegacyImportPlan, LegacyImportReport, LegacyImportValidation, import_legacy_state,
     plan_legacy_import, validate_legacy_import,
 };
-pub use repositories::{InteractionOperation, OutboxOperation, ProfileRecord, StoreDiagnostics};
+pub use repositories::{
+    AuditedInteractionResolution, InteractionOperation, OutboxOperation, ProfileRecord,
+    StoreDiagnostics,
+};
 pub use schema::{
     CURRENT_SCHEMA_VERSION, REQUIRED_TABLES, SchemaValidation, validate as validate_connection,
 };

@@ -262,18 +262,30 @@ struct ResolvedNewSession {
     effort: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn persistence_failure_message(
+struct PersistenceFailure<'a> {
     locale: larkline_i18n::Localizer,
-    resolved: &ResolvedNewSession,
-    chat_id: &str,
-    failed_detail: &str,
+    resolved: &'a ResolvedNewSession,
+    chat_id: &'a str,
+    failed_detail: &'a str,
     project_expected: bool,
-    preexisting: &[PersistedPart],
-    written: &[PersistedPart],
-    rollback_notes: &[String],
-    skipped_notes: &[String],
-) -> String {
+    preexisting: &'a [PersistedPart],
+    written: &'a [PersistedPart],
+    rollback_notes: &'a [String],
+    skipped_notes: &'a [String],
+}
+
+fn persistence_failure_message(failure: PersistenceFailure<'_>) -> String {
+    let PersistenceFailure {
+        locale,
+        resolved,
+        chat_id,
+        failed_detail,
+        project_expected,
+        preexisting,
+        written,
+        rollback_notes,
+        skipped_notes,
+    } = failure;
     let mut saved: Vec<PersistedPart> = Vec::new();
     for part in preexisting.iter().chain(written.iter()) {
         if !saved.contains(part) {
@@ -1120,17 +1132,17 @@ impl CoreRuntime {
         let mut rollback_notes: Vec<String> = Vec::new();
         let mut skipped_notes: Vec<String> = Vec::new();
         if chat_id.is_empty() {
-            return Err(persistence_failure_message(
+            return Err(persistence_failure_message(PersistenceFailure {
                 locale,
                 resolved,
                 chat_id,
-                &locale.t("commands.session.new.chat_id_empty", &[]),
+                failed_detail: &locale.t("commands.session.new.chat_id_empty", &[]),
                 project_expected,
-                &preexisting,
-                &written,
-                &rollback_notes,
-                &skipped_notes,
-            ));
+                preexisting: &preexisting,
+                written: &written,
+                rollback_notes: &rollback_notes,
+                skipped_notes: &skipped_notes,
+            }));
         }
         let now = now_millis();
         let cwd_text = resolved.project.canonical.to_string_lossy().to_string();
@@ -1178,21 +1190,21 @@ impl CoreRuntime {
                                 "failed to clear in-memory project after write failure"
                             );
                         }
-                        return Err(persistence_failure_message(
+                        return Err(persistence_failure_message(PersistenceFailure {
                             locale,
                             resolved,
                             chat_id,
-                            &larkline_i18n::tr!(
+                            failed_detail: &larkline_i18n::tr!(
                                 locale,
                                 "commands.session.new.write_project_record_failed",
                                 error = error
                             ),
                             project_expected,
-                            &preexisting,
-                            &written,
-                            &rollback_notes,
-                            &skipped_notes,
-                        ));
+                            preexisting: &preexisting,
+                            written: &written,
+                            rollback_notes: &rollback_notes,
+                            skipped_notes: &skipped_notes,
+                        }));
                     }
                     written.push(PersistedPart::ProjectRecord);
                 }
@@ -1229,21 +1241,21 @@ impl CoreRuntime {
                 &mut rollback_notes,
             )
             .await;
-            return Err(persistence_failure_message(
+            return Err(persistence_failure_message(PersistenceFailure {
                 locale,
                 resolved,
                 chat_id,
-                &larkline_i18n::tr!(
+                failed_detail: &larkline_i18n::tr!(
                     locale,
                     "commands.session.new.write_scope_settings_failed",
                     error = error
                 ),
                 project_expected,
-                &preexisting,
-                &written,
-                &rollback_notes,
-                &skipped_notes,
-            ));
+                preexisting: &preexisting,
+                written: &written,
+                rollback_notes: &rollback_notes,
+                skipped_notes: &skipped_notes,
+            }));
         }
         written.push(PersistedPart::ScopeSettings);
 
@@ -1283,21 +1295,21 @@ impl CoreRuntime {
                 &mut rollback_notes,
             )
             .await;
-            return Err(persistence_failure_message(
+            return Err(persistence_failure_message(PersistenceFailure {
                 locale,
                 resolved,
                 chat_id,
-                &larkline_i18n::tr!(
+                failed_detail: &larkline_i18n::tr!(
                     locale,
                     "commands.session.new.write_workspace_failed",
                     error = error
                 ),
                 project_expected,
-                &preexisting,
-                &written,
-                &rollback_notes,
-                &skipped_notes,
-            ));
+                preexisting: &preexisting,
+                written: &written,
+                rollback_notes: &rollback_notes,
+                skipped_notes: &skipped_notes,
+            }));
         }
         written.push(PersistedPart::Workspace);
         Ok(())

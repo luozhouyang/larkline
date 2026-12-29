@@ -49,6 +49,10 @@ use larkline_kernel::domain::{
 };
 
 mod cards;
+
+use cards::{
+    ConversationCardContext, FinalReplyPayload, FinalizeConversation, RefreshConversationCard,
+};
 pub mod cot;
 mod headless;
 mod interactions;
@@ -133,15 +137,15 @@ impl CoreRuntime {
         };
         let mut durable_run = match self
             .durable
-            .begin_run_with_origin(
-                &scope,
-                agent,
-                described.transport,
-                cwd.clone(),
-                &idempotency_key,
-                self.approval_timeout,
-                Some(origin),
-            )
+            .begin_run_with_origin(crate::durable::BeginRunRequest {
+                scope: &scope,
+                provider: agent,
+                transport: described.transport,
+                cwd: cwd.clone(),
+                idempotency_key: &idempotency_key,
+                interaction_timeout: self.approval_timeout,
+                origin: Some(origin),
+            })
             .await?
         {
             BeginRun::Duplicate(turn) => {
@@ -211,15 +215,15 @@ impl CoreRuntime {
             card_format.map(|_| tokio::time::Instant::from_std(started + self.card_safe_age));
         if let Some(format) = card_format {
             let card = self
-                .conversation_card(
-                    &profile,
-                    &view,
+                .conversation_card(ConversationCardContext {
+                    profile: &profile,
+                    view: &view,
                     format,
-                    &scope,
+                    scope: &scope,
                     started,
-                    Some((&scope, &self.tokens.sign(&scope, "stop"))),
-                    false,
-                )
+                    stop: Some((&scope, &self.tokens.sign(&scope, "stop"))),
+                    paused: false,
+                })
                 .await;
             match reply::start_streaming_card(
                 &*self.transport,
@@ -321,21 +325,21 @@ impl CoreRuntime {
                             )
                             .await;
                             let _ = self
-                                .finalize_conversation(
-                                    &scope,
-                                    &chat_id,
-                                    &mut streaming,
-                                    message_id.as_deref(),
-                                    Some(&last_message_id),
-                                    &view,
+                                .finalize_conversation(FinalizeConversation {
+                                    scope: &scope,
+                                    chat_id: &chat_id,
+                                    streaming: &mut streaming,
+                                    message_id: message_id.as_deref(),
+                                    source_message_id: Some(&last_message_id),
+                                    view: &view,
                                     reply_mode,
                                     started,
                                     paused,
                                     agent,
-                                    Some(&mut durable_run),
-                                    crate::durable::failure_turn_status(&error),
-                                    Some(&error),
-                                )
+                                    durable_run: Some(&mut durable_run),
+                                    terminal_status: crate::durable::failure_turn_status(&error),
+                                    terminal_error: Some(&error),
+                                })
                                 .await;
                             return Err(error.into());
                         }
@@ -351,21 +355,21 @@ impl CoreRuntime {
                     )
                     .await;
                     let _ = self
-                        .finalize_conversation(
-                            &scope,
-                            &chat_id,
-                            &mut streaming,
-                            message_id.as_deref(),
-                            Some(&last_message_id),
-                            &view,
+                        .finalize_conversation(FinalizeConversation {
+                            scope: &scope,
+                            chat_id: &chat_id,
+                            streaming: &mut streaming,
+                            message_id: message_id.as_deref(),
+                            source_message_id: Some(&last_message_id),
+                            view: &view,
                             reply_mode,
                             started,
                             paused,
                             agent,
-                            Some(&mut durable_run),
-                            crate::durable::failure_turn_status(&error),
-                            Some(&error),
-                        )
+                            durable_run: Some(&mut durable_run),
+                            terminal_status: crate::durable::failure_turn_status(&error),
+                            terminal_error: Some(&error),
+                        })
                         .await;
                     return Err(error.into());
                 }
@@ -396,21 +400,21 @@ impl CoreRuntime {
                     )
                     .await;
                     let _ = self
-                        .finalize_conversation(
-                            &scope,
-                            &chat_id,
-                            &mut streaming,
-                            message_id.as_deref(),
-                            Some(&last_message_id),
-                            &view,
+                        .finalize_conversation(FinalizeConversation {
+                            scope: &scope,
+                            chat_id: &chat_id,
+                            streaming: &mut streaming,
+                            message_id: message_id.as_deref(),
+                            source_message_id: Some(&last_message_id),
+                            view: &view,
                             reply_mode,
                             started,
                             paused,
                             agent,
-                            Some(&mut durable_run),
-                            crate::durable::failure_turn_status(&error),
-                            Some(&error),
-                        )
+                            durable_run: Some(&mut durable_run),
+                            terminal_status: crate::durable::failure_turn_status(&error),
+                            terminal_error: Some(&error),
+                        })
                         .await;
                     return Err(error.into());
                 }
@@ -446,21 +450,21 @@ impl CoreRuntime {
             self.finish_failed_run(&mut durable_run, &mut view, error.clone(), agent, locale)
                 .await;
             let _ = self
-                .finalize_conversation(
-                    &scope,
-                    &chat_id,
-                    &mut streaming,
-                    message_id.as_deref(),
-                    Some(&last_message_id),
-                    &view,
+                .finalize_conversation(FinalizeConversation {
+                    scope: &scope,
+                    chat_id: &chat_id,
+                    streaming: &mut streaming,
+                    message_id: message_id.as_deref(),
+                    source_message_id: Some(&last_message_id),
+                    view: &view,
                     reply_mode,
                     started,
                     paused,
                     agent,
-                    Some(&mut durable_run),
-                    crate::durable::failure_turn_status(&error),
-                    Some(&error),
-                )
+                    durable_run: Some(&mut durable_run),
+                    terminal_status: crate::durable::failure_turn_status(&error),
+                    terminal_error: Some(&error),
+                })
                 .await;
             return Err(error.into());
         }
@@ -484,7 +488,7 @@ impl CoreRuntime {
                 _ = wait_until_optional(pause_at) => RunTick::PauseElapsed,
                 _ = wait_until_optional(deadline) => RunTick::TimedOut,
                 event = event_rx.recv() => match event {
-                    Some(event) => RunTick::Event(event),
+                    Some(event) => RunTick::Event(Box::new(event)),
                     None => RunTick::Closed,
                 },
             };
@@ -555,9 +559,15 @@ impl CoreRuntime {
                             let stop = (!view.status.is_terminal())
                                 .then_some((scope.as_str(), stop_token.as_str()));
                             let card = self
-                                .conversation_card(
-                                    &profile, &view, format, &scope, started, stop, false,
-                                )
+                                .conversation_card(ConversationCardContext {
+                                    profile: &profile,
+                                    view: &view,
+                                    format,
+                                    scope: &scope,
+                                    started,
+                                    stop,
+                                    paused: false,
+                                })
                                 .await;
                             let _ = reply::send_card(
                                 &*self.transport,
@@ -581,6 +591,7 @@ impl CoreRuntime {
                     break;
                 }
                 RunTick::Event(envelope) => {
+                    let envelope = *envelope;
                     if envelope.agent_session_id != session.agent_session_id {
                         continue;
                     }
@@ -593,17 +604,17 @@ impl CoreRuntime {
                     let record_result = if deferred_terminal {
                         let _ = view.apply(&envelope);
                         let snapshot = self
-                            .build_final_reply_payload(
-                                &profile,
-                                &scope,
-                                &chat_id,
-                                &last_message_id,
-                                message_id.as_deref(),
-                                &view,
+                            .build_final_reply_payload(FinalReplyPayload {
+                                profile: &profile,
+                                scope: &scope,
+                                chat_id: &chat_id,
+                                source_message_id: &last_message_id,
+                                message_id: message_id.as_deref(),
+                                view: &view,
                                 reply_mode,
                                 started,
                                 paused,
-                            )
+                            })
                             .await;
                         if let Err(error) = durable_run.save_final_reply(&snapshot).await {
                             tracing::warn!(%error, "cannot persist final reply snapshot");
@@ -701,16 +712,16 @@ impl CoreRuntime {
                         && last_update.elapsed() >= CARD_UPDATE_INTERVAL
                         && !view.status.is_terminal()
                     {
-                        self.refresh_conversation_card(
-                            &scope,
-                            &mut streaming,
-                            message_id.as_deref(),
-                            &profile,
-                            &view,
+                        self.refresh_conversation_card(RefreshConversationCard {
+                            scope: &scope,
+                            streaming: &mut streaming,
+                            message_id: message_id.as_deref(),
+                            profile: &profile,
+                            view: &view,
                             format,
                             started,
-                            Some((&scope, &self.tokens.sign(&scope, "stop"))),
-                        )
+                            stop: Some((&scope, &self.tokens.sign(&scope, "stop"))),
+                        })
                         .await;
                         last_update = Instant::now();
                     }
@@ -790,21 +801,21 @@ impl CoreRuntime {
         if cot_path {
             final_view = answer_only_view(&final_view);
         }
-        self.finalize_conversation(
-            &scope,
-            &chat_id,
-            &mut streaming,
-            message_id.as_deref(),
-            Some(&last_message_id),
-            &final_view,
+        self.finalize_conversation(FinalizeConversation {
+            scope: &scope,
+            chat_id: &chat_id,
+            streaming: &mut streaming,
+            message_id: message_id.as_deref(),
+            source_message_id: Some(&last_message_id),
+            view: &final_view,
             reply_mode,
             started,
             paused,
             agent,
-            Some(&mut durable_run),
-            final_status,
-            final_error.as_ref(),
-        )
+            durable_run: Some(&mut durable_run),
+            terminal_status: final_status,
+            terminal_error: final_error.as_ref(),
+        })
         .await;
         Ok(())
     }
@@ -945,9 +956,8 @@ impl larkline_contract::ports::agent_driver::AgentEventSink for ChannelEventSink
     }
 }
 
-#[allow(clippy::large_enum_variant)]
 enum RunTick {
-    Event(AgentEventEnvelope),
+    Event(Box<AgentEventEnvelope>),
     Closed,
     Interrupted,
     PauseElapsed,

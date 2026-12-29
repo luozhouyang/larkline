@@ -117,28 +117,28 @@ impl<'a> SettingsSources<'a> {
 
         let scope_model = scope_entry.and_then(|settings| settings.model.as_deref());
         let scope_effort = scope_entry.and_then(|settings| settings.effort.as_deref());
-        let model = pick_option(
-            scope_model,
-            self.profile.default_model(),
-            caps,
-            validate_options,
-            true,
+        let model = pick_option(PickOption {
+            scope_value: scope_model,
+            profile_value: self.profile.default_model(),
+            capabilities: caps,
+            validate: validate_options,
+            is_model: true,
             locale,
-            "settings.label.model",
+            label_key: "settings.label.model",
             agent,
-            &mut notices,
-        );
-        let effort = pick_option(
-            scope_effort,
-            self.profile.default_effort(),
-            caps,
-            validate_options,
-            false,
+            notices: &mut notices,
+        });
+        let effort = pick_option(PickOption {
+            scope_value: scope_effort,
+            profile_value: self.profile.default_effort(),
+            capabilities: caps,
+            validate: validate_options,
+            is_model: false,
             locale,
-            "settings.label.effort",
+            label_key: "settings.label.effort",
             agent,
-            &mut notices,
-        );
+            notices: &mut notices,
+        });
 
         EffectiveSessionSettings {
             project_name,
@@ -284,18 +284,30 @@ fn usable_path(path: &Path) -> Option<PathBuf> {
     parse_cwd_candidate(raw)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn pick_option(
-    scope_value: Option<&str>,
-    profile_value: Option<&str>,
-    capabilities: Option<&AgentCapabilities>,
+struct PickOption<'a> {
+    scope_value: Option<&'a str>,
+    profile_value: Option<&'a str>,
+    capabilities: Option<&'a AgentCapabilities>,
     validate: bool,
     is_model: bool,
     locale: Localizer,
-    label_key: &str,
+    label_key: &'a str,
     agent: AgentKind,
-    notices: &mut Vec<String>,
-) -> Option<String> {
+    notices: &'a mut Vec<String>,
+}
+
+fn pick_option(context: PickOption<'_>) -> Option<String> {
+    let PickOption {
+        scope_value,
+        profile_value,
+        capabilities,
+        validate,
+        is_model,
+        locale,
+        label_key,
+        agent,
+        notices,
+    } = context;
     if let Some(raw) = scope_value {
         {
             let value = normalize_selection_value(raw)?;

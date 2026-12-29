@@ -51,6 +51,7 @@ mod events;
 mod interactions;
 mod maintenance_port;
 mod ops;
+pub use ops::AuditedInteractionResolution;
 mod outbox;
 mod records;
 mod tasks;

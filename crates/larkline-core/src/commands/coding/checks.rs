@@ -102,18 +102,30 @@ fn tool_stop_button(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_tool_card(
-    cards: &Arc<dyn larkline_contract::ports::cards::CardRenderer>,
-    tokens: &Arc<dyn larkline_contract::ports::callback::CallbackTokenPort>,
-    scope: &str,
-    kind: &str,
-    display: &str,
-    status: &str,
-    body: &str,
+struct ToolCardView<'a> {
+    cards: &'a Arc<dyn larkline_contract::ports::cards::CardRenderer>,
+    tokens: &'a Arc<dyn larkline_contract::ports::callback::CallbackTokenPort>,
+    scope: &'a str,
+    kind: &'a str,
+    display: &'a str,
+    status: &'a str,
+    body: &'a str,
     running: bool,
     locale: larkline_i18n::Localizer,
-) -> larkline_kernel::domain::card::RenderedCard {
+}
+
+fn render_tool_card(view: ToolCardView<'_>) -> larkline_kernel::domain::card::RenderedCard {
+    let ToolCardView {
+        cards,
+        tokens,
+        scope,
+        kind,
+        display,
+        status,
+        body,
+        running,
+        locale,
+    } = view;
     let mut markdown = larkline_i18n::tr!(
         locale,
         "commands.coding.checks.card_header",
@@ -199,17 +211,17 @@ pub(crate) async fn handle_tool_command(
     let chat_id = message.chat_id.0.clone();
     let source = message.message_id.0.clone();
     let kind = kind.to_string();
-    let initial = render_tool_card(
-        &cards,
-        &tokens,
-        &scope,
-        &kind,
-        &display,
-        &locale.t("card.tool.running", &[]),
-        "",
-        true,
+    let initial = render_tool_card(ToolCardView {
+        cards: &cards,
+        tokens: &tokens,
+        scope: &scope,
+        kind: &kind,
+        display: &display,
+        status: &locale.t("card.tool.running", &[]),
+        body: "",
+        running: true,
         locale,
-    );
+    });
     let initial_id = crate::presentation::reply::send_card(
         &*transport,
         &scope,
@@ -245,17 +257,17 @@ pub(crate) async fn handle_tool_command(
                     "commands.coding.checks.spawn_failed",
                     error = error
                 );
-                let card = render_tool_card(
-                    &cards,
-                    &tokens,
-                    &scope_clone,
-                    &kind,
-                    &display,
-                    &locale.t("card.tool.failed", &[]),
-                    &markdown,
-                    false,
+                let card = render_tool_card(ToolCardView {
+                    cards: &cards,
+                    tokens: &tokens,
+                    scope: &scope_clone,
+                    kind: &kind,
+                    display: &display,
+                    status: &locale.t("card.tool.failed", &[]),
+                    body: &markdown,
+                    running: false,
                     locale,
-                );
+                });
                 if let Some(id) = message_id.as_deref() {
                     let _ = transport.update_card_message(id, &card).await;
                 } else {
@@ -318,17 +330,17 @@ pub(crate) async fn handle_tool_command(
                 } else {
                     locale.t("card.tool.running", &[])
                 };
-                let card = render_tool_card(
-                    &cards,
-                    &tokens,
-                    &scope_clone,
-                    &kind,
-                    &display,
-                    &status_label,
-                    &shown,
-                    status.is_none() && !timed_out,
+                let card = render_tool_card(ToolCardView {
+                    cards: &cards,
+                    tokens: &tokens,
+                    scope: &scope_clone,
+                    kind: &kind,
+                    display: &display,
+                    status: &status_label,
+                    body: &shown,
+                    running: status.is_none() && !timed_out,
                     locale,
-                );
+                });
                 if let Some(id) = message_id.as_deref() {
                     if transport.update_card_message(id, &card).await.is_err()
                         && let Ok(id) = crate::presentation::reply::send_card(
@@ -420,17 +432,17 @@ pub(crate) async fn handle_tool_command(
             .as_ref()
             .map(|status| format!("{summary_status} · {status}"))
             .unwrap_or(summary_status);
-        let card = render_tool_card(
-            &cards,
-            &tokens,
-            &scope_clone,
-            &kind,
-            &display,
-            &status_line,
-            &body,
-            false,
+        let card = render_tool_card(ToolCardView {
+            cards: &cards,
+            tokens: &tokens,
+            scope: &scope_clone,
+            kind: &kind,
+            display: &display,
+            status: &status_line,
+            body: &body,
+            running: false,
             locale,
-        );
+        });
         if let Some(id) = message_id.as_deref() {
             let _ = transport.update_card_message(id, &card).await;
         } else {

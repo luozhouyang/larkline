@@ -9,7 +9,9 @@ use larkline_contract::ports::durable::{
 };
 use larkline_core::durable::retention::DurableCleanupPolicy;
 use larkline_core::{AgentError, TurnId, TurnStatus};
-use larkline_persistence::sqlite::{SqliteStore, import_legacy_state};
+use larkline_persistence::sqlite::{
+    AuditedInteractionResolution, SqliteStore, import_legacy_state,
+};
 
 use crate::cli::{Cli, DbCommand, InteractionsCommand, OutboxCommand, TurnOutcome, TurnsCommand};
 use crate::context::AppContext;
@@ -321,15 +323,17 @@ pub async fn execute(cli: &Cli, command: &DbCommand) -> anyhow::Result<()> {
                     };
                     let result = store
                         .resolve_interaction_with_turn_transition_and_audit(
-                            &interaction_id,
-                            InteractionStatus::Cancelled,
-                            Some(operator),
-                            Some(&response),
-                            chrono::Utc::now(),
-                            transition.as_ref(),
-                            "cancel",
-                            operator,
-                            reason,
+                            AuditedInteractionResolution {
+                                id: &interaction_id,
+                                status: InteractionStatus::Cancelled,
+                                responder_user_id: Some(operator),
+                                response: Some(&response),
+                                responded_at: chrono::Utc::now(),
+                                transition: transition.as_ref(),
+                                action: "cancel",
+                                operator,
+                                reason,
+                            },
                         )
                         .await
                         .context("cancel interaction")?;

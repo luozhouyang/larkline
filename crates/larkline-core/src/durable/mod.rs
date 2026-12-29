@@ -87,6 +87,17 @@ pub struct DurableDiagnostics {
     pub maintenance: larkline_contract::ports::durable::MaintenanceDiagnostics,
 }
 
+/// Input for starting a durable run, including optional crash-recovery origin.
+pub struct BeginRunRequest<'a> {
+    pub scope: &'a str,
+    pub provider: AgentKind,
+    pub transport: AgentTransport,
+    pub cwd: PathBuf,
+    pub idempotency_key: &'a str,
+    pub interaction_timeout: std::time::Duration,
+    pub origin: Option<larkline_contract::model::durable::TurnOrigin>,
+}
+
 impl DurableRuntime {
     pub fn new(
         turns: Arc<dyn TurnRepository>,
@@ -319,7 +330,6 @@ impl DurableRuntime {
     }
 
     /// Allocate run identifiers and durably create the session/turn records.
-    #[allow(clippy::too_many_arguments)]
     pub async fn begin_run(
         &self,
         scope: &str,
@@ -329,31 +339,33 @@ impl DurableRuntime {
         idempotency_key: &str,
         interaction_timeout: std::time::Duration,
     ) -> Result<BeginRun, RepositoryError> {
-        self.begin_run_with_origin(
+        self.begin_run_with_origin(BeginRunRequest {
             scope,
             provider,
             transport,
             cwd,
             idempotency_key,
             interaction_timeout,
-            None,
-        )
+            origin: None,
+        })
         .await
     }
 
     /// Like [`Self::begin_run`] but records origin metadata used by crash
     /// recovery to rebuild the deterministic final reply destination.
-    #[allow(clippy::too_many_arguments)]
     pub async fn begin_run_with_origin(
         &self,
-        scope: &str,
-        provider: AgentKind,
-        transport: AgentTransport,
-        cwd: PathBuf,
-        idempotency_key: &str,
-        interaction_timeout: std::time::Duration,
-        origin: Option<larkline_contract::model::durable::TurnOrigin>,
+        request: BeginRunRequest<'_>,
     ) -> Result<BeginRun, RepositoryError> {
+        let BeginRunRequest {
+            scope,
+            provider,
+            transport,
+            cwd,
+            idempotency_key,
+            interaction_timeout,
+            origin,
+        } = request;
         if let Some(existing) = self.turns.find_by_idempotency_key(idempotency_key).await? {
             return Ok(BeginRun::Duplicate(existing));
         }

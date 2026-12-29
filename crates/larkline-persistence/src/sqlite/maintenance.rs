@@ -318,7 +318,6 @@ fn delete_orphan_rows(tx: &rusqlite::Transaction<'_>) -> Result<usize, Repositor
     Ok(total)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn cleanup_before(
     conn: &Connection,
     session_cutoff: Option<DateTime<Utc>>,

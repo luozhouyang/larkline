@@ -175,16 +175,16 @@ impl AgentTaskRunner for DriverTaskExecutor {
             update_task(&tasks, &task_id, |record| {
                 record.state.status = AgentTaskStatus::Running;
             });
-            let outcome = run_task(
-                &runtime,
-                &worktrees,
-                &leases,
-                &profile_id,
-                &spec,
-                &task_cancel,
-                &tasks,
-                &task_id,
-            )
+            let outcome = run_task(RunTaskContext {
+                runtime: &runtime,
+                worktrees: &worktrees,
+                leases: &leases,
+                profile_id: &profile_id,
+                spec: &spec,
+                cancel: &task_cancel,
+                tasks: &tasks,
+                task_id: &task_id,
+            })
             .await;
             update_task(&tasks, &task_id, |record| {
                 record.cancel = None;
@@ -311,17 +311,30 @@ impl AgentEventSink for ChannelSink {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct RunTaskContext<'a> {
+    runtime: &'a Arc<dyn AgentRuntime>,
+    worktrees: &'a Arc<dyn WorktreeManager>,
+    leases: &'a Arc<WorkspaceLeaseManager>,
+    profile_id: &'a ProfileId,
+    spec: &'a AgentTaskSpec,
+    cancel: &'a Arc<tokio::sync::Notify>,
+    tasks: &'a Arc<Mutex<TaskTable>>,
+    task_id: &'a larkline_contract::ports::task::TaskId,
+}
+
 async fn run_task(
-    runtime: &Arc<dyn AgentRuntime>,
-    worktrees: &Arc<dyn WorktreeManager>,
-    leases: &Arc<WorkspaceLeaseManager>,
-    profile_id: &ProfileId,
-    spec: &AgentTaskSpec,
-    cancel: &Arc<tokio::sync::Notify>,
-    tasks: &Arc<Mutex<TaskTable>>,
-    task_id: &larkline_contract::ports::task::TaskId,
+    context: RunTaskContext<'_>,
 ) -> Result<(AgentSessionRecordId, String), TaskFailure> {
+    let RunTaskContext {
+        runtime,
+        worktrees,
+        leases,
+        profile_id,
+        spec,
+        cancel,
+        tasks,
+        task_id,
+    } = context;
     let kind = spec
         .provider_id
         .as_agent_kind()

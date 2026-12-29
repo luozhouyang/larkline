@@ -82,6 +82,19 @@ struct ResolvedChoice {
 
 /// Unified permission / question manager.
 #[derive(Clone)]
+struct InteractionAudit<'a> {
+    action: &'a str,
+    operator: Option<String>,
+    at: DateTime<Utc>,
+    original_option_id: Option<String>,
+    unified_option_id: Option<String>,
+    decision: Option<PermissionDecision>,
+    result: &'a str,
+    reason: Option<String>,
+    source: InteractionSource,
+    allow_always_scope: Option<String>,
+}
+
 pub struct PermissionManager {
     repository: Arc<dyn InteractionRepository>,
     transactions: Option<Arc<dyn DurableTransactionPort>>,
@@ -431,17 +444,18 @@ impl PermissionManager {
         let InteractionPayload::Permission(request) = interaction.payload.clone() else {
             self.audit_from_interaction(
                 &interaction,
-                "permission",
-                "rejected",
-                Some(responder_user_id.to_string()),
-                now,
-                None,
-                None,
-                None,
-                "wrong_interaction_kind",
-                Some("wrong_interaction_kind".to_string()),
-                source,
-                None,
+                InteractionAudit {
+                    action: "rejected",
+                    operator: Some(responder_user_id.to_string()),
+                    at: now,
+                    original_option_id: None,
+                    unified_option_id: None,
+                    decision: None,
+                    result: "wrong_interaction_kind",
+                    reason: Some("wrong_interaction_kind".to_string()),
+                    source,
+                    allow_always_scope: None,
+                },
             );
             return Ok(PermissionResolution::denied(
                 id.clone(),
@@ -454,17 +468,18 @@ impl PermissionManager {
         if interaction.status != InteractionStatus::Pending {
             self.audit_from_interaction(
                 &interaction,
-                "permission",
-                "rejected",
-                Some(responder_user_id.to_string()),
-                now,
-                None,
-                None,
-                None,
-                "duplicate",
-                Some("already_resolved".to_string()),
-                source,
-                None,
+                InteractionAudit {
+                    action: "rejected",
+                    operator: Some(responder_user_id.to_string()),
+                    at: now,
+                    original_option_id: None,
+                    unified_option_id: None,
+                    decision: None,
+                    result: "duplicate",
+                    reason: Some("already_resolved".to_string()),
+                    source,
+                    allow_always_scope: None,
+                },
             );
             return Ok(PermissionResolution::denied(
                 id.clone(),
@@ -492,16 +507,18 @@ impl PermissionManager {
             self.audit_from_interaction_with_context(
                 &interaction,
                 &stored,
-                "expired",
-                None,
-                now,
-                deny_option.clone(),
-                unified.clone(),
-                Some(deny_decision.clone()),
-                "expired",
-                Some("expired".to_string()),
-                InteractionSource::Timeout,
-                None,
+                InteractionAudit {
+                    action: "expired",
+                    operator: None,
+                    at: now,
+                    original_option_id: deny_option.clone(),
+                    unified_option_id: unified.clone(),
+                    decision: Some(deny_decision.clone()),
+                    result: "expired",
+                    reason: Some("expired".to_string()),
+                    source: InteractionSource::Timeout,
+                    allow_always_scope: None,
+                },
             );
             self.contexts
                 .lock()
@@ -532,16 +549,18 @@ impl PermissionManager {
             self.audit_from_interaction_with_context(
                 &interaction,
                 &stored,
-                "rejected",
-                Some(responder_user_id.to_string()),
-                now,
-                None,
-                None,
-                None,
-                "rejected",
-                Some("missing_initiator".to_string()),
-                source,
-                None,
+                InteractionAudit {
+                    action: "rejected",
+                    operator: Some(responder_user_id.to_string()),
+                    at: now,
+                    original_option_id: None,
+                    unified_option_id: None,
+                    decision: None,
+                    result: "rejected",
+                    reason: Some("missing_initiator".to_string()),
+                    source,
+                    allow_always_scope: None,
+                },
             );
             return Ok(PermissionResolution::denied(
                 id.clone(),
@@ -553,17 +572,18 @@ impl PermissionManager {
         if !self.is_authorized(&stored_ref.context, responder_user_id) {
             self.audit_from_interaction(
                 &interaction,
-                "permission",
-                "rejected",
-                Some(responder_user_id.to_string()),
-                now,
-                None,
-                None,
-                None,
-                "rejected",
-                Some("wrong_responder".to_string()),
-                source,
-                None,
+                InteractionAudit {
+                    action: "rejected",
+                    operator: Some(responder_user_id.to_string()),
+                    at: now,
+                    original_option_id: None,
+                    unified_option_id: None,
+                    decision: None,
+                    result: "rejected",
+                    reason: Some("wrong_responder".to_string()),
+                    source,
+                    allow_always_scope: None,
+                },
             );
             return Ok(PermissionResolution::denied(
                 id.clone(),
@@ -577,17 +597,18 @@ impl PermissionManager {
             Err(reason) => {
                 self.audit_from_interaction(
                     &interaction,
-                    "permission",
-                    "rejected",
-                    Some(responder_user_id.to_string()),
-                    now,
-                    None,
-                    None,
-                    Some(decision.clone()),
-                    "rejected",
-                    Some(reason.as_str().to_string()),
-                    source,
-                    None,
+                    InteractionAudit {
+                        action: "rejected",
+                        operator: Some(responder_user_id.to_string()),
+                        at: now,
+                        original_option_id: None,
+                        unified_option_id: None,
+                        decision: Some(decision.clone()),
+                        result: "rejected",
+                        reason: Some(reason.as_str().to_string()),
+                        source,
+                        allow_always_scope: None,
+                    },
                 );
                 return Ok(PermissionResolution::denied(
                     id.clone(),
@@ -620,16 +641,18 @@ impl PermissionManager {
             self.audit_from_interaction_with_context(
                 &interaction,
                 &stored,
-                "rejected",
-                Some(responder_user_id.to_string()),
-                now,
-                choice.provider_option_id.clone(),
-                choice.unified_option_id.clone(),
-                Some(choice.decision.clone()),
-                "duplicate",
-                Some("already_resolved".to_string()),
-                source,
-                choice.allow_always_scope.clone(),
+                InteractionAudit {
+                    action: "rejected",
+                    operator: Some(responder_user_id.to_string()),
+                    at: now,
+                    original_option_id: choice.provider_option_id.clone(),
+                    unified_option_id: choice.unified_option_id.clone(),
+                    decision: Some(choice.decision.clone()),
+                    result: "duplicate",
+                    reason: Some("already_resolved".to_string()),
+                    source,
+                    allow_always_scope: choice.allow_always_scope.clone(),
+                },
             );
             return Ok(PermissionResolution::denied(
                 id.clone(),
@@ -650,16 +673,18 @@ impl PermissionManager {
         self.audit_from_interaction_with_context(
             &interaction,
             &stored,
-            "resolved",
-            Some(responder_user_id.to_string()),
-            now,
-            choice.provider_option_id.clone(),
-            choice.unified_option_id.clone(),
-            Some(choice.decision.clone()),
-            &result,
-            None,
-            source,
-            choice.allow_always_scope.clone(),
+            InteractionAudit {
+                action: "resolved",
+                operator: Some(responder_user_id.to_string()),
+                at: now,
+                original_option_id: choice.provider_option_id.clone(),
+                unified_option_id: choice.unified_option_id.clone(),
+                decision: Some(choice.decision.clone()),
+                result: &result,
+                reason: None,
+                source,
+                allow_always_scope: choice.allow_always_scope.clone(),
+            },
         );
         self.contexts
             .lock()
@@ -728,17 +753,18 @@ impl PermissionManager {
         let InteractionPayload::Question(request) = interaction.payload.clone() else {
             self.audit_from_interaction(
                 &interaction,
-                "question",
-                "rejected",
-                Some(responder_user_id.to_string()),
-                now,
-                None,
-                None,
-                None,
-                "wrong_interaction_kind",
-                Some("wrong_interaction_kind".to_string()),
-                source,
-                None,
+                InteractionAudit {
+                    action: "rejected",
+                    operator: Some(responder_user_id.to_string()),
+                    at: now,
+                    original_option_id: None,
+                    unified_option_id: None,
+                    decision: None,
+                    result: "wrong_interaction_kind",
+                    reason: Some("wrong_interaction_kind".to_string()),
+                    source,
+                    allow_always_scope: None,
+                },
             );
             return Ok(QuestionResolution::denied(
                 id.clone(),
@@ -751,17 +777,18 @@ impl PermissionManager {
         if interaction.status != InteractionStatus::Pending {
             self.audit_from_interaction(
                 &interaction,
-                "question",
-                "rejected",
-                Some(responder_user_id.to_string()),
-                now,
-                None,
-                None,
-                None,
-                "duplicate",
-                Some("already_resolved".to_string()),
-                source,
-                None,
+                InteractionAudit {
+                    action: "rejected",
+                    operator: Some(responder_user_id.to_string()),
+                    at: now,
+                    original_option_id: None,
+                    unified_option_id: None,
+                    decision: None,
+                    result: "duplicate",
+                    reason: Some("already_resolved".to_string()),
+                    source,
+                    allow_always_scope: None,
+                },
             );
             return Ok(QuestionResolution::denied(
                 id.clone(),
@@ -787,16 +814,18 @@ impl PermissionManager {
             self.audit_from_interaction_with_context(
                 &interaction,
                 &stored,
-                "expired",
-                None,
-                now,
-                None,
-                None,
-                None,
-                "expired",
-                Some("expired".to_string()),
-                InteractionSource::Timeout,
-                None,
+                InteractionAudit {
+                    action: "expired",
+                    operator: None,
+                    at: now,
+                    original_option_id: None,
+                    unified_option_id: None,
+                    decision: None,
+                    result: "expired",
+                    reason: Some("expired".to_string()),
+                    source: InteractionSource::Timeout,
+                    allow_always_scope: None,
+                },
             );
             self.contexts
                 .lock()
@@ -823,16 +852,18 @@ impl PermissionManager {
             self.audit_from_interaction_with_context(
                 &interaction,
                 &stored,
-                "rejected",
-                Some(responder_user_id.to_string()),
-                now,
-                None,
-                None,
-                None,
-                "rejected",
-                Some("missing_initiator".to_string()),
-                source,
-                None,
+                InteractionAudit {
+                    action: "rejected",
+                    operator: Some(responder_user_id.to_string()),
+                    at: now,
+                    original_option_id: None,
+                    unified_option_id: None,
+                    decision: None,
+                    result: "rejected",
+                    reason: Some("missing_initiator".to_string()),
+                    source,
+                    allow_always_scope: None,
+                },
             );
             return Ok(QuestionResolution::denied(
                 id.clone(),
@@ -844,17 +875,18 @@ impl PermissionManager {
         if !self.is_authorized(&stored_ref.context, responder_user_id) {
             self.audit_from_interaction(
                 &interaction,
-                "question",
-                "rejected",
-                Some(responder_user_id.to_string()),
-                now,
-                None,
-                None,
-                None,
-                "rejected",
-                Some("wrong_responder".to_string()),
-                source,
-                None,
+                InteractionAudit {
+                    action: "rejected",
+                    operator: Some(responder_user_id.to_string()),
+                    at: now,
+                    original_option_id: None,
+                    unified_option_id: None,
+                    decision: None,
+                    result: "rejected",
+                    reason: Some("wrong_responder".to_string()),
+                    source,
+                    allow_always_scope: None,
+                },
             );
             return Ok(QuestionResolution::denied(
                 id.clone(),
@@ -866,17 +898,18 @@ impl PermissionManager {
         if let Err(reason) = validate_question_response(&request, &response) {
             self.audit_from_interaction(
                 &interaction,
-                "question",
-                "rejected",
-                Some(responder_user_id.to_string()),
-                now,
-                None,
-                None,
-                None,
-                "rejected",
-                Some(reason.as_str().to_string()),
-                source,
-                None,
+                InteractionAudit {
+                    action: "rejected",
+                    operator: Some(responder_user_id.to_string()),
+                    at: now,
+                    original_option_id: None,
+                    unified_option_id: None,
+                    decision: None,
+                    result: "rejected",
+                    reason: Some(reason.as_str().to_string()),
+                    source,
+                    allow_always_scope: None,
+                },
             );
             return Ok(QuestionResolution::denied(
                 id.clone(),
@@ -905,16 +938,18 @@ impl PermissionManager {
             self.audit_from_interaction_with_context(
                 &interaction,
                 &stored,
-                "rejected",
-                Some(responder_user_id.to_string()),
-                now,
-                None,
-                None,
-                None,
-                "duplicate",
-                Some("already_resolved".to_string()),
-                source,
-                None,
+                InteractionAudit {
+                    action: "rejected",
+                    operator: Some(responder_user_id.to_string()),
+                    at: now,
+                    original_option_id: None,
+                    unified_option_id: None,
+                    decision: None,
+                    result: "duplicate",
+                    reason: Some("already_resolved".to_string()),
+                    source,
+                    allow_always_scope: None,
+                },
             );
             return Ok(QuestionResolution::denied(
                 id.clone(),
@@ -926,16 +961,18 @@ impl PermissionManager {
         self.audit_from_interaction_with_context(
             &interaction,
             &stored,
-            "resolved",
-            Some(responder_user_id.to_string()),
-            now,
-            None,
-            None,
-            None,
-            "answered",
-            None,
-            source,
-            None,
+            InteractionAudit {
+                action: "resolved",
+                operator: Some(responder_user_id.to_string()),
+                at: now,
+                original_option_id: None,
+                unified_option_id: None,
+                decision: None,
+                result: "answered",
+                reason: None,
+                source,
+                allow_always_scope: None,
+            },
         );
         self.contexts
             .lock()
@@ -994,16 +1031,18 @@ impl PermissionManager {
             self.audit_from_interaction_with_context(
                 &interaction,
                 &stored,
-                "cancelled",
-                None,
-                now,
-                None,
-                None,
-                None,
-                "cancelled",
-                Some(reason.to_string()),
-                source,
-                None,
+                InteractionAudit {
+                    action: "cancelled",
+                    operator: None,
+                    at: now,
+                    original_option_id: None,
+                    unified_option_id: None,
+                    decision: None,
+                    result: "cancelled",
+                    reason: Some(reason.to_string()),
+                    source,
+                    allow_always_scope: None,
+                },
             );
         }
         Ok(CancelResolution {
@@ -1038,16 +1077,18 @@ impl PermissionManager {
             self.audit_from_interaction_with_context(
                 &interaction,
                 &stored,
-                "cancelled",
-                None,
-                now,
-                None,
-                None,
-                None,
-                "cancelled",
-                Some(reason.to_string()),
-                InteractionSource::Cancellation,
-                None,
+                InteractionAudit {
+                    action: "cancelled",
+                    operator: None,
+                    at: now,
+                    original_option_id: None,
+                    unified_option_id: None,
+                    decision: None,
+                    result: "cancelled",
+                    reason: Some(reason.to_string()),
+                    source: InteractionSource::Cancellation,
+                    allow_always_scope: None,
+                },
             );
         }
         Ok(cancelled)
@@ -1128,16 +1169,18 @@ impl PermissionManager {
             self.audit_from_interaction_with_context(
                 &interaction,
                 &stored,
-                "expired",
-                None,
-                now,
-                option_id.filter(|value| !value.is_empty()),
-                unified_id,
-                decision.clone(),
-                "expired",
-                Some("expired".to_string()),
-                InteractionSource::Timeout,
-                None,
+                InteractionAudit {
+                    action: "expired",
+                    operator: None,
+                    at: now,
+                    original_option_id: option_id.filter(|value| !value.is_empty()),
+                    unified_option_id: unified_id,
+                    decision: decision.clone(),
+                    result: "expired",
+                    reason: Some("expired".to_string()),
+                    source: InteractionSource::Timeout,
+                    allow_always_scope: None,
+                },
             );
         }
         Ok(expired_count)
@@ -1179,16 +1222,18 @@ impl PermissionManager {
             self.audit_from_interaction_with_context(
                 &interaction,
                 &stored,
-                "cancelled",
-                None,
-                now,
-                None,
-                None,
-                None,
-                "cancelled",
-                Some(reason.to_string()),
-                InteractionSource::Cancellation,
-                None,
+                InteractionAudit {
+                    action: "cancelled",
+                    operator: None,
+                    at: now,
+                    original_option_id: None,
+                    unified_option_id: None,
+                    decision: None,
+                    result: "cancelled",
+                    reason: Some(reason.to_string()),
+                    source: InteractionSource::Cancellation,
+                    allow_always_scope: None,
+                },
             );
         }
         Ok(count)
@@ -1307,26 +1352,22 @@ impl PermissionManager {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn audit_from_interaction(
         &self,
         interaction: &PendingInteraction,
-        interaction_kind: &str,
-        action: &str,
-        operator: Option<String>,
-        at: DateTime<Utc>,
-        original_option_id: Option<String>,
-        unified_option_id: Option<String>,
-        decision: Option<PermissionDecision>,
-        result: &str,
-        reason: Option<String>,
-        source: InteractionSource,
-        allow_always_scope: Option<String>,
+        audit: InteractionAudit<'_>,
     ) {
         let stored = self.context_for(&interaction.id);
-        self.audit_from_interaction_with_context(
-            interaction,
-            &stored,
+        self.audit_from_interaction_with_context(interaction, &stored, audit);
+    }
+
+    fn audit_from_interaction_with_context(
+        &self,
+        interaction: &PendingInteraction,
+        stored: &Option<StoredContext>,
+        audit: InteractionAudit<'_>,
+    ) {
+        let InteractionAudit {
             action,
             operator,
             at,
@@ -1337,26 +1378,7 @@ impl PermissionManager {
             reason,
             source,
             allow_always_scope,
-        );
-        let _ = interaction_kind;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn audit_from_interaction_with_context(
-        &self,
-        interaction: &PendingInteraction,
-        stored: &Option<StoredContext>,
-        action: &str,
-        operator: Option<String>,
-        at: DateTime<Utc>,
-        original_option_id: Option<String>,
-        unified_option_id: Option<String>,
-        decision: Option<PermissionDecision>,
-        result: &str,
-        reason: Option<String>,
-        source: InteractionSource,
-        allow_always_scope: Option<String>,
-    ) {
+        } = audit;
         let interaction_kind = match interaction.payload {
             InteractionPayload::Permission(_) => "permission",
             InteractionPayload::Question(_) => "question",

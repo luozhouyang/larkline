@@ -1513,6 +1513,16 @@ impl std::ops::Deref for TestBridge {
     }
 }
 
+struct TestBridgeParts {
+    profile: ProfileConfig,
+    owner_source: Arc<dyn OwnerDirectory>,
+    agent_binary: PathBuf,
+    tokens: Arc<dyn CallbackTokenPort>,
+    callback_auth: Option<Arc<dyn CallbackAuthPort>>,
+    media: Arc<dyn MediaResolverPort>,
+    platform: Arc<TestPlatform>,
+}
+
 impl TestBridge {
     pub fn new(root: &Path, profile: ProfileConfig) -> Arc<Self> {
         Self::with_owner(
@@ -1545,13 +1555,15 @@ impl TestBridge {
     ) -> Arc<Self> {
         Self::build(
             root,
-            profile,
-            owner_source,
-            agent_binary,
-            Arc::new(tokens),
-            None,
-            Arc::new(TestMedia),
-            Arc::new(TestPlatform::new()),
+            TestBridgeParts {
+                profile,
+                owner_source,
+                agent_binary,
+                tokens: Arc::new(tokens),
+                callback_auth: None,
+                media: Arc::new(TestMedia),
+                platform: Arc::new(TestPlatform::new()),
+            },
         )
     }
 
@@ -1563,27 +1575,28 @@ impl TestBridge {
     ) -> Arc<Self> {
         Self::build(
             root,
-            profile,
-            owner_source,
-            root.join("nonexistent-agent"),
-            Arc::new(TestTokens),
-            Some(callback_auth),
-            Arc::new(TestMedia),
-            Arc::new(TestPlatform::new()),
+            TestBridgeParts {
+                profile,
+                owner_source,
+                agent_binary: root.join("nonexistent-agent"),
+                tokens: Arc::new(TestTokens),
+                callback_auth: Some(callback_auth),
+                media: Arc::new(TestMedia),
+                platform: Arc::new(TestPlatform::new()),
+            },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn build(
-        root: &Path,
-        profile: ProfileConfig,
-        owner_source: Arc<dyn OwnerDirectory>,
-        agent_binary: PathBuf,
-        tokens: Arc<dyn CallbackTokenPort>,
-        callback_auth: Option<Arc<dyn CallbackAuthPort>>,
-        media: Arc<dyn MediaResolverPort>,
-        platform: Arc<TestPlatform>,
-    ) -> Arc<Self> {
+    fn build(root: &Path, parts: TestBridgeParts) -> Arc<Self> {
+        let TestBridgeParts {
+            profile,
+            owner_source,
+            agent_binary,
+            tokens,
+            callback_auth,
+            media,
+            platform,
+        } = parts;
         let paths = TestAppPaths::resolve(root, "test");
         let default_workspace_dir = root.join("workspace");
         let sessions = TestSessionHandle::new();

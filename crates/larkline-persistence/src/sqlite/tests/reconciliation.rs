@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::sqlite::AuditedInteractionResolution;
+
 #[tokio::test]
 async fn unknown_turns_can_be_listed_shown_and_conditionally_resolved() {
     use larkline_contract::ports::durable::TurnRepository;
@@ -310,17 +312,17 @@ async fn audited_interaction_resolution_rolls_back_on_audit_failure_and_commits(
         .unwrap();
     }
     let failed = store
-        .resolve_interaction_with_turn_transition_and_audit(
-            &id,
-            InteractionStatus::Cancelled,
-            Some("op"),
-            Some(&response),
-            Utc::now(),
-            Some(&transition),
-            "cancel",
-            "op",
-            "no longer needed",
-        )
+        .resolve_interaction_with_turn_transition_and_audit(AuditedInteractionResolution {
+            id: &id,
+            status: InteractionStatus::Cancelled,
+            responder_user_id: Some("op"),
+            response: Some(&response),
+            responded_at: Utc::now(),
+            transition: Some(&transition),
+            action: "cancel",
+            operator: "op",
+            reason: "no longer needed",
+        })
         .await;
     assert!(failed.is_err());
     assert_eq!(
@@ -354,17 +356,17 @@ async fn audited_interaction_resolution_rolls_back_on_audit_failure_and_commits(
             .unwrap();
     }
     let result = store
-        .resolve_interaction_with_turn_transition_and_audit(
-            &id,
-            InteractionStatus::Cancelled,
-            Some("op"),
-            Some(&response),
-            Utc::now(),
-            Some(&transition),
-            "cancel",
-            "op",
-            "no longer needed",
-        )
+        .resolve_interaction_with_turn_transition_and_audit(AuditedInteractionResolution {
+            id: &id,
+            status: InteractionStatus::Cancelled,
+            responder_user_id: Some("op"),
+            response: Some(&response),
+            responded_at: Utc::now(),
+            transition: Some(&transition),
+            action: "cancel",
+            operator: "op",
+            reason: "no longer needed",
+        })
         .await
         .unwrap();
     assert!(result.changed && result.turn_updated);

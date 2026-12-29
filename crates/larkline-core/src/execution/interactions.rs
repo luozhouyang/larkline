@@ -1,3 +1,4 @@
+use super::cards::RefreshConversationCard;
 use super::*;
 
 /// Immutable run/session context shared by unified permission and question
@@ -199,16 +200,16 @@ impl CoreRuntime {
         if let Some(format) = CardFormat::for_reply_mode(profile.message_reply())
             && !view.status.is_terminal()
         {
-            self.refresh_conversation_card(
+            self.refresh_conversation_card(RefreshConversationCard {
                 scope,
                 streaming,
-                Some(message_id.as_str()),
+                message_id: Some(message_id.as_str()),
                 profile,
                 view,
                 format,
                 started,
-                None,
-            )
+                stop: None,
+            })
             .await;
         }
         Ok(())

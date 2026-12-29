@@ -1,5 +1,18 @@
 use super::*;
 
+/// Input for an audited interaction resolution transaction.
+pub struct AuditedInteractionResolution<'a> {
+    pub id: &'a InteractionId,
+    pub status: InteractionStatus,
+    pub responder_user_id: Option<&'a str>,
+    pub response: Option<&'a InteractionResponse>,
+    pub responded_at: DateTime<Utc>,
+    pub transition: Option<&'a TurnTransition>,
+    pub action: &'a str,
+    pub operator: &'a str,
+    pub reason: &'a str,
+}
+
 impl SqliteStore {
     /// Synchronous integrity check used by CLI doctor and `db verify`.
     pub fn verify_integrity_sync(
@@ -109,19 +122,21 @@ impl SqliteStore {
 
     /// Resolve an interaction, transition its turn and record the operator
     /// audit row in one SQLite transaction.
-    #[allow(clippy::too_many_arguments)]
     pub async fn resolve_interaction_with_turn_transition_and_audit(
         &self,
-        id: &InteractionId,
-        status: InteractionStatus,
-        responder_user_id: Option<&str>,
-        response: Option<&InteractionResponse>,
-        responded_at: DateTime<Utc>,
-        transition: Option<&TurnTransition>,
-        action: &str,
-        operator: &str,
-        reason: &str,
+        request: AuditedInteractionResolution<'_>,
     ) -> Result<InteractionWriteResult, RepositoryError> {
+        let AuditedInteractionResolution {
+            id,
+            status,
+            responder_user_id,
+            response,
+            responded_at,
+            transition,
+            action,
+            operator,
+            reason,
+        } = request;
         if operator.trim().is_empty() || reason.trim().is_empty() {
             return Err(RepositoryError::new(
                 "interaction operation requires non-empty operator and reason",

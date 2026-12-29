@@ -1,5 +1,54 @@
 use super::*;
 
+pub(super) struct ConversationCardContext<'a> {
+    pub profile: &'a ProfileConfig,
+    pub view: &'a ConversationView,
+    pub format: CardFormat,
+    pub scope: &'a str,
+    pub started: Instant,
+    pub stop: Option<(&'a str, &'a str)>,
+    pub paused: bool,
+}
+
+pub(super) struct RefreshConversationCard<'a> {
+    pub scope: &'a str,
+    pub streaming: &'a mut Option<Box<dyn PlatformStream>>,
+    pub message_id: Option<&'a str>,
+    pub profile: &'a ProfileConfig,
+    pub view: &'a ConversationView,
+    pub format: CardFormat,
+    pub started: Instant,
+    pub stop: Option<(&'a str, &'a str)>,
+}
+
+pub(super) struct FinalReplyPayload<'a> {
+    pub profile: &'a ProfileConfig,
+    pub scope: &'a str,
+    pub chat_id: &'a str,
+    pub source_message_id: &'a str,
+    pub message_id: Option<&'a str>,
+    pub view: &'a ConversationView,
+    pub reply_mode: MessageReplyMode,
+    pub started: Instant,
+    pub paused: bool,
+}
+
+pub(super) struct FinalizeConversation<'a> {
+    pub scope: &'a str,
+    pub chat_id: &'a str,
+    pub streaming: &'a mut Option<Box<dyn PlatformStream>>,
+    pub message_id: Option<&'a str>,
+    pub source_message_id: Option<&'a str>,
+    pub view: &'a ConversationView,
+    pub reply_mode: MessageReplyMode,
+    pub started: Instant,
+    pub paused: bool,
+    pub agent: AgentKind,
+    pub durable_run: Option<&'a mut DurableRun>,
+    pub terminal_status: TurnStatus,
+    pub terminal_error: Option<&'a AgentError>,
+}
+
 impl CoreRuntime {
     fn config_option_current<'a>(view: &'a ConversationView, id: &str) -> Option<&'a str> {
         view.config_options
@@ -107,17 +156,19 @@ impl CoreRuntime {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn conversation_card(
         &self,
-        profile: &ProfileConfig,
-        view: &ConversationView,
-        format: CardFormat,
-        scope: &str,
-        started: Instant,
-        stop: Option<(&str, &str)>,
-        paused: bool,
+        context: ConversationCardContext<'_>,
     ) -> RenderedCard {
+        let ConversationCardContext {
+            profile,
+            view,
+            format,
+            scope,
+            started,
+            stop,
+            paused,
+        } = context;
         let locale = self.localizer_for_scope(scope).await;
         match format {
             CardFormat::Markdown => self.cards.render_markdown_card(
@@ -145,20 +196,27 @@ impl CoreRuntime {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn refresh_conversation_card(
-        &self,
-        scope: &str,
-        streaming: &mut Option<Box<dyn PlatformStream>>,
-        message_id: Option<&str>,
-        profile: &ProfileConfig,
-        view: &ConversationView,
-        format: CardFormat,
-        started: Instant,
-        stop: Option<(&str, &str)>,
-    ) {
+    pub(super) async fn refresh_conversation_card(&self, context: RefreshConversationCard<'_>) {
+        let RefreshConversationCard {
+            scope,
+            streaming,
+            message_id,
+            profile,
+            view,
+            format,
+            started,
+            stop,
+        } = context;
         let card = self
-            .conversation_card(profile, view, format, scope, started, stop, false)
+            .conversation_card(ConversationCardContext {
+                profile,
+                view,
+                format,
+                scope,
+                started,
+                stop,
+                paused: false,
+            })
             .await;
         if let Some(handle) = streaming.as_mut()
             && handle.is_live()
@@ -178,19 +236,21 @@ impl CoreRuntime {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn build_final_reply_payload(
         &self,
-        profile: &ProfileConfig,
-        scope: &str,
-        chat_id: &str,
-        source_message_id: &str,
-        message_id: Option<&str>,
-        view: &ConversationView,
-        reply_mode: MessageReplyMode,
-        started: Instant,
-        paused: bool,
+        context: FinalReplyPayload<'_>,
     ) -> serde_json::Value {
+        let FinalReplyPayload {
+            profile,
+            scope,
+            chat_id,
+            source_message_id,
+            message_id,
+            view,
+            reply_mode,
+            started,
+            paused,
+        } = context;
         let locale = self.localizer_for_scope(scope).await;
         match reply_mode {
             MessageReplyMode::Text => serde_json::json!({
@@ -203,15 +263,15 @@ impl CoreRuntime {
             MessageReplyMode::Markdown => {
                 if !paused && message_id.is_some() {
                     let card = self
-                        .conversation_card(
+                        .conversation_card(ConversationCardContext {
                             profile,
                             view,
-                            CardFormat::Markdown,
+                            format: CardFormat::Markdown,
                             scope,
                             started,
-                            None,
-                            false,
-                        )
+                            stop: None,
+                            paused: false,
+                        })
                         .await;
                     serde_json::json!({
                         "kind": "card_update",
@@ -233,7 +293,15 @@ impl CoreRuntime {
             }
             MessageReplyMode::Card => {
                 let card = self
-                    .conversation_card(profile, view, CardFormat::Rich, scope, started, None, false)
+                    .conversation_card(ConversationCardContext {
+                        profile,
+                        view,
+                        format: CardFormat::Rich,
+                        scope,
+                        started,
+                        stop: None,
+                        paused: false,
+                    })
                     .await;
                 if !paused && message_id.is_some() {
                     serde_json::json!({
@@ -257,23 +325,22 @@ impl CoreRuntime {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn finalize_conversation(
-        &self,
-        scope: &str,
-        chat_id: &str,
-        streaming: &mut Option<Box<dyn PlatformStream>>,
-        message_id: Option<&str>,
-        source_message_id: Option<&str>,
-        view: &ConversationView,
-        reply_mode: MessageReplyMode,
-        started: Instant,
-        paused: bool,
-        agent: AgentKind,
-        durable_run: Option<&mut DurableRun>,
-        terminal_status: TurnStatus,
-        terminal_error: Option<&AgentError>,
-    ) -> bool {
+    pub(super) async fn finalize_conversation(&self, context: FinalizeConversation<'_>) -> bool {
+        let FinalizeConversation {
+            scope,
+            chat_id,
+            streaming,
+            message_id,
+            source_message_id,
+            view,
+            reply_mode,
+            started,
+            paused,
+            agent,
+            durable_run,
+            terminal_status,
+            terminal_error,
+        } = context;
         self.record_scope_usage(
             scope,
             &UsageInfo {
@@ -288,9 +355,17 @@ impl CoreRuntime {
         profile.agent_kind = agent;
         let source_id = source_message_id.unwrap_or_default();
         let payload = self
-            .build_final_reply_payload(
-                &profile, scope, chat_id, source_id, message_id, view, reply_mode, started, paused,
-            )
+            .build_final_reply_payload(FinalReplyPayload {
+                profile: &profile,
+                scope,
+                chat_id,
+                source_message_id: source_id,
+                message_id,
+                view,
+                reply_mode,
+                started,
+                paused,
+            })
             .await;
         if let Some(handle) = streaming.as_mut() {
             let _ = handle.finish("").await;
@@ -372,15 +447,15 @@ impl CoreRuntime {
             .is_ok(),
             MessageReplyMode::Card => {
                 let card = self
-                    .conversation_card(
-                        &profile,
+                    .conversation_card(ConversationCardContext {
+                        profile: &profile,
                         view,
-                        CardFormat::Rich,
+                        format: CardFormat::Rich,
                         scope,
                         started,
-                        None,
-                        false,
-                    )
+                        stop: None,
+                        paused: false,
+                    })
                     .await;
                 reply::send_card(&*self.transport, scope, chat_id, source_message_id, &card)
                     .await
