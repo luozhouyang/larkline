@@ -162,3 +162,107 @@ fn snapshot(cache: &OwnerCache) -> OwnerSnapshot {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use larkline_contract::ports::owner::OwnerInfo;
+    use larkline_kernel::config::Access;
+
+    struct FakeOwnerDirectory {
+        responses: StdMutex<Vec<Result<Option<OwnerInfo>, String>>>,
+        calls: AtomicUsize,
+    }
+
+    impl FakeOwnerDirectory {
+        fn new(responses: Vec<Result<Option<OwnerInfo>, String>>) -> Self {
+            Self {
+                responses: StdMutex::new(responses),
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl OwnerDirectory for FakeOwnerDirectory {
+        async fn fetch_owner(&self, _app_id: &str) -> Result<Option<OwnerInfo>, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.responses.lock().unwrap().remove(0)
+        }
+    }
+
+    fn profile_with_access(access: Access) -> ProfileConfig {
+        let mut profile = ProfileConfig::new(
+            larkline_kernel::config::AgentKind::Claude,
+            "app_id",
+            larkline_kernel::config::SecretInput::Plain("secret".into()),
+            larkline_kernel::config::TenantBrand::Feishu,
+        );
+        profile.access = Some(access);
+        profile
+    }
+
+    #[test]
+    fn admin_gate_checks_admins_then_legacy_allowed_users_then_runtime_owner() {
+        let with_admins = profile_with_access(Access {
+            admins: vec!["ou_admin".into()],
+            allowed_users: vec!["ou_legacy".into()],
+            ..Access::default()
+        });
+        assert!(can_run_admin_command(&with_admins, None, "ou_admin"));
+        assert!(!can_run_admin_command(&with_admins, None, "ou_legacy"));
+        assert!(can_run_admin_command(
+            &with_admins,
+            Some("ou_runtime_owner"),
+            "ou_runtime_owner"
+        ));
+
+        let legacy_only = profile_with_access(Access {
+            admins: vec![],
+            allowed_users: vec!["ou_legacy".into()],
+            ..Access::default()
+        });
+        assert!(can_run_admin_command(&legacy_only, None, "ou_legacy"));
+        assert!(!can_run_admin_command(&legacy_only, Some(""), ""));
+        assert!(!is_runtime_owner(None, "ou_runtime_owner"));
+    }
+
+    #[tokio::test]
+    async fn owner_gate_caches_success_and_records_refresh_failure() {
+        let source = Arc::new(FakeOwnerDirectory::new(vec![
+            Ok(Some(OwnerInfo {
+                open_id: "ou_owner".into(),
+            })),
+            Err("temporary outage".into()),
+        ]));
+        let gate = OwnerGate::with_interval(source.clone(), Duration::from_secs(60));
+        let start = Instant::now();
+
+        let first = gate.resolve_at("app", start).await;
+        assert_eq!(source.calls(), 1);
+        assert_eq!(first.state, OwnerRefreshState::Ok);
+        assert_eq!(first.owner_id.as_deref(), Some("ou_owner"));
+        assert!(first.error.is_none());
+
+        let cached = gate
+            .resolve_at("app", start + Duration::from_secs(30))
+            .await;
+        assert_eq!(source.calls(), 1, "fresh cache must not call the API");
+        assert_eq!(cached.owner_id.as_deref(), Some("ou_owner"));
+
+        let failed = gate
+            .resolve_at("app", start + Duration::from_secs(61))
+            .await;
+        assert_eq!(source.calls(), 2);
+        assert_eq!(failed.state, OwnerRefreshState::Failed);
+        assert_eq!(failed.error.as_deref(), Some("temporary outage"));
+        assert!(failed.refreshed_at.is_some());
+    }
+}
