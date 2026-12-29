@@ -105,7 +105,9 @@ jobs:
 
   build-macos:
     needs: verify
-    runs-on: macos-15
+    # Prefer Intel macOS 26 over arm64 images during GitHub's macOS capacity
+    # constraints; both Apple targets are cross-compiled and lipo'd here.
+    runs-on: macos-26-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7

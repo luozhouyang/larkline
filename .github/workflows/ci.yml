@@ -15,7 +15,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-latest]
+        # GitHub-hosted arm64 macOS capacity is unreliable; the Intel macOS 26
+        # image is the documented fallback and has far higher acquisition rates.
+        os: [ubuntu-24.04, macos-26-intel, windows-latest]
 
     steps:
       - uses: actions/checkout@v7
