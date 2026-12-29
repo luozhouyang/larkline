@@ -48,21 +48,22 @@
 pub(crate) mod dev;
 mod extensions;
 pub(crate) mod help;
+pub mod parser;
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use crate::config::{Access, AgentKind};
-use crate::domain::message::{ChatType, InboundMessage, MessageSenderType};
 use larkline_contract::model::ScopeSettings;
 use larkline_contract::model::project::validate_project_name;
+use larkline_kernel::domain::message::{ChatType, InboundMessage, MessageSenderType};
 
 use crate::application::new_session::{NewSessionRequest, parse_new_session_args};
 use crate::application::run::{
     CoreRuntime, message_sender_id, profile_default_workspace, scope_key, validate_cd_target,
 };
-use crate::domain::capabilities::{
+use larkline_kernel::domain::capabilities::{
     format_options, normalize_selection_value, resolve_selection_with_fallback, validate_selection,
 };
 
@@ -119,7 +120,7 @@ const RECONNECT_UNAVAILABLE: &str = "⚠️ 当前宿主没有提供进程内连
 请在工作机上执行 `larkline restart`（托管服务），或停止前台进程后重新运行 `larkline run`。";
 
 /// Guard against a copied separator in a user-supplied alias.
-use crate::domain::workspace_alias::{
+use crate::application::workspace_alias::{
     WORKSPACE_NAME_SEPARATOR, scoped_alias_keys, scoped_alias_name, scoped_workspace_key,
 };
 
@@ -132,7 +133,7 @@ use crate::domain::workspace_alias::{
 pub struct CommandOutcome {
     pub reply: String,
     pub effect: CommandEffect,
-    pub card: Option<crate::domain::card::RenderedCard>,
+    pub card: Option<larkline_kernel::domain::card::RenderedCard>,
 }
 
 impl CommandOutcome {
@@ -172,7 +173,7 @@ impl CommandOutcome {
 
     /// The text to send back to the chat (empty when the command already
     /// replied through a card or another side effect).
-    pub fn with_card(mut self, card: crate::domain::card::RenderedCard) -> Self {
+    pub fn with_card(mut self, card: larkline_kernel::domain::card::RenderedCard) -> Self {
         self.card = Some(card);
         self
     }
@@ -574,7 +575,10 @@ mod agent;
 pub(crate) mod language;
 mod session;
 
-pub use crate::domain::command::{
+pub(crate) use admin::resume::handle_resume_card_action;
+use admin::{access::*, diagnostics::*, resume::*, workspace::*};
+use agent::*;
+pub use parser::{
     AGENT_USAGE, AccessKind, AccountCommand, AgentCommand, CommandTarget, InviteCommand,
     RemoveCommand, ResumeCommand, TimeoutRequest, WsCommand, access_remove_reply,
     access_targets_reply, agent_kind_label, agent_transport, agent_transport_is_configured, dedupe,
@@ -583,13 +587,10 @@ pub use crate::domain::command::{
     parse_provider_id, parse_remove, parse_resume, parse_timeout, parse_ws, secret_status,
     tenant_label,
 };
-pub use crate::domain::command::{
+pub use parser::{
     SESSION_USAGE, SessionCommand, canonical_command, is_admin_command, is_owned_command,
     new_chat_alias_args, parse_session, parse_session_agent, preserves_pending,
 };
-pub(crate) use admin::resume::handle_resume_card_action;
-use admin::{access::*, diagnostics::*, resume::*, workspace::*};
-use agent::*;
 use session::*;
 
 #[cfg(test)]

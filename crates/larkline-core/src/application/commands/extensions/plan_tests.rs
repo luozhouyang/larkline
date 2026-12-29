@@ -9,8 +9,6 @@ use serde_json::json;
 
 use crate::application::commands::{CommandOutcome, handle};
 use crate::config::{Access, AgentKind, ProfileConfig, SecretInput, TenantBrand};
-use crate::domain::message::InboundMessage;
-use crate::domain::permission::{AccessMode, ClaudePermissionMode, RunPermissions};
 use crate::test_support::{TestAgentAdapter, TestBridge};
 use larkline_contract::ports::agent::{
     AgentRuntimeSnapshot, AgentSessionSummary, SessionOperation, SessionOperationOutcome,
@@ -22,6 +20,8 @@ use larkline_contract::ports::agent_driver::{
 use larkline_kernel::domain::agent_event::{
     AgentEvent, AgentEventEnvelope, ContentBlock, UsageInfo,
 };
+use larkline_kernel::domain::message::InboundMessage;
+use larkline_kernel::domain::permission::{AccessMode, ClaudePermissionMode, RunPermissions};
 use larkline_kernel::domain::{
     AgentAvailability, AgentCapabilities, AgentError, EventId, ProviderId, SessionId,
 };

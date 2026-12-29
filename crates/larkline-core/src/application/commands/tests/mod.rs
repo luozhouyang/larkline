@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::config::{Access, AgentKind, Preferences, ProfileConfig, SecretInput, TenantBrand};
-use crate::domain::message::InboundMessage as NormalizedMessage;
 use crate::test_support::TestBridge as Bridge;
+use larkline_kernel::domain::message::InboundMessage as NormalizedMessage;
 use serde_json::json;
 
 use super::*;
@@ -132,12 +132,12 @@ mod wizard;
 
 use async_trait::async_trait;
 
-use crate::domain::capabilities::{
-    AgentAvailability, AgentCapabilities, default_option, option, static_capabilities,
-};
 use crate::test_support::TestAgentAdapter;
 use larkline_contract::ports::agent::{AgentError, AgentRuntimeSnapshot, AgentSessionSummary};
 use larkline_kernel::domain::ConfigOption;
+use larkline_kernel::domain::capabilities::{
+    AgentAvailability, AgentCapabilities, default_option, option, static_capabilities,
+};
 
 struct FakeOpenCodeAdapter {
     sessions: Vec<AgentSessionSummary>,

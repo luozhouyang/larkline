@@ -1,9 +1,12 @@
 //! Message admission wrapper over the pure access policy.
 
-use crate::domain::ids::ChatId;
-use crate::domain::message::{ChatType, InboundMessage, MessageSenderType};
-use crate::domain::policy::{self, PolicyMention, PolicyMessage};
+mod rules;
+
+pub use rules::{PolicyMention, PolicyMessage, require_mention};
+
 use larkline_kernel::config::ProfileConfig;
+use larkline_kernel::domain::ids::ChatId;
+use larkline_kernel::domain::message::{ChatType, InboundMessage, MessageSenderType};
 
 pub fn allowed(
     profile: &ProfileConfig,
@@ -18,7 +21,7 @@ pub fn allowed(
             is_bot: mention.mentioned_type == MessageSenderType::Bot,
         })
         .collect();
-    policy::allowed(
+    rules::allowed(
         profile,
         PolicyMessage {
             sender_id: message.sender_id.as_str(),
@@ -36,7 +39,7 @@ pub fn strip_bot_mentions(
     message: &InboundMessage,
     bot_open_id: Option<&str>,
 ) -> String {
-    policy::strip_bot_mentions(text, &message.mentions, bot_open_id)
+    rules::strip_bot_mentions(text, &message.mentions, bot_open_id)
 }
 
 pub fn scope_key(message: &InboundMessage) -> String {

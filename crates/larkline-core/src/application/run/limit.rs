@@ -49,11 +49,11 @@
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use crate::domain::run_limit::RunQuota;
+use super::quota::RunQuota;
 use tokio::sync::Notify;
 
 /// Hard upper bound, matching `ProfileConfig::max_concurrent_runs` and
-pub use crate::domain::run_limit::MAX_CONCURRENT_RUNS;
+pub use super::quota::MAX_CONCURRENT_RUNS;
 
 /// Slot pool shared by every bridge agent run: IM batches started by the
 /// queue driver, comment runs and meeting runs.

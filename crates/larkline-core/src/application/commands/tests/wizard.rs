@@ -149,7 +149,10 @@ async fn new_session_wizard_next_form_callback_advances_to_step2() {
         .new_session_broker()
         .get(&opened.request_id)
         .expect("wizard remains tracked");
-    assert_eq!(wizard.step, crate::domain::new_session::WizardStep::Step2);
+    assert_eq!(
+        wizard.step,
+        crate::application::new_session::WizardStep::Step2
+    );
     let _followup = bridge
         .core
         .followup_card_for_form_submit(&action)

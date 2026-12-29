@@ -120,7 +120,7 @@ impl CoreRuntime {
             .workspace_leases
             .acquire(
                 &cwd,
-                crate::domain::workspace_policy::WorkspaceAccess::Write,
+                crate::application::workspace_policy::WorkspaceAccess::Write,
             )
             .await;
 
@@ -701,10 +701,10 @@ impl CoreRuntime {
 
         if let Some(run) = cot.take() {
             let termination = match final_status {
-                TurnStatus::Completed => crate::domain::cot::CotTermination::Completed,
-                TurnStatus::Interrupted => crate::domain::cot::CotTermination::TimedOut,
-                TurnStatus::Cancelled => crate::domain::cot::CotTermination::Interrupted,
-                _ => crate::domain::cot::CotTermination::Failed,
+                TurnStatus::Completed => crate::application::cot::CotTermination::Completed,
+                TurnStatus::Interrupted => crate::application::cot::CotTermination::TimedOut,
+                TurnStatus::Cancelled => crate::application::cot::CotTermination::Interrupted,
+                _ => crate::application::cot::CotTermination::Failed,
             };
             if let Some(reason) = run
                 .finish(

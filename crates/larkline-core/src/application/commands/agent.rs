@@ -8,12 +8,12 @@
 //! native session id can never be reused.
 
 use super::*;
-use crate::config::ProfileConfig;
-use crate::domain::capabilities::{AgentCapabilities, CapabilitySupport};
-use crate::domain::command::{
+use crate::application::commands::parser::{
     AGENT_USAGE, AgentCommand, agent_transport, agent_transport_is_configured, parse_agent,
     parse_provider_id,
 };
+use crate::config::ProfileConfig;
+use larkline_kernel::domain::capabilities::{AgentCapabilities, CapabilitySupport};
 
 /// Dispatch `/agent ...`. `/agent use` is admin-gated; the read-only forms
 /// are open to any message policy-admitted user, matching `/session show`.
@@ -414,11 +414,11 @@ mod tests {
     use super::*;
     use crate::application::commands::handle;
     use crate::config::{Access, AgentsConfig};
-    use crate::domain::capabilities::AgentAvailability;
     use crate::test_support::{TestAgentAdapter, TestBridge};
     use async_trait::async_trait;
     use larkline_contract::model::scope_settings::ScopeSettings;
     use larkline_contract::ports::agent::{AgentError, AgentRuntimeSnapshot, AgentSessionSummary};
+    use larkline_kernel::domain::capabilities::AgentAvailability;
     use serde_json::json;
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
@@ -441,7 +441,7 @@ mod tests {
         }
 
         async fn capabilities(&self, _project: Option<&Path>) -> AgentCapabilities {
-            crate::domain::capabilities::static_capabilities(self.kind)
+            larkline_kernel::domain::capabilities::static_capabilities(self.kind)
         }
 
         async fn list_sessions(&self, _cwd: &Path) -> Result<Vec<AgentSessionSummary>, AgentError> {

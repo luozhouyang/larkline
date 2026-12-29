@@ -138,8 +138,10 @@ impl CoreRuntime {
             .clone()
             .unwrap_or_else(|| "未探测".to_string());
         let runtime = crate::application::commands::runtime_status_label(snapshot.runtime_started);
-        let model_options = crate::domain::capabilities::format_options(&capabilities.models);
-        let effort_options = crate::domain::capabilities::format_options(&capabilities.efforts);
+        let model_options =
+            larkline_kernel::domain::capabilities::format_options(&capabilities.models);
+        let effort_options =
+            larkline_kernel::domain::capabilities::format_options(&capabilities.efforts);
         let runtime_config = crate::application::commands::runtime_config_label(&snapshot);
         let config_options = crate::application::commands::config_options_label(&snapshot);
 

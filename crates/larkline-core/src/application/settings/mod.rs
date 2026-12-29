@@ -5,9 +5,10 @@ use std::path::Path;
 
 use larkline_kernel::config::ProfileConfig;
 
-use crate::domain::settings::{
-    SettingsSources, resolve_effective_settings as resolve_from_sources,
-};
+mod resolver;
+
+pub use resolver::SettingsSources;
+
 use larkline_contract::model::project::ProjectEntry;
 use larkline_contract::model::scope_settings::ScopeSettings;
 use larkline_contract::model::settings::{
@@ -16,6 +17,7 @@ use larkline_contract::model::settings::{
 use larkline_contract::ports::repositories::{
     ProjectRepository, ScopeSettingsRepository, WorkspaceRepository,
 };
+use resolver::resolve_effective_settings as resolve_from_sources;
 
 struct WorkspaceSnapshot {
     cwd: Option<String>,

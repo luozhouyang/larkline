@@ -5,8 +5,8 @@ use larkline_kernel::domain::agent_event::UsageInfo;
 use crate::application::commands::session::{handle_session_effort, handle_session_model};
 use crate::application::commands::{ADMIN_DENIED_REPLY, CommandOutcome};
 use crate::application::run::{CoreRuntime, message_sender_id, scope_key};
-use crate::domain::message::InboundMessage;
 use larkline_contract::ports::agent::SessionOperation;
+use larkline_kernel::domain::message::InboundMessage;
 
 async fn require_admin(bridge: &Arc<CoreRuntime>, message: &InboundMessage) -> bool {
     bridge
@@ -27,7 +27,7 @@ pub(super) async fn handle_model(
             .agent_registry()
             .capabilities(effective.agent, Some(effective.cwd.as_path()))
             .await;
-        let options = crate::domain::capabilities::format_options(&capabilities.models);
+        let options = larkline_kernel::domain::capabilities::format_options(&capabilities.models);
         return CommandOutcome::reply(format!(
             "🧠 当前模型: {}\n可选: {options}\n用 `/model <模型|default>` 修改。",
             effective.model.as_deref().unwrap_or("跟随默认")
@@ -52,7 +52,7 @@ pub(super) async fn handle_effort(
             .agent_registry()
             .capabilities(effective.agent, Some(effective.cwd.as_path()))
             .await;
-        let options = crate::domain::capabilities::format_options(&capabilities.efforts);
+        let options = larkline_kernel::domain::capabilities::format_options(&capabilities.efforts);
         return CommandOutcome::reply(format!(
             "⚙️ 当前思考强度: {}\n可选: {options}\n用 `/effort <强度|default>` 修改。",
             effective.effort.as_deref().unwrap_or("跟随默认")
@@ -281,7 +281,7 @@ pub(super) async fn handle_compact(
             outcome.message
         )),
         Err(error)
-            if error.kind == Some(crate::domain::AgentErrorKind::Unsupported)
+            if error.kind == Some(larkline_kernel::domain::AgentErrorKind::Unsupported)
                 || error.message.to_ascii_lowercase().contains("unsupported") =>
         {
             CommandOutcome::reply(format!(

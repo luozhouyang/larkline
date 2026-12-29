@@ -6,10 +6,10 @@ use larkline_kernel::domain::permission::RunPermissions;
 
 use crate::application::commands::CommandOutcome;
 use crate::application::run::{CoreRuntime, scope_key};
-use crate::domain::message::InboundMessage;
+use larkline_kernel::domain::message::InboundMessage;
 
 fn home() -> Option<PathBuf> {
-    crate::domain::path::home_directory()
+    crate::application::path::home_directory()
 }
 
 fn path_lines(root: &Path, entries: &[PathBuf]) -> Vec<String> {
@@ -318,7 +318,7 @@ pub(super) async fn handle_memory(
 
 fn provider_transport_label(bridge: &Arc<CoreRuntime>, kind: AgentKind) -> String {
     let profile = bridge.live_profile();
-    crate::domain::command::agent_transport(&profile, kind)
+    crate::application::commands::parser::agent_transport(&profile, kind)
         .as_str()
         .to_string()
 }
@@ -361,7 +361,7 @@ pub(super) async fn handle_agents(
             CommandOutcome::reply(lines.join("\n"))
         }
         ["show", raw] => {
-            let Some(kind) = crate::domain::command::parse_provider_id(raw) else {
+            let Some(kind) = crate::application::commands::parser::parse_provider_id(raw) else {
                 return CommandOutcome::reply(format!(
                     "未知 agent：`{raw}`。可用：claude、codex、opencode、pi、omp"
                 ));
@@ -395,11 +395,11 @@ pub(super) async fn handle_agents(
                 ),
                 format!(
                     "models: {}",
-                    crate::domain::capabilities::format_options(&capabilities.models)
+                    larkline_kernel::domain::capabilities::format_options(&capabilities.models)
                 ),
                 format!(
                     "efforts: {}",
-                    crate::domain::capabilities::format_options(&capabilities.efforts)
+                    larkline_kernel::domain::capabilities::format_options(&capabilities.efforts)
                 ),
                 format!(
                     "native subagents: {}",

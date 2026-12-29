@@ -13,7 +13,7 @@ use larkline_kernel::domain::{
 };
 use tokio::sync::mpsc;
 
-use crate::domain::workspace_policy::{WorkspaceAccess, WorkspaceLeaseManager};
+use crate::application::workspace_policy::{WorkspaceAccess, WorkspaceLeaseManager};
 use larkline_contract::model::WorktreeSpec;
 use larkline_contract::model::view_model::ConversationView;
 use larkline_contract::ports::agent::AgentRuntime;

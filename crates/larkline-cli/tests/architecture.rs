@@ -126,6 +126,31 @@ fn core_application_module_exists() {
 }
 
 #[test]
+fn core_has_no_separate_domain_directory() {
+    assert!(
+        !crate_dir("larkline-core").join("src/domain").exists(),
+        "larkline-core is the application layer; keep application state machines under src/application"
+    );
+    let core = crate_dir("larkline-core");
+    let mut stack = vec![core.join("src")];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let text = fs::read_to_string(path).unwrap();
+                assert!(
+                    !text.contains("crate::domain"),
+                    "core must not reference a local domain module"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn core_keeps_adapter_dependencies_out() {
     let deps = dependencies("larkline-core");
     for banned in [

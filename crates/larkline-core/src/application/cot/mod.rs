@@ -50,7 +50,9 @@ use larkline_contract::ports::cot::CotTransportPort;
 use larkline_kernel::domain::agent_event::AgentEvent;
 use tokio::sync::{mpsc, oneshot};
 
-pub use crate::domain::cot::{
+mod folding;
+
+pub use folding::{
     COT_DEGRADED_NOTICE, COT_FINISH_TIMEOUT, COT_REQUEST_TIMEOUT, COT_TEXT_MAX_CHARS,
     COT_TOOL_OUTPUT_MAX_CHARS, COT_UPDATE_THROTTLE, CotCompleteReason, CotEvent, CotEventType,
     CotPlan, CotRef, CotRunMode, CotRunParams, CotStream, CotTermination, CotToolStatus,

@@ -11,15 +11,16 @@
 //! * `CoreRuntime::handle_new_session_callback(...)` is called by
 //!   `run.rs::handle_card_action` for signed `new_session:*` callbacks.
 
+mod state;
 mod wizard;
 
 use std::path::{Path, PathBuf};
 
 use larkline_contract::model::action::CardActionContext;
 
-use crate::domain::card::RenderedCard;
+use larkline_kernel::domain::card::RenderedCard;
 
-use crate::domain::message::InboundMessage;
+use larkline_kernel::domain::message::InboundMessage;
 
 use larkline_contract::model::ScopeSettings;
 use larkline_contract::model::project::{is_valid_project_name, validate_project_name};
@@ -36,11 +37,13 @@ use crate::application::reply;
 
 use crate::application::run::{CoreRuntime, message_sender_id, scope_key};
 
-use crate::domain::capabilities::{default_option, normalize_selection_value, validate_selection};
+use larkline_kernel::domain::capabilities::{
+    default_option, normalize_selection_value, validate_selection,
+};
 
 use larkline_contract::model::chat::CreatedChat;
 
-pub use crate::domain::new_session::{
+pub use state::{
     BrokerRejection, DEFAULT_OPTION_ACTION_VALUE, MAX_GROUP_NAME_CHARS, NEW_SESSION_ACTION_PREFIX,
     NEW_SESSION_USAGE, NewSessionArgs, NewSessionBroker, PendingWizard, WizardAction, WizardState,
     WizardStep, agent_action_value, default_group_name, is_new_session_action, next_request_id,
@@ -118,7 +121,7 @@ fn rewrite_new_provider_agent_args(input: &str) -> (String, Option<AgentKind>) {
         if token.value == "--agent" {
             if let Some(next) = tokens.get(index + 1)
                 && let Some(kind @ (AgentKind::Pi | AgentKind::Omp)) =
-                    crate::domain::command::parse_provider_id(&next.value)
+                    crate::application::commands::parser::parse_provider_id(&next.value)
             {
                 chosen = Some(kind);
                 replacements.push((next.start, next.end, "claude"));
@@ -128,7 +131,7 @@ fn rewrite_new_provider_agent_args(input: &str) -> (String, Option<AgentKind>) {
         }
         if let Some(raw) = token.value.strip_prefix("--agent=")
             && let Some(kind @ (AgentKind::Pi | AgentKind::Omp)) =
-                crate::domain::command::parse_provider_id(raw)
+                crate::application::commands::parser::parse_provider_id(raw)
         {
             chosen = Some(kind);
             replacements.push((token.start, token.end, "--agent=claude"));
@@ -156,7 +159,7 @@ fn rewrite_new_provider_agent_args(input: &str) -> (String, Option<AgentKind>) {
 /// `codex`, `opencode`, `pi`, `omp`) plus the legacy aliases.
 pub fn parse_new_session_args(input: &str) -> Result<NewSessionArgs, String> {
     let (rewritten, provider) = rewrite_new_provider_agent_args(input);
-    let mut args = crate::domain::new_session::parse_new_session_args(&rewritten)?;
+    let mut args = state::parse_new_session_args(&rewritten)?;
     if let Some(kind) = provider
         && args.agent == Some(AgentKind::Claude)
     {
@@ -165,7 +168,7 @@ pub fn parse_new_session_args(input: &str) -> Result<NewSessionArgs, String> {
     Ok(args)
 }
 
-pub use crate::domain::new_session::{
+pub use state::{
     NewSessionContext, NewSessionCreated, NewSessionOpened, NewSessionRequest,
     blocked_state_message, broker_rejection_message, option_label, validate_project_path,
 };

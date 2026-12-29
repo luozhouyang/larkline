@@ -258,7 +258,7 @@ fn render_resume_card(
     reply: &str,
     buttons: &[larkline_contract::presentation::cards::PanelCardButton],
     locale: larkline_i18n::DisplayLocale,
-) -> crate::domain::card::RenderedCard {
+) -> larkline_kernel::domain::card::RenderedCard {
     let localized = larkline_i18n::localize_text(locale, reply);
     bridge
         .cards
@@ -477,7 +477,7 @@ impl CoreRuntime {
     pub async fn followup_card_for_resume_callback(
         self: &Arc<Self>,
         action: &larkline_contract::model::action::CardActionEvent,
-    ) -> Option<crate::domain::card::RenderedCard> {
+    ) -> Option<larkline_kernel::domain::card::RenderedCard> {
         let value = action.action.value.as_object()?;
         if value
             .get(larkline_contract::ports::callback::BRIDGE_CALLBACK_MARKER)

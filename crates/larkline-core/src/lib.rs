@@ -1,11 +1,11 @@
-//! Core domain and application layer for larkline.
+//! Application layer for larkline.
 //!
 //! This crate is platform- and adapter-independent: it owns session/run
-//! domain rules, application services and the port traits implemented by
-//! larkline-agent, larkline-lark, larkline-persistence and the CLI.
+//! use cases, application state machines and orchestration. Shared pure
+//! domain types live in `larkline-kernel`; adapter ports and boundary models
+//! live in `larkline-contract`.
 
 pub mod application;
-pub mod domain;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

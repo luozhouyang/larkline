@@ -1,7 +1,7 @@
 //! Platform-agnostic command classification and parser rules.
 
 use crate::config::{AgentKind, MessageReplyMode, ProfileConfig, SecretInput, TenantBrand};
-use crate::domain::runtime::AgentTransport;
+use larkline_kernel::domain::runtime::AgentTransport;
 
 /// `/session` usage text.
 pub const SESSION_USAGE: &str = "用法：`/session [show|project <名称|路径>|agent <claude|codex|opencode|pi|omp>|model <模型|default>|effort <思考强度|default>]`";

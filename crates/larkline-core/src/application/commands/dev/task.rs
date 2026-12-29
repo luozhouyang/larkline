@@ -187,7 +187,7 @@ fn render_task_card(
     group: &ChatTaskGroup,
     states: &[AgentTaskState],
     locale: larkline_i18n::DisplayLocale,
-) -> crate::domain::card::RenderedCard {
+) -> larkline_kernel::domain::card::RenderedCard {
     let mut buttons = vec![
         PanelCardButton::new(
             "取消任务",
@@ -243,7 +243,7 @@ fn render_task_card_with(
     group: &ChatTaskGroup,
     states: &[AgentTaskState],
     locale: larkline_i18n::DisplayLocale,
-) -> crate::domain::card::RenderedCard {
+) -> larkline_kernel::domain::card::RenderedCard {
     let mut buttons = vec![
         PanelCardButton::new(
             "取消任务",
@@ -544,7 +544,7 @@ pub(super) async fn handle_task(
             }
             let effective = bridge.resolve_effective_settings(&scope, false).await;
             let agent_kind = match agent.as_deref() {
-                Some(raw) => match crate::domain::command::parse_provider_id(raw) {
+                Some(raw) => match crate::application::commands::parser::parse_provider_id(raw) {
                     Some(agent) => agent,
                     None => return CommandOutcome::reply(format!("未知 agent：`{raw}`")),
                 },

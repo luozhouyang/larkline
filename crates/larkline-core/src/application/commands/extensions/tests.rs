@@ -7,13 +7,13 @@ use serde_json::json;
 
 use crate::application::commands::{CommandEffect, CommandOutcome, handle};
 use crate::config::{Access, AgentKind, ProfileConfig, SecretInput, TenantBrand};
-use crate::domain::message::InboundMessage;
 use crate::test_support::{TestAgentAdapter, TestBridge};
 use larkline_contract::ports::agent::{
     AgentRuntimeSnapshot, AgentSessionSummary, SessionOperation, SessionOperationOutcome,
 };
 use larkline_contract::ports::durable::{EventRepository, TurnRepository};
 use larkline_kernel::domain::agent_event::{AgentEvent, AgentEventEnvelope};
+use larkline_kernel::domain::message::InboundMessage;
 use larkline_kernel::domain::{
     AgentAvailability, AgentCapabilities, AgentError, AgentErrorKind, AgentSessionRecordId,
     EventId, ProviderId, SessionId, Turn, TurnId, TurnStatus, UsageInfo,
@@ -50,7 +50,7 @@ impl TestAgentAdapter for OpsAdapter {
     }
 
     async fn capabilities(&self, _project: Option<&Path>) -> AgentCapabilities {
-        crate::domain::capabilities::static_capabilities(self.kind)
+        larkline_kernel::domain::capabilities::static_capabilities(self.kind)
     }
 
     async fn list_sessions(&self, _cwd: &Path) -> Result<Vec<AgentSessionSummary>, AgentError> {

@@ -5,8 +5,8 @@ use larkline_kernel::domain::ids::SessionId;
 
 use crate::application::commands::{ADMIN_DENIED_REPLY, CommandEffect, CommandOutcome};
 use crate::application::run::{CoreRuntime, message_sender_id, scope_key};
-use crate::domain::message::InboundMessage;
 use larkline_contract::ports::agent::SessionOperation;
+use larkline_kernel::domain::message::InboundMessage;
 
 async fn can_admin(bridge: &Arc<CoreRuntime>, message: &InboundMessage) -> bool {
     bridge
@@ -354,8 +354,8 @@ pub(super) async fn handle_export(
     }
 }
 
-fn unsupported_export(agent: &str, error: crate::domain::AgentError) -> CommandOutcome {
-    if error.kind == Some(crate::domain::AgentErrorKind::Unsupported)
+fn unsupported_export(agent: &str, error: larkline_kernel::domain::AgentError) -> CommandOutcome {
+    if error.kind == Some(larkline_kernel::domain::AgentErrorKind::Unsupported)
         || error.message.to_ascii_lowercase().contains("unsupported")
     {
         CommandOutcome::reply(format!(
@@ -422,7 +422,7 @@ pub(super) async fn handle_fork(
                 },
             )
         }
-        Err(error) if error.kind == Some(crate::domain::AgentErrorKind::Unsupported) => {
+        Err(error) if error.kind == Some(larkline_kernel::domain::AgentErrorKind::Unsupported) => {
             CommandOutcome::reply(format!(
                 "⚠️ {} 当前 transport 不支持 bridge 侧 `/fork`；不会改动当前会话。",
                 effective.agent.display_name()
@@ -466,7 +466,7 @@ pub(super) async fn handle_undo(
     {
         Ok(outcome) => CommandOutcome::reply(format!("✓ {}", outcome.message)),
         Err(error)
-            if error.kind == Some(crate::domain::AgentErrorKind::Unsupported)
+            if error.kind == Some(larkline_kernel::domain::AgentErrorKind::Unsupported)
                 || error.message.to_ascii_lowercase().contains("unsupported") =>
         {
             CommandOutcome::reply(format!(

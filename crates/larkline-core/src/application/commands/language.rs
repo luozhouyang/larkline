@@ -7,9 +7,9 @@ use serde_json::json;
 
 use crate::application::commands::{CommandEffect, CommandOutcome};
 use crate::application::run::{CoreRuntime, scope_key};
-use crate::domain::message::InboundMessage;
 use larkline_contract::model::action::CardActionContext;
 use larkline_contract::presentation::cards::{PanelCardButton, PanelCardInput};
+use larkline_kernel::domain::message::InboundMessage;
 
 async fn language_body(bridge: &Arc<CoreRuntime>, scope: &str) -> (DisplayLocale, String) {
     let (effective, profile_default, source) = bridge.display_locale_source(scope).await;
@@ -40,7 +40,7 @@ async fn language_body(bridge: &Arc<CoreRuntime>, scope: &str) -> (DisplayLocale
 async fn language_card(
     bridge: &Arc<CoreRuntime>,
     scope: &str,
-) -> crate::domain::card::RenderedCard {
+) -> larkline_kernel::domain::card::RenderedCard {
     let (effective, body) = language_body(bridge, scope).await;
     let title = t(effective, "language.title", &[]);
     let buttons = ["zh", "en", "reset"]

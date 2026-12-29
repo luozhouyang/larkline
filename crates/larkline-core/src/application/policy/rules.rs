@@ -1,8 +1,8 @@
 //! Message access policy (platform-agnostic): allowlist, group @-mention
 //! requirement and bot-to-bot filtering.
 
-use super::message::{ChatType, MessageMention, MessageSenderType};
 use crate::config::ProfileConfig;
+use larkline_kernel::domain::message::{ChatType, MessageMention, MessageSenderType};
 
 /// One @-mention carried by an inbound message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,7 +117,7 @@ pub fn strip_bot_mentions(
 #[cfg(test)]
 mod tests {
     use super::strip_bot_mentions;
-    use crate::domain::message::{MessageMention, MessageSenderType};
+    use larkline_kernel::domain::message::{MessageMention, MessageSenderType};
 
     fn mention(open_id: &str, name: Option<&str>, kind: MessageSenderType) -> MessageMention {
         MessageMention {

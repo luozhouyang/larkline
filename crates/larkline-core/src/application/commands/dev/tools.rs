@@ -102,7 +102,7 @@ fn render_tool_card(
     body: &str,
     running: bool,
     locale: larkline_i18n::DisplayLocale,
-) -> crate::domain::card::RenderedCard {
+) -> larkline_kernel::domain::card::RenderedCard {
     let status = larkline_i18n::localize_text(locale, status);
     let mut markdown = format!(
         "**{kind}** `{display}`\n{}：{status}\n",

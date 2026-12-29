@@ -92,7 +92,7 @@ impl CoreRuntime {
         let task_executor = Arc::new(crate::application::task::DriverTaskExecutor::new(
             Arc::clone(&deps.agent_registry),
             Arc::clone(&deps.worktrees),
-            crate::domain::ids::ProfileId::new(&deps.profile_name),
+            larkline_kernel::domain::ids::ProfileId::new(&deps.profile_name),
         ));
         let live_profile = deps.profile.clone();
         let profile_name = deps.profile_name.clone();
@@ -160,7 +160,8 @@ impl CoreRuntime {
             pending_store: deps.pending_store,
             durable: deps.durable,
             metrics,
-            workspace_leases: crate::domain::workspace_policy::WorkspaceLeaseManager::default(),
+            workspace_leases: crate::application::workspace_policy::WorkspaceLeaseManager::default(
+            ),
             restored_pending: AtomicUsize::new(restored_pending),
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
             scope_stop_hook: StdMutex::new(None),

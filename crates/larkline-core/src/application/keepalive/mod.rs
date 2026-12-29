@@ -19,7 +19,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::SystemTime;
 
-pub use crate::domain::keepalive::{
+mod state;
+
+pub use state::{
     ConnectionStatus, DEAD_THRESHOLD, HTTP_PROBE_TIMEOUT, KEEPALIVE_INTERVAL, KeepaliveState,
     NETWORK_DOWN_LOG_EVERY, ProbeDecision, SLEEP_DETECT, StatusDecision, TIMER_STORM_GUARD,
     TickGate,

@@ -17,7 +17,6 @@ use crate::application::durable_runtime::DurableRuntime;
 use crate::application::outbox::{OutboxTransport, OutboxTransportError};
 use crate::application::owner::OwnerGate;
 use crate::application::run::{CoreRuntime, CoreRuntimeDeps, RunLimiter};
-use crate::domain::ids::MessageId;
 use larkline_contract::model::cot::{CotCompleteReason, CotEvent, CotRef};
 use larkline_contract::model::durable::{
     OutboxEntry, OutboxStatus, RecoverableTurn, StoredEvent, TurnOrigin,
@@ -50,6 +49,7 @@ use larkline_contract::ports::repositories::{
 };
 use larkline_contract::presentation::cards::*;
 use larkline_kernel::domain::card::RenderedCard as CoreRenderedCard;
+use larkline_kernel::domain::ids::MessageId;
 use larkline_kernel::domain::{
     AgentError as KernelAgentError, AgentSession, AgentSessionRecordId, EventId, InteractionId,
     InteractionResponse, InteractionStatus, PendingInteraction, ProviderId, SessionId, Turn,

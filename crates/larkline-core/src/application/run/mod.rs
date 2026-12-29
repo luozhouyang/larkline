@@ -8,7 +8,7 @@
 //! A scope is the chat id for p2p / regular-group messages and
 //! `chatId:threadId` for topic-group messages (see [`scope_key`]); each topic
 //! thread therefore has its own session, cwd, pending queue and live run.
-//! Every scope is also a debounce scope (see [`crate::domain::queue`], a port of
+//! Every scope is also a debounce scope (see [`crate::application::queue`], a port of
 //! `src/bot/pending-queue.ts`): a message opens a 600ms quiet window and
 //! messages arriving inside it merge into one agent run. While that run is
 //! live the scope is blocked, so later messages keep accumulating instead of
@@ -98,12 +98,11 @@ use crate::application::owner::OwnerGate;
 use crate::application::permissions::PermissionManager;
 use crate::application::policy;
 use crate::application::presentation::build_agent_prompt_with_attachments;
+use crate::application::presentation::text::{
+    TextFormat, TextRenderOptions, render_conversation_text,
+};
+use crate::application::queue::{PendingQueue, QueueLimits};
 use crate::application::reply;
-use crate::domain::card::RenderedCard;
-use crate::domain::message::{ChatType, InboundMessage, MessageSenderInfo, MessageSenderType};
-use crate::domain::permission::RunPermissions;
-use crate::domain::queue::{PendingQueue, QueueLimits};
-use crate::domain::text::{TextFormat, TextRenderOptions, render_conversation_text};
 use larkline_contract::model::action::CardActionEvent;
 use larkline_contract::model::prompt::{PromptContext, PromptMention};
 use larkline_contract::model::settings::EffectiveSessionSettings;
@@ -128,6 +127,11 @@ use larkline_kernel::config::{
 };
 use larkline_kernel::domain::PermissionDecision;
 use larkline_kernel::domain::agent_event::AgentEvent as UnifiedEvent;
+use larkline_kernel::domain::card::RenderedCard;
+use larkline_kernel::domain::message::{
+    ChatType, InboundMessage, MessageSenderInfo, MessageSenderType,
+};
+use larkline_kernel::domain::permission::RunPermissions;
 pub(crate) const CARD_SAFE_AGE: Duration = Duration::from_secs(8 * 60 + 30);
 pub(crate) const STREAMING_ELEMENT_ID: &str = "stream_md";
 pub const TYPING: &str = "Typing";
@@ -305,7 +309,7 @@ pub struct CoreRuntime {
     /// Structured in-process runtime counters for diagnostics.
     pub(crate) metrics: Arc<crate::application::metrics::RuntimeMetrics>,
     /// Per-workspace concurrency policy applied to durable runtime runs.
-    pub(crate) workspace_leases: crate::domain::workspace_policy::WorkspaceLeaseManager,
+    pub(crate) workspace_leases: crate::application::workspace_policy::WorkspaceLeaseManager,
     /// Durable copy of the pending queue.
     pub(crate) pending_store:
         Arc<dyn larkline_contract::ports::repositories::PendingRepository<InboundMessage>>,
@@ -622,6 +626,7 @@ pub mod limit;
 pub use limit::{RunLimiter, RunPermit};
 mod handlers;
 mod lifecycle;
+mod quota;
 mod unified;
 pub use lifecycle::CoreRuntimeDeps;
 
@@ -958,8 +963,10 @@ fn markdown_final_body(
 /// effective-settings resolver in `session_settings`.
 pub(crate) use larkline_contract::model::settings::profile_default_workspace;
 
-pub(crate) use crate::domain::command::{CONFIG_USAGE, PreferenceEdit, parse_config_set};
-pub(crate) use crate::domain::path::validate_cd_target;
+pub(crate) use crate::application::commands::parser::{
+    CONFIG_USAGE, PreferenceEdit, parse_config_set,
+};
+pub(crate) use crate::application::path::validate_cd_target;
 
 fn tenant_label(tenant: TenantBrand) -> &'static str {
     match tenant {
@@ -1029,18 +1036,18 @@ fn card_click_message(
     text: String,
 ) -> InboundMessage {
     InboundMessage {
-        message_id: crate::domain::ids::MessageId(
+        message_id: larkline_kernel::domain::ids::MessageId(
             action
                 .card_context
                 .as_ref()
                 .and_then(|context| context.open_message_id.clone())
                 .unwrap_or_default(),
         ),
-        chat_id: crate::domain::ids::ChatId(chat_id.to_string()),
+        chat_id: larkline_kernel::domain::ids::ChatId(chat_id.to_string()),
         // Card action events carry no chat mode; the run prompt reports
         // "unknown" rather than guessing p2p/group.
         chat_type: ChatType::Unknown,
-        sender_id: crate::domain::ids::OpenId(operator.to_string()),
+        sender_id: larkline_kernel::domain::ids::OpenId(operator.to_string()),
         sender: MessageSenderInfo {
             open_id: operator.to_string(),
             user_id: action.operator.user_id.clone(),

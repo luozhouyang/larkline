@@ -6,10 +6,10 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::application::path::validate_cd_target;
 use crate::config::AgentKind;
-use crate::domain::capabilities::AgentOption;
-use crate::domain::path::validate_cd_target;
 use larkline_contract::model::chat::CreatedChat;
+use larkline_kernel::domain::capabilities::AgentOption;
 
 /// Prefix of every wizard card callback action.
 pub const NEW_SESSION_ACTION_PREFIX: &str = "new_session:";

@@ -1,10 +1,10 @@
 //! Thread-aware outbound replies over the platform port.
 
-use crate::domain::card::RenderedCard;
-use crate::domain::ids::MessageId;
 use larkline_contract::ports::platform::{
     PlatformError, PlatformPort, PlatformStream, StreamTarget, StreamUpdate,
 };
+use larkline_kernel::domain::card::RenderedCard;
+use larkline_kernel::domain::ids::MessageId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplyRoute<'a> {
