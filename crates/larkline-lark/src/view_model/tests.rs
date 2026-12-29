@@ -1,0 +1,590 @@
+//! Unit tests for the Feishu conversation card renderer.
+
+use super::*;
+use crate::streaming::STREAMING_ELEMENT_ID;
+use larkline_contract::model::view_model::{
+    ConversationStatus, ConversationView, MessagePart, MessageStatus, MessageView, ToolView,
+    ToolViewStatus, UsageView,
+};
+use larkline_kernel::domain::agent_event::{AgentDiff, AgentPlan, DiffFile, PlanStep};
+use larkline_kernel::domain::ids::{AgentSessionRecordId, SessionId};
+use larkline_kernel::domain::{ContentBlock, MessageRole};
+use serde_json::json;
+
+macro_rules! timestamp {
+    () => {
+        serde_json::from_value(json!("2023-11-14T22:13:20Z")).unwrap()
+    };
+}
+
+fn base_view() -> ConversationView {
+    ConversationView::new(
+        SessionId::new("sess-1"),
+        AgentSessionRecordId::new("agent-1"),
+    )
+}
+
+fn rich_view() -> ConversationView {
+    let mut view = base_view();
+    view.status = ConversationStatus::Running;
+    view.messages.push(MessageView {
+        id: "m1".into(),
+        role: MessageRole::Assistant,
+        parts: vec![
+            MessagePart::Thinking {
+                text: "consider the tests for alice@example.com".into(),
+            },
+            MessagePart::Text {
+                text: "final answer".into(),
+            },
+        ],
+        status: MessageStatus::Streaming,
+        created_at: Some(timestamp!()),
+        completed_at: None,
+    });
+    view.tools.push(ToolView {
+        id: "t1".into(),
+        name: "bash".into(),
+        title: Some("Run tests".into()),
+        kind: Some("command".into()),
+        input: json!({"command": "cargo test"}),
+        locations: vec![],
+        status: ToolViewStatus::Completed,
+        output: vec![ContentBlock::text("all green")],
+        is_error: false,
+        started_at: timestamp!(),
+        completed_at: Some(timestamp!()),
+    });
+    view.plan = Some(AgentPlan {
+        steps: vec![PlanStep {
+            title: "Write tests".into(),
+            status: "completed".into(),
+        }],
+    });
+    view.diff = Some(AgentDiff {
+        files: vec![DiffFile {
+            path: "src/lib.rs".into(),
+            old_text: Some("old\n".into()),
+            new_text: "new\nline\n".into(),
+        }],
+    });
+    view.usage = UsageView {
+        input_tokens: Some(10),
+        output_tokens: Some(20),
+        cached_input_tokens: None,
+        reasoning_output_tokens: None,
+        cost_usd: Some(0.0012),
+    };
+    view
+}
+
+fn payload(view: &ConversationView, options: &CardRenderOptions) -> String {
+    serde_json::to_string(render_conversation_card(view, options).as_value()).unwrap()
+}
+
+#[test]
+fn renders_sections_and_options_in_order() {
+    let view = rich_view();
+    let options = CardRenderOptions {
+        metadata_note: Some("Claude Code · 运行中 · 0.1s".into()),
+        stop_value: Some(json!({"__bridge_cb": true, "action": "stop", "token": "tk"})),
+        answer_element_id: Some("stream_md".into()),
+        ..CardRenderOptions::default()
+    };
+    let card = render_conversation_card(&view, &options);
+    let text = serde_json::to_string(card.as_value()).unwrap();
+    for needle in [
+        "思考过程",
+        "consider the tests",
+        "工具调用",
+        "Run tests",
+        "**回答**",
+        "final answer",
+        "all green",
+        "**计划**",
+        "Write tests",
+        "**变更**",
+        "src/lib.rs",
+        "**用量**",
+        "输入 10",
+        "正在生成",
+        "Claude Code",
+        "__bridge_cb",
+        "终止",
+    ] {
+        assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
+    }
+    assert!(!text.contains("alice@example.com"), "{text}");
+    assert!(text.contains("a[at]example.com"), "{text}");
+    assert!(!text.contains(r#""tag":"note""#), "{text}");
+
+    let elements = card.as_value()["body"]["elements"].as_array().unwrap();
+    let metadata = elements
+        .iter()
+        .find(|element| element["content"] == "Claude Code · 运行中 · 0.1s")
+        .expect("metadata element");
+    assert_eq!(metadata["tag"], "markdown");
+    assert_eq!(metadata["text_size"], "notation");
+    let answer = elements
+        .iter()
+        .find(|element| element.get("element_id").is_some())
+        .expect("answer element id");
+    assert_eq!(answer["element_id"], "stream_md");
+    assert_eq!(elements.last().unwrap()["tag"], "button");
+
+    let positions: Vec<usize> = [
+        "思考过程",
+        "工具调用",
+        "**回答**",
+        "**计划**",
+        "**变更**",
+        "**用量**",
+    ]
+    .iter()
+    .map(|needle| text.find(needle).unwrap())
+    .collect();
+    let mut sorted = positions.clone();
+    sorted.sort();
+    assert_eq!(positions, sorted);
+}
+
+#[test]
+fn honours_visibility_switches_and_terminal_frames_drop_stop_and_metadata() {
+    let mut view = rich_view();
+    view.status = ConversationStatus::Completed;
+    let options = CardRenderOptions {
+        show_reasoning: false,
+        show_tools: false,
+        metadata_note: Some("Claude Code · 已完成".into()),
+        stop_value: Some(json!({"action": "stop"})),
+        ..CardRenderOptions::default()
+    };
+    let text = payload(&view, &options);
+    assert!(text.contains("final answer"), "{text}");
+    assert!(!text.contains("思考过程"), "{text}");
+    assert!(!text.contains("工具调用"), "{text}");
+    assert!(text.contains("已完成"), "{text}");
+    assert!(!text.contains("正在生成"), "{text}");
+    assert!(!text.contains("__bridge_cb"), "{text}");
+}
+
+#[test]
+fn empty_states_render_status_footers() {
+    let mut idle = base_view();
+    assert!(payload(&idle, &CardRenderOptions::default()).contains("暂无内容"));
+
+    idle.status = ConversationStatus::Running;
+    let streaming = payload(&idle, &CardRenderOptions::default());
+    assert!(streaming.contains("正在等待模型响应"), "{streaming}");
+    assert!(streaming.contains("正在生成"), "{streaming}");
+
+    idle.status = ConversationStatus::Completed;
+    let completed = payload(&idle, &CardRenderOptions::default());
+    assert!(completed.contains("未返回内容"), "{completed}");
+    assert!(completed.contains("已完成"), "{completed}");
+
+    idle.status = ConversationStatus::Failed;
+    idle.error = Some(larkline_kernel::domain::AgentError::new("kaboom"));
+    let failed = payload(&idle, &CardRenderOptions::default());
+    assert!(failed.contains("kaboom"), "{failed}");
+    assert!(failed.contains("运行失败"), "{failed}");
+}
+
+#[test]
+fn process_panels_are_collapsible_and_collapse_when_terminal() {
+    let mut view = rich_view();
+    let running = render_conversation_card(&view, &CardRenderOptions::default());
+    let running_elements = running.as_value()["body"]["elements"].as_array().unwrap();
+    let thinking = running_elements
+        .iter()
+        .find(|element| element["header"]["title"]["content"] == "思考过程")
+        .expect("thinking panel");
+    assert_eq!(thinking["tag"], "collapsible_panel");
+    assert_eq!(thinking["expanded"], true);
+    let tools = running_elements
+        .iter()
+        .find(|element| {
+            element["header"]["title"]["content"]
+                .as_str()
+                .is_some_and(|title| title.starts_with("工具调用"))
+        })
+        .expect("tools panel");
+    assert_eq!(tools["tag"], "collapsible_panel");
+    assert_eq!(tools["expanded"], true);
+
+    view.status = ConversationStatus::Completed;
+    let finished = render_conversation_card(&view, &CardRenderOptions::default());
+    let finished_elements = finished.as_value()["body"]["elements"].as_array().unwrap();
+    let thinking = finished_elements
+        .iter()
+        .find(|element| element["header"]["title"]["content"] == "思考过程")
+        .expect("thinking panel");
+    assert_eq!(thinking["expanded"], false);
+    let tools = finished_elements
+        .iter()
+        .find(|element| {
+            element["header"]["title"]["content"]
+                .as_str()
+                .is_some_and(|title| title.starts_with("工具调用"))
+        })
+        .expect("tools panel");
+    assert_eq!(tools["expanded"], false);
+}
+
+#[test]
+fn max_bytes_degrades_and_truncates_answers() {
+    let mut view = rich_view();
+    view.messages[0].parts.push(MessagePart::Text {
+        text: "答".repeat(20_000),
+    });
+    let options = CardRenderOptions {
+        max_bytes: 4_096,
+        ..CardRenderOptions::default()
+    };
+    let card = render_conversation_card(&view, &options);
+    let text = serde_json::to_string(card.as_value()).unwrap();
+    assert!(text.len() <= 4_096, "{} bytes", text.len());
+    assert!(text.contains("内容过长，卡片已截断"), "{text}");
+    assert!(text.contains("回答"), "{text}");
+}
+
+#[test]
+fn large_thinking_and_tool_traces_keep_the_answer_and_fit_the_card() {
+    let mut view = rich_view();
+    view.status = ConversationStatus::Completed;
+    view.messages[0].parts.push(MessagePart::Thinking {
+        text: "思".repeat(12_000),
+    });
+    for index in 0..6 {
+        view.tools.push(ToolView {
+            id: format!("t-long-{index}"),
+            name: "bash".into(),
+            title: Some(format!("Long tool {index}")),
+            kind: Some("command".into()),
+            input: json!({"command": "echo ".to_string() + &"x".repeat(500)}),
+            locations: vec![],
+            status: ToolViewStatus::Completed,
+            output: vec![ContentBlock::text("y".repeat(4_000))],
+            is_error: false,
+            started_at: timestamp!(),
+            completed_at: Some(timestamp!()),
+        });
+    }
+    let card = render_conversation_card(&view, &CardRenderOptions::default());
+    let text = serde_json::to_string(card.as_value()).unwrap();
+    assert!(text.len() <= CARD_MAX_BYTES, "{} bytes", text.len());
+    assert!(text.contains("final answer"), "{text}");
+    assert!(text.contains("思考过程"), "{text}");
+    assert!(text.contains("工具调用"), "{text}");
+    assert!(text.contains("已截断"), "{text}");
+}
+
+#[test]
+fn markdown_card_folds_process_panels_and_keeps_stop_button() {
+    let mut view = rich_view();
+    let options = CardRenderOptions {
+        answer_element_id: Some(STREAMING_ELEMENT_ID.into()),
+        stop_value: Some(json!({
+            "__bridge_cb": true,
+            "action": "stop",
+            "scope": "oc_1",
+            "token": "tk"
+        })),
+        metadata_note: Some(
+            "Claude Code · 已完成 · 3.2s · 模型：demo · effort：high · 输出：123 tokens".into(),
+        ),
+        ..CardRenderOptions::default()
+    };
+    let card = render_markdown_card(&view, &options);
+    let elements = card.as_value()["body"]["elements"].as_array().unwrap();
+    let thinking = elements
+        .iter()
+        .find(|element| element["header"]["title"]["content"] == "思考过程")
+        .expect("thinking panel");
+    assert_eq!(thinking["tag"], "collapsible_panel");
+    assert_eq!(thinking["expanded"], true);
+    let tools = elements
+        .iter()
+        .find(|element| {
+            element["header"]["title"]["content"]
+                .as_str()
+                .is_some_and(|title| title.starts_with("工具调用"))
+        })
+        .expect("tools panel");
+    assert_eq!(tools["tag"], "collapsible_panel");
+    assert_eq!(tools["expanded"], true);
+    let answer = elements
+        .iter()
+        .find(|element| element["element_id"] == STREAMING_ELEMENT_ID)
+        .expect("streaming answer element");
+    assert_eq!(answer["tag"], "markdown");
+    assert_eq!(answer["content"], "final answer");
+    let text = serde_json::to_string(card.as_value()).unwrap();
+    assert!(text.contains("Claude Code · 已完成 · 3.2s"), "{text}");
+    assert!(text.contains("输出：123 tokens"), "{text}");
+    assert!(!text.contains("**回答**"), "{text}");
+    assert!(!text.contains("**用量**"), "{text}");
+    assert!(!text.contains("输入 10"), "{text}");
+    assert_eq!(text.matches("已完成").count(), 1, "{text}");
+    assert!(!text.contains("alice@example.com"), "{text}");
+    assert!(text.contains("__bridge_cb"), "{text}");
+    assert!(text.contains("\"tag\":\"button\""), "{text}");
+    assert!(text.contains("终止"), "{text}");
+
+    view.status = ConversationStatus::Completed;
+    let finished = render_markdown_card(&view, &CardRenderOptions::default());
+    let finished_text = serde_json::to_string(finished.as_value()).unwrap();
+    assert!(finished_text.contains("已完成"), "{finished_text}");
+    assert!(!finished_text.contains("---"), "{finished_text}");
+    assert!(
+        !finished_text.contains("\"tag\":\"button\""),
+        "{finished_text}"
+    );
+    let finished_elements = finished.as_value()["body"]["elements"].as_array().unwrap();
+    let tools = finished_elements
+        .iter()
+        .find(|element| {
+            element["header"]["title"]["content"]
+                .as_str()
+                .is_some_and(|title| title.starts_with("工具调用"))
+        })
+        .expect("finished tools panel");
+    assert_eq!(tools["expanded"], false);
+}
+
+#[test]
+fn tool_calls_render_fenced_code_blocks() {
+    let mut view = base_view();
+    view.tools.push(ToolView {
+        id: "t-tool".into(),
+        name: "bash".into(),
+        title: Some("Run tests".into()),
+        kind: Some("command".into()),
+        input: json!({"command": "cargo test\n--all"}),
+        locations: vec![],
+        status: ToolViewStatus::Completed,
+        output: vec![ContentBlock::text("line one\nline two")],
+        is_error: false,
+        started_at: timestamp!(),
+        completed_at: Some(timestamp!()),
+    });
+    view.tools.push(ToolView {
+        id: "t-read".into(),
+        name: "read".into(),
+        title: None,
+        kind: Some("file".into()),
+        input: json!({"path": "src/lib.rs", "offset": 10}),
+        locations: vec![],
+        status: ToolViewStatus::Running,
+        output: vec![],
+        is_error: false,
+        started_at: timestamp!(),
+        completed_at: None,
+    });
+    let card = render_markdown_card(&view, &CardRenderOptions::default());
+    let elements = card.as_value()["body"]["elements"].as_array().unwrap();
+    let tools = elements
+        .iter()
+        .find(|element| {
+            element["header"]["title"]["content"]
+                .as_str()
+                .is_some_and(|title| title.starts_with("工具调用"))
+        })
+        .expect("tools panel");
+    let body = tools["elements"][0]["content"].as_str().unwrap();
+    assert!(
+        body.contains("**bash** · Run tests · <font color='green'>完成</font>"),
+        "{body}"
+    );
+    assert!(body.contains("```bash\ncargo test\n--all\n```"), "{body}");
+    assert!(
+        body.contains("```plain_text\nline one\nline two\n```"),
+        "{body}"
+    );
+    assert!(
+        body.contains("**read** · <font color='blue'>运行中</font>"),
+        "{body}"
+    );
+    assert!(
+        body.contains("```json\n{\n  \"path\": \"src/lib.rs\",\n  \"offset\": 10\n}\n```"),
+        "{body}"
+    );
+}
+
+#[test]
+fn trailing_note_replaces_buttons() {
+    let view = rich_view();
+    let options = CardRenderOptions {
+        stop_value: Some(json!({"action": "stop"})),
+        trailing_note: Some("已暂停更新".into()),
+        ..CardRenderOptions::default()
+    };
+    let card = render_conversation_card(&view, &options);
+    let elements = card.as_value()["body"]["elements"].as_array().unwrap();
+    assert!(
+        elements.iter().all(|element| element["tag"] != "button"),
+        "{elements:?}"
+    );
+    assert!(
+        serde_json::to_string(card.as_value())
+            .unwrap()
+            .contains("已暂停更新")
+    );
+}
+
+#[test]
+fn visible_sections_helper_detects_content() {
+    assert!(has_visible_sections(&rich_view()));
+}
+
+fn folded_view(events: Vec<larkline_kernel::domain::agent_event::AgentEvent>) -> ConversationView {
+    use larkline_kernel::domain::agent_event::AgentEventEnvelope;
+    use larkline_kernel::domain::ids::{EventId, ProviderId, TurnId};
+
+    let mut view = base_view();
+    let turn = TurnId::new("turn-1");
+    for (index, event) in events.into_iter().enumerate() {
+        let envelope = AgentEventEnvelope {
+            event_id: EventId::new(format!("evt-{}", index + 1)),
+            session_id: view.session_id.clone(),
+            agent_session_id: view.agent_session_id.clone(),
+            turn_id: Some(turn.clone()),
+            provider_id: ProviderId::new("claude"),
+            sequence: index as u64 + 1,
+            occurred_at: timestamp!(),
+            event,
+            native: None,
+        };
+        view.apply(&envelope).unwrap();
+    }
+    view
+}
+
+fn started_tool(
+    id: &str,
+    name: &str,
+    title: &str,
+) -> larkline_kernel::domain::agent_event::AgentEvent {
+    larkline_kernel::domain::agent_event::AgentEvent::ToolStarted {
+        tool: larkline_kernel::domain::agent_event::ToolInfo {
+            tool_call_id: id.into(),
+            name: name.into(),
+            title: Some(title.into()),
+            kind: Some("command".into()),
+            input: json!({ "command": format!("run {name}") }),
+            locations: vec![],
+        },
+    }
+}
+
+fn completed_tool(id: &str) -> larkline_kernel::domain::agent_event::AgentEvent {
+    larkline_kernel::domain::agent_event::AgentEvent::ToolCompleted {
+        tool_call_id: id.into(),
+        result: larkline_kernel::domain::agent_event::ToolResult::text("ok", false),
+    }
+}
+
+#[test]
+fn card_preserves_interleaved_thinking_tools_text_and_notices_order() {
+    use larkline_kernel::domain::agent_event::AgentEvent;
+
+    let view = folded_view(vec![
+        AgentEvent::TurnStarted,
+        AgentEvent::MessageStarted {
+            message_id: Some("m1".into()),
+            role: MessageRole::Assistant,
+        },
+        AgentEvent::ThinkingDelta {
+            message_id: Some("m1".into()),
+            text: "plan".into(),
+        },
+        started_tool("tool-a", "bash", "ToolA"),
+        completed_tool("tool-a"),
+        AgentEvent::TextDelta {
+            message_id: Some("m1".into()),
+            text: "first answer".into(),
+        },
+        started_tool("tool-b", "read", "ToolB"),
+        completed_tool("tool-b"),
+        AgentEvent::Notice {
+            message: "mid notice".into(),
+        },
+        AgentEvent::TextDelta {
+            message_id: Some("m1".into()),
+            text: "second answer".into(),
+        },
+        AgentEvent::Notice {
+            message: "final notice".into(),
+        },
+    ]);
+    let options = CardRenderOptions {
+        answer_element_id: Some("stream_md".into()),
+        ..CardRenderOptions::default()
+    };
+    for (markdown, card) in [
+        (true, render_markdown_card(&view, &options)),
+        (false, render_conversation_card(&view, &options)),
+    ] {
+        let elements = card.as_value()["body"]["elements"].as_array().unwrap();
+        let sequence: Vec<&str> = elements
+            .iter()
+            .filter_map(|element| {
+                if let Some(title) = element["header"]["title"]["content"].as_str() {
+                    if title == "思考过程" {
+                        return Some("thinking");
+                    }
+                    if title.starts_with("工具调用") {
+                        let body = element["elements"][0]["content"]
+                            .as_str()
+                            .unwrap_or_default();
+                        if body.contains("ToolA") {
+                            return Some("tool-a");
+                        }
+                        if body.contains("ToolB") {
+                            return Some("tool-b");
+                        }
+                        return Some("tools");
+                    }
+                    return None;
+                }
+                let content = element["content"].as_str()?;
+                if content.contains("first answer") {
+                    Some("text-first")
+                } else if content.contains("second answer") {
+                    Some("text-second")
+                } else if content.contains("mid notice") {
+                    Some("notice-mid")
+                } else if content.contains("final notice") {
+                    Some("notice-final")
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            sequence,
+            vec![
+                "thinking",
+                "tool-a",
+                "text-first",
+                "tool-b",
+                "notice-mid",
+                "text-second",
+                "notice-final",
+            ],
+            "markdown_mode={markdown}"
+        );
+        let answer_with_id = elements
+            .iter()
+            .filter(|element| element.get("element_id").is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(answer_with_id.len(), 1, "markdown_mode={markdown}");
+        assert!(
+            answer_with_id[0]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("second answer"),
+            "markdown_mode={markdown}"
+        );
+    }
+}

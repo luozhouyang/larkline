@@ -969,23 +969,67 @@ async fn wait_until_optional(deadline: Option<tokio::time::Instant>) {
 }
 
 fn answer_only_view(view: &ConversationView) -> ConversationView {
+    use larkline_contract::model::view_model::{MessagePart, TimelineEntry};
+
+    struct MessageRemap {
+        message_index: usize,
+        part_map: Vec<(usize, usize)>,
+    }
+
     let mut answer_only = view.clone();
-    answer_only.messages = view
-        .messages
-        .iter()
-        .filter(|message| message.role == larkline_kernel::domain::MessageRole::Assistant)
-        .map(|message| {
-            let mut message = message.clone();
-            message.parts.retain(|part| {
-                matches!(
-                    part,
-                    larkline_contract::model::view_model::MessagePart::Text { .. }
-                )
+    let mut messages = Vec::new();
+    let mut message_map: Vec<Option<MessageRemap>> =
+        (0..view.messages.len()).map(|_| None).collect();
+    for (old_message_index, message) in view.messages.iter().enumerate() {
+        if message.role != larkline_kernel::domain::MessageRole::Assistant {
+            continue;
+        }
+        let mut retained = message.clone();
+        retained.parts.clear();
+        let mut part_map = Vec::new();
+        for (old_part_index, part) in message.parts.iter().enumerate() {
+            if matches!(part, MessagePart::Text { .. }) {
+                let new_part_index = retained.parts.len();
+                retained.parts.push(part.clone());
+                part_map.push((old_part_index, new_part_index));
+            }
+        }
+        if !retained.parts.is_empty() {
+            let new_message_index = messages.len();
+            messages.push(retained);
+            message_map[old_message_index] = Some(MessageRemap {
+                message_index: new_message_index,
+                part_map,
             });
-            message
-        })
-        .filter(|message| !message.parts.is_empty())
-        .collect();
+        }
+    }
+    let mut timeline = Vec::new();
+    for entry in &view.timeline {
+        match entry {
+            TimelineEntry::MessagePart {
+                message_index,
+                part_index,
+            } => {
+                let Some(remap) = &message_map[*message_index] else {
+                    continue;
+                };
+                if let Some((_, new_part_index)) =
+                    remap.part_map.iter().find(|(old, _)| old == part_index)
+                {
+                    timeline.push(TimelineEntry::MessagePart {
+                        message_index: remap.message_index,
+                        part_index: *new_part_index,
+                    });
+                }
+            }
+            TimelineEntry::Notice { notice_index } => timeline.push(TimelineEntry::Notice {
+                notice_index: *notice_index,
+            }),
+            TimelineEntry::Tool { .. } => {}
+        }
+    }
+    answer_only.messages = messages;
+    answer_only.timeline = timeline;
     answer_only.tools.clear();
     answer_only.plan = None;
     answer_only.diff = None;

@@ -1337,6 +1337,87 @@ fn card_metadata_note_includes_agent_elapsed_model_effort_and_output_tokens() {
 }
 
 #[test]
+fn answer_only_view_remaps_timeline_for_cot_reply() {
+    use larkline_contract::model::view_model::{
+        ConversationView, MessagePart, MessageStatus, MessageView, TimelineEntry,
+    };
+
+    let mut view = ConversationView::new(
+        SessionId::new("sess-answer-only"),
+        AgentSessionRecordId::new("agent-answer-only"),
+    );
+    view.messages.push(MessageView {
+        id: "m1".into(),
+        role: MessageRole::Assistant,
+        parts: vec![
+            MessagePart::Thinking {
+                text: "plan".into(),
+            },
+            MessagePart::Text {
+                text: "answer".into(),
+            },
+            MessagePart::Text {
+                text: "follow-up".into(),
+            },
+        ],
+        status: MessageStatus::Completed,
+        created_at: None,
+        completed_at: None,
+    });
+    view.messages.push(MessageView {
+        id: "m2".into(),
+        role: MessageRole::User,
+        parts: vec![MessagePart::Text {
+            text: "question".into(),
+        }],
+        status: MessageStatus::Completed,
+        created_at: None,
+        completed_at: None,
+    });
+    view.timeline = vec![
+        TimelineEntry::MessagePart {
+            message_index: 0,
+            part_index: 0,
+        },
+        TimelineEntry::MessagePart {
+            message_index: 0,
+            part_index: 1,
+        },
+        TimelineEntry::Tool {
+            tool_call_id: "tool-1".into(),
+        },
+        TimelineEntry::MessagePart {
+            message_index: 0,
+            part_index: 2,
+        },
+        TimelineEntry::MessagePart {
+            message_index: 1,
+            part_index: 0,
+        },
+        TimelineEntry::Notice { notice_index: 0 },
+    ];
+    view.notices.push("tip".into());
+
+    let answer_only = super::answer_only_view(&view);
+    assert_eq!(answer_only.messages.len(), 1);
+    assert_eq!(answer_only.messages[0].parts.len(), 2);
+    assert_eq!(
+        answer_only.timeline,
+        vec![
+            TimelineEntry::MessagePart {
+                message_index: 0,
+                part_index: 0,
+            },
+            TimelineEntry::MessagePart {
+                message_index: 0,
+                part_index: 1,
+            },
+            TimelineEntry::Notice { notice_index: 0 },
+        ]
+    );
+}
+
+#[test]
 fn english_card_metadata_note_is_localized() {
     let profile = ProfileConfig {
         agent_kind: ProviderId::new("claude"),

@@ -7,6 +7,8 @@
 //! increasing `version` so downstream card scheduling can reject stale
 //! snapshots.
 
+use std::borrow::Cow;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -71,6 +73,28 @@ pub enum MessagePart {
     Content { block: ContentBlock },
 }
 
+/// One ordered entry in the conversation timeline.
+///
+/// The timeline preserves the provider event order across thinking, message
+/// parts, tool calls, and notices. Entries reference the corresponding items
+/// in [`ConversationView::messages`], [`ConversationView::tools`], and
+/// [`ConversationView::notices`] so the view remains the single owner of their
+/// content and lifecycle state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TimelineEntry {
+    MessagePart {
+        message_index: usize,
+        part_index: usize,
+    },
+    Tool {
+        tool_call_id: String,
+    },
+    Notice {
+        notice_index: usize,
+    },
+}
+
 /// One conversation message folded from message lifecycle events.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MessageView {
@@ -105,24 +129,6 @@ impl MessageView {
             }
         }
         out
-    }
-
-    fn push_text(&mut self, delta: &str) {
-        match self.parts.last_mut() {
-            Some(MessagePart::Text { text }) => text.push_str(delta),
-            _ => self.parts.push(MessagePart::Text {
-                text: delta.to_string(),
-            }),
-        }
-    }
-
-    fn push_thinking(&mut self, delta: &str) {
-        match self.parts.last_mut() {
-            Some(MessagePart::Thinking { text }) => text.push_str(delta),
-            _ => self.parts.push(MessagePart::Thinking {
-                text: delta.to_string(),
-            }),
-        }
     }
 }
 
@@ -297,6 +303,12 @@ pub struct ConversationView {
     pub interactions: Vec<InteractionView>,
     #[serde(default)]
     pub notices: Vec<String>,
+    /// Ordered process/content entries folded from the agent event stream.
+    ///
+    /// Empty for manually constructed or legacy snapshots; renderers then
+    /// fall back to the legacy section order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timeline: Vec<TimelineEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<AgentError>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -333,6 +345,7 @@ impl ConversationView {
             usage: UsageView::default(),
             interactions: Vec::new(),
             notices: Vec::new(),
+            timeline: Vec::new(),
             error: None,
             config_options: Vec::new(),
             subagents: Vec::new(),
@@ -340,6 +353,56 @@ impl ConversationView {
             effort: None,
             created_at: None,
             updated_at: None,
+        }
+    }
+
+    /// Ordered timeline for rendering.
+    ///
+    /// Views folded from events use the recorded timeline. Manually
+    /// constructed views and legacy snapshots without timeline metadata fall
+    /// back to the historical section order (thinking, tools, text, notices).
+    pub fn timeline_entries(&self) -> Cow<'_, [TimelineEntry]> {
+        if !self.timeline.is_empty() {
+            return Cow::Borrowed(self.timeline.as_slice());
+        }
+        let mut timeline = Vec::new();
+        for (message_index, message) in self.messages.iter().enumerate() {
+            for (part_index, part) in message.parts.iter().enumerate() {
+                if matches!(part, MessagePart::Thinking { .. }) {
+                    timeline.push(TimelineEntry::MessagePart {
+                        message_index,
+                        part_index,
+                    });
+                }
+            }
+        }
+        for tool in &self.tools {
+            timeline.push(TimelineEntry::Tool {
+                tool_call_id: tool.id.clone(),
+            });
+        }
+        for (message_index, message) in self.messages.iter().enumerate() {
+            for (part_index, part) in message.parts.iter().enumerate() {
+                if matches!(part, MessagePart::Text { .. } | MessagePart::Content { .. }) {
+                    timeline.push(TimelineEntry::MessagePart {
+                        message_index,
+                        part_index,
+                    });
+                }
+            }
+        }
+        for notice_index in 0..self.notices.len() {
+            timeline.push(TimelineEntry::Notice { notice_index });
+        }
+        Cow::Owned(timeline)
+    }
+
+    fn seed_legacy_timeline(&mut self) {
+        if self.timeline.is_empty() {
+            let seeded = self.timeline_entries().into_owned();
+            if !seeded.is_empty() {
+                self.timeline = seeded;
+            }
         }
     }
 
@@ -469,6 +532,7 @@ impl ConversationView {
             return Ok(FoldOutcome::Hidden);
         }
 
+        self.seed_legacy_timeline();
         self.apply_event(&envelope.event, envelope.turn_id.as_ref(), occurred_at);
         self.version = self.version.saturating_add(1);
         Ok(FoldOutcome::Applied)
@@ -511,11 +575,11 @@ impl ConversationView {
             }
             AgentEvent::TextDelta { message_id, text } => {
                 let index = self.message_index_for_delta(message_id.as_deref(), now);
-                self.messages[index].push_text(text);
+                self.record_text_delta(index, text);
             }
             AgentEvent::ThinkingDelta { message_id, text } => {
                 let index = self.message_index_for_delta(message_id.as_deref(), now);
-                self.messages[index].push_thinking(text);
+                self.record_thinking_delta(index, text);
             }
             AgentEvent::MessageCompleted { message_id } => {
                 self.complete_message(message_id.as_deref(), now);
@@ -566,7 +630,7 @@ impl ConversationView {
             AgentEvent::Notice { message } => {
                 let message = message.trim();
                 if !message.is_empty() {
-                    self.notices.push(message.to_string());
+                    self.record_notice(message);
                 }
             }
             AgentEvent::SubagentUpdated { subagent } => {
@@ -665,6 +729,64 @@ impl ConversationView {
         }
     }
 
+    fn last_continuing_part(&self, message_index: usize) -> Option<usize> {
+        match self.timeline.last() {
+            Some(TimelineEntry::MessagePart {
+                message_index: recorded,
+                part_index,
+            }) if *recorded == message_index => Some(*part_index),
+            _ => None,
+        }
+    }
+
+    fn record_text_delta(&mut self, message_index: usize, delta: &str) {
+        if let Some(part_index) = self.last_continuing_part(message_index)
+            && let Some(MessagePart::Text { text }) = self
+                .messages
+                .get_mut(message_index)
+                .and_then(|message| message.parts.get_mut(part_index))
+        {
+            text.push_str(delta);
+            return;
+        }
+        let message = &mut self.messages[message_index];
+        let part_index = message.parts.len();
+        message.parts.push(MessagePart::Text {
+            text: delta.to_string(),
+        });
+        self.timeline.push(TimelineEntry::MessagePart {
+            message_index,
+            part_index,
+        });
+    }
+
+    fn record_thinking_delta(&mut self, message_index: usize, delta: &str) {
+        if let Some(part_index) = self.last_continuing_part(message_index)
+            && let Some(MessagePart::Thinking { text }) = self
+                .messages
+                .get_mut(message_index)
+                .and_then(|message| message.parts.get_mut(part_index))
+        {
+            text.push_str(delta);
+            return;
+        }
+        let message = &mut self.messages[message_index];
+        let part_index = message.parts.len();
+        message.parts.push(MessagePart::Thinking {
+            text: delta.to_string(),
+        });
+        self.timeline.push(TimelineEntry::MessagePart {
+            message_index,
+            part_index,
+        });
+    }
+
+    fn record_notice(&mut self, message: &str) {
+        let notice_index = self.notices.len();
+        self.notices.push(message.to_string());
+        self.timeline.push(TimelineEntry::Notice { notice_index });
+    }
+
     fn upsert_started_tool(
         &mut self,
         tool: &larkline_kernel::domain::agent_event::ToolInfo,
@@ -691,7 +813,9 @@ impl ConversationView {
             let started_at = self.tools[index].started_at;
             self.tools[index] = ToolView { started_at, ..view };
         } else {
+            let tool_call_id = tool.tool_call_id.clone();
             self.tools.push(view);
+            self.timeline.push(TimelineEntry::Tool { tool_call_id });
         }
     }
 
@@ -712,6 +836,9 @@ impl ConversationView {
             is_error: false,
             started_at: now,
             completed_at: None,
+        });
+        self.timeline.push(TimelineEntry::Tool {
+            tool_call_id: tool_call_id.to_string(),
         });
         index
     }
@@ -767,13 +894,13 @@ impl ConversationView {
         }
     }
 
-    /// Mark a unified interaction resolved in the local view and resume the
-    /// turn when no pending interaction remains.
+    /// Append a user-visible notice at the current end of the timeline.
     pub fn push_notice(&mut self, message: impl Into<String>) {
         let message = message.into();
         let message = message.trim();
         if !message.is_empty() {
-            self.notices.push(message.to_string());
+            self.seed_legacy_timeline();
+            self.record_notice(message);
         }
     }
 
@@ -1208,6 +1335,132 @@ mod tests {
         .unwrap();
         assert_eq!(view.status, ConversationStatus::Running);
         assert!(!view.has_pending_interactions());
+    }
+
+    #[test]
+    fn folds_interleaved_timeline_and_splits_text_after_tool() {
+        let now = now();
+        let mut view = view();
+        let turn = TurnId::new("turn-1");
+        view.apply(&envelope(
+            1,
+            AgentEvent::MessageStarted {
+                message_id: Some("m1".into()),
+                role: MessageRole::Assistant,
+            },
+            Some(turn.clone()),
+            now,
+        ))
+        .unwrap();
+        view.apply(&envelope(
+            2,
+            AgentEvent::ThinkingDelta {
+                message_id: Some("m1".into()),
+                text: "plan".into(),
+            },
+            Some(turn.clone()),
+            now,
+        ))
+        .unwrap();
+        view.apply(&envelope(
+            3,
+            AgentEvent::ToolStarted {
+                tool: ToolInfo {
+                    tool_call_id: "tool-1".into(),
+                    name: "bash".into(),
+                    title: None,
+                    kind: None,
+                    input: json!({"command": "first"}),
+                    locations: vec![],
+                },
+            },
+            Some(turn.clone()),
+            now,
+        ))
+        .unwrap();
+        view.apply(&envelope(
+            4,
+            AgentEvent::TextDelta {
+                message_id: Some("m1".into()),
+                text: "first text".into(),
+            },
+            Some(turn.clone()),
+            now,
+        ))
+        .unwrap();
+        view.apply(&envelope(
+            5,
+            AgentEvent::Notice {
+                message: "tip".into(),
+            },
+            Some(turn.clone()),
+            now,
+        ))
+        .unwrap();
+        view.apply(&envelope(
+            6,
+            AgentEvent::ToolStarted {
+                tool: ToolInfo {
+                    tool_call_id: "tool-2".into(),
+                    name: "read".into(),
+                    title: None,
+                    kind: None,
+                    input: json!({"path": "src/lib.rs"}),
+                    locations: vec![],
+                },
+            },
+            Some(turn.clone()),
+            now,
+        ))
+        .unwrap();
+        view.apply(&envelope(
+            7,
+            AgentEvent::TextDelta {
+                message_id: Some("m1".into()),
+                text: "second text".into(),
+            },
+            Some(turn),
+            now,
+        ))
+        .unwrap();
+
+        assert_eq!(
+            view.timeline,
+            vec![
+                TimelineEntry::MessagePart {
+                    message_index: 0,
+                    part_index: 0,
+                },
+                TimelineEntry::Tool {
+                    tool_call_id: "tool-1".into(),
+                },
+                TimelineEntry::MessagePart {
+                    message_index: 0,
+                    part_index: 1,
+                },
+                TimelineEntry::Notice { notice_index: 0 },
+                TimelineEntry::Tool {
+                    tool_call_id: "tool-2".into(),
+                },
+                TimelineEntry::MessagePart {
+                    message_index: 0,
+                    part_index: 2,
+                },
+            ]
+        );
+        assert_eq!(view.messages[0].parts.len(), 3);
+        assert_eq!(
+            view.messages[0].parts[1],
+            MessagePart::Text {
+                text: "first text".into()
+            }
+        );
+        assert_eq!(
+            view.messages[0].parts[2],
+            MessagePart::Text {
+                text: "second text".into()
+            }
+        );
     }
 
     #[test]
