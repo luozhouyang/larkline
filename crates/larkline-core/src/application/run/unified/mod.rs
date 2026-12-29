@@ -23,6 +23,8 @@ use larkline_kernel::domain::{
     ProfileId, QuestionResponse as KernelQuestionResponse, TurnStatus, UsageInfo, WorkspaceId,
 };
 
+mod headless;
+
 impl CoreRuntime {
     pub(super) async fn run_batch(
         self: Arc<Self>,
@@ -38,6 +40,7 @@ impl CoreRuntime {
         };
         let chat_id = first.chat_id.0.clone();
         let scope = scope_key(first);
+
         let last_message_id = batch
             .last()
             .map(|message| message.message_id.0.clone())
@@ -1722,222 +1725,6 @@ fn answer_only_view(view: &ConversationView) -> ConversationView {
     answer_only.plan = None;
     answer_only.diff = None;
     answer_only
-}
-
-impl CoreRuntime {
-    /// Execute a non-interactive turn (comment / meeting) through the unified
-    /// driver, persisting its events/turn and auto-declining interactions.
-    pub async fn run_headless(
-        &self,
-        request: crate::ports::agent::HeadlessAgentRequest,
-    ) -> Result<crate::ports::agent::HeadlessAgentOutcome, AgentError> {
-        let driver = self
-            .agent_registry
-            .driver(request.kind, Some(&request.cwd))
-            .await?;
-        let descriptor = driver.describe().await?;
-        let mut durable_run = match self
-            .durable
-            .begin_run(
-                &request.scope,
-                request.kind,
-                described_transport(&descriptor),
-                request.cwd.clone(),
-                &request.idempotency_key,
-                self.approval_timeout,
-            )
-            .await
-            .map_err(|error| AgentError::new(format!("durable turn creation failed: {error}")))?
-        {
-            BeginRun::Duplicate(_) => {
-                return Err(AgentError::with_kind(
-                    AgentErrorKind::InvalidState,
-                    "duplicate headless request idempotency key",
-                ));
-            }
-            BeginRun::Active(run) => run,
-        };
-        let context = DriverContext {
-            profile_id: request.profile_id.clone(),
-            conversation_id: ConversationScopeId::new(request.scope.clone()),
-            session_id: durable_run.session_id().clone(),
-            workspace_id: WorkspaceId::new(format!("workspace:{}", request.cwd.display())),
-            cwd: request.cwd.clone(),
-        };
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentEventEnvelope>();
-        let sink: Arc<dyn AgentEventSink> = Arc::new(ChannelEventSink { tx });
-        let session = if let Some(native) = request
-            .native_session_id
-            .clone()
-            .filter(|value| !value.trim().is_empty())
-        {
-            match driver
-                .resume_session(crate::ports::agent_driver::ResumeSessionRequest {
-                    context: context.clone(),
-                    agent_session_id: durable_run.agent_session_id().clone(),
-                    native_session_id: native,
-                    cwd: request.cwd.clone(),
-                    model: request.model.clone(),
-                    effort: request.effort.clone(),
-                    permissions: request.permissions,
-                    event_sink: Arc::clone(&sink),
-                })
-                .await
-            {
-                Ok(session) => session,
-                Err(error) if error.kind == Some(AgentErrorKind::Unsupported) => {
-                    driver
-                        .start_session(crate::ports::agent_driver::StartSessionRequest {
-                            context,
-                            agent_session_id: durable_run.agent_session_id().clone(),
-                            cwd: request.cwd.clone(),
-                            model: request.model.clone(),
-                            effort: request.effort.clone(),
-                            permissions: request.permissions,
-                            event_sink: Arc::clone(&sink),
-                        })
-                        .await?
-                }
-                Err(error) => return Err(error),
-            }
-        } else {
-            driver
-                .start_session(crate::ports::agent_driver::StartSessionRequest {
-                    context,
-                    agent_session_id: durable_run.agent_session_id().clone(),
-                    cwd: request.cwd.clone(),
-                    model: request.model.clone(),
-                    effort: request.effort.clone(),
-                    permissions: request.permissions,
-                    event_sink: Arc::clone(&sink),
-                })
-                .await?
-        };
-        let mut content = vec![ContentBlock::text(request.prompt.clone())];
-        for path in &request.images {
-            content.push(ContentBlock::Image {
-                source: ImageSource::File {
-                    path: path.clone(),
-                    media_type: None,
-                },
-                alt: None,
-            });
-        }
-        if let Err(error) = driver
-            .send_message(
-                &session,
-                SendMessageRequest {
-                    turn_id: durable_run.turn_id().clone(),
-                    message_id: None,
-                    idempotency_key: request.idempotency_key.clone(),
-                    content,
-                },
-            )
-            .await
-        {
-            let status = crate::application::durable_runtime::failure_turn_status(&error);
-            let _ = durable_run
-                .record_event(
-                    AgentEvent::TurnFailed {
-                        error: error.clone(),
-                    },
-                    None,
-                )
-                .await;
-            durable_run.finish(status, Some(&error)).await;
-            driver.end_session(&session).await.ok();
-            return Err(error);
-        }
-        drop(sink);
-
-        let mut view = ConversationView::new(
-            durable_run.session_id().clone(),
-            durable_run.agent_session_id().clone(),
-        );
-        let mut status = TurnStatus::Running;
-        let mut error: Option<AgentError> = None;
-        while status == TurnStatus::Running {
-            let Some(envelope) = rx.recv().await else {
-                status = TurnStatus::Unknown;
-                error = Some(AgentError::new(
-                    "driver event channel closed before terminal event",
-                ));
-                break;
-            };
-            if envelope.agent_session_id != session.agent_session_id {
-                continue;
-            }
-            if let Err(record_error) = durable_run.record(envelope.clone()).await {
-                tracing::warn!(%record_error, "headless durable event record failed");
-            }
-            let _ = view.apply(&envelope);
-            match &envelope.event {
-                AgentEvent::PermissionRequested { request } => {
-                    if let Err(failure) = driver
-                        .respond_permission_request(&session, request, PermissionDecision::DenyOnce)
-                        .await
-                    {
-                        status = crate::application::durable_runtime::failure_turn_status(&failure);
-                        error = Some(failure);
-                        break;
-                    }
-                }
-                AgentEvent::QuestionRequested { request } => {
-                    if let Err(failure) = driver
-                        .respond_question(
-                            &session,
-                            KernelQuestionResponse {
-                                id: request.id.clone(),
-                                answers: Vec::new(),
-                            },
-                        )
-                        .await
-                    {
-                        status = crate::application::durable_runtime::failure_turn_status(&failure);
-                        error = Some(failure);
-                        break;
-                    }
-                }
-                AgentEvent::TurnCompleted => status = TurnStatus::Completed,
-                AgentEvent::TurnFailed { error: failure } => {
-                    status = crate::application::durable_runtime::failure_turn_status(failure);
-                    error = Some(failure.clone());
-                }
-                AgentEvent::TurnCancelled => status = TurnStatus::Cancelled,
-                _ => {}
-            }
-        }
-        let native_session_id = driver.session_native_id(&session);
-        durable_run
-            .record_native_session(
-                native_session_id.as_deref(),
-                match status {
-                    TurnStatus::Completed => AgentSessionStatus::Idle,
-                    TurnStatus::Failed | TurnStatus::Unknown => AgentSessionStatus::Failed,
-                    _ => AgentSessionStatus::Closed,
-                },
-            )
-            .await;
-        durable_run.finish(status, error.as_ref()).await;
-        driver.end_session(&session).await.ok();
-        Ok(crate::ports::agent::HeadlessAgentOutcome {
-            answer: view.best_answer(),
-            native_session_id,
-            usage: UsageInfo {
-                input_tokens: view.usage.input_tokens,
-                output_tokens: view.usage.output_tokens,
-                cached_input_tokens: view.usage.cached_input_tokens,
-                reasoning_output_tokens: view.usage.reasoning_output_tokens,
-                cost_usd: view.usage.cost_usd,
-            },
-        })
-    }
-}
-
-fn described_transport(
-    descriptor: &larkline_kernel::domain::ProviderDescriptor,
-) -> larkline_kernel::domain::AgentTransport {
-    descriptor.transport
 }
 
 #[cfg(test)]
