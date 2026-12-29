@@ -160,10 +160,13 @@ Start with `/status`: it shows the profile, app, tenant, effective agent/model/e
 | `/session [show\|project\|agent\|model\|effort]` | Show or change the current session's settings |
 | `/clear`, `/reset` | Interrupt the run and clear context while keeping settings |
 | `/cd <path>`, `/pwd`, `/ws` | Switch and inspect working directories and project aliases |
-| `/resume [use <session-id>]` | List local sessions or bind a specific one |
-| `/status`, `/agent`, `/doctor` | Inspect the effective agent, runtime, options, and setup |
+| `/resume [use <session-id>]`, `/sessions`, `/continue`, `/rename`, `/delete` | List/search/continue sessions, set titles, or clear local bindings |
+| `/status`, `/agent`, `/providers`, `/agents`, `/doctor` | Inspect runtime/options; switch provider; inspect providers and sub-agents |
+| `/permissions`, `/approvals`, `/plan`, `/commands`, `/native` | Scope permissions, provider modes, plan mode, and provider-advertised commands |
+| `/mcp`, `/skills`, `/memory` | Read-only provider-scoped MCP, skills, and instruction files |
+| `/export`, `/commit`, `/review` | Export durable sessions (md/json/html), commit staged changes, review diffs/PRs |
 | `/stop` | Abort the current run (same as the card's stop button) |
-| `/task`, `/diff`, `/project` | Subtasks/worktrees, Git changes, and project context |
+| `/task` (`/tasks`), `/diff`, `/project` | Subtasks/worktrees, Git changes, and project context |
 | `/test`, `/build`, `/lint` | Run local project checks with live card output |
 | `/pr`, `/ci` | Create/view a PR and inspect PR checks with `gh` |
 | `/meeting`, `/help` | Meeting agent commands and the full command list |

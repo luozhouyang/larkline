@@ -56,6 +56,8 @@ pub trait SessionRepository: Send + Sync {
     ) -> Result<(), RepositoryError>;
     async fn clear(&self, scope: &str) -> Result<(), RepositoryError>;
     async fn clear_agent(&self, scope: &str, agent: ProviderId) -> Result<(), RepositoryError>;
+    async fn set_title(&self, scope: &str, title: Option<&str>) -> Result<(), RepositoryError>;
+    async fn clear_all_sessions(&self, scope: &str) -> Result<(), RepositoryError>;
     async fn idle_timeout_minutes(&self, scope: &str) -> Result<Option<u64>, RepositoryError>;
     async fn set_idle_timeout_minutes(
         &self,

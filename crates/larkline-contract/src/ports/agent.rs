@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use larkline_i18n::Localizer;
 use larkline_kernel::config::ProviderId;
 use larkline_kernel::domain::{
-    AgentAvailability, AgentCapabilities, AgentTransport, ConfigOption, ProfileId, RunPermissions,
-    RuntimeHealth, RuntimeKey, UsageInfo,
+    AgentAvailability, AgentCapabilities, AgentTransport, ConfigOption, ProfileId,
+    ProviderCommandInfo, RunPermissions, RuntimeHealth, RuntimeKey, SessionModeSnapshot, UsageInfo,
 };
 
 use crate::ports::agent_driver::AgentDriver;
@@ -32,6 +32,10 @@ pub struct AgentRuntimeSnapshot {
     pub current_model: Option<String>,
     pub current_effort: Option<String>,
     pub config_options: Vec<ConfigOption>,
+    /// Commands currently advertised by the provider session.
+    pub available_commands: Vec<ProviderCommandInfo>,
+    /// Provider session modes (ACP `SessionModeState`).
+    pub modes: SessionModeSnapshot,
 }
 
 /// Provider-native session operations exposed through the runtime port.
@@ -41,11 +45,24 @@ pub struct AgentRuntimeSnapshot {
 /// operations by sending slash text as a normal prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionOperation {
-    Compact { instructions: Option<String> },
+    Compact {
+        instructions: Option<String>,
+    },
     Fork,
     ExportHtml,
     GetStats,
     Undo,
+    /// Close one native provider session (ACP `session/close`).
+    Close,
+    /// Select a provider session mode (ACP `session/set_mode`).
+    SetMode {
+        mode: String,
+    },
+    /// Invoke an explicitly advertised provider command (ACP prompt text).
+    ProviderCommand {
+        name: String,
+        args: String,
+    },
 }
 
 /// Result of one provider-native session operation.
@@ -139,6 +156,17 @@ pub trait AgentRuntime: Send + Sync {
         session_id: Option<&str>,
     ) -> AgentRuntimeSnapshot;
 
+    /// Optional live/probed runtime details (commands, modes, config options)
+    /// used by commands when no active driver session is held in memory.
+    async fn probe_runtime_details(
+        &self,
+        _kind: ProviderId,
+        _cwd: &Path,
+        _session_id: Option<&str>,
+    ) -> crate::ports::agent_driver::DriverRuntimeDetails {
+        crate::ports::agent_driver::DriverRuntimeDetails::default()
+    }
+
     /// Perform a provider-native session operation when the adapter supports
     /// it. The default is an explicit unsupported error so callers can show
     /// honest guidance instead of pretending the operation succeeded.
@@ -178,6 +206,20 @@ pub trait AgentRuntime: Send + Sync {
         _effort: Option<&str>,
     ) -> Result<(), AgentError> {
         Ok(())
+    }
+
+    /// One-shot fallback for providers whose driver session is no longer live.
+    /// Returns `Ok(true)` when applied through a provider protocol and
+    /// `Ok(false)` when the provider has no one-shot config path.
+    async fn apply_session_config_oneshot(
+        &self,
+        _kind: ProviderId,
+        _session_id: &str,
+        _cwd: &Path,
+        _model: Option<&str>,
+        _effort: Option<&str>,
+    ) -> Result<bool, AgentError> {
+        Ok(false)
     }
 
     async fn driver(

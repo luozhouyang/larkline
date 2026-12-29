@@ -172,6 +172,7 @@ impl CoreRuntime {
             scope_usage: StdMutex::new(HashMap::new()),
             plan_modes: StdMutex::new(HashSet::new()),
             init_drafts: StdMutex::new(HashMap::new()),
+            commit_drafts: StdMutex::new(HashMap::new()),
         }
     }
 

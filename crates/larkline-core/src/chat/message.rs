@@ -3,7 +3,7 @@ use super::*;
 impl CoreRuntime {
     /// Handle an inbound message after the CLI composition root has claimed
     /// cross-context commands (such as `/meeting`) that it routes elsewhere.
-    pub async fn handle_message(self: &Arc<Self>, message: InboundMessage) {
+    pub async fn handle_message(self: &Arc<Self>, mut message: InboundMessage) {
         if !self.message_allowed(&message) {
             return;
         }
@@ -119,6 +119,78 @@ impl CoreRuntime {
             return;
         }
 
+        // Provider-command routing and explicit literal escape hatches.
+        let trimmed = text.trim();
+        if let Some(literal) = raw_escape_text(trimmed) {
+            if literal.is_empty() {
+                let locale = self.localizer_for_scope(&scope).await;
+                let reply = locale.t("commands.agent.raw_usage", &[]);
+                let _ = reply::send_text(
+                    &*self.transport,
+                    &scope,
+                    &message.chat_id.0,
+                    Some(message.message_id.0.as_str()),
+                    reply,
+                )
+                .await;
+                return;
+            }
+            message.text = literal;
+            self.enqueue(message);
+            return;
+        }
+        if trimmed.starts_with('/') {
+            let locale = self.localizer_for_scope(&scope).await;
+            let command_name = trimmed
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .trim_start_matches('/');
+            let effective = self.resolve_effective_settings(&scope, false).await;
+            let snapshot = crate::commands::session::command_snapshot(
+                self,
+                &scope,
+                effective.agent,
+                effective.cwd.as_path(),
+            )
+            .await;
+            let advertised = snapshot
+                .available_commands
+                .iter()
+                .any(|command| command.name.eq_ignore_ascii_case(command_name));
+            if advertised {
+                message.text = text.clone();
+                self.enqueue(message);
+                return;
+            }
+            let reply = larkline_i18n::tr!(
+                locale,
+                "commands.agent.unknown_slash",
+                command = format!("/{command_name}")
+            );
+            let _ = reply::send_text(
+                &*self.transport,
+                &scope,
+                &message.chat_id.0,
+                Some(message.message_id.0.as_str()),
+                reply,
+            )
+            .await;
+            return;
+        }
+
         self.enqueue(message);
     }
+}
+
+fn raw_escape_text(text: &str) -> Option<String> {
+    if let Some(rest) = text.strip_prefix("//") {
+        return Some(format!("/{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix("/raw")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        return Some(rest.trim_start().to_string());
+    }
+    None
 }

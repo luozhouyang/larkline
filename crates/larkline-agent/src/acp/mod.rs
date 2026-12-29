@@ -6,6 +6,7 @@
 //! (`translate`), and parses/validates elicitation form schemas (`schema`).
 
 pub mod list;
+pub mod ops;
 pub mod probe;
 pub mod protocol;
 pub mod schema;

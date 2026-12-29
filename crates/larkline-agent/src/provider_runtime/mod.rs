@@ -151,6 +151,31 @@ impl AgentRuntime for DriverAgentRuntime {
         self.catalog.static_capabilities(&provider, locale)
     }
 
+    async fn probe_runtime_details(
+        &self,
+        provider: ProviderId,
+        cwd: &Path,
+        session_id: Option<&str>,
+    ) -> larkline_contract::ports::agent_driver::DriverRuntimeDetails {
+        if !self.is_enabled(provider) {
+            return Default::default();
+        }
+        let Ok(selection) = self.resolve_selection(provider) else {
+            return Default::default();
+        };
+        if selection.transport != AgentTransport::AcpStdio {
+            return Default::default();
+        }
+        let spec = crate::acp::runtime::AcpLaunchSpec::from_definition(
+            &selection.definition,
+            selection.binary,
+            selection.launch_args,
+        );
+        crate::acp::ops::probe_session_details(&spec, cwd, session_id)
+            .await
+            .unwrap_or_default()
+    }
+
     async fn runtime_snapshot(
         &self,
         provider: ProviderId,
@@ -207,6 +232,30 @@ impl AgentRuntime for DriverAgentRuntime {
         }
         let _ = cwd;
         Ok(())
+    }
+
+    async fn apply_session_config_oneshot(
+        &self,
+        provider: ProviderId,
+        session_id: &str,
+        cwd: &Path,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<bool, AgentError> {
+        if !self.is_enabled(provider) {
+            return Err(self.disabled_reason(provider));
+        }
+        let selection = self.resolve_selection(provider)?;
+        if selection.transport != AgentTransport::AcpStdio {
+            return Ok(false);
+        }
+        let spec = crate::acp::runtime::AcpLaunchSpec::from_definition(
+            &selection.definition,
+            selection.binary,
+            selection.launch_args,
+        );
+        crate::acp::ops::apply_session_config(&spec, cwd, session_id, model, effort).await?;
+        Ok(true)
     }
 
     async fn driver(

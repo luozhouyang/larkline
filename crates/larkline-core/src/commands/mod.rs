@@ -51,6 +51,7 @@ pub mod coding;
 pub mod common;
 pub(crate) mod help;
 pub mod ops;
+pub mod registry;
 pub mod router;
 pub mod session;
 pub mod settings;
@@ -72,6 +73,49 @@ use crate::chat::{CoreRuntime, message_sender_id, profile_default_workspace, sco
 use larkline_kernel::domain::capabilities::{
     format_options, normalize_selection_value, resolve_selection_with_fallback, validate_selection,
 };
+
+/// Effective run permissions for one scope: profile policy plus the
+/// persisted scope override, clamped by the profile's `maxAccess`.
+pub(crate) async fn run_permissions_for_scope(
+    bridge: &CoreRuntime,
+    scope: &str,
+    profile: &crate::config::ProfileConfig,
+) -> larkline_kernel::domain::permission::RunPermissions {
+    let mode = bridge
+        .scope_settings_store()
+        .get(scope)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|settings| settings.permission_mode);
+    larkline_kernel::domain::permission::RunPermissions::from_profile(profile)
+        .with_default_access(mode)
+}
+
+/// Run permissions for a task/subagent spawned from a chat scope. Persisted
+/// plan mode forces read-only permissions just like interactive runs.
+pub(crate) async fn task_run_permissions(
+    bridge: &CoreRuntime,
+    scope: &str,
+    profile: &crate::config::ProfileConfig,
+) -> larkline_kernel::domain::permission::RunPermissions {
+    let mut permissions = run_permissions_for_scope(bridge, scope, profile).await;
+    let plan_mode = bridge
+        .resolve_effective_settings(scope, false)
+        .await
+        .plan_mode
+        || bridge.plan_mode_enabled(scope);
+    if plan_mode {
+        permissions = larkline_kernel::domain::permission::RunPermissions {
+            default_access: larkline_kernel::domain::permission::AccessMode::ReadOnly,
+            max_access: larkline_kernel::domain::permission::AccessMode::ReadOnly,
+            claude_permission_mode: Some(
+                larkline_kernel::domain::permission::ClaudePermissionMode::Plan,
+            ),
+        };
+    }
+    permissions
+}
 
 /// Key for the reply used for a denied admin command.
 pub const ADMIN_DENIED_KEY: &str = "commands.common.admin_denied";
@@ -228,6 +272,20 @@ pub enum CommandEffect {
     SessionForked { scope: String, session_id: String },
     /// `/init confirm` wrote a project instruction file.
     ProjectInitialized { scope: String, path: String },
+    /// `/rename` changed the local session title for a scope.
+    SessionRenamed {
+        scope: String,
+        title: Option<String>,
+    },
+    /// `/delete` removed the local session binding for a scope.
+    SessionDeleted { scope: String },
+    /// `/permissions set ...` changed the scope access override.
+    PermissionModeChanged {
+        scope: String,
+        mode: Option<larkline_kernel::domain::permission::AccessMode>,
+    },
+    /// `/approvals <mode>` switched a provider-native session mode.
+    ApprovalModeChanged { scope: String, mode: String },
 }
 
 /// Dispatch one command owned by this module.
@@ -274,18 +332,31 @@ pub async fn handle(
         "/doctor" => ops::doctor::handle_doctor(bridge, message, args).await,
         "/exit" => ops::exit::handle_exit(bridge, message, args).await,
         "/invite" => settings::invite::handle_invite(bridge, message, args).await,
-        "/clear" | "/reset" => session::clear::handle_clear(bridge, message).await,
+        "/clear" => session::clear::handle_clear(bridge, message).await,
         "/new" => session::new::handle_new_session_command(bridge, message, args).await,
         "/ps" => ops::ps::handle_ps(bridge, message).await,
         "/reconnect" => ops::reconnect::handle_reconnect(bridge, message, args).await,
         "/remove" => settings::remove::handle_remove(bridge, message, args).await,
         "/resume" => session::resume::handle_resume(bridge, message, args).await,
+        "/sessions" => session::resume::handle_sessions(bridge, message).await,
+        "/continue" => session::resume::handle_continue(bridge, message).await,
+        "/rename" => session::rename::handle_rename(bridge, message, args).await,
+        "/delete" => session::delete::handle_delete(bridge, message, args).await,
         "/session" => session::handle_session(bridge, message, args).await,
         "/timeout" => session::timeout::handle_timeout(bridge, message, args).await,
         "/lang" => settings::language::handle(bridge, message, args).await,
         "/ws" => workspace::handle_ws(bridge, message, invoked, args).await,
-        "/task" => coding::task::handle_task(bridge, message, args).await,
+        "/task" => {
+            let task_args = if invoked == "/tasks" && args.trim().is_empty() {
+                "list"
+            } else {
+                args
+            };
+            coding::task::handle_task(bridge, message, task_args).await
+        }
         "/review" => coding::review::handle_review(bridge, message, args).await,
+        "/security-review" => coding::review::handle_security_review(bridge, message, args).await,
+        "/commit" => coding::commit::handle_commit(bridge, message, args).await,
         "/diff" => coding::diff::handle_diff(bridge, message).await,
         "/project" => coding::project::handle_project(bridge, message).await,
         "/test" | "/build" | "/lint" => {
@@ -294,21 +365,28 @@ pub async fn handle(
         }
         "/pr" => coding::pr::handle_pr(bridge, message, args).await,
         "/ci" => coding::ci::handle_ci(bridge, message).await,
-        "/model" | "/models" => session::model::handle_model(bridge, message, args).await,
+        "/model" => session::model::handle_model(bridge, message, args).await,
         "/effort" => session::effort::handle_effort(bridge, message, args).await,
         "/context" => session::context::handle_context(bridge, message).await,
         "/usage" => session::usage::handle_usage(bridge, message).await,
         "/compact" => session::compact::handle_compact(bridge, message, args).await,
-        "/permissions" => agent::permissions::handle_permissions(bridge, message).await,
-        "/mcp" => agent::mcp::handle_mcp(bridge, message).await,
-        "/skills" => agent::skills::handle_skills(bridge, message).await,
-        "/memory" => agent::memory::handle_memory(bridge, message).await,
+        "/permissions" => agent::permissions::handle_permissions(bridge, message, args).await,
+        "/approvals" => agent::permissions::handle_approvals(bridge, message, args).await,
+        "/mcp" => agent::mcp::handle_mcp(bridge, message, args).await,
+        "/skills" => agent::skills::handle_skills(bridge, message, args).await,
+        "/memory" => agent::memory::handle_memory(bridge, message, args).await,
         "/agents" => agent::agents::handle_agents(bridge, message, args).await,
+        "/providers" => agent::providers::handle_providers(bridge, message, args).await,
+        "/commands" => agent::commands::handle_commands(bridge, message, args).await,
+        "/tools" => agent::commands::handle_tools(bridge, message).await,
+        "/native" => agent::commands::handle_native(bridge, message, args).await,
         "/init" => coding::init::handle_init(bridge, message, args).await,
         "/export" => session::export::handle_export(bridge, message, args).await,
         "/plan" => session::plan::handle_plan(bridge, message, args).await,
         "/fork" => session::fork::handle_fork(bridge, message).await,
-        "/undo" => session::undo::handle_undo(bridge, message).await,
+        "/undo" => session::undo::handle_native_rollback(bridge, message, "undo", args).await,
+        "/redo" => session::undo::handle_native_rollback(bridge, message, "redo", args).await,
+        "/rewind" => session::undo::handle_native_rollback(bridge, message, "rewind", args).await,
         _ => return None,
     };
     Some(outcome)
@@ -318,55 +396,7 @@ pub async fn handle(
 /// only used for the card preview/summary; command output remains in the
 /// body.
 pub(crate) fn command_card_title_key(command: &str) -> &'static str {
-    match command {
-        "/help" => "commands.card_title.help",
-        "/status" => "commands.card_title.status",
-        "/session" => "commands.card_title.session",
-        "/pwd" => "commands.card_title.pwd",
-        "/cd" => "commands.card_title.cd",
-        "/clear" | "/reset" => "commands.card_title.clear",
-        "/new" => "commands.card_title.new",
-        "/agent" => "commands.card_title.agent",
-        "/resume" => "commands.card_title.resume",
-        "/task" => "commands.card_title.task",
-        "/diff" => "commands.card_title.diff",
-        "/project" => "commands.card_title.project",
-        "/test" => "commands.card_title.test",
-        "/build" => "commands.card_title.build",
-        "/lint" => "commands.card_title.lint",
-        "/pr" => "commands.card_title.pr",
-        "/ci" => "commands.card_title.ci",
-        "/ws" | "/work" => "commands.card_title.ws",
-        "/timeout" => "commands.card_title.timeout",
-        "/config" => "commands.card_title.config",
-        "/doctor" => "commands.card_title.doctor",
-        "/account" => "commands.card_title.account",
-        "/ps" => "commands.card_title.ps",
-        "/exit" => "commands.card_title.exit",
-        "/reconnect" => "commands.card_title.reconnect",
-        "/doc" => "commands.card_title.doc",
-        "/invite" | "/remove" => "commands.card_title.invite",
-        "/stop" => "commands.card_title.stop",
-        "/meeting" => "commands.card_title.meeting",
-        "/lang" | "/language" => "commands.card_title.lang",
-        "/model" | "/models" => "commands.card_title.model",
-        "/effort" => "commands.card_title.effort",
-        "/context" => "commands.card_title.context",
-        "/usage" => "commands.card_title.usage",
-        "/compact" => "commands.card_title.compact",
-        "/review" => "commands.card_title.review",
-        "/init" => "commands.card_title.init",
-        "/permissions" => "commands.card_title.permissions",
-        "/mcp" => "commands.card_title.mcp",
-        "/skills" => "commands.card_title.skills",
-        "/memory" => "commands.card_title.memory",
-        "/export" => "commands.card_title.export",
-        "/plan" => "commands.card_title.plan",
-        "/fork" => "commands.card_title.fork",
-        "/undo" => "commands.card_title.undo",
-        "/agents" => "commands.card_title.agents",
-        _ => "commands.card_title.default",
-    }
+    registry::card_title_key(command)
 }
 
 // ---------------------------------------------------------------------------

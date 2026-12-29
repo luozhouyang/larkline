@@ -46,7 +46,7 @@ pub(crate) async fn handle_context(
         ),
         format!(
             "plan mode: {}",
-            if bridge.plan_mode_enabled(&scope) {
+            if effective.plan_mode || bridge.plan_mode_enabled(&scope) {
                 locale.t("commands.session.context.plan_on", &[])
             } else {
                 "off".to_string()
@@ -63,7 +63,13 @@ pub(crate) async fn handle_context(
             }
         )),
         (Some(used), None) => lines.push(format!("context: {used} tokens")),
-        _ => lines.push(locale.t("commands.session.context.window_unreported", &[])),
+        _ => {
+            lines.push(locale.t("commands.session.context.window_unreported", &[]));
+            lines.push(locale.t("commands.session.context.source_bridge", &[]));
+        }
+    }
+    if stats.is_some() {
+        lines.push(locale.t("commands.session.context.source_provider", &[]));
     }
     if let Some(usage) = usage.as_ref() {
         lines.push(larkline_i18n::tr!(

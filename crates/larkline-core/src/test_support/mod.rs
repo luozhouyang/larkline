@@ -130,6 +130,7 @@ impl TestSessionStore {
         let agent_sessions = existing
             .map(|entry| entry.agent_sessions.clone())
             .unwrap_or_default();
+        let title = existing.and_then(|entry| entry.title.clone());
         self.data.insert(
             chat_id.to_string(),
             SessionEntry {
@@ -139,6 +140,7 @@ impl TestSessionStore {
                 updated_at: now_ms(),
                 idle_timeout_minutes: idle,
                 agent_sessions,
+                title,
             },
         );
         self.save()
@@ -156,6 +158,7 @@ impl TestSessionStore {
         let mut agent_sessions = existing
             .map(|entry| entry.agent_sessions.clone())
             .unwrap_or_default();
+        let title = existing.and_then(|entry| entry.title.clone());
         let now = now_ms();
         agent_sessions.insert(
             agent,
@@ -174,6 +177,7 @@ impl TestSessionStore {
                 updated_at: now,
                 idle_timeout_minutes: idle,
                 agent_sessions,
+                title,
             },
         );
         self.save()
@@ -247,7 +251,11 @@ impl TestSessionStore {
     pub fn clear(&mut self, chat_id: &str) -> Result<(), RepositoryError> {
         match self.data.get(chat_id).cloned() {
             None => Ok(()),
-            Some(entry) if entry.idle_timeout_minutes.is_some() || entry.agent_id.is_some() => {
+            Some(entry)
+                if entry.idle_timeout_minutes.is_some()
+                    || entry.agent_id.is_some()
+                    || entry.title.is_some() =>
+            {
                 let mut agent_sessions = entry.agent_sessions.clone();
                 if let Some(agent) = entry.agent_id {
                     agent_sessions.remove(&agent);
@@ -261,6 +269,7 @@ impl TestSessionStore {
                         updated_at: now_ms(),
                         idle_timeout_minutes: entry.idle_timeout_minutes,
                         agent_sessions,
+                        title: entry.title.clone(),
                     },
                 );
                 self.save()
@@ -270,6 +279,62 @@ impl TestSessionStore {
                 self.save()
             }
         }
+    }
+
+    pub fn set_title(&mut self, chat_id: &str, title: Option<&str>) -> Result<(), RepositoryError> {
+        let cleaned = title
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(|value| value.chars().take(120).collect::<String>());
+        match (cleaned, self.data.get_mut(chat_id)) {
+            (Some(title), Some(entry)) => {
+                entry.title = Some(title);
+                entry.updated_at = now_ms();
+                self.save()
+            }
+            (Some(title), None) => {
+                self.data.insert(
+                    chat_id.to_string(),
+                    SessionEntry {
+                        title: Some(title),
+                        updated_at: now_ms(),
+                        ..Default::default()
+                    },
+                );
+                self.save()
+            }
+            (None, Some(entry)) => {
+                if entry.title.take().is_none() {
+                    return Ok(());
+                }
+                entry.updated_at = now_ms();
+                if !entry.has_state() {
+                    self.data.remove(chat_id);
+                }
+                self.save()
+            }
+            (None, None) => Ok(()),
+        }
+    }
+
+    pub fn clear_all_sessions(&mut self, chat_id: &str) -> Result<(), RepositoryError> {
+        let Some(entry) = self.data.get(chat_id) else {
+            return Ok(());
+        };
+        let idle = entry.idle_timeout_minutes;
+        if idle.is_some() {
+            self.data.insert(
+                chat_id.to_string(),
+                SessionEntry {
+                    idle_timeout_minutes: idle,
+                    updated_at: now_ms(),
+                    ..Default::default()
+                },
+            );
+        } else {
+            self.data.remove(chat_id);
+        }
+        self.save()
     }
 
     pub fn clear_agent(&mut self, chat_id: &str, agent: ProviderId) -> Result<(), RepositoryError> {
@@ -362,6 +427,14 @@ impl SessionRepository for TestSessionRepository {
 
     async fn clear_agent(&self, scope: &str, agent: ProviderId) -> Result<(), RepositoryError> {
         self.0.lock().await.clear_agent(scope, agent)
+    }
+
+    async fn set_title(&self, scope: &str, title: Option<&str>) -> Result<(), RepositoryError> {
+        self.0.lock().await.set_title(scope, title)
+    }
+
+    async fn clear_all_sessions(&self, scope: &str) -> Result<(), RepositoryError> {
+        self.0.lock().await.clear_all_sessions(scope)
     }
 
     async fn idle_timeout_minutes(&self, scope: &str) -> Result<Option<u64>, RepositoryError> {
@@ -962,6 +1035,7 @@ pub struct TestPlatform {
     pub sent_card_values: StdMutex<Vec<serde_json::Value>>,
     pub updated_cards: StdMutex<Vec<String>>,
     pub reply_text: StdMutex<Vec<(String, String)>>,
+    pub sent_files: StdMutex<Vec<(String, String, Vec<u8>)>>,
 }
 
 impl TestPlatform {
@@ -1063,6 +1137,19 @@ impl PlatformPort for TestPlatform {
         _card_id: &str,
     ) -> Result<MessageId, PlatformError> {
         Ok(MessageId("om_reply_ref".to_string()))
+    }
+
+    async fn send_file(
+        &self,
+        chat_id: &str,
+        file_name: String,
+        bytes: Vec<u8>,
+    ) -> Result<MessageId, PlatformError> {
+        self.sent_files
+            .lock()
+            .unwrap()
+            .push((chat_id.to_string(), file_name, bytes));
+        Ok(MessageId("om_file".to_string()))
     }
 
     async fn update_card_message(

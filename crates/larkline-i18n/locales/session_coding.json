@@ -129,12 +129,12 @@
     "en": "PR command timed out."
   },
   "commands.coding.pr.usage": {
-    "zh": "用法：`/pr create [title]`、`/pr view`、`/ci`",
-    "en": "Usage: `/pr create [title]`, `/pr view`, `/ci`"
+    "zh": "用法：`/pr [view|bind <ref>|unbind|create <title>]`",
+    "en": "Usage: `/pr [view|bind <ref>|unbind|create <title>]`"
   },
   "commands.coding.pr.usage_sub": {
-    "zh": "用法：`/pr create [title]` 或 `/pr view`",
-    "en": "Usage: `/pr create [title]` or `/pr view`"
+    "zh": "用法：`/pr view [ref]`、`/pr bind <ref>`、`/pr unbind` 或 `/pr create <title>`",
+    "en": "Usage: `/pr view [ref]`, `/pr bind <ref>`, `/pr unbind`, or `/pr create <title>`"
   },
   "commands.coding.project.card_title": {
     "zh": "项目上下文",
@@ -465,8 +465,8 @@
     "en": "The export is long and sending the file failed: {error}\n\n{body}"
   },
   "commands.session.export.usage": {
-    "zh": "用法：`/export [markdown|json|html]`",
-    "en": "Usage: `/export [markdown|json|html]`"
+    "zh": "用法：`/export [md|json|html] [filename]`",
+    "en": "Usage: `/export [md|json|html] [filename]`"
   },
   "commands.session.follow_default": {
     "zh": "跟随默认",
@@ -1091,5 +1091,129 @@
   "commands.session.compact.completed_simple": {
     "zh": "已压缩上下文",
     "en": "Context compacted"
+  },
+  "commands.session.rename.usage": {
+    "zh": "用法：`/rename <标题>` 或 `/rename clear`",
+    "en": "Usage: `/rename <title>` or `/rename clear`"
+  },
+  "commands.session.rename.failed": {
+    "zh": "保存会话标题失败：{error}",
+    "en": "Failed to save session title: {error}"
+  },
+  "commands.session.rename.renamed": {
+    "zh": "会话标题已设置为 `{title}`。",
+    "en": "Session title set to `{title}`."
+  },
+  "commands.session.rename.cleared": {
+    "zh": "会话标题已清除。",
+    "en": "Session title cleared."
+  },
+  "commands.session.delete.usage": {
+    "zh": "用法：`/delete [--native]`",
+    "en": "Usage: `/delete [--native]`"
+  },
+  "commands.session.delete.none": {
+    "zh": "当前 scope 没有可删除的会话绑定。",
+    "en": "This scope has no session binding to delete."
+  },
+  "commands.session.delete.failed": {
+    "zh": "删除会话绑定失败：{error}",
+    "en": "Failed to delete session binding: {error}"
+  },
+  "commands.session.delete.deleted": {
+    "zh": "已删除当前 scope 的本地会话绑定。",
+    "en": "Deleted this scope's local session binding."
+  },
+  "commands.session.delete.deleted_native": {
+    "zh": "已删除本地会话绑定，并尝试关闭 provider 会话。",
+    "en": "Deleted the local session binding and requested provider session close."
+  },
+  "commands.session.context.source_bridge": {
+    "zh": "context source: bridge/estimated",
+    "en": "context source: bridge/estimated"
+  },
+  "commands.session.context.source_provider": {
+    "zh": "context source: provider",
+    "en": "context source: provider"
+  },
+  "commands.session.usage.source": {
+    "zh": "source: {source}",
+    "en": "source: {source}"
+  },
+  "commands.session.plan.set_mode_failed": {
+    "zh": "切换 provider plan 模式失败：{error}",
+    "en": "Failed to switch provider plan mode: {error}"
+  },
+  "commands.session.undo.no_session": {
+    "zh": "该命令需要已有 native 会话。",
+    "en": "This command requires an existing native session."
+  },
+  "commands.session.undo.unsupported_command": {
+    "zh": "{agent} 未提供原生的 `/{command}` 能力；bridge 不模拟回退。",
+    "en": "{agent} does not provide a native `/{command}` operation; the bridge does not simulate rollback."
+  },
+  "commands.session.model.apply_failed": {
+    "zh": "应用模型到当前 provider 会话失败：{error}",
+    "en": "Failed to apply model to the active provider session: {error}"
+  },
+  "commands.session.effort.apply_failed": {
+    "zh": "应用思考强度到当前 provider 会话失败：{error}",
+    "en": "Failed to apply effort to the active provider session: {error}"
+  },
+  "commands.coding.commit.usage": {
+    "zh": "用法：`/commit <message>`、`/commit confirm` 或 `/commit cancel`",
+    "en": "Usage: `/commit <message>`, `/commit confirm`, or `/commit cancel`"
+  },
+  "commands.coding.commit.cancelled": {
+    "zh": "已取消待确认的提交。",
+    "en": "Pending commit cancelled."
+  },
+  "commands.coding.commit.no_draft": {
+    "zh": "没有待确认的提交草稿。",
+    "en": "No pending commit draft."
+  },
+  "commands.coding.commit.committed": {
+    "zh": "已提交：\n{output}",
+    "en": "Committed:\n{output}"
+  },
+  "commands.coding.commit.failed": {
+    "zh": "提交失败：\n{output}",
+    "en": "Commit failed:\n{output}"
+  },
+  "commands.coding.commit.spawn_failed": {
+    "zh": "启动 git 失败：{error}",
+    "en": "Failed to spawn git: {error}"
+  },
+  "commands.coding.commit.timeout": {
+    "zh": "提交超时。",
+    "en": "Commit timed out."
+  },
+  "commands.coding.commit.git_failed": {
+    "zh": "读取暂存区失败：{error}",
+    "en": "Failed to inspect staged changes: {error}"
+  },
+  "commands.coding.commit.nothing_staged": {
+    "zh": "暂存区没有变更，请先 `git add`。",
+    "en": "Nothing is staged; run `git add` first."
+  },
+  "commands.coding.commit.preview": {
+    "zh": "提交预览：\nmessage: {message}\n\n{stat}\n确认请发送 `/commit confirm`，取消发送 `/commit cancel`。",
+    "en": "Commit preview:\nmessage: {message}\n\n{stat}\nSend `/commit confirm` to commit or `/commit cancel` to abort."
+  },
+  "commands.coding.pr.unbound": {
+    "zh": "已解除绑定的 PR。",
+    "en": "Unbound the PR for this scope."
+  },
+  "commands.coding.review.invalid_args": {
+    "zh": "参数无效：{problem}\n用法：`/review [--staged] [--base <ref>] [--security] [--fix] [target]`",
+    "en": "Invalid arguments: {problem}\nUsage: `/review [--staged] [--base <ref>] [--security] [--fix] [target]`"
+  },
+  "commands.coding.init.agent_not_enabled": {
+    "zh": "`/init --agent` 尚未启用：当前仅支持本地确定性模板生成。发送 `/init` 预览，`/init confirm` 写入。",
+    "en": "`/init --agent` is not enabled yet; only deterministic local template generation is available. Send `/init` to preview and `/init confirm` to write."
+  },
+  "commands.session.plan.fallback_prompt": {
+    "zh": "当前 provider 没有广告原生 plan 模式，已回退为提示词/只读权限约束。",
+    "en": "The provider advertises no native plan mode; falling back to prompt/read-only permission enforcement."
   }
 }

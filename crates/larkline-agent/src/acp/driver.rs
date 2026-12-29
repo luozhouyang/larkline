@@ -18,7 +18,8 @@ use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
 use larkline_contract::ports::agent_driver::{
     AgentDriver, AgentEventSink, AgentSessionHandle, ConfigSnapshot, DriverContext,
-    ResumeSessionRequest, SendMessageRequest, SetConfigRequest, StartSessionRequest, TurnHandle,
+    DriverRuntimeDetails, ResumeSessionRequest, SendMessageRequest, SetConfigRequest,
+    StartSessionRequest, TurnHandle,
 };
 use larkline_kernel::domain::agent_event::{
     AgentEvent, ConfigOption, ConfigOptionChoice, NativeEventPayload,
@@ -27,10 +28,12 @@ use larkline_kernel::domain::interaction::{
     PermissionDecision, PermissionKind, PermissionOption, PermissionRequest, QuestionOption,
     QuestionRequest, QuestionResponse, UserQuestion,
 };
+use larkline_kernel::domain::permission::AccessMode;
 use larkline_kernel::domain::{
-    AgentCapabilities, AgentError, AgentErrorKind, AgentSessionRecordId, AgentTransport,
-    ContentBlock as UnifiedContentBlock, ImageSource, InteractionId, PermissionOptionKind,
-    ProviderDescriptor, SessionId, TurnId,
+    AgentCapabilities, AgentError, AgentErrorKind, AgentOption, AgentSessionRecordId,
+    AgentTransport, CommandSupport, ContentBlock as UnifiedContentBlock, ImageSource,
+    InteractionId, PermissionOptionKind, ProviderCommandInfo, ProviderCommandKind,
+    ProviderDescriptor, RunPermissions, SessionId, SessionModeOption, SessionModeSnapshot, TurnId,
 };
 
 use crate::acp::event_mapper::{ACP_NATIVE_PROTOCOL, AcpEventMapper};
@@ -157,12 +160,20 @@ struct SessionEntry {
     event_sink: Arc<dyn AgentEventSink>,
     mapper: StdMutex<AcpEventMapper>,
     state: StdMutex<SessionState>,
+    permissions: RunPermissions,
 }
 
 struct SessionState {
     active_turn: Option<TurnId>,
     known_turns: HashSet<TurnId>,
     config_options: Vec<crate::acp::ConfigOption>,
+    available_commands: Vec<ProviderCommandInfo>,
+    modes: SessionModeSnapshot,
+}
+
+struct SessionSetup {
+    resumed: bool,
+    permissions: RunPermissions,
 }
 
 enum PendingInteraction {
@@ -274,8 +285,12 @@ impl AcpDriver {
         native_session_id: String,
         response_value: Value,
         event_sink: Arc<dyn AgentEventSink>,
-        resumed: bool,
+        setup: SessionSetup,
     ) -> Result<AgentSessionHandle, AgentError> {
+        let SessionSetup {
+            resumed,
+            permissions,
+        } = setup;
         let mut mapper = AcpEventMapper::new(
             EventContext::new(
                 context.session_id.as_str(),
@@ -288,8 +303,12 @@ impl AcpDriver {
         mapper.bind_native_session_id(native_session_id.clone());
         mapper
             .translator_mut()
-            .set_config_options_from_value(&response_value);
+            .apply_session_result_config_options(&response_value);
         let config_options = mapper.translator().config_options().to_vec();
+        let mut modes = SessionModeSnapshot::default();
+        extract_modes_from_value(&response_value, &mut modes);
+        let mut available_commands = Vec::new();
+        extract_commands_from_value(&response_value, &mut available_commands);
         let handle = AgentSessionHandle {
             session_id: context.session_id.clone(),
             agent_session_id,
@@ -307,7 +326,10 @@ impl AcpDriver {
                 active_turn: None,
                 known_turns: HashSet::new(),
                 config_options,
+                available_commands,
+                modes,
             }),
+            permissions,
         });
         {
             let mut registry = lock(&self.state.sessions);
@@ -376,6 +398,79 @@ impl AcpDriver {
             ));
         }
         Ok(entry)
+    }
+
+    async fn apply_permissions_mode(
+        &self,
+        runtime: &Arc<dyn AcpRuntimeHandle>,
+        entry: &Arc<SessionEntry>,
+    ) -> Result<(), AgentError> {
+        if entry.permissions.effective_access() != AccessMode::ReadOnly {
+            return Ok(());
+        }
+        let plan_mode = {
+            let state = lock(&entry.state);
+            state
+                .modes
+                .find_mode(&["plan", "read-only", "readonly"])
+                .map(|mode| mode.id.clone())
+        };
+        let Some(mode) = plan_mode else {
+            tracing::warn!(
+                provider = %self.spec.provider_id,
+                "read-only permission requested but ACP provider advertises no plan/read-only mode; enforcing via permission request guard only"
+            );
+            return Ok(());
+        };
+        runtime
+            .set_mode(entry.native_session_id.clone(), mode.clone())
+            .await
+            .map_err(acp_error_to_agent_error)?;
+        {
+            let mut state = lock(&entry.state);
+            state.modes.current = Some(mode.clone());
+        }
+        let mut mapper = lock(&entry.mapper);
+        mapper.translator_mut().set_current_mode(mode);
+        Ok(())
+    }
+
+    fn runtime_details_for_scope(
+        &self,
+        cwd: Option<&Path>,
+        native_session_id: Option<&str>,
+    ) -> DriverRuntimeDetails {
+        let entry = {
+            let registry = lock(&self.state.sessions);
+            match (native_session_id, cwd) {
+                (Some(native), _) => registry.get_native(native),
+                (None, Some(cwd)) => registry
+                    .by_logical
+                    .values()
+                    .find(|entry| entry.context.cwd == cwd)
+                    .cloned(),
+                (None, None) => {
+                    let mut sessions = registry.by_logical.values();
+                    match (sessions.next(), sessions.next()) {
+                        (Some(entry), None) => Some(entry.clone()),
+                        _ => None,
+                    }
+                }
+            }
+        };
+        let Some(entry) = entry else {
+            return DriverRuntimeDetails::default();
+        };
+        let state = lock(&entry.state);
+        DriverRuntimeDetails {
+            available_commands: state.available_commands.clone(),
+            modes: state.modes.clone(),
+            config_options: state
+                .config_options
+                .iter()
+                .map(unified_config_option)
+                .collect(),
+        }
     }
 
     async fn apply_config(
@@ -456,14 +551,34 @@ impl AgentDriver for AcpDriver {
 
     async fn capabilities(&self, context: &DriverContext) -> Result<AgentCapabilities, AgentError> {
         let (_runtime, initialize) = self.ensure_runtime(Some(context.cwd.clone())).await?;
-        Ok(map_initialize_capabilities(
+        let mut capabilities = map_initialize_capabilities(
             self.spec.provider_id,
             &self.spec.capability_baseline,
             &self.spec.binary,
             &initialize,
             &self.spec.capability_overrides,
             larkline_i18n::Localizer::from(context.display_locale),
-        ))
+        );
+        let session = {
+            let registry = lock(&self.state.sessions);
+            registry
+                .by_logical
+                .values()
+                .find(|entry| {
+                    entry.context.cwd == context.cwd
+                        && entry.context.conversation_id == context.conversation_id
+                })
+                .cloned()
+        };
+        if let Some(entry) = session {
+            let state = lock(&entry.state);
+            apply_session_capabilities(
+                &mut capabilities,
+                &state,
+                larkline_i18n::Localizer::from(context.display_locale),
+            );
+        }
+        Ok(capabilities)
     }
 
     async fn start_session(
@@ -489,7 +604,10 @@ impl AgentDriver for AcpDriver {
                 native_session_id,
                 response_value,
                 request.event_sink,
-                false,
+                SessionSetup {
+                    resumed: false,
+                    permissions: request.permissions,
+                },
             )
             .await?;
         let entry = match self.resolve_session(&handle) {
@@ -507,6 +625,10 @@ impl AgentDriver for AcpDriver {
         if (config.model.is_some() || config.effort.is_some())
             && let Err(error) = self.apply_config(&runtime, &entry, config).await
         {
+            self.unregister_session(&entry);
+            return Err(error);
+        }
+        if let Err(error) = self.apply_permissions_mode(&runtime, &entry).await {
             self.unregister_session(&entry);
             return Err(error);
         }
@@ -564,7 +686,10 @@ impl AgentDriver for AcpDriver {
                 native_session_id,
                 response_value,
                 request.event_sink,
-                true,
+                SessionSetup {
+                    resumed: true,
+                    permissions: request.permissions,
+                },
             )
             .await?;
         let entry = match self.resolve_session(&handle) {
@@ -582,6 +707,10 @@ impl AgentDriver for AcpDriver {
         if (config.model.is_some() || config.effort.is_some())
             && let Err(error) = self.apply_config(&runtime, &entry, config).await
         {
+            self.unregister_session(&entry);
+            return Err(error);
+        }
+        if let Err(error) = self.apply_permissions_mode(&runtime, &entry).await {
             self.unregister_session(&entry);
             return Err(error);
         }
@@ -608,17 +737,20 @@ impl AgentDriver for AcpDriver {
             ));
         }
         let active_turn = lock(&entry.state).active_turn.clone();
-        if active_turn.is_some() {
-            let runtime = self
-                .runtime
-                .lock()
-                .await
-                .as_ref()
-                .map(|slot| Arc::clone(&slot.runtime));
-            if let Some(runtime) = runtime {
-                let _ = runtime.cancel_session(entry.native_session_id.clone());
-            }
+        let runtime = self
+            .runtime
+            .lock()
+            .await
+            .as_ref()
+            .map(|slot| Arc::clone(&slot.runtime));
+        if active_turn.is_some()
+            && let Some(runtime) = runtime.as_ref()
+        {
+            let _ = runtime.cancel_session(entry.native_session_id.clone());
         }
+        // `end_session` runs after every turn. ACP `session/close` is a
+        // permanent close, so it is reserved for explicit `/clear`/`/delete`
+        // operations rather than turn teardown.
         self.unregister_session(&entry);
         {
             let mut pending = lock(&self.state.pending);
@@ -944,6 +1076,37 @@ impl AgentDriver for AcpDriver {
         self.apply_config(&runtime, &entry, request).await
     }
 
+    async fn runtime_details(&self) -> DriverRuntimeDetails {
+        self.runtime_details_for_scope(None, None)
+    }
+
+    async fn runtime_details_for(
+        &self,
+        cwd: Option<&Path>,
+        native_session_id: Option<&str>,
+    ) -> DriverRuntimeDetails {
+        self.runtime_details_for_scope(cwd, native_session_id)
+    }
+
+    async fn set_config_by_native(
+        &self,
+        native_session_id: &str,
+        request: SetConfigRequest,
+    ) -> Result<ConfigSnapshot, AgentError> {
+        let entry = {
+            let registry = lock(&self.state.sessions);
+            registry.get_native(native_session_id)
+        };
+        let Some(entry) = entry else {
+            return Err(AgentError::with_kind(
+                AgentErrorKind::InvalidState,
+                format!("unknown native ACP session {native_session_id}"),
+            ));
+        };
+        let (runtime, _) = self.ensure_runtime(Some(entry.context.cwd.clone())).await?;
+        self.apply_config(&runtime, &entry, request).await
+    }
+
     async fn shutdown(&self) -> Result<(), AgentError> {
         let slot = {
             let mut guard = self.runtime.lock().await;
@@ -1022,9 +1185,35 @@ async fn process_update(entry: &Arc<SessionEntry>, raw: Value) {
         let mut mapper = lock(&entry.mapper);
         let events = mapper.translate_notification(&raw);
         let config = mapper.translator().config_options().to_vec();
+        let commands = mapper.translator().available_commands().to_vec();
+        let current_mode = mapper.translator().current_mode_id().map(str::to_string);
+        let commands_update = raw
+            .get("params")
+            .and_then(|params| params.get("update"))
+            .and_then(|update| update.get("sessionUpdate"))
+            .or_else(|| {
+                raw.get("update")
+                    .and_then(|update| update.get("sessionUpdate"))
+            })
+            .or_else(|| raw.get("sessionUpdate"))
+            .and_then(Value::as_str)
+            == Some("available_commands_update");
+        let mut parsed_commands = Vec::new();
+        if commands_update || !commands.is_empty() {
+            extract_commands_from_value(
+                &json!({ "availableCommands": commands }),
+                &mut parsed_commands,
+            );
+        }
         {
             let mut state = lock(&entry.state);
             state.config_options = config;
+            if commands_update || !parsed_commands.is_empty() {
+                state.available_commands = parsed_commands;
+            }
+            if let Some(mode) = current_mode {
+                state.modes.current = Some(mode);
+            }
         }
         events
     };
@@ -1141,6 +1330,178 @@ fn infer_image_media_type(path: &Path) -> String {
         _ => "application/octet-stream",
     }
     .to_string()
+}
+
+fn extract_modes_from_value(value: &Value, modes: &mut SessionModeSnapshot) {
+    let raw = value.get("modes").unwrap_or(value);
+    if let Some(current) = raw
+        .get("currentModeId")
+        .or_else(|| raw.get("current_mode_id"))
+        .and_then(Value::as_str)
+    {
+        modes.current = Some(current.to_string());
+    }
+    if let Some(items) = raw
+        .get("availableModes")
+        .or_else(|| raw.get("available_modes"))
+        .and_then(Value::as_array)
+    {
+        let mut available: Vec<SessionModeOption> = items
+            .iter()
+            .filter_map(|item| {
+                let id = item.get("id").and_then(Value::as_str)?.to_string();
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(id.as_str())
+                    .to_string();
+                let description = item
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                Some(SessionModeOption {
+                    id,
+                    name,
+                    description,
+                })
+            })
+            .collect();
+        if !available.is_empty() {
+            modes.available = std::mem::take(&mut available);
+        }
+    }
+}
+
+fn extract_commands_from_value(value: &Value, commands: &mut Vec<ProviderCommandInfo>) {
+    let obj = value
+        .get("params")
+        .and_then(|params| params.get("update"))
+        .or_else(|| value.get("update"))
+        .unwrap_or(value);
+    let Some(items) = obj
+        .get("availableCommands")
+        .or_else(|| obj.get("available_commands"))
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    let parsed: Vec<ProviderCommandInfo> = items
+        .iter()
+        .filter_map(|item| {
+            let name = item.get("name").and_then(Value::as_str)?.to_string();
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let input_hint = item
+                .get("input")
+                .and_then(|input| {
+                    input
+                        .get("hint")
+                        .and_then(Value::as_str)
+                        .or_else(|| input.as_str())
+                })
+                .map(str::to_string);
+            let kind_value = item
+                .get("_meta")
+                .and_then(|meta| meta.get("kind"))
+                .or_else(|| item.get("kind"))
+                .and_then(Value::as_str);
+            let kind = if kind_value.is_some_and(|kind| kind.eq_ignore_ascii_case("skill")) {
+                ProviderCommandKind::Skill
+            } else {
+                ProviderCommandKind::Command
+            };
+            Some(ProviderCommandInfo {
+                name,
+                description,
+                input_hint,
+                kind,
+            })
+        })
+        .collect();
+    if !parsed.is_empty() || items.is_empty() {
+        *commands = parsed;
+    }
+}
+
+fn apply_session_capabilities(
+    capabilities: &mut AgentCapabilities,
+    state: &SessionState,
+    locale: larkline_i18n::Localizer,
+) {
+    if !state.modes.available.is_empty() {
+        capabilities.mode_selection = true;
+        capabilities.commands.plan_mode = CommandSupport::Provider;
+        capabilities.commands.permission_modes = CommandSupport::Provider;
+    }
+    for option in &state.config_options {
+        let id = option.id.to_ascii_lowercase();
+        let category = option
+            .category
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let is_model = id == "model" || category == "model";
+        let is_effort = id == "effort"
+            || id == "thought_level"
+            || matches!(
+                category.as_str(),
+                "thought_level" | "reasoning_effort" | "effort"
+            );
+        if !is_model && !is_effort {
+            continue;
+        }
+        if option.options.is_empty() {
+            continue;
+        }
+        let mut options = vec![larkline_kernel::domain::default_option(locale)];
+        options.extend(option.options.iter().map(|choice| AgentOption {
+            id: Some(choice.value.clone()),
+            label: if choice.name.is_empty() {
+                choice.value.clone()
+            } else {
+                choice.name.clone()
+            },
+            is_default: option.current_string() == Some(choice.value.as_str()),
+        }));
+        if is_model {
+            capabilities.models = options;
+            capabilities.model_selection = true;
+        } else {
+            capabilities.efforts = options;
+            capabilities.effort_selection = true;
+        }
+    }
+    let has_command = |name: &str| {
+        state
+            .available_commands
+            .iter()
+            .any(|command| command.name.eq_ignore_ascii_case(name))
+    };
+    if has_command("compact") {
+        capabilities.commands.compact = CommandSupport::Passthrough;
+    }
+    if has_command("undo") {
+        capabilities.commands.undo = CommandSupport::Passthrough;
+    }
+    if has_command("redo") {
+        capabilities.commands.redo = CommandSupport::Passthrough;
+    }
+    if has_command("rewind") {
+        capabilities.commands.rewind = CommandSupport::Passthrough;
+    }
+    if state
+        .available_commands
+        .iter()
+        .any(|command| command.kind == ProviderCommandKind::Skill)
+    {
+        capabilities.commands.skills_inspect = CommandSupport::Passthrough;
+    }
+    if !state.available_commands.is_empty() {
+        capabilities.commands.native_commands = CommandSupport::Passthrough;
+    }
 }
 
 fn parse_config_options(value: &Value) -> Vec<crate::acp::ConfigOption> {
@@ -1262,6 +1623,85 @@ fn map_permission_option_kind(kind: SdkPermissionOptionKind) -> PermissionOption
         SdkPermissionOptionKind::RejectOnce => PermissionOptionKind::RejectOnce,
         SdkPermissionOptionKind::RejectAlways => PermissionOptionKind::RejectAlways,
         _ => PermissionOptionKind::Other,
+    }
+}
+
+fn conflict_permission_choice(
+    options: &[crate::acp::protocol::PermissionOption],
+    allowed: bool,
+) -> Option<RequestPermissionOutcome> {
+    let preferred: &[SdkPermissionOptionKind] = if allowed {
+        &[
+            SdkPermissionOptionKind::AllowOnce,
+            SdkPermissionOptionKind::AllowAlways,
+        ]
+    } else {
+        &[
+            SdkPermissionOptionKind::RejectOnce,
+            SdkPermissionOptionKind::RejectAlways,
+        ]
+    };
+    for kind in preferred {
+        if let Some(option) = options.iter().find(|option| option.kind == *kind) {
+            return Some(RequestPermissionOutcome::Selected(
+                SelectedPermissionOutcome::new(option.option_id.0.to_string()),
+            ));
+        }
+    }
+    if allowed {
+        None
+    } else {
+        Some(RequestPermissionOutcome::Cancelled)
+    }
+}
+
+fn canonical_target_path(path: &Path) -> Option<PathBuf> {
+    if let Ok(path) = path.canonicalize() {
+        return Some(path);
+    }
+    let parent = path.parent()?.canonicalize().ok()?;
+    let name = path.file_name()?;
+    Some(parent.join(name))
+}
+
+fn automatic_permission_outcome(
+    entry: &SessionEntry,
+    request: &RequestPermissionRequest,
+) -> Option<RequestPermissionOutcome> {
+    let access = entry.permissions.effective_access();
+    let kind = map_permission_kind(request.tool_call.fields.kind);
+    match access {
+        AccessMode::Full => None,
+        AccessMode::ReadOnly => match kind {
+            PermissionKind::FileRead => conflict_permission_choice(&request.options, true),
+            _ => conflict_permission_choice(&request.options, false),
+        },
+        AccessMode::Workspace => match kind {
+            PermissionKind::FileRead => conflict_permission_choice(&request.options, true),
+            PermissionKind::FileWrite => {
+                let canonical_cwd = entry
+                    .context
+                    .cwd
+                    .canonicalize()
+                    .unwrap_or_else(|_| entry.context.cwd.clone());
+                let locations = request
+                    .tool_call
+                    .fields
+                    .locations
+                    .as_ref()
+                    .filter(|locations| !locations.is_empty())?;
+                let location_ok = locations.iter().all(|location| {
+                    canonical_target_path(&location.path)
+                        .is_some_and(|path| path.starts_with(&canonical_cwd))
+                });
+                if location_ok {
+                    conflict_permission_choice(&request.options, true)
+                } else {
+                    conflict_permission_choice(&request.options, false)
+                }
+            }
+            _ => None,
+        },
     }
 }
 
@@ -1470,6 +1910,9 @@ impl AcpServerRequestHandler for DriverRequestHandler {
         let Some(turn_id) = lock(&entry.state).active_turn.clone() else {
             return RequestPermissionOutcome::Cancelled;
         };
+        if let Some(outcome) = automatic_permission_outcome(&entry, &request) {
+            return outcome;
+        }
         let request_id = self.next_request_id("perm");
         let request_value = serde_json::to_value(&request).unwrap_or(Value::Null);
         let unified =
@@ -1693,6 +2136,8 @@ mod tests {
         config_response: Value,
         prompt_delay_ms: StdMutex<u64>,
         closed: StdMutex<bool>,
+        mode_calls: StdMutex<Vec<(String, String)>>,
+        close_calls: StdMutex<Vec<String>>,
     }
 
     impl FakeRuntime {
@@ -1702,7 +2147,7 @@ mod tests {
                 "agentCapabilities": {
                     "loadSession": false,
                     "promptCapabilities": { "image": true, "embeddedContext": true },
-                    "sessionCapabilities": { "resume": {} }
+                    "sessionCapabilities": { "resume": {}, "close": {} }
                 },
                 "authMethods": [],
                 "agentInfo": { "name": "Pi Fake", "version": "0.1.0" }
@@ -1731,6 +2176,8 @@ mod tests {
                 }),
                 prompt_delay_ms: StdMutex::new(20),
                 closed: StdMutex::new(false),
+                mode_calls: StdMutex::new(Vec::new()),
+                close_calls: StdMutex::new(Vec::new()),
             }
         }
 
@@ -1752,6 +2199,14 @@ mod tests {
         ) -> Result<crate::acp::protocol::NewSessionResponse, AcpError> {
             Ok(serde_json::from_value(json!({
                 "sessionId": "native-session-1",
+                "modes": {
+                    "currentModeId": "build",
+                    "availableModes": [
+                        { "id": "build", "name": "Build" },
+                        { "id": "plan", "name": "Plan" },
+                        { "id": "review", "name": "Review" }
+                    ]
+                },
                 "configOptions": [{
                     "id": "model",
                     "name": "Model",
@@ -1813,6 +2268,23 @@ mod tests {
                 return Err(error);
             }
             Ok(serde_json::from_value(self.config_response.clone()).expect("config response"))
+        }
+
+        async fn set_mode(
+            &self,
+            session_id: String,
+            mode_id: String,
+        ) -> Result<crate::acp::protocol::SetSessionModeResponse, AcpError> {
+            lock(&self.mode_calls).push((session_id, mode_id));
+            Ok(Default::default())
+        }
+
+        async fn close_session(
+            &self,
+            session_id: String,
+        ) -> Result<crate::acp::protocol::CloseSessionResponse, AcpError> {
+            lock(&self.close_calls).push(session_id);
+            Ok(Default::default())
         }
 
         fn subscribe_session_updates(&self) -> mpsc::UnboundedReceiver<Value> {
@@ -2600,5 +3072,229 @@ mod tests {
             matches!(outcome, RequestPermissionOutcome::Cancelled),
             "unexpected outcome {outcome:?}"
         );
+    }
+    #[tokio::test]
+    async fn reports_session_modes_commands_and_keeps_native_session_on_end() {
+        let (driver, runtime, _) = driver_with_fake();
+        let sink = Arc::new(RecordingSink::default());
+        let handle = start(&driver, sink.clone()).await;
+
+        let caps = driver.capabilities(&context()).await.expect("capabilities");
+        assert!(caps.mode_selection);
+        assert_eq!(
+            caps.commands.plan_mode,
+            larkline_kernel::domain::CommandSupport::Provider
+        );
+        let details = driver.runtime_details().await;
+        assert_eq!(details.modes.current.as_deref(), Some("build"));
+        assert!(details.modes.find_mode(&["plan"]).is_some());
+
+        lock(&runtime.scripted_updates).push(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "native-session-1",
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [
+                        { "name": "compact", "description": "Compact context" },
+                        { "name": "undo", "description": "Undo last turn" },
+                        { "name": "review", "description": "Review skill", "_meta": { "kind": "skill" } }
+                    ]
+                }
+            }
+        }));
+        *lock(&runtime.prompt_delay_ms) = 2;
+        driver
+            .send_message(
+                &handle,
+                SendMessageRequest {
+                    turn_id: TurnId::new("turn-commands"),
+                    message_id: None,
+                    idempotency_key: "idem-commands".into(),
+                    content: vec![UnifiedContentBlock::text("hi")],
+                },
+            )
+            .await
+            .expect("send");
+        let _ = sink
+            .wait_for(|event| matches!(event.event, AgentEvent::TurnCompleted))
+            .await;
+        let details = driver.runtime_details().await;
+        assert!(
+            details
+                .available_commands
+                .iter()
+                .any(|c| c.name == "compact")
+        );
+        assert!(
+            details
+                .available_commands
+                .iter()
+                .any(|c| c.name == "review" && c.kind == ProviderCommandKind::Skill)
+        );
+        let caps = driver.capabilities(&context()).await.expect("capabilities");
+        assert_eq!(
+            caps.commands.compact,
+            larkline_kernel::domain::CommandSupport::Passthrough
+        );
+        assert_eq!(
+            caps.commands.undo,
+            larkline_kernel::domain::CommandSupport::Passthrough
+        );
+        assert_eq!(
+            caps.commands.skills_inspect,
+            larkline_kernel::domain::CommandSupport::Passthrough
+        );
+
+        driver.end_session(&handle).await.expect("end");
+        assert!(
+            lock(&runtime.close_calls).is_empty(),
+            "per-turn end_session must not permanently close the native session"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_permissions_apply_plan_mode_and_deny_mutating_requests() {
+        let (driver, runtime, connector) = driver_with_fake();
+        let sink = Arc::new(RecordingSink::default());
+        let handle = driver
+            .start_session(StartSessionRequest {
+                context: context(),
+                agent_session_id: AgentSessionRecordId::new("agent-ro"),
+                cwd: PathBuf::from("/tmp/workspace"),
+                model: None,
+                effort: None,
+                permissions: RunPermissions {
+                    default_access: AccessMode::ReadOnly,
+                    max_access: AccessMode::ReadOnly,
+                    claude_permission_mode: None,
+                },
+                event_sink: sink.clone(),
+            })
+            .await
+            .expect("start");
+        assert_eq!(
+            lock(&runtime.mode_calls).as_slice(),
+            &[("native-session-1".to_string(), "plan".to_string())]
+        );
+        let handler = lock(&connector.handler).clone().expect("handler");
+        *lock(&runtime.prompt_delay_ms) = 2_000;
+        driver
+            .send_message(
+                &handle,
+                SendMessageRequest {
+                    turn_id: TurnId::new("turn-ro"),
+                    message_id: None,
+                    idempotency_key: "idem-ro".into(),
+                    content: vec![UnifiedContentBlock::text("edit")],
+                },
+            )
+            .await
+            .expect("send");
+        let request: RequestPermissionRequest = serde_json::from_value(json!({
+            "sessionId": "native-session-1",
+            "toolCall": {
+                "toolCallId": "call-write",
+                "title": "Write file",
+                "kind": "edit",
+                "rawInput": { "path": "src/lib.rs" }
+            },
+            "options": [
+                { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+            ]
+        }))
+        .expect("permission request");
+        let outcome = handler.request_permission(request).await;
+        match outcome {
+            RequestPermissionOutcome::Selected(selected) => {
+                assert_eq!(selected.option_id.0.to_string(), "deny")
+            }
+            other => panic!("expected deny outcome, got {other:?}"),
+        }
+    }
+    #[tokio::test]
+    async fn workspace_permission_rejects_traversal_and_allows_contained_write() {
+        let (driver, runtime, connector) = driver_with_fake();
+        let sink = Arc::new(RecordingSink::default());
+        let base = tempfile::tempdir().unwrap();
+        let cwd = base.path().join("workspace");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let handle = driver
+            .start_session(StartSessionRequest {
+                context: DriverContext {
+                    cwd: cwd.clone(),
+                    ..context()
+                },
+                agent_session_id: AgentSessionRecordId::new("agent-ws"),
+                cwd: cwd.clone(),
+                model: None,
+                effort: None,
+                permissions: RunPermissions {
+                    default_access: AccessMode::Workspace,
+                    max_access: AccessMode::Workspace,
+                    claude_permission_mode: None,
+                },
+                event_sink: sink.clone(),
+            })
+            .await
+            .expect("start");
+        let handler = lock(&connector.handler).clone().expect("handler");
+        *lock(&runtime.prompt_delay_ms) = 2_000;
+        driver
+            .send_message(
+                &handle,
+                SendMessageRequest {
+                    turn_id: TurnId::new("turn-ws"),
+                    message_id: None,
+                    idempotency_key: "idem-ws".into(),
+                    content: vec![UnifiedContentBlock::text("write")],
+                },
+            )
+            .await
+            .expect("send");
+        let make_request = |path: String| -> RequestPermissionRequest {
+            serde_json::from_value(json!({
+                "sessionId": "native-session-1",
+                "toolCall": {
+                    "toolCallId": "call-write",
+                    "title": "Write file",
+                    "kind": "edit",
+                    "locations": [{ "path": path }]
+                },
+                "options": [
+                    { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                    { "optionId": "always", "name": "Always", "kind": "allow_always" },
+                    { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+                ]
+            }))
+            .expect("permission request")
+        };
+        let allowed = handler
+            .request_permission(make_request(
+                cwd.join("inside.txt").to_string_lossy().to_string(),
+            ))
+            .await;
+        match allowed {
+            RequestPermissionOutcome::Selected(selected) => {
+                assert_eq!(selected.option_id.0.to_string(), "allow")
+            }
+            other => panic!("expected contained write allowed, got {other:?}"),
+        }
+        let denied = handler
+            .request_permission(make_request(
+                cwd.join("..")
+                    .join("outside.txt")
+                    .to_string_lossy()
+                    .to_string(),
+            ))
+            .await;
+        match denied {
+            RequestPermissionOutcome::Selected(selected) => {
+                assert_eq!(selected.option_id.0.to_string(), "deny")
+            }
+            other => panic!("expected traversal write denied, got {other:?}"),
+        }
     }
 }

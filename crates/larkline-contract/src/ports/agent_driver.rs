@@ -4,7 +4,7 @@
 //! `larkline-agent`; ACP and native protocol types never cross this boundary.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -14,8 +14,9 @@ use larkline_i18n::DisplayLocale;
 use larkline_kernel::domain::interaction::PermissionRequest;
 use larkline_kernel::domain::{
     AgentCapabilities, AgentError, AgentEventEnvelope, AgentSessionRecordId, AgentTransport,
-    ContentBlock, ConversationScopeId, PermissionDecision, ProfileId, ProviderDescriptor,
-    ProviderId, QuestionResponse, RunPermissions, SessionId, TurnId, WorkspaceId,
+    ConfigOption, ContentBlock, ConversationScopeId, PermissionDecision, ProfileId,
+    ProviderCommandInfo, ProviderDescriptor, ProviderId, QuestionResponse, RunPermissions,
+    SessionId, SessionModeSnapshot, TurnId, WorkspaceId,
 };
 
 /// Sink injected into a driver session. Implementations must apply
@@ -134,6 +135,17 @@ pub struct TurnHandle {
     pub agent_session_id: AgentSessionRecordId,
 }
 
+/// Runtime metadata discovered after session setup (commands, modes, config).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverRuntimeDetails {
+    #[serde(default)]
+    pub available_commands: Vec<ProviderCommandInfo>,
+    #[serde(default)]
+    pub modes: SessionModeSnapshot,
+    #[serde(default)]
+    pub config_options: Vec<ConfigOption>,
+}
+
 #[async_trait]
 pub trait AgentDriver: Send + Sync {
     async fn describe(&self) -> Result<ProviderDescriptor, AgentError>;
@@ -236,6 +248,34 @@ pub trait AgentDriver: Send + Sync {
     /// after the first provider metadata event (for example Oh My Pi).
     fn session_native_id(&self, session: &AgentSessionHandle) -> Option<String> {
         session.native_session_id.clone()
+    }
+
+    /// Latest runtime-level commands/modes/config options learned from live
+    /// sessions. Drivers that cannot expose this data return empty defaults.
+    async fn runtime_details(&self) -> DriverRuntimeDetails {
+        DriverRuntimeDetails::default()
+    }
+
+    /// Scope-aware runtime details for `/commands`, `/model` and mode checks.
+    async fn runtime_details_for(
+        &self,
+        _cwd: Option<&Path>,
+        _native_session_id: Option<&str>,
+    ) -> DriverRuntimeDetails {
+        self.runtime_details().await
+    }
+
+    /// Apply provider configuration addressed by native session id (used by
+    /// `/model` and `/effort` after a session already exists).
+    async fn set_config_by_native(
+        &self,
+        native_session_id: &str,
+        request: SetConfigRequest,
+    ) -> Result<ConfigSnapshot, AgentError> {
+        let _ = (native_session_id, request);
+        Err(AgentError::unsupported(
+            "driver cannot update config by native session id",
+        ))
     }
 
     async fn shutdown(&self) -> Result<(), AgentError>;

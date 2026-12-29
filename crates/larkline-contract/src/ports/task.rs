@@ -51,6 +51,8 @@ pub struct TaskPlanRequest {
     pub worktree_isolated: bool,
     pub max_tasks: usize,
     pub display_locale: DisplayLocale,
+    /// Run permissions enforced by the task executor.
+    pub permissions: larkline_kernel::domain::RunPermissions,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +66,8 @@ pub struct AgentTaskSpec {
     pub worktree_isolated: bool,
     #[serde(default)]
     pub display_locale: DisplayLocale,
+    #[serde(default)]
+    pub permissions: larkline_kernel::domain::RunPermissions,
 }
 
 impl AgentTaskSpec {
@@ -76,6 +80,7 @@ impl AgentTaskSpec {
             workspace: request.workspace.clone(),
             worktree_isolated: request.worktree_isolated,
             display_locale: request.display_locale,
+            permissions: request.permissions,
         }
     }
 }

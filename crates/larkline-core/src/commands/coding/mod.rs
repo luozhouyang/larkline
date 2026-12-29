@@ -4,6 +4,7 @@ use super::*;
 
 pub mod checks;
 pub mod ci;
+pub mod commit;
 pub mod diff;
 pub mod git;
 pub mod init;

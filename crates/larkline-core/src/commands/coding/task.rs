@@ -618,6 +618,8 @@ pub(crate) async fn handle_task(
                     cwd = cwd.display()
                 ));
             }
+            let permissions =
+                crate::commands::task_run_permissions(bridge, &scope, &bridge.live_profile()).await;
             let request = TaskPlanRequest {
                 parent_session_id: SessionId::new(format!("chat:{scope}")),
                 parent_turn_id: None,
@@ -627,6 +629,7 @@ pub(crate) async fn handle_task(
                 worktree_isolated: worktree,
                 max_tasks,
                 display_locale: locale.locale(),
+                permissions,
             };
             let planner = SequentialTaskPlanner { max_tasks };
             let specs = match planner.plan(&request) {
@@ -705,6 +708,8 @@ async fn retry_task_group(
         ));
     }
     cancel_group_tasks(bridge, group).await;
+    let permissions =
+        crate::commands::task_run_permissions(bridge, &group.scope, &bridge.live_profile()).await;
     let request = TaskPlanRequest {
         parent_session_id: SessionId::new(format!("chat:{}", group.scope)),
         parent_turn_id: None,
@@ -714,6 +719,7 @@ async fn retry_task_group(
         worktree_isolated: group.worktree,
         max_tasks: group.max_tasks,
         display_locale: locale.locale(),
+        permissions,
     };
     let planner = SequentialTaskPlanner {
         max_tasks: group.max_tasks,

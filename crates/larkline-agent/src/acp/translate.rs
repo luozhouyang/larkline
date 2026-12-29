@@ -563,6 +563,10 @@ impl AcpTranslator {
         self.current_mode_id.as_deref()
     }
 
+    pub fn set_current_mode(&mut self, mode: impl Into<String>) {
+        self.current_mode_id = Some(mode.into());
+    }
+
     pub fn retry_info(&self) -> Option<&Value> {
         self.retry_info.as_ref()
     }

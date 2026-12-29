@@ -30,6 +30,7 @@
 //! default of `danger-full-access` + `bypassPermissions`.
 
 use crate::config::ProfileConfig;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -60,7 +61,8 @@ impl SandboxMode {
 }
 
 /// Effective access level (`AccessMode` in TypeScript).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum AccessMode {
     ReadOnly,
     Workspace,
@@ -114,7 +116,8 @@ impl AccessMode {
 }
 
 /// Claude Code `--permission-mode` values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ClaudePermissionMode {
     Default,
     AcceptEdits,
@@ -153,7 +156,8 @@ impl ClaudePermissionMode {
 }
 
 /// Resolved run permissions for one profile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct RunPermissions {
     pub default_access: AccessMode,
     pub max_access: AccessMode,
@@ -221,6 +225,14 @@ impl RunPermissions {
             max_access,
             claude_permission_mode,
         }
+    }
+
+    /// Apply an explicit scope access override, clamped to the profile max.
+    pub fn with_default_access(mut self, access: Option<AccessMode>) -> Self {
+        if let Some(access) = access {
+            self.default_access = clamp_access(access, self.max_access, self.max_access);
+        }
+        self
     }
 
     /// `clampAccess(defaultAccess, profileMax, capabilityMax)` with the

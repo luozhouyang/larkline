@@ -1,7 +1,7 @@
 use super::*;
-use larkline_contract::ports::agent::SessionOperation;
 use larkline_kernel::domain::SessionId;
 use larkline_kernel::domain::agent_event::AgentEvent;
+
 fn render_event(event: &AgentEvent) -> Option<String> {
     match event {
         AgentEvent::TextDelta { text, .. } if !text.trim().is_empty() => Some(text.clone()),
@@ -43,6 +43,38 @@ fn render_event(event: &AgentEvent) -> Option<String> {
         _ => None,
     }
 }
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn sanitize_filename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let basename = std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(trimmed);
+    let cleaned: String = basename
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '/' | '\\' | '\0') {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .take(120)
+        .collect();
+    (!cleaned.trim().is_empty()).then_some(cleaned)
+}
+
 pub(crate) async fn handle_export(
     bridge: &Arc<CoreRuntime>,
     message: &InboundMessage,
@@ -50,88 +82,20 @@ pub(crate) async fn handle_export(
 ) -> CommandOutcome {
     let scope = scope_key(message);
     let locale = bridge.localizer_for_scope(&scope).await;
-    let format = args.trim().to_ascii_lowercase();
-    let format = if format.is_empty() || format == "md" || format == "markdown" {
-        "markdown"
-    } else if format == "json" {
-        "json"
-    } else if format == "html" {
-        "html"
-    } else {
-        return CommandOutcome::reply(locale.t("commands.session.export.usage", &[]));
+    let mut words = args.split_whitespace();
+    let format_token = words.next().unwrap_or("").to_ascii_lowercase();
+    let format = match format_token.as_str() {
+        "" | "md" | "markdown" => "markdown",
+        "json" => "json",
+        "html" => "html",
+        _ => return CommandOutcome::reply(locale.t("commands.session.export.usage", &[])),
     };
-    let effective = bridge.resolve_effective_settings(&scope, false).await;
-    let cwd_text = effective.cwd.to_string_lossy().to_string();
-
-    if format == "html" {
-        let session_id = bridge
-            .sessions
-            .raw(&scope)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|entry| {
-                entry
-                    .resume_for_agent(effective.agent, &cwd_text)
-                    .map(str::to_string)
-            });
-        let Some(session_id) = session_id else {
-            return CommandOutcome::reply(locale.t("commands.session.export.no_session_html", &[]));
-        };
-        return match bridge
-            .agent_registry()
-            .session_operation(
-                effective.agent,
-                effective.cwd.as_path(),
-                Some(&session_id),
-                effective.model.as_deref(),
-                SessionOperation::ExportHtml,
-            )
-            .await
-        {
-            Ok(outcome) => {
-                let Some(path) = outcome.path.as_deref() else {
-                    return CommandOutcome::reply(locale.t("commands.session.export.no_path", &[]));
-                };
-                match tokio::fs::read(path).await {
-                    Ok(bytes) => {
-                        let filename = std::path::Path::new(path)
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or("larkline-session.html")
-                            .to_string();
-                        match bridge
-                            .transport
-                            .send_file(&message.chat_id.0, filename, bytes)
-                            .await
-                        {
-                            Ok(_) => CommandOutcome::reply(larkline_i18n::tr!(
-                                locale,
-                                "commands.session.export.html_sent",
-                                path = path
-                            )),
-                            Err(error) => CommandOutcome::reply(larkline_i18n::tr!(
-                                locale,
-                                "commands.session.export.html_send_failed",
-                                path = path,
-                                error = error
-                            )),
-                        }
-                    }
-                    Err(error) => CommandOutcome::reply(larkline_i18n::tr!(
-                        locale,
-                        "commands.session.export.read_failed",
-                        path = path,
-                        error = error
-                    )),
-                }
-            }
-            Err(error) => {
-                let agent_name = effective.agent.display_name();
-                unsupported_export(locale, &agent_name, error)
-            }
-        };
+    let filename_arg = words.next();
+    if words.next().is_some() {
+        return CommandOutcome::reply(locale.t("commands.session.export.usage", &[]));
     }
+    let requested_filename = filename_arg.and_then(sanitize_filename);
+    let effective = bridge.resolve_effective_settings(&scope, false).await;
 
     let session_id = SessionId::new(format!("session:{scope}"));
     let turns = bridge
@@ -149,65 +113,102 @@ pub(crate) async fn handle_export(
     if turns.is_empty() && events.is_empty() {
         return CommandOutcome::reply(locale.t("commands.session.export.no_events", &[]));
     }
-    let body = if format == "json" {
-        serde_json::to_string_pretty(&serde_json::json!({
+    let body = match format {
+        "json" => serde_json::to_string_pretty(&serde_json::json!({
             "profile": bridge.profile_name,
             "scope": scope,
-            "agent": effective.agent.binary_name(),
+            "agent": effective.agent.as_str(),
             "cwd": effective.cwd,
             "model": effective.model,
             "effort": effective.effort,
             "turns": turns,
             "events": events,
         }))
-        .unwrap_or_else(|error| format!("{{\"error\":\"{error}\"}}"))
-    } else {
-        let mut out = vec![
-            "# Larkline Session Export".to_string(),
-            String::new(),
-            format!("- profile: `{}`", bridge.profile_name),
-            format!("- scope: `{scope}`"),
-            format!("- agent: `{}`", effective.agent.binary_name()),
-            format!("- cwd: `{}`", effective.cwd.display()),
-            format!(
-                "- model: `{}`",
-                effective.model.as_deref().unwrap_or("default")
-            ),
-            format!(
-                "- effort: `{}`",
-                effective.effort.as_deref().unwrap_or("default")
-            ),
-            format!("- turns: {}", turns.len()),
-            format!("- events: {}", events.len()),
-            String::new(),
-            "## Turns".to_string(),
-        ];
-        for turn in &turns {
-            out.push(format!(
-                "- `{}` · {:?} · {}",
-                turn.id, turn.status, turn.idempotency_key
+        .unwrap_or_else(|error| format!("{{\"error\":\"{error}\"}}")),
+        "html" => {
+            let mut out = format!(
+                "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title></head><body>",
+                escape_html(&format!("Larkline Session Export · {scope}"))
+            );
+            out.push_str(&format!(
+                "<h1>Larkline Session Export</h1><ul><li>profile: {}</li><li>scope: {}</li><li>agent: {}</li><li>cwd: {}</li><li>model: {}</li><li>effort: {}</li><li>turns: {}</li><li>events: {}</li></ul><h2>Turns</h2><ul>",
+                escape_html(&bridge.profile_name),
+                escape_html(&scope),
+                escape_html(effective.agent.as_str()),
+                escape_html(&effective.cwd.display().to_string()),
+                escape_html(effective.model.as_deref().unwrap_or("default")),
+                escape_html(effective.effort.as_deref().unwrap_or("default")),
+                turns.len(),
+                events.len()
             ));
-        }
-        out.push(String::new());
-        out.push("## Conversation".to_string());
-        for stored in &events {
-            if let Some(line) = render_event(&stored.envelope.event) {
-                out.push(line);
+            for turn in &turns {
+                out.push_str(&format!(
+                    "<li><code>{}</code> · {:?} · {}</li>",
+                    escape_html(turn.id.as_str()),
+                    turn.status,
+                    escape_html(&turn.idempotency_key)
+                ));
             }
+            out.push_str("</ul><h2>Conversation</h2><pre>");
+            for stored in &events {
+                if let Some(line) = render_event(&stored.envelope.event) {
+                    out.push_str(&escape_html(&line));
+                    out.push('\n');
+                }
+            }
+            out.push_str("</pre></body></html>");
+            out
         }
-        out.join("\n")
+        _ => {
+            let mut out = vec![
+                "# Larkline Session Export".to_string(),
+                String::new(),
+                format!("- profile: `{}`", bridge.profile_name),
+                format!("- scope: `{scope}`"),
+                format!("- agent: `{}`", effective.agent.as_str()),
+                format!("- cwd: `{}`", effective.cwd.display()),
+                format!(
+                    "- model: `{}`",
+                    effective.model.as_deref().unwrap_or("default")
+                ),
+                format!(
+                    "- effort: `{}`",
+                    effective.effort.as_deref().unwrap_or("default")
+                ),
+                format!("- turns: {}", turns.len()),
+                format!("- events: {}", events.len()),
+                String::new(),
+                "## Turns".to_string(),
+            ];
+            for turn in &turns {
+                out.push(format!(
+                    "- `{}` · {:?} · {}",
+                    turn.id, turn.status, turn.idempotency_key
+                ));
+            }
+            out.push(String::new());
+            out.push("## Conversation".to_string());
+            for stored in &events {
+                if let Some(line) = render_event(&stored.envelope.event) {
+                    out.push(line);
+                }
+            }
+            out.join("\n")
+        }
     };
-    if body.chars().count() > 3500 {
-        let filename = if format == "json" {
-            "larkline-session.json"
-        } else {
-            "larkline-session.md"
-        };
+    let default_filename = match format {
+        "json" => "larkline-session.json",
+        "html" => "larkline-session.html",
+        _ => "larkline-session.md",
+    };
+    let send_as_file = requested_filename.is_some() || body.chars().count() > 3500;
+    if send_as_file {
+        let filename = requested_filename.unwrap_or_else(|| default_filename.to_string());
         match bridge
             .transport
             .send_file(
                 &message.chat_id.0,
-                filename.to_string(),
+                filename.clone(),
                 body.clone().into_bytes(),
             )
             .await
@@ -227,26 +228,5 @@ pub(crate) async fn handle_export(
         }
     } else {
         CommandOutcome::reply(body)
-    }
-}
-fn unsupported_export(
-    locale: larkline_i18n::Localizer,
-    agent: &str,
-    error: larkline_kernel::domain::AgentError,
-) -> CommandOutcome {
-    if error.kind == Some(larkline_kernel::domain::AgentErrorKind::Unsupported)
-        || error.message.to_ascii_lowercase().contains("unsupported")
-    {
-        CommandOutcome::reply(larkline_i18n::tr!(
-            locale,
-            "commands.session.export.html_unsupported",
-            agent = agent
-        ))
-    } else {
-        CommandOutcome::reply(larkline_i18n::tr!(
-            locale,
-            "commands.session.export.failed",
-            message = error.message
-        ))
     }
 }

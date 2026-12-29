@@ -64,6 +64,73 @@ pub(crate) async fn apply_resume(
     }
 }
 
+pub(crate) async fn handle_sessions(
+    bridge: &Arc<CoreRuntime>,
+    message: &InboundMessage,
+) -> CommandOutcome {
+    list_resume(bridge, message, 5, 1).await
+}
+
+pub(crate) async fn handle_continue(
+    bridge: &Arc<CoreRuntime>,
+    message: &InboundMessage,
+) -> CommandOutcome {
+    let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
+    let effective = bridge.resolve_effective_settings(&scope, false).await;
+    let cwd = effective.cwd.to_string_lossy().into_owned();
+    let entries = bridge.sessions.entries().await.unwrap_or_default();
+    let current = entries
+        .get(&scope)
+        .and_then(|entry| entry.resume_for_agent(effective.agent, &cwd))
+        .map(str::to_string);
+    let session_id = if let Some(current) = current {
+        Some(current)
+    } else {
+        let mut foreign = std::collections::BTreeSet::new();
+        for (entry_scope, entry) in &entries {
+            if entry_scope == &scope {
+                continue;
+            }
+            if let Some(session_id) = entry.resume_for_agent(effective.agent, &cwd) {
+                foreign.insert(session_id.to_string());
+            }
+            for slot in entry.agent_sessions.values() {
+                foreign.insert(slot.session_id.clone());
+            }
+        }
+        match bridge
+            .agent_registry()
+            .list_sessions(effective.agent, Path::new(&cwd))
+            .await
+        {
+            Ok(mut sessions) => {
+                sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+                sessions
+                    .into_iter()
+                    .map(|session| session.id)
+                    .find(|id| !foreign.contains(id))
+            }
+            Err(error)
+                if error.kind == Some(larkline_kernel::domain::AgentErrorKind::Unsupported) =>
+            {
+                None
+            }
+            Err(error) => {
+                return CommandOutcome::reply(larkline_i18n::tr!(
+                    locale,
+                    "commands.session.resume.history_failed",
+                    err = error
+                ));
+            }
+        }
+    };
+    let Some(session_id) = session_id else {
+        return CommandOutcome::reply(locale.t("commands.session.resume.no_recent", &[]));
+    };
+    apply_resume(bridge, message, &session_id).await
+}
+
 #[derive(Debug, Clone)]
 struct ResumeCatalogEntry {
     id: String,
@@ -167,7 +234,7 @@ async fn local_catalog_entries(
             Some(
                 ResumeCatalogEntry::new(
                     session_id,
-                    None,
+                    entry.title.clone(),
                     Some(i64::try_from(entry.updated_at).unwrap_or(i64::MAX)),
                     "local",
                 )

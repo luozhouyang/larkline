@@ -105,6 +105,12 @@ impl TestAgentAdapter for OpsAdapter {
                 AgentErrorKind::Unsupported,
                 "operation unsupported",
             )),
+            SessionOperation::Close
+            | SessionOperation::SetMode { .. }
+            | SessionOperation::ProviderCommand { .. } => Err(AgentError::with_kind(
+                AgentErrorKind::Unsupported,
+                "operation unsupported",
+            )),
         }
     }
 }
@@ -434,7 +440,7 @@ async fn permissions_mcp_skills_memory_and_agents_are_read_only_views() {
     .unwrap();
     std::fs::create_dir_all(cwd.join(".claude/skills/demo")).unwrap();
     std::fs::write(cwd.join(".claude/skills/demo/SKILL.md"), "# Demo").unwrap();
-    std::fs::write(cwd.join("AGENTS.md"), "# Rules").unwrap();
+    std::fs::write(cwd.join("CLAUDE.md"), "# Rules").unwrap();
 
     let permissions = dispatch(&bridge, "/permissions").await;
     assert!(
@@ -447,11 +453,21 @@ async fn permissions_mcp_skills_memory_and_agents_are_read_only_views() {
     let skills = dispatch(&bridge, "/skills").await;
     assert!(skills.reply.contains("demo"), "{}", skills.reply);
     let memory = dispatch(&bridge, "/memory").await;
-    assert!(memory.reply.contains("AGENTS.md"), "{}", memory.reply);
+    assert!(memory.reply.contains("CLAUDE.md"), "{}", memory.reply);
+    let providers = dispatch(&bridge, "/providers").await;
+    assert!(
+        providers.reply.contains("Claude Code"),
+        "{}",
+        providers.reply
+    );
+    let provider = dispatch(&bridge, "/providers show claude").await;
+    assert!(
+        provider.reply.contains("native subagents"),
+        "{}",
+        provider.reply
+    );
     let agents = dispatch(&bridge, "/agents").await;
-    assert!(agents.reply.contains("Claude Code"), "{}", agents.reply);
-    let agent = dispatch(&bridge, "/agents show claude").await;
-    assert!(agent.reply.contains("native subagents"), "{}", agent.reply);
+    assert!(agents.reply.contains("子 Agent"), "{}", agents.reply);
 }
 
 #[tokio::test]
@@ -525,6 +541,37 @@ async fn export_writes_json_and_markdown_from_durable_records() {
         md_reply.reply.contains("hello export"),
         "{}",
         md_reply.reply
+    );
+
+    let html_reply = dispatch(&bridge, "/export html").await;
+    assert!(
+        html_reply.reply.contains("<!doctype html>"),
+        "{}",
+        html_reply.reply
+    );
+    assert!(
+        html_reply.reply.contains("hello export"),
+        "{}",
+        html_reply.reply
+    );
+
+    let file_reply = dispatch(&bridge, "/export md report.md").await;
+    assert!(
+        file_reply.reply.contains("report.md"),
+        "{}",
+        file_reply.reply
+    );
+    let files = bridge
+        .platform
+        .sent_files
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert!(
+        files.iter().any(|(_, name, bytes)| {
+            name == "report.md" && String::from_utf8_lossy(bytes).contains("hello export")
+        }),
+        "sent files: {:?}",
+        files.iter().map(|(_, name, _)| name).collect::<Vec<_>>()
     );
 }
 

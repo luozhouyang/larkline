@@ -1059,6 +1059,7 @@ impl CoreRuntime {
             created_at: Some(now),
             created_by: Some(resolved.operator.clone()),
             display_locale: None,
+            ..Default::default()
         };
 
         // 1. Project record (optional custom-path save).

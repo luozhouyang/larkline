@@ -18,6 +18,25 @@ pub(crate) async fn handle_compact(
         return CommandOutcome::reply(locale.t("commands.session.compact.no_session", &[]));
     };
     let instructions = (!args.trim().is_empty()).then(|| args.trim().to_string());
+    let snapshot = crate::commands::session::command_snapshot(
+        bridge,
+        &scope,
+        effective.agent,
+        effective.cwd.as_path(),
+    )
+    .await;
+    let advertised_compact = snapshot
+        .available_commands
+        .iter()
+        .any(|command| command.name.eq_ignore_ascii_case("compact"));
+    let operation = if advertised_compact {
+        SessionOperation::ProviderCommand {
+            name: "compact".to_string(),
+            args: args.trim().to_string(),
+        }
+    } else {
+        SessionOperation::Compact { instructions }
+    };
     match bridge
         .agent_registry()
         .session_operation(
@@ -25,7 +44,7 @@ pub(crate) async fn handle_compact(
             effective.cwd.as_path(),
             Some(&session_id),
             effective.model.as_deref(),
-            SessionOperation::Compact { instructions },
+            operation,
         )
         .await
     {

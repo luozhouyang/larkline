@@ -110,6 +110,7 @@ impl SessionStore {
         let agent_sessions = existing
             .map(|entry| entry.agent_sessions.clone())
             .unwrap_or_default();
+        let title = existing.and_then(|entry| entry.title.clone());
         self.data.insert(
             chat_id.to_string(),
             SessionEntry {
@@ -119,6 +120,7 @@ impl SessionStore {
                 updated_at: now_ms(),
                 idle_timeout_minutes: idle,
                 agent_sessions,
+                title,
             },
         );
         self.save()
@@ -138,6 +140,7 @@ impl SessionStore {
         let mut agent_sessions = existing
             .map(|entry| entry.agent_sessions.clone())
             .unwrap_or_default();
+        let title = existing.and_then(|entry| entry.title.clone());
         let now = now_ms();
         agent_sessions.insert(
             agent,
@@ -156,6 +159,7 @@ impl SessionStore {
                 updated_at: now,
                 idle_timeout_minutes: idle,
                 agent_sessions,
+                title,
             },
         );
         self.save()
@@ -247,7 +251,11 @@ impl SessionStore {
     pub fn clear(&mut self, chat_id: &str) -> Result<()> {
         match self.data.get(chat_id) {
             None => Ok(()),
-            Some(entry) if entry.idle_timeout_minutes.is_some() || entry.agent_id.is_some() => {
+            Some(entry)
+                if entry.idle_timeout_minutes.is_some()
+                    || entry.agent_id.is_some()
+                    || entry.title.is_some() =>
+            {
                 let mut agent_sessions = entry.agent_sessions.clone();
                 if let Some(agent) = entry.agent_id {
                     agent_sessions.remove(&agent);
@@ -261,6 +269,7 @@ impl SessionStore {
                         updated_at: now_ms(),
                         idle_timeout_minutes: entry.idle_timeout_minutes,
                         agent_sessions,
+                        title: entry.title.clone(),
                     },
                 );
                 self.save()
@@ -296,6 +305,66 @@ impl SessionStore {
             self.data.remove(chat_id);
         }
         self.save()
+    }
+
+    /// Drop every provider's resumable binding and the title while keeping
+    /// only the per-scope idle-timeout preference.
+    pub fn clear_all_sessions(&mut self, chat_id: &str) -> Result<()> {
+        let Some(entry) = self.data.get(chat_id) else {
+            return Ok(());
+        };
+        let idle = entry.idle_timeout_minutes;
+        if idle.is_some() {
+            self.data.insert(
+                chat_id.to_string(),
+                SessionEntry {
+                    idle_timeout_minutes: idle,
+                    updated_at: now_ms(),
+                    ..Default::default()
+                },
+            );
+        } else {
+            self.data.remove(chat_id);
+        }
+        self.save()
+    }
+
+    /// Set or clear the local session title for `chat_id`, preserving any
+    /// resumable binding and timeout override.
+    pub fn set_title(&mut self, chat_id: &str, title: Option<&str>) -> Result<()> {
+        let cleaned = title
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(|value| value.chars().take(120).collect::<String>());
+        match (cleaned, self.data.get_mut(chat_id)) {
+            (Some(title), Some(entry)) => {
+                entry.title = Some(title);
+                entry.updated_at = now_ms();
+                self.save()
+            }
+            (Some(title), None) => {
+                self.data.insert(
+                    chat_id.to_string(),
+                    SessionEntry {
+                        title: Some(title),
+                        updated_at: now_ms(),
+                        ..Default::default()
+                    },
+                );
+                self.save()
+            }
+            (None, Some(entry)) => {
+                if entry.title.take().is_none() {
+                    return Ok(());
+                }
+                entry.updated_at = now_ms();
+                if !entry.has_state() {
+                    self.data.remove(chat_id);
+                }
+                self.save()
+            }
+            (None, None) => Ok(()),
+        }
     }
 
     /// Atomically write `sessions.json` with mode 0600.

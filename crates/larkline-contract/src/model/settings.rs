@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use larkline_kernel::config::{ProfileConfig, ProviderId};
+use larkline_kernel::domain::permission::AccessMode;
 
 use crate::model::project::ProjectEntry;
 use crate::model::scope_settings::ScopeSettings;
@@ -22,6 +23,12 @@ pub struct EffectiveSessionSettings {
     pub effort: Option<String>,
     /// Whether resolution ignored interactive scope overrides (headless mode).
     pub headless: bool,
+    /// Persisted `/plan` mode for the scope.
+    pub plan_mode: bool,
+    /// Scope-level permission access override, if any.
+    pub permission_mode: Option<AccessMode>,
+    /// Scope-level bound PR reference, if any.
+    pub pr_ref: Option<String>,
     /// Non-fatal fallback/validation hints for the caller to surface once.
     pub notices: Vec<String>,
 }

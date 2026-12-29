@@ -272,6 +272,7 @@ async fn clear_and_reset_interrupt_clear_context_and_keep_settings() {
         created_at: Some(42),
         created_by: Some("ou_admin".into()),
         display_locale: None,
+        ..Default::default()
     };
     bridge
         .scope_settings_store()

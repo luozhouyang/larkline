@@ -23,8 +23,10 @@ pub(crate) async fn handle_pr(
     };
     let remote = git_output(&cwd, &["remote"]).await.unwrap_or_default();
     if args.trim().is_empty() {
+        let bound = effective.pr_ref.as_deref().unwrap_or("(none)");
         let mut lines = vec![
             format!("PR · branch `{branch}`"),
+            format!("bound PR: {bound}"),
             format!(
                 "remotes: {}",
                 if remote.is_empty() { "(none)" } else { &remote }
@@ -38,6 +40,36 @@ pub(crate) async fn handle_pr(
         }
         return CommandOutcome::reply(lines.join("\n"));
     }
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    if matches!(parts.first().copied(), Some("unbind")) {
+        if !crate::commands::session::require_admin(bridge, message).await {
+            return CommandOutcome::reply(locale.t(crate::commands::ADMIN_DENIED_KEY, &[]));
+        }
+        if parts.len() > 1 {
+            return CommandOutcome::reply(locale.t("commands.coding.pr.usage_sub", &[]));
+        }
+        if let Err(error) = update_scope_settings(bridge, &scope, |settings| {
+            settings.pr_ref = None;
+        })
+        .await
+        {
+            return CommandOutcome::reply(error);
+        }
+        return CommandOutcome::reply(locale.t("commands.coding.pr.unbound", &[]));
+    }
+    if matches!(parts.first().copied(), Some("bind")) {
+        if !crate::commands::session::require_admin(bridge, message).await {
+            return CommandOutcome::reply(locale.t(crate::commands::ADMIN_DENIED_KEY, &[]));
+        }
+        if parts.len() != 2 || parts[1].starts_with('-') {
+            return CommandOutcome::reply(locale.t("commands.coding.pr.usage_sub", &[]));
+        }
+    }
+    if parts.first().copied() == Some("view")
+        && parts.get(1).is_some_and(|target| target.starts_with('-'))
+    {
+        return CommandOutcome::reply(locale.t("commands.coding.pr.usage_sub", &[]));
+    }
     if remote.trim().is_empty() {
         return CommandOutcome::reply(locale.t("commands.coding.pr.no_remote", &[]));
     }
@@ -50,7 +82,7 @@ pub(crate) async fn handle_pr(
     if !gh_available {
         return CommandOutcome::reply(locale.t("commands.coding.pr.gh_missing", &[]));
     }
-    let parts: Vec<&str> = args.split_whitespace().collect();
+    let bound = effective.pr_ref.clone();
     let (program, command_args) = match parts.first().copied() {
         Some("create") => {
             let title = parts[1..].join(" ");
@@ -67,11 +99,24 @@ pub(crate) async fn handle_pr(
             }
             ("gh".to_string(), args)
         }
-        Some("view") => (
+        Some("view") => {
+            let target = parts.get(1).copied().or(bound.as_deref());
+            if target.is_some_and(|target| target.starts_with('-')) {
+                return CommandOutcome::reply(locale.t("commands.coding.pr.usage_sub", &[]));
+            }
+            let mut args = vec!["pr".to_string(), "view".to_string()];
+            if let Some(target) = target {
+                args.push(target.to_string());
+            }
+            args.extend(["--json".to_string(), "number,title,state,url".to_string()]);
+            ("gh".to_string(), args)
+        }
+        Some("bind") => (
             "gh".to_string(),
             vec![
                 "pr".to_string(),
                 "view".to_string(),
+                parts[1].to_string(),
                 "--json".to_string(),
                 "number,title,state,url".to_string(),
             ],
@@ -88,6 +133,14 @@ pub(crate) async fn handle_pr(
     .await
     {
         Ok(Ok(output)) if output.status.success() => {
+            if parts.first().copied() == Some("bind")
+                && let Err(error) = update_scope_settings(bridge, &scope, |settings| {
+                    settings.pr_ref = Some(parts[1].to_string());
+                })
+                .await
+            {
+                return CommandOutcome::reply(error);
+            }
             let text = format!(
                 "{}\n{}",
                 String::from_utf8_lossy(&output.stdout).trim(),

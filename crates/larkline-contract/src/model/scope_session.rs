@@ -31,6 +31,9 @@ pub struct SessionEntry {
     /// overwrite another provider's native session id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub agent_sessions: BTreeMap<ProviderId, AgentSessionSlot>,
+    /// Optional user-visible title for this scope's session (local metadata).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 impl SessionEntry {
@@ -43,6 +46,7 @@ impl SessionEntry {
             || self.idle_timeout_minutes.is_some()
             || self.agent_id.is_some()
             || !self.agent_sessions.is_empty()
+            || self.title.is_some()
     }
 
     pub fn record_agent_session(

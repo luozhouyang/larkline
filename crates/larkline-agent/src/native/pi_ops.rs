@@ -258,6 +258,11 @@ pub(crate) async fn execute(
         SessionOperation::Undo => Err(AgentError::unsupported(
             "Pi RPC does not provide a verified file undo operation",
         )),
+        SessionOperation::Close
+        | SessionOperation::SetMode { .. }
+        | SessionOperation::ProviderCommand { .. } => Err(AgentError::unsupported(
+            "Pi RPC does not support this session operation",
+        )),
     }
 }
 

@@ -172,6 +172,9 @@ impl MeetingHost for FakeHost {
             model: None,
             effort: None,
             headless: true,
+            plan_mode: false,
+            permission_mode: None,
+            pr_ref: None,
             notices: Vec::new(),
         }
     }

@@ -19,6 +19,23 @@ impl DriverAgentRuntime {
         model: Option<&str>,
         operation: SessionOperation,
     ) -> Result<SessionOperationOutcome, AgentError> {
+        if let Ok(selection) = self.resolve_selection(provider)
+            && selection.transport == larkline_kernel::domain::AgentTransport::AcpStdio
+            && matches!(
+                operation,
+                SessionOperation::ProviderCommand { .. }
+                    | SessionOperation::SetMode { .. }
+                    | SessionOperation::Close
+            )
+        {
+            let spec = crate::acp::runtime::AcpLaunchSpec::from_definition(
+                &selection.definition,
+                selection.binary,
+                selection.launch_args,
+            );
+            return crate::acp::ops::execute_operation(&spec, cwd, native_session_id, operation)
+                .await;
+        }
         let session_ops = self
             .catalog
             .get(&provider)

@@ -69,6 +69,154 @@ fn relocalize_options(target: &mut [AgentOption], localized: &[AgentOption]) {
     }
 }
 
+/// How a chat command is served for one provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandSupport {
+    #[default]
+    Unsupported,
+    /// Implemented by the bridge itself (for example local export/rename).
+    Bridge,
+    /// Performed by a provider-native protocol operation.
+    Provider,
+    /// Forwarded only when the provider advertises the command.
+    Passthrough,
+}
+
+impl CommandSupport {
+    pub fn is_supported(self) -> bool {
+        !matches!(self, Self::Unsupported)
+    }
+}
+
+/// Per-command support matrix reported by a provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandCapabilities {
+    #[serde(default)]
+    pub compact: CommandSupport,
+    #[serde(default)]
+    pub context_stats: CommandSupport,
+    #[serde(default)]
+    pub usage_stats: CommandSupport,
+    #[serde(default)]
+    pub fork: CommandSupport,
+    #[serde(default)]
+    pub undo: CommandSupport,
+    #[serde(default)]
+    pub redo: CommandSupport,
+    #[serde(default)]
+    pub rewind: CommandSupport,
+    #[serde(default)]
+    pub export_markdown: CommandSupport,
+    #[serde(default)]
+    pub export_json: CommandSupport,
+    #[serde(default)]
+    pub export_html: CommandSupport,
+    #[serde(default)]
+    pub rename: CommandSupport,
+    #[serde(default)]
+    pub delete: CommandSupport,
+    #[serde(default)]
+    pub plan_mode: CommandSupport,
+    #[serde(default)]
+    pub permission_modes: CommandSupport,
+    #[serde(default)]
+    pub mcp_inspect: CommandSupport,
+    #[serde(default)]
+    pub skills_inspect: CommandSupport,
+    #[serde(default)]
+    pub memory_inspect: CommandSupport,
+    #[serde(default)]
+    pub native_commands: CommandSupport,
+}
+
+impl CommandCapabilities {
+    /// Bridge-owned command surface available to every provider.
+    pub fn bridge_defaults() -> Self {
+        Self {
+            usage_stats: CommandSupport::Bridge,
+            export_markdown: CommandSupport::Bridge,
+            export_json: CommandSupport::Bridge,
+            export_html: CommandSupport::Bridge,
+            rename: CommandSupport::Bridge,
+            delete: CommandSupport::Bridge,
+            plan_mode: CommandSupport::Bridge,
+            permission_modes: CommandSupport::Bridge,
+            ..Self::default()
+        }
+    }
+
+    /// ACP baseline: advertised commands are only forwarded after handshake.
+    pub fn acp_defaults() -> Self {
+        Self {
+            native_commands: CommandSupport::Passthrough,
+            ..Self::bridge_defaults()
+        }
+    }
+}
+
+/// Kind of a provider-advertised command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderCommandKind {
+    #[default]
+    Command,
+    Skill,
+}
+
+/// One command advertised by a provider (ACP `availableCommands`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderCommandInfo {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_hint: Option<String>,
+    #[serde(default)]
+    pub kind: ProviderCommandKind,
+}
+
+/// One selectable provider session mode (ACP `SessionMode`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionModeOption {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Current and available provider session modes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionModeSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
+    #[serde(default)]
+    pub available: Vec<SessionModeOption>,
+}
+
+impl SessionModeSnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.available.is_empty() && self.current.is_none()
+    }
+
+    /// Find a mode id/name matching any normalized hint (e.g. plan/read-only).
+    pub fn find_mode(&self, hints: &[&str]) -> Option<&SessionModeOption> {
+        self.available.iter().find(|mode| {
+            let id = mode.id.to_ascii_lowercase();
+            let name = mode.name.to_ascii_lowercase();
+            hints.iter().any(|hint| {
+                let hint = hint.to_ascii_lowercase();
+                id == hint || name == hint || id.contains(&hint) || name.contains(&hint)
+            })
+        })
+    }
+}
+
 /// Protocol/runtime capability support state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -258,6 +406,10 @@ pub struct AgentCapabilities {
     pub subagents: bool,
     #[serde(default)]
     pub native_extensions: Vec<String>,
+    /// Structured command support matrix; legacy flags above remain for
+    /// selection/diagnostics compatibility.
+    #[serde(default)]
+    pub commands: CommandCapabilities,
 }
 
 impl AgentCapabilities {
@@ -294,6 +446,7 @@ impl AgentCapabilities {
             usage: false,
             subagents: false,
             native_extensions: Vec::new(),
+            commands: CommandCapabilities::bridge_defaults(),
         }
     }
 

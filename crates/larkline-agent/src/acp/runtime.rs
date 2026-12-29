@@ -18,10 +18,11 @@ use larkline_kernel::domain::{AgentCapabilities, AgentError, CapabilitySupport, 
 use larkline_kernel::provider_catalog::{CapabilityBaseline, capabilities_for_baseline};
 
 use crate::acp::protocol::{
-    ContentBlock as AcpContentBlock, InitializeResponse, InitializeResponseExt, LoadSessionRequest,
-    LoadSessionResponse, NewSessionRequest, NewSessionResponse, RequestPermissionRequest,
-    RequestPermissionResponse, ResumeSessionRequest, ResumeSessionResponse, SessionId,
-    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
+    CloseSessionRequest, CloseSessionResponse, ContentBlock as AcpContentBlock, InitializeResponse,
+    InitializeResponseExt, LoadSessionRequest, LoadSessionResponse, NewSessionRequest,
+    NewSessionResponse, RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
+    ResumeSessionResponse, SessionId, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse,
 };
 use crate::acp_client::{
     AcpError, AcpRuntime, AcpServerRequestHandler, AcpSpawnOptions, AcpTimeouts,
@@ -357,6 +358,24 @@ pub trait AcpRuntimeHandle: Send + Sync {
         value: String,
     ) -> Result<SetSessionConfigOptionResponse, AcpError>;
 
+    async fn set_mode(
+        &self,
+        session_id: String,
+        mode_id: String,
+    ) -> Result<SetSessionModeResponse, AcpError> {
+        let _ = (session_id, mode_id);
+        Err(AcpError::Unsupported(
+            "ACP runtime does not support session/set_mode".into(),
+        ))
+    }
+
+    async fn close_session(&self, session_id: String) -> Result<CloseSessionResponse, AcpError> {
+        let _ = session_id;
+        Err(AcpError::Unsupported(
+            "ACP runtime does not support session/close".into(),
+        ))
+    }
+
     fn subscribe_session_updates(&self) -> mpsc::UnboundedReceiver<serde_json::Value>;
 
     async fn close(&self);
@@ -425,6 +444,23 @@ impl AcpRuntimeHandle for AcpRuntime {
             },
         );
         AcpRuntime::set_config_option(self, request).await
+    }
+
+    async fn set_mode(
+        &self,
+        session_id: String,
+        mode_id: String,
+    ) -> Result<SetSessionModeResponse, AcpError> {
+        let request = SetSessionModeRequest::new(
+            SessionId::new(session_id),
+            crate::acp::protocol::SessionModeId::new(mode_id),
+        );
+        AcpRuntime::set_mode(self, request).await
+    }
+
+    async fn close_session(&self, session_id: String) -> Result<CloseSessionResponse, AcpError> {
+        let request = CloseSessionRequest::new(SessionId::new(session_id));
+        AcpRuntime::close_session(self, request).await
     }
 
     fn subscribe_session_updates(&self) -> mpsc::UnboundedReceiver<serde_json::Value> {

@@ -18,7 +18,8 @@ use larkline_contract::ports::agent::{
 };
 use larkline_contract::ports::agent_driver::{
     AgentDriver, AgentEventSink, AgentSessionHandle, ConfigSnapshot, DriverContext,
-    ResumeSessionRequest, SendMessageRequest, SetConfigRequest, StartSessionRequest, TurnHandle,
+    DriverRuntimeDetails, ResumeSessionRequest, SendMessageRequest, SetConfigRequest,
+    StartSessionRequest, TurnHandle,
 };
 use larkline_kernel::domain::agent_event::{AgentEvent, AgentEventEnvelope, ConfigOption};
 use larkline_kernel::domain::{
@@ -324,6 +325,20 @@ impl AgentDriver for ManagedDriver {
         self.inner.session_native_id(session)
     }
 
+    async fn runtime_details(&self) -> DriverRuntimeDetails {
+        self.inner.runtime_details().await
+    }
+
+    async fn set_config_by_native(
+        &self,
+        native_session_id: &str,
+        request: SetConfigRequest,
+    ) -> Result<ConfigSnapshot, AgentError> {
+        self.inner
+            .set_config_by_native(native_session_id, request)
+            .await
+    }
+
     async fn shutdown(&self) -> Result<(), AgentError> {
         if !self.manager.is_runtime_alive(&self.runtime_id) {
             return Ok(());
@@ -401,6 +416,32 @@ impl ManagedAgentRuntime {
             cwd: project.map(Path::to_path_buf).unwrap_or_default(),
             display_locale: larkline_i18n::DisplayLocale::default(),
         }
+    }
+
+    fn live_driver_for(&self, kind: ProviderId) -> Option<Arc<dyn AgentDriver>> {
+        let runtime_id = self
+            .manager
+            .runtime_infos()
+            .into_iter()
+            .filter(|info| info.alive && !info.shutting_down && info.key.provider_id == kind)
+            .max_by_key(|info| info.active_sessions)
+            .map(|info| info.runtime_id)?;
+        self.manager.driver(&runtime_id)
+    }
+
+    async fn live_runtime_details_for(
+        &self,
+        kind: ProviderId,
+        cwd: Option<&Path>,
+        session_id: Option<&str>,
+    ) -> DriverRuntimeDetails {
+        let Some(session_id) = session_id else {
+            return DriverRuntimeDetails::default();
+        };
+        let Some(driver) = self.live_driver_for(kind) else {
+            return DriverRuntimeDetails::default();
+        };
+        driver.runtime_details_for(cwd, Some(session_id)).await
     }
 
     async fn ensure_provider_snapshot(
@@ -507,32 +548,69 @@ impl AgentRuntime for ManagedAgentRuntime {
             .latest_provider_snapshot(&kind)
             .and_then(|provider| provider.descriptor.version);
         snapshot.runtime_started = (self.live_driver_count(kind) > 0).then_some(true);
+        let details = self
+            .live_runtime_details_for(kind, project, session_id)
+            .await;
+        snapshot.available_commands = details.available_commands;
+        snapshot.modes = details.modes;
         let cached =
             session_id.and_then(|session_id| self.lock().session_configs.get(session_id).cloned());
-        let (current_model, current_effort) = cached
+        let (mut current_model, mut current_effort) = cached
             .map(|config| (config.model, config.effort))
             .unwrap_or((None, None));
-        let mut config_options = Vec::new();
-        if let Some(model) = current_model.as_ref() {
-            config_options.push(ConfigOption {
-                id: "model".into(),
-                name: "Model".into(),
-                current: Some(model.clone()),
-                choices: Vec::new(),
-            });
+        let mut config_options = details.config_options;
+        if !config_options.is_empty() {
+            for option in &config_options {
+                let id = option.id.to_ascii_lowercase();
+                if id == "model" {
+                    current_model = option.current.clone();
+                } else if id == "effort" || id == "thought_level" {
+                    current_effort = option.current.clone();
+                }
+            }
         }
-        if let Some(effort) = current_effort.as_ref() {
-            config_options.push(ConfigOption {
-                id: "effort".into(),
-                name: "Effort".into(),
-                current: Some(effort.clone()),
-                choices: Vec::new(),
-            });
+        if config_options.is_empty() {
+            if let Some(model) = current_model.as_ref() {
+                config_options.push(ConfigOption {
+                    id: "model".into(),
+                    name: "Model".into(),
+                    current: Some(model.clone()),
+                    choices: Vec::new(),
+                });
+            }
+            if let Some(effort) = current_effort.as_ref() {
+                config_options.push(ConfigOption {
+                    id: "effort".into(),
+                    name: "Effort".into(),
+                    current: Some(effort.clone()),
+                    choices: Vec::new(),
+                });
+            }
         }
         snapshot.current_model = current_model;
         snapshot.current_effort = current_effort;
         snapshot.config_options = config_options;
         snapshot
+    }
+
+    async fn probe_runtime_details(
+        &self,
+        kind: ProviderId,
+        cwd: &Path,
+        session_id: Option<&str>,
+    ) -> DriverRuntimeDetails {
+        let live = self
+            .live_runtime_details_for(kind, Some(cwd), session_id)
+            .await;
+        if !live.available_commands.is_empty()
+            || !live.modes.is_empty()
+            || !live.config_options.is_empty()
+        {
+            return live;
+        }
+        self.inner
+            .probe_runtime_details(kind, cwd, session_id)
+            .await
     }
 
     async fn session_operation(
@@ -565,6 +643,29 @@ impl AgentRuntime for ManagedAgentRuntime {
         effort: Option<&str>,
     ) -> Result<(), AgentError> {
         self.inner.driver_runtime_key(kind, Some(cwd))?;
+        let request = SetConfigRequest {
+            model: model.map(|value| Some(value.to_string())),
+            effort: effort.map(|value| Some(value.to_string())),
+            options: BTreeMap::new(),
+        };
+        let mut applied = false;
+        if let Some(driver) = self.live_driver_for(kind) {
+            match driver.set_config_by_native(session_id, request).await {
+                Ok(_) => applied = true,
+                Err(error)
+                    if matches!(
+                        error.kind,
+                        Some(AgentErrorKind::Unsupported | AgentErrorKind::InvalidState)
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if !applied {
+            let _ = self
+                .inner
+                .apply_session_config_oneshot(kind, session_id, cwd, model, effort)
+                .await?;
+        }
         let mut state = self.lock();
         let entry = state
             .session_configs

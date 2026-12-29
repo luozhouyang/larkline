@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use larkline_i18n::DisplayLocale;
 use larkline_kernel::config::ProviderId;
+use larkline_kernel::domain::permission::AccessMode;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -25,6 +26,16 @@ pub struct ScopeSettings {
     /// Per-scope display-language override. Falls back to the profile value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_locale: Option<DisplayLocale>,
+    /// Persisted `/plan` mode for the scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_mode: Option<bool>,
+    /// Scope-level permission access override (`/permissions set ...`),
+    /// always clamped by the profile's maxAccess when runs are spawned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<AccessMode>,
+    /// Optional PR reference bound via `/pr bind`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_ref: Option<String>,
 }
 
 impl ScopeSettings {
@@ -39,5 +50,8 @@ impl ScopeSettings {
             && self.created_at.is_none()
             && self.created_by.is_none()
             && self.display_locale.is_none()
+            && self.plan_mode.is_none()
+            && self.permission_mode.is_none()
+            && self.pr_ref.is_none()
     }
 }

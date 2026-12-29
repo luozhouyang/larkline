@@ -133,6 +133,7 @@ mod parser;
 mod plan;
 mod session_basic;
 mod state_maintenance;
+mod surface;
 mod tasks_catalog;
 mod ui_i18n;
 mod wizard;
@@ -228,5 +229,6 @@ fn fake_runtime_snapshot(running: bool) -> AgentRuntimeSnapshot {
                 choices: Vec::new(),
             },
         ],
+        ..Default::default()
     }
 }

@@ -386,7 +386,7 @@ async fn run_task(
                 cwd: workspace.clone(),
                 model: None,
                 effort: None,
-                permissions: larkline_kernel::domain::RunPermissions::default(),
+                permissions: spec.permissions,
                 event_sink: Arc::clone(&sink),
             },
         )
@@ -741,6 +741,7 @@ mod tests {
             worktree_isolated: true,
             max_tasks: 4,
             display_locale: Default::default(),
+            permissions: Default::default(),
         };
         let tasks = planner.plan(&req).unwrap();
         assert_eq!(tasks.len(), 2);
@@ -770,6 +771,7 @@ mod tests {
             worktree_isolated: true,
             max_tasks: 4,
             display_locale: Default::default(),
+            permissions: Default::default(),
         };
         let states = executor.execute(&request).await.unwrap();
         assert_eq!(states.len(), 2);

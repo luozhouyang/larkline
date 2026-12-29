@@ -165,8 +165,8 @@
     "en": "Set the current session idle timeout"
   },
   "help.entry.export.usage": {
-    "zh": "[markdown|json|html]",
-    "en": "[markdown|json|html]"
+    "zh": "[md|json|html] [filename]",
+    "en": "[md|json|html] [filename]"
   },
   "help.entry.export.description": {
     "zh": "导出当前 scope 的会话记录",
@@ -213,12 +213,12 @@
     "en": "Show running tasks and queue status"
   },
   "help.entry.agents.usage": {
-    "zh": "[list|show <provider>]",
-    "en": "[list|show <provider>]"
+    "zh": "[list|show <name>]",
+    "en": "[list|show <name>]"
   },
   "help.entry.agents.description": {
-    "zh": "查看可用 Agent 与能力",
-    "en": "Show available agents and capabilities"
+    "zh": "查看当前 provider 的子 Agent 定义",
+    "en": "Inspect sub-agent definitions for the active provider"
   },
   "help.entry.project.usage": {
     "zh": "",
@@ -237,20 +237,20 @@
     "en": "Show a summary of the current Git diff"
   },
   "help.entry.review.usage": {
-    "zh": "[--staged]",
-    "en": "[--staged]"
+    "zh": "[--staged] [--base <ref>] [--security] [--fix] [target]",
+    "en": "[--staged] [--base <ref>] [--security] [--fix] [target]"
   },
   "help.entry.review.description": {
     "zh": "创建代码审查任务",
     "en": "Create a code review task"
   },
   "help.entry.init.usage": {
-    "zh": "[confirm|cancel|--force]",
-    "en": "[confirm|cancel|--force]"
+    "zh": "[confirm|cancel|--force|--agent]",
+    "en": "[confirm|cancel|--force|--agent]"
   },
   "help.entry.init.description": {
-    "zh": "预览并生成项目说明文件",
-    "en": "Preview and create project instruction files"
+    "zh": "预览并生成项目说明文件（--agent 暂时提示未启用）",
+    "en": "Preview/create project instruction files (--agent currently reports not enabled)"
   },
   "help.entry.test.usage": {
     "zh": "",
@@ -277,8 +277,8 @@
     "en": "Run project checks in the background"
   },
   "help.entry.pr.usage": {
-    "zh": "[create [title]|view]",
-    "en": "[create [title]|view]"
+    "zh": "[view [ref]|bind <ref>|unbind|create <title>]",
+    "en": "[view [ref]|bind <ref>|unbind|create <title>]"
   },
   "help.entry.pr.description": {
     "zh": "GitHub PR 操作",
@@ -309,32 +309,32 @@
     "en": "Show or set the display language for this session"
   },
   "help.entry.permissions.usage": {
-    "zh": "",
-    "en": ""
+    "zh": "[show|set <mode>]",
+    "en": "[show|set <mode>]"
   },
   "help.entry.permissions.description": {
-    "zh": "只读查看当前运行权限与审批记录",
-    "en": "Read-only view of current run permissions and approval audit"
+    "zh": "查看或设置 scope 运行权限覆盖（受 maxAccess 限制）",
+    "en": "Show or set the scope permission override (clamped by maxAccess)"
   },
   "help.entry.mcp.usage": {
-    "zh": "",
-    "en": ""
+    "zh": "[refresh]",
+    "en": "[refresh]"
   },
   "help.entry.mcp.description": {
     "zh": "只读查看发现的 MCP 配置",
     "en": "Read-only view of discovered MCP configuration"
   },
   "help.entry.skills.usage": {
-    "zh": "",
-    "en": ""
+    "zh": "[refresh]",
+    "en": "[refresh]"
   },
   "help.entry.skills.description": {
     "zh": "只读查看发现的 skills",
     "en": "Read-only view of discovered skills"
   },
   "help.entry.memory.usage": {
-    "zh": "",
-    "en": ""
+    "zh": "[show|refresh]",
+    "en": "[show|refresh]"
   },
   "help.entry.memory.description": {
     "zh": "只读查看项目与全局规则文件",
@@ -417,8 +417,8 @@
     "en": "OpenCode: install an OpenCode version supporting `opencode acp --help`; sign in with `opencode auth login` in a terminal. Model/effort come from the current project's configOptions."
   },
   "help.notes.slash_forwarding": {
-    "zh": "与 larkline 同名的 `/...` 斜杠命令会优先由 larkline 处理；其他 `/` 开头消息会透传给 OpenCode。",
-    "en": "Slash commands matching larkline are handled by larkline first; other `/` messages are forwarded to OpenCode."
+    "zh": "与 larkline 同名的 `/...` 命令优先由 larkline 处理；其他 `/` 开头消息仅在当前 provider 广告该命令时才转发。",
+    "en": "Slash commands matching larkline are handled by larkline first; other `/` input is forwarded only when the active provider advertises it."
   },
   "help.fallback": {
     "zh": "帮助卡片发送失败，请发送 `/help` 重试。",
@@ -687,5 +687,145 @@
   "commands.card_title.default": {
     "zh": "命令结果",
     "en": "Command result"
+  },
+  "help.notes.provider_commands": {
+    "zh": "Provider 专属斜杠命令通过 `/commands` 查看，并用 `/native <name> [args]` 显式调用；未广告的 `/...` 命令会被拒绝，`/raw <text>` 或 `//<text>` 可发送字面文本。",
+    "en": "Provider-specific slash commands are listed by `/commands` and invoked with `/native <name> [args]`; unadvertised `/...` input is rejected, while `/raw <text>` or `//<text>` sends literal text."
+  },
+  "help.entry.sessions.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.sessions.description": {
+    "zh": "列出当前 scope 的最近会话",
+    "en": "List recent sessions for this scope"
+  },
+  "help.entry.continue.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.continue.description": {
+    "zh": "恢复当前 scope 最近一次可恢复会话",
+    "en": "Resume the most recent resumable session in this scope"
+  },
+  "help.entry.rename.usage": {
+    "zh": "<标题|clear>",
+    "en": "<title|clear>"
+  },
+  "help.entry.rename.description": {
+    "zh": "设置当前会话标题（本地元数据）",
+    "en": "Set the local session title for this scope"
+  },
+  "help.entry.delete.usage": {
+    "zh": "[--native]",
+    "en": "[--native]"
+  },
+  "help.entry.delete.description": {
+    "zh": "删除当前 scope 的本地会话绑定；--native 尝试关闭 provider 会话",
+    "en": "Delete this scope's local session binding; --native also tries to close the provider session"
+  },
+  "help.entry.approvals.usage": {
+    "zh": "[mode]",
+    "en": "[mode]"
+  },
+  "help.entry.approvals.description": {
+    "zh": "查看或切换 provider 原生会话/审批模式（ACP modes）",
+    "en": "Show or switch provider-native session/approval modes (ACP modes)"
+  },
+  "help.entry.redo.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.redo.description": {
+    "zh": "调用 provider 原生重做命令（需 provider 支持）",
+    "en": "Run the provider-native redo command when supported"
+  },
+  "help.entry.rewind.usage": {
+    "zh": "[args]",
+    "en": "[args]"
+  },
+  "help.entry.rewind.description": {
+    "zh": "调用 provider 原生回退命令（需 provider 支持）",
+    "en": "Run the provider-native rewind command when supported"
+  },
+  "help.entry.commands.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.commands.description": {
+    "zh": "列出当前 provider 广告的命令与技能",
+    "en": "List commands and skills advertised by the active provider"
+  },
+  "help.entry.native.usage": {
+    "zh": "<name> [args]",
+    "en": "<name> [args]"
+  },
+  "help.entry.native.description": {
+    "zh": "显式调用当前 provider 广告的命令（可绕过同名桥命令）",
+    "en": "Explicitly invoke an advertised provider command (bypassing a same-named bridge command)"
+  },
+  "help.entry.providers.usage": {
+    "zh": "[list|show <id>]",
+    "en": "[list|show <id>]"
+  },
+  "help.entry.providers.description": {
+    "zh": "列出或查看已配置 provider（原 /agents 的 provider 职责）",
+    "en": "List or inspect configured providers (moved from /agents)"
+  },
+  "help.entry.commit.usage": {
+    "zh": "<message>|confirm",
+    "en": "<message>|confirm"
+  },
+  "help.entry.commit.description": {
+    "zh": "管理员：预览并确认提交已暂存变更",
+    "en": "Admin: preview and confirm committing staged changes"
+  },
+  "commands.card_title.rename": {
+    "zh": "会话标题",
+    "en": "Session title"
+  },
+  "commands.card_title.delete": {
+    "zh": "删除会话",
+    "en": "Delete session"
+  },
+  "commands.card_title.approvals": {
+    "zh": "审批模式",
+    "en": "Approval modes"
+  },
+  "commands.card_title.redo": {
+    "zh": "重做",
+    "en": "Redo"
+  },
+  "commands.card_title.rewind": {
+    "zh": "回退",
+    "en": "Rewind"
+  },
+  "commands.card_title.commands": {
+    "zh": "Provider 命令",
+    "en": "Provider commands"
+  },
+  "commands.card_title.native": {
+    "zh": "Provider 命令",
+    "en": "Provider command"
+  },
+  "commands.card_title.providers": {
+    "zh": "Provider 列表",
+    "en": "Providers"
+  },
+  "commands.card_title.commit": {
+    "zh": "提交变更",
+    "en": "Commit"
+  },
+  "help.entry.tools.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.tools.description": {
+    "zh": "查看 provider 工具列表（支持时）",
+    "en": "Show provider tools when supported"
+  },
+  "commands.card_title.tools": {
+    "zh": "工具列表",
+    "en": "Tools"
   }
 }

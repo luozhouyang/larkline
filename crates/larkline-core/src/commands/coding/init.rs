@@ -54,6 +54,13 @@ pub(crate) async fn handle_init(
         );
     }
 
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let agent_requested = tokens
+        .iter()
+        .any(|token| token.eq_ignore_ascii_case("--agent"));
+    if agent_requested {
+        return CommandOutcome::reply(locale.t("commands.coding.init.agent_not_enabled", &[]));
+    }
     let effective = bridge.resolve_effective_settings(&scope, false).await;
     let profile = bridge.live_profile();
     let catalog = larkline_kernel::provider_catalog::ProviderCatalog::effective(&profile);
@@ -62,7 +69,9 @@ pub(crate) async fn handle_init(
         .map(|definition| definition.instructions_file_name().to_string())
         .unwrap_or_else(|| "AGENTS.md".to_string());
     let path = effective.cwd.join(&filename);
-    let force = trimmed.eq_ignore_ascii_case("--force") || trimmed.eq_ignore_ascii_case("force");
+    let force = tokens
+        .iter()
+        .any(|token| token.eq_ignore_ascii_case("--force") || token.eq_ignore_ascii_case("force"));
     if path.exists() && !force {
         return CommandOutcome::reply(larkline_i18n::tr!(
             locale,

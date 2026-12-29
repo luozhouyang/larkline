@@ -10,10 +10,14 @@ pub(crate) async fn handle_effort(
     let trimmed = args.trim();
     if trimmed.is_empty() {
         let effective = bridge.resolve_effective_settings(&scope, false).await;
-        let capabilities = bridge
-            .agent_registry()
-            .capabilities(effective.agent, Some(effective.cwd.as_path()), locale)
-            .await;
+        let capabilities = super::capabilities_with_snapshot(
+            bridge,
+            &scope,
+            effective.agent,
+            effective.cwd.as_path(),
+            locale,
+        )
+        .await;
         let options =
             larkline_kernel::domain::capabilities::format_options(&capabilities.efforts, locale);
         let current = effective

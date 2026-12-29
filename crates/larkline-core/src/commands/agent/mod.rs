@@ -10,10 +10,12 @@
 use super::*;
 
 pub mod agents;
+pub mod commands;
 mod inspect_support;
 pub mod mcp;
 pub mod memory;
 pub mod permissions;
+pub mod providers;
 pub mod skills;
 
 use crate::config::ProfileConfig;
@@ -191,9 +193,14 @@ async fn handle_agent_show(
     let effective = bridge.resolve_effective_settings(scope, false).await;
     let registry = bridge.agent_registry();
     let availability = registry.availability(effective.agent).await;
-    let capabilities = registry
-        .capabilities(effective.agent, Some(effective.cwd.as_path()), locale)
-        .await;
+    let capabilities = crate::commands::session::capabilities_with_snapshot(
+        bridge,
+        scope,
+        effective.agent,
+        effective.cwd.as_path(),
+        locale,
+    )
+    .await;
     let transport = agent_transport(&profile, effective.agent);
     let capability_source = capability_source_label(bridge, &profile, effective.agent);
     let transport_source = if agent_transport_is_configured(&profile, effective.agent) {
@@ -282,10 +289,14 @@ async fn handle_agent_capabilities(
 ) -> CommandOutcome {
     let profile = bridge.live_profile();
     let effective = bridge.resolve_effective_settings(scope, false).await;
-    let capabilities = bridge
-        .agent_registry()
-        .capabilities(effective.agent, Some(effective.cwd.as_path()), locale)
-        .await;
+    let capabilities = crate::commands::session::capabilities_with_snapshot(
+        bridge,
+        scope,
+        effective.agent,
+        effective.cwd.as_path(),
+        locale,
+    )
+    .await;
     let transport = agent_transport(&profile, effective.agent);
     let capability_source = capability_source_label(bridge, &profile, effective.agent);
     let mut lines = vec![
@@ -364,9 +375,14 @@ async fn handle_agent_use(
         ));
     }
     let effective = bridge.resolve_effective_settings(scope, false).await;
-    let capabilities = registry
-        .capabilities(kind, Some(effective.cwd.as_path()), locale)
-        .await;
+    let capabilities = crate::commands::session::capabilities_with_snapshot(
+        bridge,
+        scope,
+        kind,
+        effective.cwd.as_path(),
+        locale,
+    )
+    .await;
     if !capabilities.available {
         let reason = capabilities
             .unavailable_reason
@@ -488,6 +504,39 @@ fn support_label(value: CapabilitySupport) -> &'static str {
     }
 }
 
+fn command_support_label(value: larkline_kernel::domain::CommandSupport) -> &'static str {
+    match value {
+        larkline_kernel::domain::CommandSupport::Unsupported => "unsupported",
+        larkline_kernel::domain::CommandSupport::Bridge => "bridge",
+        larkline_kernel::domain::CommandSupport::Provider => "provider",
+        larkline_kernel::domain::CommandSupport::Passthrough => "passthrough",
+    }
+}
+
+fn command_capability_line(commands: &larkline_kernel::domain::CommandCapabilities) -> String {
+    format!(
+        "  commands: compact={} context={} usage={} fork={} undo={} redo={} rewind={} export_md={} export_json={} export_html={} rename={} delete={} plan={} permissions={} mcp={} skills={} memory={} native={}",
+        command_support_label(commands.compact),
+        command_support_label(commands.context_stats),
+        command_support_label(commands.usage_stats),
+        command_support_label(commands.fork),
+        command_support_label(commands.undo),
+        command_support_label(commands.redo),
+        command_support_label(commands.rewind),
+        command_support_label(commands.export_markdown),
+        command_support_label(commands.export_json),
+        command_support_label(commands.export_html),
+        command_support_label(commands.rename),
+        command_support_label(commands.delete),
+        command_support_label(commands.plan_mode),
+        command_support_label(commands.permission_modes),
+        command_support_label(commands.mcp_inspect),
+        command_support_label(commands.skills_inspect),
+        command_support_label(commands.memory_inspect),
+        command_support_label(commands.native_commands),
+    )
+}
+
 fn capability_lines(capabilities: &AgentCapabilities) -> Vec<String> {
     let extensions = if capabilities.native_extensions.is_empty() {
         "none".to_string()
@@ -540,6 +589,7 @@ fn capability_lines(capabilities: &AgentCapabilities) -> Vec<String> {
         ),
         format!("  usage: {}", bool_support(capabilities.usage)),
         format!("  subagents: {}", bool_support(capabilities.subagents)),
+        command_capability_line(&capabilities.commands),
         format!("  native_extensions: {extensions}"),
     ]
 }

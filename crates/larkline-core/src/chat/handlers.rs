@@ -107,10 +107,14 @@ impl CoreRuntime {
             .ok()
             .flatten();
         let availability = self.agent_registry().availability(settings.agent).await;
-        let capabilities = self
-            .agent_registry()
-            .capabilities(settings.agent, Some(settings.cwd.as_path()), locale)
-            .await;
+        let capabilities = crate::commands::session::capabilities_with_snapshot(
+            self,
+            scope,
+            settings.agent,
+            settings.cwd.as_path(),
+            locale,
+        )
+        .await;
         let snapshot = self
             .agent_registry()
             .runtime_snapshot(

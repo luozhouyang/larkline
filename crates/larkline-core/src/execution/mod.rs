@@ -103,9 +103,16 @@ impl CoreRuntime {
             .flatten();
 
         let attachments = self.resolve_attachments(&batch, &profile).await;
-        let plan_mode = self.plan_mode_enabled(&scope);
-        let mut prompt = self.build_batch_prompt(&batch, &attachments);
-        if plan_mode {
+        let plan_mode = effective.plan_mode || self.plan_mode_enabled(&scope);
+        let raw_provider_command = batch.len() == 1
+            && batch[0].text.trim().starts_with('/')
+            && !batch[0].text.trim().starts_with("//");
+        let mut prompt = if raw_provider_command {
+            batch[0].text.trim().to_string()
+        } else {
+            self.build_batch_prompt(&batch, &attachments)
+        };
+        if plan_mode && !raw_provider_command {
             prompt = format!(
                 "[Plan mode is enabled: analyze the request and produce a concrete implementation plan. Do not modify files or run mutating commands.]\n\n{prompt}"
             );
@@ -267,7 +274,8 @@ impl CoreRuntime {
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<AgentEventEnvelope>();
         let sink: Arc<dyn larkline_contract::ports::agent_driver::AgentEventSink> =
             Arc::new(ChannelEventSink { tx: event_tx });
-        let mut run_permissions = RunPermissions::from_profile(&profile);
+        let mut run_permissions =
+            crate::commands::run_permissions_for_scope(&self, &scope, &profile).await;
         if plan_mode {
             run_permissions = RunPermissions {
                 default_access: larkline_kernel::domain::permission::AccessMode::ReadOnly,

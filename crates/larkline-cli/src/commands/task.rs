@@ -33,6 +33,7 @@ pub async fn execute(cli: &Cli, args: &TaskArgs) -> anyhow::Result<()> {
     let workspace = std::fs::canonicalize(&workspace)
         .with_context(|| format!("canonicalize workspace {}", workspace.display()))?;
 
+    let permissions = larkline_kernel::domain::RunPermissions::from_profile(&profile);
     let runtime = Arc::new(ManagedAgentRuntime::new(
         Arc::new(DriverAgentRuntime::with_default_registry(
             profile,
@@ -59,6 +60,7 @@ pub async fn execute(cli: &Cli, args: &TaskArgs) -> anyhow::Result<()> {
         worktree_isolated: args.worktree,
         max_tasks: args.max_tasks,
         display_locale,
+        permissions,
     };
     let states = executor.execute(&request).await?;
     let mut failed = false;

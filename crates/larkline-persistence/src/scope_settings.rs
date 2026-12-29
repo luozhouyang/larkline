@@ -166,6 +166,7 @@ mod tests {
             created_at: Some(1_700_000_000_000),
             created_by: Some("ou_admin".into()),
             display_locale: None,
+            ..Default::default()
         }
     }
 

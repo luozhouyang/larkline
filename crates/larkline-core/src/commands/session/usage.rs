@@ -15,21 +15,33 @@ pub(crate) async fn handle_usage(
         effective.model.as_deref(),
     )
     .await;
-    let usage = stats
-        .as_ref()
-        .and_then(|value| value.usage.clone())
+    let provider_usage = stats.as_ref().and_then(|value| value.usage.clone());
+    let usage = provider_usage
+        .clone()
         .or_else(|| bridge.scope_usage(&scope));
     let Some(usage) = usage else {
         return CommandOutcome::reply(locale.t("commands.session.usage.no_data", &[]));
+    };
+    let source = if provider_usage.is_some() {
+        "provider"
+    } else {
+        "bridge"
     };
     let total = usage
         .input_tokens
         .unwrap_or(0)
         .saturating_add(usage.output_tokens.unwrap_or(0));
-    CommandOutcome::reply(larkline_i18n::tr!(
+    let mut reply = larkline_i18n::tr!(
         locale,
         "commands.session.usage.latest",
         usage = usage_line(locale, &usage),
         total = total
-    ))
+    );
+    reply.push('\n');
+    reply.push_str(&larkline_i18n::tr!(
+        locale,
+        "commands.session.usage.source",
+        source = source
+    ));
+    CommandOutcome::reply(reply)
 }

@@ -160,10 +160,13 @@ larkline status
 | `/session [show\|project\|agent\|model\|effort]` | 查看或修改当前会话设置 |
 | `/clear`、`/reset` | 中断任务并清空上下文，保留设置 |
 | `/cd <路径>`、`/pwd`、`/ws` | 切换/查看工作目录与项目别名 |
-| `/resume [use <session-id>]` | 列出本地会话或绑定指定会话 |
-| `/status`、`/agent`、`/doctor` | 查看生效 agent、运行时、选项和自检 |
+| `/resume [use <session-id>]`、`/sessions`、`/continue`、`/rename`、`/delete` | 列出/搜索/继续会话，设置标题或清理本地绑定 |
+| `/status`、`/agent`、`/providers`、`/agents`、`/doctor` | 查看运行时与选项、切换 provider、查看 provider 与子 Agent |
+| `/permissions`、`/approvals`、`/plan`、`/commands`、`/native` | scope 权限、provider 模式、plan 模式与 provider 广告命令 |
+| `/mcp`、`/skills`、`/memory` | 按当前 provider 只读查看 MCP、技能和指令文件 |
+| `/export`、`/commit`、`/review` | 导出 durable 会话（md/json/html）、提交暂存区、审查 diff/PR |
 | `/stop` | 中断当前任务（等同卡片上的停止按钮） |
-| `/task`、`/diff`、`/project` | 子任务/worktree、Git 变更和项目上下文 |
+| `/task`（`/tasks`）、`/diff`、`/project` | 子任务/worktree、Git 变更和项目上下文 |
 | `/test`、`/build`、`/lint` | 在当前项目运行本地检查并流式展示输出 |
 | `/pr`、`/ci` | 使用 `gh` 创建/查看 PR 和检查状态 |
 | `/meeting`、`/help` | 会议智能体命令和完整命令列表 |

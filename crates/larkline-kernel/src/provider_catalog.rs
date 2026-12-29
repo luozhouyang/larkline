@@ -13,7 +13,8 @@ use larkline_i18n::Localizer;
 
 use crate::config::{CapabilityOverrides, ProfileConfig, ProviderConfig};
 use crate::domain::capabilities::{
-    AgentCapabilities, CapabilitySupport, efforts_for_table, models_for_table,
+    AgentCapabilities, CapabilitySupport, CommandCapabilities, CommandSupport, efforts_for_table,
+    models_for_table,
 };
 use crate::domain::{AgentTransport, ProviderId};
 
@@ -130,6 +131,8 @@ pub struct CapabilityBaseline {
     /// Whether a driver replaces/adjusts these values from a protocol handshake.
     pub negotiated: bool,
     pub overrides: CapabilityOverrides,
+    /// Static command support baseline; ACP may refine it at session setup.
+    pub commands: CommandCapabilities,
 }
 
 impl CapabilityBaseline {
@@ -143,6 +146,7 @@ impl CapabilityBaseline {
             validation: OptionValidation::Dynamic,
             negotiated: true,
             overrides: CapabilityOverrides::default(),
+            commands: CommandCapabilities::acp_defaults(),
         }
     }
 }
@@ -164,6 +168,46 @@ pub enum HistorySource {
 pub enum SessionOpsSupport {
     None,
     PiNative,
+}
+
+/// A file/directory location inspected for one provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InspectorPath {
+    /// Relative to the active project cwd.
+    Project(String),
+    /// Relative to the current user's home directory.
+    Home(String),
+}
+
+impl InspectorPath {
+    pub fn resolve(
+        &self,
+        cwd: &std::path::Path,
+        home: Option<&std::path::Path>,
+    ) -> Option<std::path::PathBuf> {
+        match self {
+            Self::Project(rel) => Some(cwd.join(rel)),
+            Self::Home(rel) => home.map(|home| home.join(rel)),
+        }
+    }
+}
+
+/// Files/directories inspected by `/mcp`, `/memory`, `/skills` and `/agents`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InspectorSpec {
+    pub mcp_files: Vec<InspectorPath>,
+    pub memory_files: Vec<InspectorPath>,
+    pub skill_roots: Vec<InspectorPath>,
+    pub subagent_roots: Vec<InspectorPath>,
+}
+
+impl InspectorSpec {
+    pub fn is_empty(&self) -> bool {
+        self.mcp_files.is_empty()
+            && self.memory_files.is_empty()
+            && self.skill_roots.is_empty()
+            && self.subagent_roots.is_empty()
+    }
 }
 
 /// Binary version / ACP probe configuration.
@@ -203,6 +247,7 @@ pub struct ProviderDefinition {
     pub session_ops: SessionOpsSupport,
     pub auth_hint: Option<String>,
     pub aliases: Vec<String>,
+    pub inspectors: InspectorSpec,
 }
 
 impl ProviderDefinition {
@@ -218,7 +263,10 @@ impl ProviderDefinition {
     /// Effective capability snapshot before negotiation: apply configured
     /// overrides on top of the baseline template.
     pub fn baseline_capabilities(&self, locale: Localizer) -> AgentCapabilities {
-        capabilities_for_baseline(&self.id, &self.capability_baseline, locale)
+        let mut capabilities =
+            capabilities_for_baseline(&self.id, &self.capability_baseline, locale);
+        capabilities.commands = self.capability_baseline.commands.clone();
+        capabilities
     }
 }
 
@@ -504,6 +552,7 @@ pub fn capabilities_for_baseline(
         usage: template.usage,
         subagents: template.subagents,
         native_extensions: Vec::new(),
+        commands: baseline.commands.clone(),
     };
     baseline.overrides.apply(&mut capabilities);
     capabilities
@@ -810,6 +859,7 @@ fn custom_definition(
         session_ops: SessionOpsSupport::None,
         auth_hint: None,
         aliases: Vec::new(),
+        inspectors: InspectorSpec::default(),
     })
 }
 
@@ -863,6 +913,7 @@ fn full_baseline(models: OptionTable, efforts: OptionTable) -> CapabilityBaselin
         validation: OptionValidation::Static,
         negotiated: false,
         overrides: CapabilityOverrides::default(),
+        commands: CommandCapabilities::bridge_defaults(),
     }
 }
 
@@ -874,6 +925,7 @@ fn acp_baseline(template: CapabilityTemplate) -> CapabilityBaseline {
         validation: OptionValidation::Dynamic,
         negotiated: true,
         overrides: CapabilityOverrides::default(),
+        commands: CommandCapabilities::acp_defaults(),
     }
 }
 
@@ -905,6 +957,7 @@ fn builtin(
         session_ops: SessionOpsSupport::None,
         auth_hint: None,
         aliases: Vec::new(),
+        inspectors: InspectorSpec::default(),
     }
 }
 
@@ -938,6 +991,149 @@ fn preset(spec: PresetSpec<'_>) -> ProviderDefinition {
     definition.instructions_file = spec.instructions_file.map(str::to_string);
     definition.auth_hint = Some(spec.auth_hint.to_string());
     definition
+}
+
+fn inspector_paths(spec: &InspectorSpec) -> bool {
+    !spec.is_empty()
+}
+
+fn apply_provider_metadata(entries: &mut BTreeMap<ProviderId, ProviderDefinition>) {
+    use InspectorPath::{Home, Project};
+    let configure = |id: &str,
+                     inspectors: InspectorSpec,
+                     entries: &mut BTreeMap<ProviderId, ProviderDefinition>| {
+        if let Some(definition) = entries.get_mut(&ProviderId::new(id)) {
+            definition.inspectors = inspectors;
+        }
+    };
+    configure(
+        ProviderId::CLAUDE,
+        InspectorSpec {
+            mcp_files: vec![
+                Project(".mcp.json".into()),
+                Home(".claude.json".into()),
+                Home(".claude/settings.json".into()),
+            ],
+            memory_files: vec![
+                Project("CLAUDE.md".into()),
+                Project(".claude/CLAUDE.md".into()),
+                Home(".claude/CLAUDE.md".into()),
+            ],
+            skill_roots: vec![
+                Project(".claude/skills".into()),
+                Home(".claude/skills".into()),
+            ],
+            subagent_roots: vec![
+                Project(".claude/agents".into()),
+                Home(".claude/agents".into()),
+            ],
+        },
+        entries,
+    );
+    configure(
+        ProviderId::CODEX,
+        InspectorSpec {
+            mcp_files: vec![
+                Project(".codex/config.toml".into()),
+                Home(".codex/config.toml".into()),
+            ],
+            memory_files: vec![Project("AGENTS.md".into()), Home(".codex/AGENTS.md".into())],
+            skill_roots: vec![
+                Project(".codex/skills".into()),
+                Home(".codex/skills".into()),
+            ],
+            subagent_roots: vec![
+                Project(".codex/agents".into()),
+                Home(".codex/agents".into()),
+            ],
+        },
+        entries,
+    );
+    configure(
+        ProviderId::OPENCODE,
+        InspectorSpec {
+            mcp_files: vec![
+                Project("opencode.json".into()),
+                Project(".opencode/opencode.json".into()),
+                Home(".config/opencode/opencode.json".into()),
+            ],
+            memory_files: vec![
+                Project("AGENTS.md".into()),
+                Project(".opencode/AGENTS.md".into()),
+                Home(".config/opencode/AGENTS.md".into()),
+            ],
+            skill_roots: vec![
+                Project(".opencode/skills".into()),
+                Project(".agents/skills".into()),
+                Home(".config/opencode/skills".into()),
+                Home(".agents/skills".into()),
+            ],
+            subagent_roots: vec![
+                Project(".opencode/agents".into()),
+                Project(".opencode/agent".into()),
+                Home(".config/opencode/agents".into()),
+                Home(".config/opencode/agent".into()),
+            ],
+        },
+        entries,
+    );
+    configure(
+        ProviderId::PI,
+        InspectorSpec {
+            mcp_files: vec![Home(".pi/agent/settings.json".into())],
+            memory_files: vec![
+                Project("AGENTS.md".into()),
+                Home(".pi/agent/AGENTS.md".into()),
+            ],
+            skill_roots: vec![
+                Project(".pi/skills".into()),
+                Home(".pi/agent/skills".into()),
+            ],
+            subagent_roots: vec![
+                Project(".pi/agents".into()),
+                Home(".pi/agent/agents".into()),
+            ],
+        },
+        entries,
+    );
+    configure(
+        ProviderId::OMP,
+        InspectorSpec {
+            mcp_files: vec![
+                Project(".omp/config.toml".into()),
+                Home(".omp/config.toml".into()),
+            ],
+            memory_files: vec![Project("AGENTS.md".into()), Home(".omp/AGENTS.md".into())],
+            skill_roots: vec![Project(".omp/skills".into()), Home(".omp/skills".into())],
+            subagent_roots: vec![Project(".omp/agents".into()), Home(".omp/agents".into())],
+        },
+        entries,
+    );
+    for definition in entries.values_mut() {
+        let mut commands = if definition.transport == AgentTransport::AcpStdio {
+            CommandCapabilities::acp_defaults()
+        } else {
+            CommandCapabilities::bridge_defaults()
+        };
+        if !definition.inspectors.mcp_files.is_empty() {
+            commands.mcp_inspect = CommandSupport::Bridge;
+        }
+        if !definition.inspectors.memory_files.is_empty() {
+            commands.memory_inspect = CommandSupport::Bridge;
+        }
+        if !definition.inspectors.skill_roots.is_empty() {
+            commands.skills_inspect = CommandSupport::Bridge;
+        }
+        if definition.id == ProviderId::new(ProviderId::PI) {
+            commands.compact = CommandSupport::Provider;
+            commands.context_stats = CommandSupport::Provider;
+            commands.usage_stats = CommandSupport::Provider;
+            commands.export_html = CommandSupport::Provider;
+            commands.fork = CommandSupport::Provider;
+        }
+        definition.capability_baseline.commands = commands;
+    }
+    let _ = inspector_paths;
 }
 
 fn build_builtin_definitions() -> BTreeMap<ProviderId, ProviderDefinition> {
@@ -1131,6 +1327,7 @@ fn build_builtin_definitions() -> BTreeMap<ProviderId, ProviderDefinition> {
         entries.insert(definition.id, definition);
     }
 
+    apply_provider_metadata(&mut entries);
     entries
 }
 

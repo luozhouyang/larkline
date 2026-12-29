@@ -3,16 +3,145 @@ use super::*;
 pub mod clear;
 pub mod compact;
 pub mod context;
+pub mod delete;
 pub mod effort;
 pub mod export;
 pub mod fork;
 pub mod model;
 pub mod new;
 pub mod plan;
+pub mod rename;
 pub mod resume;
 pub mod timeout;
 pub mod undo;
 pub mod usage;
+
+/// Runtime snapshot for command discovery, probing an existing ACP session
+/// through the provider protocol when the short-lived driver has no live
+/// session (runs end their driver session after each turn).
+pub(crate) async fn command_snapshot(
+    bridge: &CoreRuntime,
+    scope: &str,
+    agent: ProviderId,
+    cwd: &Path,
+) -> larkline_contract::ports::agent::AgentRuntimeSnapshot {
+    let session_id = latest_session_id(bridge, scope, agent, &cwd.to_string_lossy()).await;
+    let mut snapshot = bridge
+        .agent_registry()
+        .runtime_snapshot(agent, Some(cwd), session_id.as_deref())
+        .await;
+    let needs_probe = session_id.is_some()
+        && (snapshot.available_commands.is_empty()
+            || snapshot.modes.is_empty()
+            || snapshot
+                .config_options
+                .iter()
+                .all(|option| option.choices.is_empty()));
+    if needs_probe {
+        let details = bridge
+            .agent_registry()
+            .probe_runtime_details(agent, cwd, session_id.as_deref())
+            .await;
+        if !details.available_commands.is_empty() {
+            snapshot.available_commands = details.available_commands;
+        }
+        if !details.modes.is_empty() {
+            snapshot.modes = details.modes;
+        }
+        if !details.config_options.is_empty() {
+            snapshot.config_options = details.config_options;
+        }
+    }
+    snapshot
+}
+
+/// Capability snapshot merged with dynamic ACP config options from the live
+/// runtime cache. The static/negotiated flags remain authoritative; only
+/// model/effort option lists are replaced when the provider supplied choices.
+pub(crate) async fn capabilities_with_snapshot(
+    bridge: &CoreRuntime,
+    scope: &str,
+    agent: ProviderId,
+    cwd: &Path,
+    locale: larkline_i18n::Localizer,
+) -> larkline_kernel::domain::AgentCapabilities {
+    let mut capabilities = bridge
+        .agent_registry()
+        .capabilities(agent, Some(cwd), locale)
+        .await;
+    let snapshot = command_snapshot(bridge, scope, agent, cwd).await;
+    if !snapshot.modes.available.is_empty() {
+        capabilities.mode_selection = true;
+        capabilities.commands.plan_mode = larkline_kernel::domain::CommandSupport::Provider;
+        capabilities.commands.permission_modes = larkline_kernel::domain::CommandSupport::Provider;
+    }
+    let advertised = |name: &str| {
+        snapshot
+            .available_commands
+            .iter()
+            .any(|command| command.name.eq_ignore_ascii_case(name))
+    };
+    if advertised("compact") {
+        capabilities.commands.compact = larkline_kernel::domain::CommandSupport::Passthrough;
+    }
+    if advertised("undo") {
+        capabilities.commands.undo = larkline_kernel::domain::CommandSupport::Passthrough;
+    }
+    if advertised("redo") {
+        capabilities.commands.redo = larkline_kernel::domain::CommandSupport::Passthrough;
+    }
+    if advertised("rewind") {
+        capabilities.commands.rewind = larkline_kernel::domain::CommandSupport::Passthrough;
+    }
+    if snapshot
+        .available_commands
+        .iter()
+        .any(|command| command.kind == larkline_kernel::domain::ProviderCommandKind::Skill)
+    {
+        capabilities.commands.skills_inspect = larkline_kernel::domain::CommandSupport::Passthrough;
+    }
+    if !snapshot.available_commands.is_empty() {
+        capabilities.commands.native_commands =
+            larkline_kernel::domain::CommandSupport::Passthrough;
+    }
+    for option in &snapshot.config_options {
+        let id = option.id.to_ascii_lowercase();
+        let name = option.name.to_ascii_lowercase();
+        let is_model = id == "model" || name.contains("model");
+        let is_effort = id == "effort"
+            || id == "thought_level"
+            || name.contains("effort")
+            || name.contains("thinking");
+        if (!is_model && !is_effort) || option.choices.is_empty() {
+            continue;
+        }
+        let mut options = vec![larkline_kernel::domain::capabilities::default_option(
+            locale,
+        )];
+        options.extend(
+            option
+                .choices
+                .iter()
+                .map(|choice| larkline_kernel::domain::AgentOption {
+                    id: Some(choice.id.clone()),
+                    label: if choice.name.is_empty() {
+                        choice.id.clone()
+                    } else {
+                        choice.name.clone()
+                    },
+                    is_default: option.current.as_deref() == Some(choice.id.as_str()),
+                }),
+        );
+        if is_model {
+            capabilities.models = options;
+            capabilities.model_selection = true;
+        } else {
+            capabilities.efforts = options;
+            capabilities.effort_selection = true;
+        }
+    }
+    capabilities
+}
 
 // ---------------------------------------------------------------------------
 // /session
@@ -106,7 +235,7 @@ pub(crate) fn usage_line(
 }
 
 pub(crate) async fn latest_session_id(
-    bridge: &Arc<CoreRuntime>,
+    bridge: &CoreRuntime,
     scope: &str,
     agent: crate::config::ProviderId,
     cwd: &str,
@@ -174,10 +303,14 @@ pub(super) async fn handle_session_show(
                 && entry.cwd.as_deref() == Some(cwd_text.as_str())
         })
         .and_then(|entry| entry.session_id);
-    let capabilities = bridge
-        .agent_registry()
-        .capabilities(effective.agent, Some(effective.cwd.as_path()), locale)
-        .await;
+    let capabilities = capabilities_with_snapshot(
+        bridge,
+        scope,
+        effective.agent,
+        effective.cwd.as_path(),
+        locale,
+    )
+    .await;
     let snapshot = bridge
         .agent_registry()
         .runtime_snapshot(
@@ -372,10 +505,8 @@ pub(super) async fn handle_session_agent(
         ));
     }
     let effective = bridge.resolve_effective_settings(scope, false).await;
-    let capabilities = bridge
-        .agent_registry()
-        .capabilities(kind, Some(effective.cwd.as_path()), locale)
-        .await;
+    let capabilities =
+        capabilities_with_snapshot(bridge, scope, kind, effective.cwd.as_path(), locale).await;
     let stored = bridge
         .scope_settings_store()
         .get(scope)
@@ -472,13 +603,13 @@ pub(super) async fn handle_session_agent(
     )
 }
 
-pub(super) async fn best_effort_apply_provider_config(
+pub(super) async fn apply_provider_session_config(
     bridge: &Arc<CoreRuntime>,
     scope: &str,
     settings: &larkline_contract::model::settings::EffectiveSessionSettings,
     model: Option<&str>,
     effort: Option<&str>,
-) {
+) -> Result<(), String> {
     let profile = bridge.live_profile();
     let catalog = larkline_kernel::provider_catalog::ProviderCatalog::effective(&profile);
     let dynamic = catalog.get(&settings.agent).is_some_and(|definition| {
@@ -486,7 +617,7 @@ pub(super) async fn best_effort_apply_provider_config(
             == larkline_kernel::provider_catalog::OptionValidation::Dynamic
     });
     if !dynamic {
-        return;
+        return Ok(());
     }
     let cwd_text = settings.cwd.to_string_lossy();
     let session_id = bridge
@@ -501,18 +632,13 @@ pub(super) async fn best_effort_apply_provider_config(
         })
         .and_then(|entry| entry.session_id);
     let Some(session_id) = session_id else {
-        return;
+        return Ok(());
     };
-    if let Err(error) = bridge
+    bridge
         .agent_registry()
         .apply_session_config(settings.agent, &session_id, &settings.cwd, model, effort)
         .await
-    {
-        tracing::warn!(
-            error = %error,
-            "best-effort provider apply_session_config failed; saved for next run"
-        );
-    }
+        .map_err(|error| error.message)
 }
 
 pub(super) async fn handle_session_model(
@@ -522,10 +648,14 @@ pub(super) async fn handle_session_model(
     locale: larkline_i18n::Localizer,
 ) -> CommandOutcome {
     let effective = bridge.resolve_effective_settings(scope, false).await;
-    let capabilities = bridge
-        .agent_registry()
-        .capabilities(effective.agent, Some(effective.cwd.as_path()), locale)
-        .await;
+    let capabilities = capabilities_with_snapshot(
+        bridge,
+        scope,
+        effective.agent,
+        effective.cwd.as_path(),
+        locale,
+    )
+    .await;
     let requested = normalize_selection_value(raw);
     let validated = match validate_selection(&capabilities, requested.as_deref(), None) {
         Ok(validated) => validated,
@@ -537,6 +667,28 @@ pub(super) async fn handle_session_model(
             ));
         }
     };
+    let stored_before = bridge
+        .scope_settings_store()
+        .get(scope)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if let Err(error) = apply_provider_session_config(
+        bridge,
+        scope,
+        &effective,
+        validated.model.as_deref(),
+        stored_before.effort.as_deref(),
+    )
+    .await
+    {
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.session.model.apply_failed",
+            error = error
+        ));
+    }
     if let Err(err) = update_scope_settings(bridge, scope, |settings| {
         settings.model = validated.model.clone();
     })
@@ -544,21 +696,6 @@ pub(super) async fn handle_session_model(
     {
         return CommandOutcome::reply(err);
     }
-    let stored = bridge
-        .scope_settings_store()
-        .get(scope)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    best_effort_apply_provider_config(
-        bridge,
-        scope,
-        &effective,
-        stored.model.as_deref(),
-        stored.effort.as_deref(),
-    )
-    .await;
     let follow_default = locale.t("commands.session.follow_default", &[]);
     let label = validated.model.as_deref().unwrap_or(&follow_default);
     CommandOutcome::applied(
@@ -577,10 +714,14 @@ pub(super) async fn handle_session_effort(
     locale: larkline_i18n::Localizer,
 ) -> CommandOutcome {
     let effective = bridge.resolve_effective_settings(scope, false).await;
-    let capabilities = bridge
-        .agent_registry()
-        .capabilities(effective.agent, Some(effective.cwd.as_path()), locale)
-        .await;
+    let capabilities = capabilities_with_snapshot(
+        bridge,
+        scope,
+        effective.agent,
+        effective.cwd.as_path(),
+        locale,
+    )
+    .await;
     let requested = normalize_selection_value(raw);
     let validated = match validate_selection(&capabilities, None, requested.as_deref()) {
         Ok(validated) => validated,
@@ -592,6 +733,28 @@ pub(super) async fn handle_session_effort(
             ));
         }
     };
+    let stored_before = bridge
+        .scope_settings_store()
+        .get(scope)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if let Err(error) = apply_provider_session_config(
+        bridge,
+        scope,
+        &effective,
+        stored_before.model.as_deref(),
+        validated.effort.as_deref(),
+    )
+    .await
+    {
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.session.effort.apply_failed",
+            error = error
+        ));
+    }
     if let Err(err) = update_scope_settings(bridge, scope, |settings| {
         settings.effort = validated.effort.clone();
     })
@@ -599,21 +762,6 @@ pub(super) async fn handle_session_effort(
     {
         return CommandOutcome::reply(err);
     }
-    let stored = bridge
-        .scope_settings_store()
-        .get(scope)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    best_effort_apply_provider_config(
-        bridge,
-        scope,
-        &effective,
-        stored.model.as_deref(),
-        stored.effort.as_deref(),
-    )
-    .await;
     let follow_default = locale.t("commands.session.follow_default", &[]);
     let label = validated.effort.as_deref().unwrap_or(&follow_default);
     CommandOutcome::applied(

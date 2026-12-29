@@ -117,16 +117,16 @@
     "en": "Default: {name}"
   },
   "commands.agent.list_tip": {
-    "zh": "使用 `/agents show <provider>` 查看详情；`/task` 提供 Larkline 侧多Agent编排。",
-    "en": "Use `/agents show <provider>` for details; `/task` provides Larkline-side multi-agent orchestration."
+    "zh": "使用 `/providers show <provider>` 查看详情，使用 `/agent use <provider>` 切换当前 provider。",
+    "en": "Use `/providers show <provider>` for details and `/agent use <provider>` to switch the active provider."
   },
   "commands.agent.unknown_agent": {
     "zh": "未知 agent：`{raw}`。可用：{available}",
     "en": "Unknown agent: `{raw}`. Available: {available}"
   },
   "commands.agent.agents_usage": {
-    "zh": "用法：`/agents [list]` 或 `/agents show <provider>`",
-    "en": "Usage: `/agents [list]` or `/agents show <provider>`"
+    "zh": "用法：`/agents [list]` 或 `/agents show <name>`（子 Agent 管理）",
+    "en": "Usage: `/agents [list]` or `/agents show <name>` (sub-agent management)"
   },
   "commands.agent.mcp_header": {
     "zh": "MCP（当前 agent: {name}）",
@@ -185,12 +185,12 @@
     "en": "No skills directories found (common paths: `.claude/skills`, `.agents/skills`, `~/.claude/skills`)."
   },
   "commands.agent.permissions_title": {
-    "zh": "当前运行权限（只读查看）",
-    "en": "Current run permissions (read-only)"
+    "zh": "当前运行权限",
+    "en": "Current run permissions"
   },
   "commands.agent.permissions_policy_hint": {
-    "zh": "修改策略请调整 profile 的 permissions/sandbox 配置；运行时工具审批仍通过交互卡片处理。",
-    "en": "Change the profile permissions/sandbox config to adjust policy; runtime tool approvals still use interaction cards."
+    "zh": "`/permissions set ...` 保存 scope override（受 maxAccess 夹紧）；provider 原生模式用 `/approvals`。",
+    "en": "`/permissions set ...` saves a scope override (clamped by maxAccess); provider-native modes use `/approvals`."
   },
   "commands.agent.permissions_recent": {
     "zh": "最近决策:",
@@ -471,5 +471,141 @@
   "commands.agent.source_custom": {
     "zh": "custom",
     "en": "custom"
+  },
+  "commands.agent.providers_usage": {
+    "zh": "用法：`/providers [list]` 或 `/providers show <provider>`",
+    "en": "Usage: `/providers [list]` or `/providers show <provider>`"
+  },
+  "commands.agent.inspect_unsupported": {
+    "zh": "当前 provider {name} 没有声明可检查的本地配置路径。",
+    "en": "The active provider {name} declares no inspectable local config paths."
+  },
+  "commands.agent.mcp_usage": {
+    "zh": "用法：`/mcp` 或 `/mcp refresh`（只读）",
+    "en": "Usage: `/mcp` or `/mcp refresh` (read-only)"
+  },
+  "commands.agent.memory_usage": {
+    "zh": "用法：`/memory [show|refresh]`（只读）",
+    "en": "Usage: `/memory [show|refresh]` (read-only)"
+  },
+  "commands.agent.skills_usage": {
+    "zh": "用法：`/skills` 或 `/skills refresh`（只读）",
+    "en": "Usage: `/skills` or `/skills refresh` (read-only)"
+  },
+  "commands.agent.commands_header": {
+    "zh": "{name} 广告的命令：",
+    "en": "Commands advertised by {name}:"
+  },
+  "commands.agent.commands_none": {
+    "zh": "当前 provider 未广告斜杠命令（ACP 会在会话建立后通过 available_commands_update 提供）。",
+    "en": "The active provider advertises no slash commands yet (ACP sends available_commands_update after a session is established)."
+  },
+  "commands.agent.commands_hint": {
+    "zh": "使用 `/native <name> [args]` 显式调用；与本桥同名的命令请用 `/native`。",
+    "en": "Invoke explicitly with `/native <name> [args]`; use `/native` for commands that collide with bridge commands."
+  },
+  "commands.agent.commands_usage": {
+    "zh": "用法：`/commands`",
+    "en": "Usage: `/commands`"
+  },
+  "commands.agent.native_usage": {
+    "zh": "用法：`/native <name> [args]`",
+    "en": "Usage: `/native <name> [args]`"
+  },
+  "commands.agent.native_not_advertised": {
+    "zh": "当前 provider 未广告命令 `{name}`。先用 `/commands` 查看。",
+    "en": "The active provider does not advertise `{name}`. Check `/commands` first."
+  },
+  "commands.agent.native_no_session": {
+    "zh": "该命令需要已有 native 会话；先发送一条消息建立会话。",
+    "en": "This command requires an existing native session; send a message first."
+  },
+  "commands.agent.native_completed": {
+    "zh": "已调用 provider 命令 `/{name}`：{message}",
+    "en": "Invoked provider command `/{name}`: {message}"
+  },
+  "commands.agent.native_unsupported": {
+    "zh": "{name} 不支持执行 provider 广告命令。",
+    "en": "{name} does not support executing advertised provider commands."
+  },
+  "commands.agent.native_failed": {
+    "zh": "provider 命令 `/{name}` 失败：{error}",
+    "en": "Provider command `/{name}` failed: {error}"
+  },
+  "commands.agent.unknown_slash": {
+    "zh": "未知命令 `{command}`。发送 `/help` 或 `/commands` 查看可用命令；要发送字面文本请用 `/raw {command}` 或以 `//` 开头。",
+    "en": "Unknown command `{command}`. Send `/help` or `/commands`; to send literal text use `/raw {command}` or start with `//`."
+  },
+  "commands.agent.raw_usage": {
+    "zh": "用法：`/raw <text>` 或 `//<text>` 原样发送给 agent。",
+    "en": "Usage: `/raw <text>` or `//<text>` sends text literally to the agent."
+  },
+  "commands.agent.subagents_unsupported": {
+    "zh": "当前 provider {name} 没有声明子 Agent 配置路径或协议。",
+    "en": "The active provider {name} declares no sub-agent paths or protocol."
+  },
+  "commands.agent.subagents_header": {
+    "zh": "{name} 子 Agent：",
+    "en": "Sub-agents for {name}:"
+  },
+  "commands.agent.subagents_none": {
+    "zh": "未发现子 Agent 定义文件。",
+    "en": "No sub-agent definition files found."
+  },
+  "commands.agent.subagents_readonly_hint": {
+    "zh": "只读展示；子 Agent 的切换/调用由 provider 自身协议支持，当前桥不伪造。",
+    "en": "Read-only view; switching/invoking sub-agents requires provider protocol support and is not simulated."
+  },
+  "commands.agent.subagents_not_found": {
+    "zh": "未找到子 Agent `{name}`。",
+    "en": "Sub-agent `{name}` not found."
+  },
+  "commands.agent.subagents_use_unsupported": {
+    "zh": "当前桥不支持切换/调用子 Agent `{name}`（provider {provider}）。",
+    "en": "The bridge cannot switch/invoke sub-agent `{name}` for provider {provider}."
+  },
+  "commands.agent.permissions_usage": {
+    "zh": "用法：`/permissions [show]` 或 `/permissions set <read-only|workspace|full|default>`",
+    "en": "Usage: `/permissions [show]` or `/permissions set <read-only|workspace|full|default>`"
+  },
+  "commands.agent.permissions_updated": {
+    "zh": "已设置 scope 权限模式为 `{mode}`（maxAccess=`{max}`）。",
+    "en": "Scope permission mode set to `{mode}` (maxAccess=`{max}`)."
+  },
+  "commands.agent.permissions_clamped": {
+    "zh": "请求高于 maxAccess，已按 maxAccess 夹紧。",
+    "en": "Requested mode exceeded maxAccess and was clamped."
+  },
+  "commands.agent.approvals_unsupported": {
+    "zh": "{name} 未广告原生会话模式。",
+    "en": "{name} does not advertise native session modes."
+  },
+  "commands.agent.approvals_current": {
+    "zh": "provider 模式（* 为当前）：\n{modes}",
+    "en": "Provider modes (* is current):\n{modes}"
+  },
+  "commands.agent.approvals_unknown": {
+    "zh": "未知 provider 模式 `{mode}`。",
+    "en": "Unknown provider mode `{mode}`."
+  },
+  "commands.agent.approvals_no_session": {
+    "zh": "设置模式需要已有 native 会话；先发送一条消息建立会话。",
+    "en": "Changing modes requires an existing native session; send a message first."
+  },
+  "commands.agent.approvals_updated": {
+    "zh": "已切换 provider 模式为 `{mode}`。",
+    "en": "Provider mode switched to `{mode}`."
+  },
+  "commands.agent.approvals_failed": {
+    "zh": "切换 provider 模式失败：{error}",
+    "en": "Switching provider mode failed: {error}"
+  },
+  "commands.agent.tools_unsupported": {
+    "zh": "{name} 当前没有可查询的工具列表协议或配置。",
+    "en": "The active provider {name} exposes no tool-list protocol or configuration."
+  },
+  "commands.agent.approvals_exceeds_permissions": {
+    "zh": "模式 `{mode}` 超出当前权限（effective={access}, max={max}），已拒绝。",
+    "en": "Mode `{mode}` exceeds the current permissions (effective={access}, max={max}); rejected."
   }
 }

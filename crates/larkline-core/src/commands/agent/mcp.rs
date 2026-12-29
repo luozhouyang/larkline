@@ -1,37 +1,35 @@
-use std::path::PathBuf;
-
 use super::inspect_support::*;
 use super::*;
+
 pub(crate) async fn handle_mcp(
     bridge: &Arc<CoreRuntime>,
     message: &InboundMessage,
+    args: &str,
 ) -> CommandOutcome {
     let scope = scope_key(message);
     let locale = bridge.localizer_for_scope(&scope).await;
     let effective = bridge.resolve_effective_settings(&scope, false).await;
-    if !inspect_supported_provider(effective.agent) {
-        return CommandOutcome::reply(format!("unsupported for provider {}", effective.agent));
+    let profile = bridge.live_profile();
+    let trimmed = args.trim();
+    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("refresh") {
+        return CommandOutcome::reply(locale.t("commands.agent.mcp_usage", &[]));
     }
+    let Some(spec) =
+        inspector_spec(&profile, effective.agent).filter(|spec| !spec.mcp_files.is_empty())
+    else {
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.agent.inspect_unsupported",
+            name = crate::commands::provider_display_name(&profile, effective.agent)
+        ));
+    };
     let home = home();
-    let mut candidates: Vec<PathBuf> = vec![
-        effective.cwd.join(".mcp.json"),
-        effective.cwd.join("opencode.json"),
-        effective.cwd.join(".codex/config.toml"),
-    ];
-    if let Some(home) = home.as_deref() {
-        candidates.extend([
-            home.join(".claude.json"),
-            home.join(".claude/settings.json"),
-            home.join(".codex/config.toml"),
-            home.join(".config/opencode/opencode.json"),
-            home.join(".pi/agent/settings.json"),
-        ]);
-    }
+    let candidates = resolve_paths(&spec.mcp_files, &effective.cwd, home.as_deref());
     let mut lines = vec![
         larkline_i18n::tr!(
             locale,
             "commands.agent.mcp_header",
-            name = effective.agent.display_name()
+            name = crate::commands::provider_display_name(&profile, effective.agent)
         ),
         locale.t("commands.agent.mcp_intro", &[]),
     ];
@@ -42,14 +40,7 @@ pub(crate) async fn handle_mcp(
         }
         found = true;
         let names = mcp_entries(&path);
-        let label = home
-            .as_deref()
-            .and_then(|home| {
-                path.strip_prefix(home)
-                    .ok()
-                    .map(|rest| format!("~/{}", rest.display()))
-            })
-            .unwrap_or_else(|| path.display().to_string());
+        let label = home_label(&path, home.as_deref());
         if names.is_empty() {
             lines.push(larkline_i18n::tr!(
                 locale,

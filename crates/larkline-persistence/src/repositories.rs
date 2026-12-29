@@ -113,6 +113,22 @@ impl SessionRepository for FileSessionRepository {
             .map_err(repo_error)
     }
 
+    async fn set_title(&self, scope: &str, title: Option<&str>) -> Result<(), RepositoryError> {
+        self.store
+            .lock()
+            .await
+            .set_title(scope, title)
+            .map_err(repo_error)
+    }
+
+    async fn clear_all_sessions(&self, scope: &str) -> Result<(), RepositoryError> {
+        self.store
+            .lock()
+            .await
+            .clear_all_sessions(scope)
+            .map_err(repo_error)
+    }
+
     async fn idle_timeout_minutes(&self, scope: &str) -> Result<Option<u64>, RepositoryError> {
         Ok(self.store.lock().await.idle_timeout_minutes(scope))
     }

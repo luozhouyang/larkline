@@ -87,6 +87,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
         workspace: workspace.clone(),
         worktree_isolated: false,
         display_locale: Default::default(),
+        permissions: Default::default(),
     };
 
     // First real child process crashes: manager marks the runtime dead and
@@ -209,6 +210,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
             worktree_isolated: false,
             max_tasks: 3,
             display_locale: Default::default(),
+            permissions: Default::default(),
         })
         .unwrap();
     assert_eq!(plan.len(), 3);
@@ -223,6 +225,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
             worktree_isolated: false,
             max_tasks: 3,
             display_locale: Default::default(),
+            permissions: Default::default(),
         })
         .await
         .unwrap();

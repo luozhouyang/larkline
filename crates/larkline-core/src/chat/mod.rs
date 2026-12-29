@@ -286,6 +286,8 @@ pub struct CoreRuntime {
     pub(crate) plan_modes: StdMutex<HashSet<String>>,
     /// Pending `/init` previews keyed by scope: `(path, content)`.
     pub(crate) init_drafts: StdMutex<HashMap<String, (PathBuf, String)>>,
+    /// Pending `/commit <message>` drafts keyed by scope (message only).
+    pub(crate) commit_drafts: StdMutex<HashMap<String, String>>,
 }
 
 pub mod limit;

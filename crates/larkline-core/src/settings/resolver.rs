@@ -155,6 +155,11 @@ impl<'a> SettingsSources<'a> {
             model,
             effort,
             headless,
+            plan_mode: scope_entry
+                .and_then(|settings| settings.plan_mode)
+                .unwrap_or(false),
+            permission_mode: scope_entry.and_then(|settings| settings.permission_mode),
+            pr_ref: scope_entry.and_then(|settings| settings.pr_ref.clone()),
             notices,
         }
     }
