@@ -1,10 +1,11 @@
+#![cfg(unix)]
+
 use std::path::Path;
 
 use larkline_contract::ports::agent::SessionOperation;
 
 use super::{PiNativeConfig, execute};
 
-#[cfg(unix)]
 fn fake_pi(dir: &Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
