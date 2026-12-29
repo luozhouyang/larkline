@@ -1,0 +1,143 @@
+{
+  "_version": 2,
+  "language.title": {
+    "zh": "展示语言",
+    "en": "Display language"
+  },
+  "language.current": {
+    "zh": "当前语言：{locale}",
+    "en": "Current language: {locale}"
+  },
+  "language.profile_default": {
+    "zh": "Profile 默认：{locale}",
+    "en": "Profile default: {locale}"
+  },
+  "language.source": {
+    "zh": "生效来源：{source}",
+    "en": "Effective source: {source}"
+  },
+  "language.source_scope": {
+    "zh": "当前会话覆盖",
+    "en": "Current-scope override"
+  },
+  "language.source_profile": {
+    "zh": "Profile 默认",
+    "en": "Profile default"
+  },
+  "language.hint": {
+    "zh": "使用 `/lang zh`、`/lang en` 或 `/lang reset` 切换展示语言。",
+    "en": "Use `/lang zh`, `/lang en`, or `/lang reset` to switch the display language."
+  },
+  "language.updated": {
+    "zh": "展示语言已切换为 {locale}。",
+    "en": "Display language set to {locale}."
+  },
+  "language.reset": {
+    "zh": "已清除当前会话的语言覆盖，回退到 {locale}。",
+    "en": "Cleared the current-scope language override; using {locale}."
+  },
+  "language.invalid": {
+    "zh": "无法识别语言 `{value}`。可选：`zh`、`en`、`中文`、`English`。",
+    "en": "Unsupported language `{value}`. Choose `zh`, `en`, `中文`, or `English`."
+  },
+  "language.button_zh": {
+    "zh": "中文",
+    "en": "中文"
+  },
+  "language.button_en": {
+    "zh": "English",
+    "en": "English"
+  },
+  "language.button_reset": {
+    "zh": "恢复默认",
+    "en": "Reset"
+  },
+  "language.usage": {
+    "zh": "用法：`/lang [zh|en|reset]`",
+    "en": "Usage: `/lang [zh|en|reset]`"
+  },
+  "common.cancel": {
+    "zh": "取消",
+    "en": "Cancel"
+  },
+  "common.retry": {
+    "zh": "重试",
+    "en": "Retry"
+  },
+  "card.thinking": {
+    "zh": "思考过程",
+    "en": "Thinking"
+  },
+  "card.tool_calls": {
+    "zh": "工具调用（{count}）",
+    "en": "Tool calls ({count})"
+  },
+  "card.answer": {
+    "zh": "回答",
+    "en": "Answer"
+  },
+  "card.usage": {
+    "zh": "用量",
+    "en": "Usage"
+  },
+  "card.input": {
+    "zh": "输入",
+    "en": "Input"
+  },
+  "card.output": {
+    "zh": "输出",
+    "en": "Output"
+  },
+  "card.stop": {
+    "zh": "终止",
+    "en": "Stop"
+  },
+  "card.truncated": {
+    "zh": "输出较长，卡片显示已截断。",
+    "en": "Output is long and has been truncated in the card."
+  },
+  "card.tool.completed": {
+    "zh": "完成",
+    "en": "Completed"
+  },
+  "card.tool.running": {
+    "zh": "运行中",
+    "en": "Running"
+  },
+  "card.tool.failed": {
+    "zh": "失败",
+    "en": "Failed"
+  },
+  "card.metadata.completed": {
+    "zh": "已完成",
+    "en": "Completed"
+  },
+  "card.metadata.running": {
+    "zh": "正在生成",
+    "en": "Generating"
+  },
+  "card.metadata.failed": {
+    "zh": "失败",
+    "en": "Failed"
+  },
+  "card.metadata.cancelled": {
+    "zh": "已取消",
+    "en": "Cancelled"
+  },
+  "card.metadata.model": {
+    "zh": "模型：{model}",
+    "en": "Model: {model}"
+  },
+  "card.metadata.effort": {
+    "zh": "effort：{effort}",
+    "en": "effort: {effort}"
+  },
+  "card.metadata.output_tokens": {
+    "zh": "输出：{tokens} tokens",
+    "en": "Output: {tokens} tokens"
+  },
+  "cli.connecting": {
+    "zh": "正在连接飞书长连接…（Ctrl-C 停止）",
+    "en": "connecting to the Feishu long connection… (ctrl-c to stop)"
+  }
+}

@@ -181,7 +181,7 @@ impl CodexProvider {
     }
 
     pub fn capabilities(&self) -> AgentCapabilities {
-        codex_capabilities()
+        codex_capabilities(larkline_i18n::Localizer::default())
     }
 
     pub fn driver(&self) -> CodexNativeDriver {

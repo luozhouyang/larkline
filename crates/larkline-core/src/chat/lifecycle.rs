@@ -476,7 +476,11 @@ impl CoreRuntime {
     /// The write goes through the shared config lock + atomic replace, so a
     /// concurrently running TypeScript bridge (or another `larkline` process)
     /// cannot interleave with it.
-    pub(super) fn save_preference(&self, edit: PreferenceEdit) -> Result<(), String> {
+    pub(super) fn save_preference(
+        &self,
+        edit: PreferenceEdit,
+        locale: larkline_i18n::Localizer,
+    ) -> Result<(), String> {
         let profile_name = self.profile_repo.profile_name();
         self.profile_repo
             .with_config_lock(&mut |root| {
@@ -504,7 +508,7 @@ impl CoreRuntime {
                 Ok(())
             })
             .map_err(|err| err.to_string())?;
-        self.reload_profile()
+        self.reload_profile_with_locale(locale)
     }
 
     /// Re-read this bridge's profile from the root config into the live
@@ -514,14 +518,31 @@ impl CoreRuntime {
     /// `/config set maxConcurrentRuns` update is visible to the next
     /// queue-driver pass; the driver is woken when the cap changes.
     pub(crate) fn reload_profile(&self) -> Result<(), String> {
+        self.reload_profile_with_locale(self.profile_display_locale().into())
+    }
+
+    /// [`reload_profile`] with an explicit display locale for failure messages.
+    pub(crate) fn reload_profile_with_locale(
+        &self,
+        locale: larkline_i18n::Localizer,
+    ) -> Result<(), String> {
         let profile_name = self.profile_repo.profile_name();
         let profile = self
             .profile_repo
             .load_profile(&profile_name)
             .map_err(|err| err.to_string())?
             .ok_or_else(|| match self.profile_repo.config_path() {
-                Some(path) => format!("{} 中没有 profile {profile_name}", path.display()),
-                None => format!("配置中没有 profile {profile_name}"),
+                Some(path) => larkline_i18n::tr!(
+                    locale,
+                    "chat.profile.not_found_in_path",
+                    path = path.display(),
+                    profile_name = profile_name
+                ),
+                None => larkline_i18n::tr!(
+                    locale,
+                    "chat.profile.not_found",
+                    profile_name = profile_name
+                ),
             })?;
         let cap = profile.max_concurrent_runs();
         *lock(&self.live_profile) = profile;

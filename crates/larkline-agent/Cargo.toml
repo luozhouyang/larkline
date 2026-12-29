@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 larkline-contract.workspace = true
 larkline-kernel.workspace = true
+larkline-i18n.workspace = true
 agent-client-protocol.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true

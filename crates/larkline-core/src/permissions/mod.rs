@@ -46,12 +46,16 @@ use larkline_contract::ports::repositories::RepositoryError;
 /// Default lifetime of a pending permission / question interaction.
 pub const DEFAULT_INTERACTION_TIMEOUT_SECS: i64 = 5 * 60;
 
-/// Human-readable reminder attached to every `AllowAlways` decision.
+/// Locale key for the reminder attached to every `AllowAlways` decision.
 ///
 /// `AllowAlways` is scoped to the provider, session and resource; it is never
 /// an implicit global permanent grant.
-pub const ALLOW_ALWAYS_SCOPE_NOTE: &str =
-    "仅对当前 Provider / 会话 / 资源生效，不等同于全局永久授权";
+pub const ALLOW_ALWAYS_SCOPE_NOTE_KEY: &str = "permissions.allow_always_scope_note";
+
+/// Localized reminder attached to every `AllowAlways` decision.
+pub fn allow_always_scope_note(locale: larkline_i18n::Localizer) -> String {
+    locale.t(ALLOW_ALWAYS_SCOPE_NOTE_KEY, &[])
+}
 
 mod types;
 pub use types::*;

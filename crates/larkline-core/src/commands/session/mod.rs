@@ -23,6 +23,8 @@ pub(super) async fn handle_session(
     message: &InboundMessage,
     args: &str,
 ) -> CommandOutcome {
+    let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     let parsed = parse_session(args);
     let modifying = !matches!(parsed, SessionCommand::Show | SessionCommand::Usage);
     if modifying
@@ -31,16 +33,19 @@ pub(super) async fn handle_session(
             .await
     {
         tracing::info!(command = "/session", "admin-deny");
-        return CommandOutcome::reply(ADMIN_DENIED_REPLY);
+        return CommandOutcome::reply(locale.t(crate::commands::ADMIN_DENIED_KEY, &[]));
     }
-    let scope = scope_key(message);
     match parsed {
-        SessionCommand::Show => handle_session_show(bridge, &scope).await,
-        SessionCommand::Project(value) => handle_session_project(bridge, &scope, &value).await,
-        SessionCommand::Agent(value) => handle_session_agent(bridge, &scope, &value).await,
-        SessionCommand::Model(value) => handle_session_model(bridge, &scope, &value).await,
-        SessionCommand::Effort(value) => handle_session_effort(bridge, &scope, &value).await,
-        SessionCommand::Usage => CommandOutcome::reply(SESSION_USAGE),
+        SessionCommand::Show => handle_session_show(bridge, &scope, locale).await,
+        SessionCommand::Project(value) => {
+            handle_session_project(bridge, &scope, &value, locale).await
+        }
+        SessionCommand::Agent(value) => handle_session_agent(bridge, &scope, &value, locale).await,
+        SessionCommand::Model(value) => handle_session_model(bridge, &scope, &value, locale).await,
+        SessionCommand::Effort(value) => {
+            handle_session_effort(bridge, &scope, &value, locale).await
+        }
+        SessionCommand::Usage => CommandOutcome::reply(locale.t(SESSION_USAGE, &[])),
     }
 }
 
@@ -50,25 +55,48 @@ pub(crate) async fn require_admin(bridge: &Arc<CoreRuntime>, message: &InboundMe
         .await
 }
 
-pub(crate) fn usage_line(usage: &larkline_kernel::domain::agent_event::UsageInfo) -> String {
+pub(crate) fn usage_line(
+    locale: larkline_i18n::Localizer,
+    usage: &larkline_kernel::domain::agent_event::UsageInfo,
+) -> String {
     let mut parts = Vec::new();
     if let Some(value) = usage.input_tokens {
-        parts.push(format!("输入 {value}"));
+        parts.push(larkline_i18n::tr!(
+            locale,
+            "commands.session.usage_line.input",
+            value = value
+        ));
     }
     if let Some(value) = usage.output_tokens {
-        parts.push(format!("输出 {value}"));
+        parts.push(larkline_i18n::tr!(
+            locale,
+            "commands.session.usage_line.output",
+            value = value
+        ));
     }
     if let Some(value) = usage.cached_input_tokens {
-        parts.push(format!("缓存 {value}"));
+        parts.push(larkline_i18n::tr!(
+            locale,
+            "commands.session.usage_line.cached",
+            value = value
+        ));
     }
     if let Some(value) = usage.reasoning_output_tokens {
-        parts.push(format!("推理 {value}"));
+        parts.push(larkline_i18n::tr!(
+            locale,
+            "commands.session.usage_line.reasoning",
+            value = value
+        ));
     }
     if let Some(value) = usage.cost_usd {
-        parts.push(format!("费用 ${value:.4}"));
+        parts.push(larkline_i18n::tr!(
+            locale,
+            "commands.session.usage_line.cost",
+            value = format!("{value:.4}")
+        ));
     }
     if parts.is_empty() {
-        "无".to_string()
+        locale.t("commands.session.none", &[])
     } else {
         parts.join(" · ")
     }
@@ -116,7 +144,11 @@ pub(crate) fn short_session_id(id: &str) -> String {
     format!("{short}…")
 }
 
-pub(super) async fn handle_session_show(bridge: &Arc<CoreRuntime>, scope: &str) -> CommandOutcome {
+pub(super) async fn handle_session_show(
+    bridge: &Arc<CoreRuntime>,
+    scope: &str,
+    locale: larkline_i18n::Localizer,
+) -> CommandOutcome {
     let effective = bridge.resolve_effective_settings(scope, false).await;
     let cwd_text = effective.cwd.to_string_lossy().to_string();
     let context = context_status(bridge, scope, effective.agent, &cwd_text).await;
@@ -141,7 +173,7 @@ pub(super) async fn handle_session_show(bridge: &Arc<CoreRuntime>, scope: &str) 
         .and_then(|entry| entry.session_id);
     let capabilities = bridge
         .agent_registry()
-        .capabilities(effective.agent, Some(effective.cwd.as_path()))
+        .capabilities(effective.agent, Some(effective.cwd.as_path()), locale)
         .await;
     let snapshot = bridge
         .agent_registry()
@@ -151,11 +183,18 @@ pub(super) async fn handle_session_show(bridge: &Arc<CoreRuntime>, scope: &str) 
             session_id.as_deref(),
         )
         .await;
+    let follow_default = locale.t("commands.session.follow_default", &[]);
+    let project_label = effective
+        .project_name
+        .as_deref()
+        .map(str::to_string)
+        .unwrap_or_else(|| locale.t("commands.session.show.unset_project", &[]));
     let mut lines = vec![
-        "📋 当前会话设置".to_string(),
-        format!(
-            "项目: {}",
-            effective.project_name.as_deref().unwrap_or("(未设置)")
+        locale.t("commands.session.show.heading", &[]),
+        larkline_i18n::tr!(
+            locale,
+            "commands.session.show.project",
+            project = project_label
         ),
         format!("cwd: {}", effective.cwd.display()),
         format!(
@@ -165,30 +204,56 @@ pub(super) async fn handle_session_show(bridge: &Arc<CoreRuntime>, scope: &str) 
         ),
         format!(
             "model: {}",
-            effective.model.as_deref().unwrap_or("跟随默认")
+            effective.model.as_deref().unwrap_or(&follow_default)
         ),
         format!(
             "effort: {}",
-            effective.effort.as_deref().unwrap_or("跟随默认")
+            effective.effort.as_deref().unwrap_or(&follow_default)
         ),
-        format!("上下文: {context}"),
+        larkline_i18n::tr!(locale, "commands.session.show.context", context = context),
         format!(
             "runtime: {}",
-            runtime_status_label(snapshot.runtime_started)
+            runtime_status_label(locale, snapshot.runtime_started)
         ),
-        format!("model 可选: {}", format_options(&capabilities.models)),
-        format!("effort 可选: {}", format_options(&capabilities.efforts)),
-        format!("config options: {}", config_options_label(&snapshot)),
+        larkline_i18n::tr!(
+            locale,
+            "commands.session.show.model_options",
+            options = format_options(&capabilities.models, locale)
+        ),
+        larkline_i18n::tr!(
+            locale,
+            "commands.session.show.effort_options",
+            options = format_options(&capabilities.efforts, locale)
+        ),
         format!(
-            "机器人默认: agent {} / model {} / effort {}",
-            default_agent.display_name(),
-            profile.default_model().unwrap_or("跟随默认"),
-            profile.default_effort().unwrap_or("跟随默认"),
+            "config options: {}",
+            config_options_label(locale, &snapshot)
         ),
-        format!("可用 agents: {enabled_agents}"),
+        larkline_i18n::tr!(
+            locale,
+            "commands.session.show.bot_defaults",
+            agent = default_agent.display_name(),
+            model = profile
+                .default_model()
+                .map(str::to_string)
+                .unwrap_or_else(|| follow_default.clone()),
+            effort = profile
+                .default_effort()
+                .map(str::to_string)
+                .unwrap_or_else(|| follow_default.clone())
+        ),
+        larkline_i18n::tr!(
+            locale,
+            "commands.session.show.enabled_agents",
+            agents = enabled_agents
+        ),
     ];
     for notice in &effective.notices {
-        lines.push(format!("提示：{notice}"));
+        lines.push(larkline_i18n::tr!(
+            locale,
+            "commands.session.notice",
+            notice = notice
+        ));
     }
     CommandOutcome::reply(lines.join("\n"))
 }
@@ -197,20 +262,26 @@ pub(super) async fn handle_session_project(
     bridge: &Arc<CoreRuntime>,
     scope: &str,
     input: &str,
+    locale: larkline_i18n::Localizer,
 ) -> CommandOutcome {
     let input = input.trim();
     if input.is_empty() {
-        return CommandOutcome::reply(SESSION_USAGE);
+        return CommandOutcome::reply(locale.t(SESSION_USAGE, &[]));
     }
     let saved = bridge.projects_store().get(input).await.ok().flatten();
     let (canonical, project_name) = match saved {
-        Some(entry) => match validate_cd_target(&entry.realpath) {
+        Some(entry) => match crate::chat::validate_cd_target_with_locale(&entry.realpath, locale) {
             Ok(path) => (path, Some(entry.name)),
             Err(error) => {
-                return CommandOutcome::reply(format!("项目 `{}` 路径不可用：{error}", entry.name));
+                return CommandOutcome::reply(larkline_i18n::tr!(
+                    locale,
+                    "commands.session.project.path_unavailable",
+                    name = entry.name,
+                    error = error
+                ));
             }
         },
-        None => match validate_cd_target(input) {
+        None => match crate::chat::validate_cd_target_with_locale(input, locale) {
             Ok(path) => {
                 let cwd_text = path.to_string_lossy().to_string();
                 let matching_name = bridge
@@ -233,13 +304,22 @@ pub(super) async fn handle_session_project(
     }
     bridge.interrupt_scope(scope);
     bridge.bump_scope_generation(scope);
-    let mut reply = format!(
-        "✓ 会话项目已切换：{} ({})\n（上下文已清空）",
-        project_name.as_deref().unwrap_or("自定义路径"),
-        canonical.display()
+    let project_label = project_name
+        .as_deref()
+        .map(str::to_string)
+        .unwrap_or_else(|| locale.t("commands.session.project.custom_path", &[]));
+    let mut reply = larkline_i18n::tr!(
+        locale,
+        "commands.session.project.switched",
+        project = project_label,
+        cwd = canonical.display()
     );
     if let Err(err) = bridge.reset_scope_session(scope).await {
-        reply.push_str(&format!("\n⚠️ session 重置失败：{err}"));
+        reply.push_str(&larkline_i18n::tr!(
+            locale,
+            "commands.session.project.reset_failed",
+            err = err
+        ));
     }
     CommandOutcome::applied(
         reply,
@@ -255,30 +335,39 @@ pub(super) async fn handle_session_agent(
     bridge: &Arc<CoreRuntime>,
     scope: &str,
     raw: &str,
+    locale: larkline_i18n::Localizer,
 ) -> CommandOutcome {
     let Some(kind) = parse_session_agent(raw) else {
-        return CommandOutcome::reply(format!(
-            "未知 agent：`{raw}`。可选：claude、codex、opencode。\n{SESSION_USAGE}"
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.session.agent.unknown",
+            raw = raw,
+            usage = locale.t(SESSION_USAGE, &[])
         ));
     };
     if !bridge.agent_registry().is_enabled(kind) {
-        return CommandOutcome::reply(format!(
-            "{} 当前不可用：agent {} is not enabled for this profile",
-            kind.display_name(),
-            kind.display_name()
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.session.agent.not_enabled",
+            agent = kind.display_name()
         ));
     }
     let availability = bridge.agent_registry().availability(kind).await;
     if !availability.available {
         let reason = availability
             .reason
-            .unwrap_or_else(|| "二进制不可用".to_string());
-        return CommandOutcome::reply(format!("{} 当前不可用：{reason}", kind.display_name()));
+            .unwrap_or_else(|| locale.t("commands.session.agent.binary_unavailable", &[]));
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.session.agent.unavailable",
+            agent = kind.display_name(),
+            reason = reason
+        ));
     }
     let effective = bridge.resolve_effective_settings(scope, false).await;
     let capabilities = bridge
         .agent_registry()
-        .capabilities(kind, Some(effective.cwd.as_path()))
+        .capabilities(kind, Some(effective.cwd.as_path()), locale)
         .await;
     let stored = bridge
         .scope_settings_store()
@@ -290,13 +379,19 @@ pub(super) async fn handle_session_agent(
     if !capabilities.available {
         let reason = capabilities
             .unavailable_reason
-            .unwrap_or_else(|| "不可用".to_string());
-        return CommandOutcome::reply(format!("{} 当前不可用：{reason}", kind.display_name()));
+            .unwrap_or_else(|| locale.t("commands.session.agent.reason_unavailable", &[]));
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.session.agent.unavailable",
+            agent = kind.display_name(),
+            reason = reason
+        ));
     }
     let fallback = resolve_selection_with_fallback(
         &capabilities,
         stored.model.as_deref(),
         stored.effort.as_deref(),
+        locale,
     );
     let mut notices = fallback.notices.clone();
     let profile_defaults = bridge.live_profile();
@@ -304,18 +399,22 @@ pub(super) async fn handle_session_agent(
         && let Some(default_model) = profile_defaults.default_model()
         && !capabilities.has_model(default_model)
     {
-        notices.push(format!(
-            "机器人默认模型 `{default_model}` 对 {} 不可用，新会话将回落默认。",
-            kind.display_name()
+        notices.push(larkline_i18n::tr!(
+            locale,
+            "commands.session.agent.default_model_unavailable",
+            model = default_model,
+            agent = kind.display_name()
         ));
     }
     if stored.effort.is_none()
         && let Some(default_effort) = profile_defaults.default_effort()
         && !capabilities.has_effort(default_effort)
     {
-        notices.push(format!(
-            "机器人默认思考强度 `{default_effort}` 对 {} 不可用，新会话将回落默认。",
-            kind.display_name()
+        notices.push(larkline_i18n::tr!(
+            locale,
+            "commands.session.agent.default_effort_unavailable",
+            effort = default_effort,
+            agent = kind.display_name()
         ));
     }
     // Persist the new selection before any destructive step: a settings write
@@ -338,14 +437,24 @@ pub(super) async fn handle_session_agent(
     bridge.interrupt_scope(scope);
     if let Err(err) = bridge.reset_scope_session(scope).await {
         restore_scope_settings(bridge, scope, previous_settings).await;
-        return CommandOutcome::reply(format!("重置失败：{err}"));
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.session.reset_failed",
+            err = err
+        ));
     }
-    let mut reply = format!(
-        "✓ 会话 agent 已切换为 {}（上下文已清空，下一次运行生效）",
-        kind.display_name()
+    let mut reply = larkline_i18n::tr!(
+        locale,
+        "commands.session.agent.switched",
+        agent = kind.display_name()
     );
     for notice in &notices {
-        reply.push_str(&format!("\n提示：{notice}"));
+        reply.push('\n');
+        reply.push_str(&larkline_i18n::tr!(
+            locale,
+            "commands.session.notice",
+            notice = notice
+        ));
     }
     CommandOutcome::applied(
         reply,
@@ -397,16 +506,23 @@ pub(super) async fn handle_session_model(
     bridge: &Arc<CoreRuntime>,
     scope: &str,
     raw: &str,
+    locale: larkline_i18n::Localizer,
 ) -> CommandOutcome {
     let effective = bridge.resolve_effective_settings(scope, false).await;
     let capabilities = bridge
         .agent_registry()
-        .capabilities(effective.agent, Some(effective.cwd.as_path()))
+        .capabilities(effective.agent, Some(effective.cwd.as_path()), locale)
         .await;
     let requested = normalize_selection_value(raw);
     let validated = match validate_selection(&capabilities, requested.as_deref(), None) {
         Ok(validated) => validated,
-        Err(error) => return CommandOutcome::reply(format!("无法修改模型：{error}")),
+        Err(error) => {
+            return CommandOutcome::reply(larkline_i18n::tr!(
+                locale,
+                "commands.session.model.invalid",
+                error = error.localized(locale)
+            ));
+        }
     };
     if let Err(err) = update_scope_settings(bridge, scope, |settings| {
         settings.model = validated.model.clone();
@@ -430,9 +546,10 @@ pub(super) async fn handle_session_model(
         stored.effort.as_deref(),
     )
     .await;
-    let label = validated.model.as_deref().unwrap_or("跟随默认");
+    let follow_default = locale.t("commands.session.follow_default", &[]);
+    let label = validated.model.as_deref().unwrap_or(&follow_default);
     CommandOutcome::applied(
-        format!("✓ 会话模型已更新为 `{label}`（下一次运行生效，未中断当前任务）"),
+        larkline_i18n::tr!(locale, "commands.session.model.updated", label = label),
         CommandEffect::SessionModelChanged {
             scope: scope.to_string(),
             model: validated.model,
@@ -444,16 +561,23 @@ pub(super) async fn handle_session_effort(
     bridge: &Arc<CoreRuntime>,
     scope: &str,
     raw: &str,
+    locale: larkline_i18n::Localizer,
 ) -> CommandOutcome {
     let effective = bridge.resolve_effective_settings(scope, false).await;
     let capabilities = bridge
         .agent_registry()
-        .capabilities(effective.agent, Some(effective.cwd.as_path()))
+        .capabilities(effective.agent, Some(effective.cwd.as_path()), locale)
         .await;
     let requested = normalize_selection_value(raw);
     let validated = match validate_selection(&capabilities, None, requested.as_deref()) {
         Ok(validated) => validated,
-        Err(error) => return CommandOutcome::reply(format!("无法修改思考强度：{error}")),
+        Err(error) => {
+            return CommandOutcome::reply(larkline_i18n::tr!(
+                locale,
+                "commands.session.effort.invalid",
+                error = error.localized(locale)
+            ));
+        }
     };
     if let Err(err) = update_scope_settings(bridge, scope, |settings| {
         settings.effort = validated.effort.clone();
@@ -477,9 +601,10 @@ pub(super) async fn handle_session_effort(
         stored.effort.as_deref(),
     )
     .await;
-    let label = validated.effort.as_deref().unwrap_or("跟随默认");
+    let follow_default = locale.t("commands.session.follow_default", &[]);
+    let label = validated.effort.as_deref().unwrap_or(&follow_default);
     CommandOutcome::applied(
-        format!("✓ 会话思考强度已更新为 `{label}`（下一次运行生效，未中断当前任务）"),
+        larkline_i18n::tr!(locale, "commands.session.effort.updated", label = label),
         CommandEffect::SessionEffortChanged {
             scope: scope.to_string(),
             effort: validated.effort,
@@ -491,8 +616,8 @@ pub(super) async fn handle_session_effort(
 // /account
 // ---------------------------------------------------------------------------
 
-/// `/session` usage text.
-pub const SESSION_USAGE: &str = "用法：`/session [show|project <名称|路径>|agent <claude|codex|opencode|pi|omp>|model <模型|default>|effort <思考强度|default>]`";
+/// Locale key for the `/session` usage text.
+pub const SESSION_USAGE: &str = "commands.session.usage";
 /// Parsed `/session` subcommand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionCommand {

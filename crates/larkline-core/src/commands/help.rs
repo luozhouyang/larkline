@@ -8,135 +8,357 @@ use larkline_i18n::Localizer;
 
 use larkline_contract::presentation::cards::{HelpCardEntry, HelpCardInput, HelpCardSection};
 
-fn entry(command: &str, usage: &str, description: &str) -> HelpCardEntry {
+/// Locale key for the plain-text fallback used when the help card cannot be
+/// sent.
+pub(crate) const HELP_FALLBACK_KEY: &str = "help.fallback";
+
+fn entry(
+    locale: Localizer,
+    command: &str,
+    usage_key: &str,
+    description_key: &str,
+) -> HelpCardEntry {
     HelpCardEntry {
         command: command.to_string(),
-        usage: usage.to_string(),
-        description: description.to_string(),
+        usage: locale.t(usage_key, &[]),
+        description: locale.t(description_key, &[]),
     }
 }
 
 /// Structured command reference used by `/help`.
 pub(crate) fn help_card_input(locale: Localizer) -> HelpCardInput {
-    let mut input = HelpCardInput {
-        title: "Larkline 命令帮助".to_string(),
-        subtitle: "点击分类展开或收起。群聊中请使用 `@机器人 /命令`；管理类命令需要管理员权限。"
-            .to_string(),
+    HelpCardInput {
+        title: locale.t("help.title", &[]),
+        subtitle: locale.t("help.subtitle", &[]),
         sections: vec![
             HelpCardSection {
-                title: "常用".to_string(),
-                icon: "🚀".to_string(),
+                title: locale.t("help.section.common.title", &[]),
+                icon: "list_outlined".to_string(),
                 expanded: true,
                 entries: vec![
                     entry(
+                        locale,
                         "/new",
-                        "[群名] [--project <名称|路径>] [--agent <provider>] [--model <模型>] [--effort <强度>]",
-                        "新建会话；无参数打开创建向导",
+                        "help.entry.new.usage",
+                        "help.entry.new.description",
                     ),
-                    entry("/clear", "[/reset]", "中断当前任务并清空上下文（保留会话设置）"),
                     entry(
-                        "/session",
-                        "[show|project <名称|路径>|agent <provider>|model <模型|default>|effort <强度|default>]",
-                        "查看或修改当前会话设置",
+                        locale,
+                        "/clear",
+                        "help.entry.clear.usage",
+                        "help.entry.clear.description",
                     ),
-                    entry("/resume", "[use <session-id>|search <文本>]", "查看并恢复历史会话"),
-                    entry("/status", "", "查看当前项目、Agent、目录和运行状态"),
-                    entry("/stop", "[<scope>]", "中断当前任务"),
-                    entry("/model", "[模型|default]", "查看或设置当前会话模型"),
-                    entry("/effort", "[强度|default]", "查看或设置当前会话思考强度"),
-                    entry("/context", "", "查看上下文用量与会话信息"),
-                    entry("/usage", "", "查看最近一次运行的 token 用量"),
-                    entry("/compact", "[说明]", "压缩当前会话上下文（provider 支持时）"),
-                    entry("/plan", "[show|on|off]", "切换只读规划模式"),
+                    entry(
+                        locale,
+                        "/session",
+                        "help.entry.session.usage",
+                        "help.entry.session.description",
+                    ),
+                    entry(
+                        locale,
+                        "/resume",
+                        "help.entry.resume.usage",
+                        "help.entry.resume.description",
+                    ),
+                    entry(
+                        locale,
+                        "/status",
+                        "help.entry.status.usage",
+                        "help.entry.status.description",
+                    ),
+                    entry(
+                        locale,
+                        "/stop",
+                        "help.entry.stop.usage",
+                        "help.entry.stop.description",
+                    ),
+                    entry(
+                        locale,
+                        "/model",
+                        "help.entry.model.usage",
+                        "help.entry.model.description",
+                    ),
+                    entry(
+                        locale,
+                        "/effort",
+                        "help.entry.effort.usage",
+                        "help.entry.effort.description",
+                    ),
+                    entry(
+                        locale,
+                        "/context",
+                        "help.entry.context.usage",
+                        "help.entry.context.description",
+                    ),
+                    entry(
+                        locale,
+                        "/usage",
+                        "help.entry.usage.usage",
+                        "help.entry.usage.description",
+                    ),
+                    entry(
+                        locale,
+                        "/compact",
+                        "help.entry.compact.usage",
+                        "help.entry.compact.description",
+                    ),
+                    entry(
+                        locale,
+                        "/plan",
+                        "help.entry.plan.usage",
+                        "help.entry.plan.description",
+                    ),
                 ],
             },
             HelpCardSection {
-                title: "会话与目录".to_string(),
-                icon: "📁".to_string(),
+                title: locale.t("help.section.sessions.title", &[]),
+                icon: "folder_outlined".to_string(),
                 expanded: false,
                 entries: vec![
-                    entry("/new chat", "[群名]", "兼容旧别名；等价于 `/new`"),
-                    entry("/cd", "<绝对路径|~/子路径>", "切换工作目录（会重置 session）"),
-                    entry("/pwd", "", "显示当前工作目录"),
-                    entry("/ws", "[list|save <name>|use <name>|remove <name>]", "命名工作目录/项目别名（`/work` 同义）"),
-                    entry("/timeout", "[<1-120>|off|default]", "设置当前会话探活超时"),
-                    entry("/export", "[markdown|json|html]", "导出当前 scope 的会话记录"),
-                    entry("/fork", "", "fork 当前 provider 会话并切换绑定（provider 支持时）"),
-                    entry("/undo", "", "请求 provider 撤销最近操作（能力可用时）"),
+                    entry(
+                        locale,
+                        "/new chat",
+                        "help.entry.new_chat.usage",
+                        "help.entry.new_chat.description",
+                    ),
+                    entry(
+                        locale,
+                        "/cd",
+                        "help.entry.cd.usage",
+                        "help.entry.cd.description",
+                    ),
+                    entry(
+                        locale,
+                        "/pwd",
+                        "help.entry.pwd.usage",
+                        "help.entry.pwd.description",
+                    ),
+                    entry(
+                        locale,
+                        "/ws",
+                        "help.entry.ws.usage",
+                        "help.entry.ws.description",
+                    ),
+                    entry(
+                        locale,
+                        "/timeout",
+                        "help.entry.timeout.usage",
+                        "help.entry.timeout.description",
+                    ),
+                    entry(
+                        locale,
+                        "/export",
+                        "help.entry.export.usage",
+                        "help.entry.export.description",
+                    ),
+                    entry(
+                        locale,
+                        "/fork",
+                        "help.entry.fork.usage",
+                        "help.entry.fork.description",
+                    ),
+                    entry(
+                        locale,
+                        "/undo",
+                        "help.entry.undo.usage",
+                        "help.entry.undo.description",
+                    ),
                 ],
             },
             HelpCardSection {
-                title: "Agent 与任务".to_string(),
-                icon: "🤖".to_string(),
+                title: locale.t("help.section.agents.title", &[]),
+                icon: "robot_outlined".to_string(),
                 expanded: false,
                 entries: vec![
-                    entry("/agent", "[list|show|capabilities|use <provider>]", "查看或切换当前会话 Provider"),
-                    entry("/task", "[goal <目标>|list|show <id>|cancel <id>|retry <id>]", "后台子任务与多 Agent 编排"),
-                    entry("/ps", "", "查看运行中的任务与队列状态"),
-                    entry("/agents", "[list|show <provider>]", "查看可用 Agent 与能力"),
+                    entry(
+                        locale,
+                        "/agent",
+                        "help.entry.agent.usage",
+                        "help.entry.agent.description",
+                    ),
+                    entry(
+                        locale,
+                        "/task",
+                        "help.entry.task.usage",
+                        "help.entry.task.description",
+                    ),
+                    entry(
+                        locale,
+                        "/ps",
+                        "help.entry.ps.usage",
+                        "help.entry.ps.description",
+                    ),
+                    entry(
+                        locale,
+                        "/agents",
+                        "help.entry.agents.usage",
+                        "help.entry.agents.description",
+                    ),
                 ],
             },
             HelpCardSection {
-                title: "代码开发".to_string(),
-                icon: "🛠️".to_string(),
+                title: locale.t("help.section.development.title", &[]),
+                icon: "code_outlined".to_string(),
                 expanded: false,
                 entries: vec![
-                    entry("/project", "", "查看项目上下文（分支、变更、构建命令）"),
-                    entry("/diff", "", "查看当前 Git diff 摘要"),
-                    entry("/review", "[--staged]", "创建代码审查任务"),
-                    entry("/init", "[confirm|cancel|--force]", "预览并生成项目说明文件"),
-                    entry("/test", "", "后台运行项目测试"),
-                    entry("/build", "", "后台运行项目构建"),
-                    entry("/lint", "", "后台运行项目检查"),
-                    entry("/pr", "[create [title]|view]", "GitHub PR 操作"),
-                    entry("/ci", "", "查看当前 PR CI 状态"),
+                    entry(
+                        locale,
+                        "/project",
+                        "help.entry.project.usage",
+                        "help.entry.project.description",
+                    ),
+                    entry(
+                        locale,
+                        "/diff",
+                        "help.entry.diff.usage",
+                        "help.entry.diff.description",
+                    ),
+                    entry(
+                        locale,
+                        "/review",
+                        "help.entry.review.usage",
+                        "help.entry.review.description",
+                    ),
+                    entry(
+                        locale,
+                        "/init",
+                        "help.entry.init.usage",
+                        "help.entry.init.description",
+                    ),
+                    entry(
+                        locale,
+                        "/test",
+                        "help.entry.test.usage",
+                        "help.entry.test.description",
+                    ),
+                    entry(
+                        locale,
+                        "/build",
+                        "help.entry.build.usage",
+                        "help.entry.build.description",
+                    ),
+                    entry(
+                        locale,
+                        "/lint",
+                        "help.entry.lint.usage",
+                        "help.entry.lint.description",
+                    ),
+                    entry(
+                        locale,
+                        "/pr",
+                        "help.entry.pr.usage",
+                        "help.entry.pr.description",
+                    ),
+                    entry(
+                        locale,
+                        "/ci",
+                        "help.entry.ci.usage",
+                        "help.entry.ci.description",
+                    ),
                 ],
             },
             HelpCardSection {
-                title: "配置、集成与管理".to_string(),
-                icon: "⚙️".to_string(),
+                title: locale.t("help.section.admin.title", &[]),
+                icon: "setting_outlined".to_string(),
                 expanded: false,
                 entries: vec![
-                    entry("/config", "[set ...]", "查看或修改机器人级回复偏好"),
-                    entry("/lang", "[zh|en|reset]", "查看或设置当前会话展示语言"),
-                    entry("/permissions", "", "只读查看当前运行权限与审批记录"),
-                    entry("/mcp", "", "只读查看发现的 MCP 配置"),
-                    entry("/skills", "", "只读查看发现的 skills"),
-                    entry("/memory", "", "只读查看项目与全局规则文件"),
-                    entry("/doctor", "[echo]", "运行自检"),
-                    entry("/account", "", "显示当前应用信息"),
-                    entry("/doc", "", "查看云文档评论说明"),
-                    entry("/meeting", "", "会议智能体（入会/离会/纪要）"),
-                    entry("/exit", "", "查看关闭 bot 的 CLI 指引"),
-                    entry("/reconnect", "", "查看重连指引"),
-                    entry("/invite", "user|admin|group", "维护访问名单"),
-                    entry("/remove", "user|admin|group", "维护访问名单"),
-                    entry("/help", "", "显示本帮助卡片"),
+                    entry(
+                        locale,
+                        "/config",
+                        "help.entry.config.usage",
+                        "help.entry.config.description",
+                    ),
+                    entry(
+                        locale,
+                        "/lang",
+                        "help.entry.lang.usage",
+                        "help.entry.lang.description",
+                    ),
+                    entry(
+                        locale,
+                        "/permissions",
+                        "help.entry.permissions.usage",
+                        "help.entry.permissions.description",
+                    ),
+                    entry(
+                        locale,
+                        "/mcp",
+                        "help.entry.mcp.usage",
+                        "help.entry.mcp.description",
+                    ),
+                    entry(
+                        locale,
+                        "/skills",
+                        "help.entry.skills.usage",
+                        "help.entry.skills.description",
+                    ),
+                    entry(
+                        locale,
+                        "/memory",
+                        "help.entry.memory.usage",
+                        "help.entry.memory.description",
+                    ),
+                    entry(
+                        locale,
+                        "/doctor",
+                        "help.entry.doctor.usage",
+                        "help.entry.doctor.description",
+                    ),
+                    entry(
+                        locale,
+                        "/account",
+                        "help.entry.account.usage",
+                        "help.entry.account.description",
+                    ),
+                    entry(
+                        locale,
+                        "/doc",
+                        "help.entry.doc.usage",
+                        "help.entry.doc.description",
+                    ),
+                    entry(
+                        locale,
+                        "/meeting",
+                        "help.entry.meeting.usage",
+                        "help.entry.meeting.description",
+                    ),
+                    entry(
+                        locale,
+                        "/exit",
+                        "help.entry.exit.usage",
+                        "help.entry.exit.description",
+                    ),
+                    entry(
+                        locale,
+                        "/reconnect",
+                        "help.entry.reconnect.usage",
+                        "help.entry.reconnect.description",
+                    ),
+                    entry(
+                        locale,
+                        "/invite",
+                        "help.entry.invite.usage",
+                        "help.entry.invite.description",
+                    ),
+                    entry(
+                        locale,
+                        "/remove",
+                        "help.entry.remove.usage",
+                        "help.entry.remove.description",
+                    ),
+                    entry(
+                        locale,
+                        "/help",
+                        "help.entry.help.usage",
+                        "help.entry.help.description",
+                    ),
                 ],
             },
         ],
         notes: vec![
-            "OpenCode：需安装支持 `opencode acp --help` 的 OpenCode；provider 登录请在终端执行 `opencode auth login`。模型/思考强度来自当前项目 configOptions。"
-                .to_string(),
-            "与 larkline 同名的 `/...` 斜杠命令会优先由 larkline 处理；其他 `/` 开头消息会透传给 OpenCode。"
-                .to_string(),
+            locale.t("help.notes.opencode", &[]),
+            locale.t("help.notes.slash_forwarding", &[]),
         ],
         locale,
-    };
-    input.title = locale.text(&input.title);
-    input.subtitle = locale.text(&input.subtitle);
-    for section in &mut input.sections {
-        section.title = locale.text(&section.title);
-        for entry in &mut section.entries {
-            entry.description = locale.text(&entry.description);
-            entry.usage = locale.text(&entry.usage);
-        }
     }
-    for note in &mut input.notes {
-        *note = locale.text(note);
-    }
-    input
 }
-
-/// Short text only used when the help card cannot be sent.
-pub(crate) const HELP_FALLBACK: &str = "帮助卡片发送失败，请发送 `/help` 重试。";

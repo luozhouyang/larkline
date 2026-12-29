@@ -1,4 +1,4 @@
-use crate::commands::{ADMIN_DENIED_REPLY, CommandEffect, CommandOutcome, handle};
+use crate::commands::{CommandEffect, CommandOutcome, handle};
 use crate::config::{Access, AgentsConfig, ProfileConfig};
 use crate::test_support::{TestAgentAdapter, TestBridge};
 use async_trait::async_trait;
@@ -26,8 +26,12 @@ impl TestAgentAdapter for StaticAdapter {
         AgentAvailability::available(PathBuf::from(format!("/fake/{}", self.kind.binary_name())))
     }
 
-    async fn capabilities(&self, _project: Option<&Path>) -> AgentCapabilities {
-        larkline_kernel::domain::capabilities::static_capabilities(self.kind)
+    async fn capabilities(
+        &self,
+        _project: Option<&Path>,
+        locale: larkline_i18n::Localizer,
+    ) -> AgentCapabilities {
+        larkline_kernel::domain::capabilities::static_capabilities(self.kind, locale)
     }
 
     async fn list_sessions(&self, _cwd: &Path) -> Result<Vec<AgentSessionSummary>, AgentError> {
@@ -345,7 +349,10 @@ async fn use_is_admin_gated() {
     let outcome = handle(&bridge.core, &msg, "/agent", "use codex")
         .await
         .expect("owned command");
-    assert_eq!(outcome.reply, ADMIN_DENIED_REPLY);
+    assert_eq!(
+        outcome.reply,
+        larkline_i18n::Localizer::zh().t(crate::commands::ADMIN_DENIED_KEY, &[])
+    );
     assert_eq!(outcome.effect, CommandEffect::None);
 
     // Read-only forms stay available to non-admins.

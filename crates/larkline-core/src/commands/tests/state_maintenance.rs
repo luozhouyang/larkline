@@ -734,7 +734,10 @@ async fn resume_list_and_use_work_for_opencode_history() {
     );
 
     let applied = dispatch(&bridge, &group("/resume use ses_c"), "/resume use ses_c").await;
-    assert_eq!(applied.reply, RESUME_APPLIED_REPLY);
+    assert_eq!(
+        applied.reply,
+        larkline_i18n::Localizer::zh().t(crate::commands::RESUME_APPLIED_KEY, &[])
+    );
     assert_eq!(
         bridge
             .sessions

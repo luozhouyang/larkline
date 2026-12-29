@@ -13,9 +13,9 @@ use std::time::Instant;
 use async_trait::async_trait;
 use chrono::Utc;
 
-use crate::chat::{CARD_UPDATE_INTERVAL, STREAM_PAUSED_NOTE, STREAMING_ELEMENT_ID};
+use crate::chat::{CARD_UPDATE_INTERVAL, STREAMING_ELEMENT_ID};
 use crate::durable::{BeginRun, DurableRun};
-use crate::execution::cot::{COT_DEGRADED_NOTICE, CotPlan, CotRun, CotRunParams};
+use crate::execution::cot::{COT_DEGRADED_NOTICE_KEY, CotPlan, CotRun, CotRunParams};
 use crate::execution::prompt::*;
 use crate::execution::reaction::*;
 use crate::execution::render::*;
@@ -75,6 +75,7 @@ impl CoreRuntime {
         };
         let chat_id = first.chat_id.0.clone();
         let scope = scope_key(first);
+        let locale = self.localizer_for_scope(&scope).await;
 
         let last_message_id = batch
             .last()
@@ -172,7 +173,7 @@ impl CoreRuntime {
                     .last()
                     .map(|message| message.text.clone())
                     .unwrap_or_default(),
-                locale: self.localizer_for_scope(&scope).await,
+                locale,
             },
         );
         if let Some(run) = cot.as_mut()
@@ -257,6 +258,7 @@ impl CoreRuntime {
             session_id: durable_run.session_id().clone(),
             workspace_id: WorkspaceId::new(format!("workspace:{}", cwd.display())),
             cwd: cwd.clone(),
+            display_locale: locale.locale(),
         };
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<AgentEventEnvelope>();
         let sink: Arc<dyn larkline_contract::ports::agent_driver::AgentEventSink> =
@@ -289,9 +291,10 @@ impl CoreRuntime {
             {
                 Ok(session) => session,
                 Err(error) if error.kind == Some(AgentErrorKind::Unsupported) => {
-                    view.push_notice(format!(
-                        "{} 不支持恢复旧会话，已开始新会话",
-                        agent.display_name()
+                    view.push_notice(larkline_i18n::tr!(
+                        locale,
+                        "execution.notice.resume_unsupported",
+                        agent = agent.display_name()
                     ));
                     match descriptor
                         .start_session(
@@ -314,6 +317,7 @@ impl CoreRuntime {
                                 &mut view,
                                 error.clone(),
                                 agent,
+                                locale,
                             )
                             .await;
                             let _ = self
@@ -338,8 +342,14 @@ impl CoreRuntime {
                     }
                 }
                 Err(error) => {
-                    self.finish_failed_run(&mut durable_run, &mut view, error.clone(), agent)
-                        .await;
+                    self.finish_failed_run(
+                        &mut durable_run,
+                        &mut view,
+                        error.clone(),
+                        agent,
+                        locale,
+                    )
+                    .await;
                     let _ = self
                         .finalize_conversation(
                             &scope,
@@ -377,8 +387,14 @@ impl CoreRuntime {
             {
                 Ok(session) => session,
                 Err(error) => {
-                    self.finish_failed_run(&mut durable_run, &mut view, error.clone(), agent)
-                        .await;
+                    self.finish_failed_run(
+                        &mut durable_run,
+                        &mut view,
+                        error.clone(),
+                        agent,
+                        locale,
+                    )
+                    .await;
                     let _ = self
                         .finalize_conversation(
                             &scope,
@@ -427,7 +443,7 @@ impl CoreRuntime {
             .await
         {
             descriptor.end_session(&session).await.ok();
-            self.finish_failed_run(&mut durable_run, &mut view, error.clone(), agent)
+            self.finish_failed_run(&mut durable_run, &mut view, error.clone(), agent, locale)
                 .await;
             let _ = self
                 .finalize_conversation(
@@ -477,7 +493,7 @@ impl CoreRuntime {
                     interrupted = true;
                     view.status =
                         larkline_contract::model::view_model::ConversationStatus::Cancelled;
-                    view.push_notice("⏹ 已被中断");
+                    view.push_notice(locale.t("execution.notice.interrupted", &[]));
                     let _ = descriptor
                         .cancel_turn(
                             &session,
@@ -496,7 +512,11 @@ impl CoreRuntime {
                     let minutes = watchdog.minutes().unwrap_or_default();
                     view.status =
                         larkline_contract::model::view_model::ConversationStatus::Cancelled;
-                    view.push_notice(format!("⏱ {minutes} 分钟无响应，已自动终止"));
+                    view.push_notice(larkline_i18n::tr!(
+                        locale,
+                        "execution.notice.idle_timeout",
+                        minutes = minutes
+                    ));
                     let turn = larkline_contract::ports::agent_driver::TurnHandle {
                         turn_id: durable_run.turn_id().clone(),
                         session_id: session.session_id.clone(),
@@ -514,7 +534,7 @@ impl CoreRuntime {
                     timed_out = true;
                     view.status =
                         larkline_contract::model::view_model::ConversationStatus::Cancelled;
-                    view.push_notice("运行超时（30 分钟），已终止。");
+                    view.push_notice(locale.t("execution.notice.run_timeout", &[]));
                     let turn = larkline_contract::ports::agent_driver::TurnHandle {
                         turn_id: durable_run.turn_id().clone(),
                         session_id: session.session_id.clone(),
@@ -606,24 +626,29 @@ impl CoreRuntime {
                         AgentEvent::PermissionRequested { request } => {
                             if let Err(error) = self
                                 .handle_unified_permission(
-                                    &scope,
-                                    &chat_id,
-                                    &last_message_id,
-                                    &operator,
-                                    run_id,
-                                    &profile,
-                                    &cwd_str,
-                                    &session,
-                                    descriptor.as_ref(),
+                                    interactions::PermissionInteraction {
+                                        context: interactions::InteractionContext {
+                                            scope: &scope,
+                                            chat_id: &chat_id,
+                                            source_message_id: &last_message_id,
+                                            operator: &operator,
+                                            run_id,
+                                            session: &session,
+                                            driver: descriptor.as_ref(),
+                                            interrupt: &interrupt,
+                                        },
+                                        profile: &profile,
+                                        cwd: &cwd_str,
+                                        started,
+                                        streaming: &mut streaming,
+                                    },
+                                    interactions::InteractionState {
+                                        rx: &mut interaction_rx,
+                                        watchdog: &mut watchdog,
+                                        view: &mut view,
+                                        durable_run: &mut durable_run,
+                                    },
                                     request.clone(),
-                                    started,
-                                    &mut interaction_rx,
-                                    &interrupt,
-                                    &mut watchdog,
-                                    &mut view,
-                                    &mut streaming,
-                                    message_id.as_deref(),
-                                    &mut durable_run,
                                 )
                                 .await
                             {
@@ -633,20 +658,23 @@ impl CoreRuntime {
                         AgentEvent::QuestionRequested { request } => {
                             if let Err(error) = self
                                 .handle_unified_question(
-                                    &scope,
-                                    &chat_id,
-                                    &last_message_id,
-                                    &operator,
-                                    run_id,
-                                    &profile,
-                                    &session,
-                                    descriptor.as_ref(),
+                                    interactions::InteractionContext {
+                                        scope: &scope,
+                                        chat_id: &chat_id,
+                                        source_message_id: &last_message_id,
+                                        operator: &operator,
+                                        run_id,
+                                        session: &session,
+                                        driver: descriptor.as_ref(),
+                                        interrupt: &interrupt,
+                                    },
+                                    interactions::InteractionState {
+                                        rx: &mut interaction_rx,
+                                        watchdog: &mut watchdog,
+                                        view: &mut view,
+                                        durable_run: &mut durable_run,
+                                    },
                                     request.clone(),
-                                    &mut interaction_rx,
-                                    &interrupt,
-                                    &mut watchdog,
-                                    &mut view,
-                                    &mut durable_run,
                                 )
                                 .await
                             {
@@ -752,9 +780,7 @@ impl CoreRuntime {
                     &scope,
                     &chat_id,
                     Some(&last_message_id),
-                    self.localizer_for_scope(&scope)
-                        .await
-                        .text(COT_DEGRADED_NOTICE),
+                    locale.t(COT_DEGRADED_NOTICE_KEY, &[]),
                 )
                 .await;
             }
@@ -789,6 +815,7 @@ impl CoreRuntime {
         view: &mut ConversationView,
         error: AgentError,
         agent: AgentKind,
+        locale: larkline_i18n::Localizer,
     ) {
         let status = crate::durable::failure_turn_status(&error);
         let _ = run
@@ -801,10 +828,11 @@ impl CoreRuntime {
             .await;
         view.status = larkline_contract::model::view_model::ConversationStatus::Failed;
         view.error = Some(error.clone());
-        view.push_notice(format!(
-            "{} 启动失败：{}",
-            agent.display_name(),
-            error.message
+        view.push_notice(larkline_i18n::tr!(
+            locale,
+            "execution.notice.start_failed",
+            agent = agent.display_name(),
+            error = error.message.as_str()
         ));
         self.metrics.run_finished(status);
         let _ = self

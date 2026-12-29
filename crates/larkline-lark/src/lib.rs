@@ -13,6 +13,7 @@ pub mod client;
 pub mod comment_gateway;
 pub mod comments;
 pub mod cot;
+mod icons;
 pub mod media;
 pub mod meeting;
 pub mod meeting_gateway;

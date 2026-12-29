@@ -36,7 +36,8 @@ impl CoreRuntime {
 
         if let Some(outcome) = self.handle_command(&message, &text).await {
             let locale = self.localizer_for_scope(&scope).await;
-            let localized_reply = locale.text(&outcome.reply);
+            // Command handlers already return localized reply strings.
+            let localized_reply = outcome.reply;
             // Boundary/location commands bypass the debounce queue and drop
             // anything waiting for this scope (TS: `pending.cancel(scope)`).
             // Non-interrupting `/session show|model|effort` keep queued
@@ -63,7 +64,7 @@ impl CoreRuntime {
                 // validation errors stay plain text so the caller sees the
                 // parser error immediately.
                 None if command != "/new" && !localized_reply.trim().is_empty() => {
-                    let title = locale.text(crate::commands::command_card_title(command));
+                    let title = locale.t(crate::commands::command_card_title_key(command), &[]);
                     let input = larkline_contract::presentation::cards::CommandCardInput {
                         command,
                         title: &title,
@@ -85,7 +86,7 @@ impl CoreRuntime {
                 .await
                 {
                     tracing::warn!(error = %err, "cannot send command card");
-                    if !outcome.reply.is_empty() {
+                    if !localized_reply.is_empty() {
                         let _ = reply::send_text(
                             &*self.transport,
                             &scope,

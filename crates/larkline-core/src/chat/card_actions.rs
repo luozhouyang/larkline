@@ -41,15 +41,18 @@ impl CoreRuntime {
                     .and_then(|context| context.open_chat_id.as_deref())
                     .map(str::to_string)
             });
-        let status = self.handle_card_action_impl(action).await?;
         let locale = match scope.as_deref() {
             Some(scope) if !scope.is_empty() => self.localizer_for_scope(scope).await,
             _ => self.profile_display_locale().into(),
         };
-        Some(locale.text(&status))
+        self.handle_card_action_impl(action, locale).await
     }
 
-    async fn handle_card_action_impl(self: &Arc<Self>, action: &CardActionEvent) -> Option<String> {
+    async fn handle_card_action_impl(
+        self: &Arc<Self>,
+        action: &CardActionEvent,
+        locale: larkline_i18n::Localizer,
+    ) -> Option<String> {
         let raw_name = action.action.raw.get("name").and_then(Value::as_str);
         if raw_name == Some(larkline_contract::presentation::NEW_SESSION_FORM_NEXT_BUTTON)
             && action
@@ -113,7 +116,7 @@ impl CoreRuntime {
                 clicked_chat,
                 "rejected card callback clicked from another chat"
             );
-            return Some("操作已失效，请重新发起。".to_string());
+            return Some(locale.t("chat.action.expired", &[]));
         }
         let token = value
             .get("token")
@@ -121,15 +124,15 @@ impl CoreRuntime {
             .unwrap_or_default();
         if !self.tokens.verify(scope, action_name, token) {
             tracing::warn!(scope, action_name, "rejected card callback with bad token");
-            return Some("操作已失效，请重新发起。".to_string());
+            return Some(locale.t("chat.action.expired", &[]));
         }
         match action_name {
             "stop" => {
                 let (stopped, _dropped) = self.stop_scope(scope);
                 Some(if stopped {
-                    "已停止当前任务。".to_string()
+                    locale.t("chat.task.stopped", &[])
                 } else {
-                    "当前没有正在运行的任务。".to_string()
+                    locale.t("chat.task.none_running", &[])
                 })
             }
             name if name.starts_with("lang:") => {
@@ -156,7 +159,7 @@ impl CoreRuntime {
             }
             name if larkline_kernel::domain::interaction::is_permission_action(name) => {
                 let clicker = action.operator.open_id.as_deref().unwrap_or_default();
-                self.handle_permission_action(scope, name, value, clicker)
+                self.handle_permission_action(scope, name, value, clicker, locale)
                     .await
             }
             name if larkline_kernel::domain::interaction::is_question_action(name) => {
@@ -167,6 +170,7 @@ impl CoreRuntime {
                     value,
                     action.action.form_value.as_ref(),
                     clicker,
+                    locale,
                 )
                 .await
             }
@@ -182,6 +186,7 @@ impl CoreRuntime {
         action_name: &str,
         value: &serde_json::Map<String, Value>,
         clicker: &str,
+        locale: larkline_i18n::Localizer,
     ) -> Option<String> {
         use larkline_kernel::domain::InteractionId;
         use larkline_kernel::domain::interaction::{InteractionPayload, parse_permission_action};
@@ -196,10 +201,10 @@ impl CoreRuntime {
             || parsed.run_id != payload_run
             || parsed.option_index != payload_option
         {
-            return Some("操作已失效，请重新发起。".to_string());
+            return Some(locale.t("chat.action.expired", &[]));
         }
         if clicker != parsed.operator {
-            return Some("只有发起本次任务的人可以处理授权。".to_string());
+            return Some(locale.t("chat.permission.initiator_only", &[]));
         }
         let broker = {
             let active = lock(&self.active);
@@ -209,15 +214,15 @@ impl CoreRuntime {
                 .and_then(|run| run.interactions.clone())
         };
         let Some(broker) = broker else {
-            return Some("该授权请求已失效。".to_string());
+            return Some(locale.t("chat.permission.expired", &[]));
         };
         if broker.operator != parsed.operator {
-            return Some("只有发起本次任务的人可以处理授权。".to_string());
+            return Some(locale.t("chat.permission.initiator_only", &[]));
         }
         let id = InteractionId::new(parsed.request_id);
         let pending = self.permissions.get_interaction(&id).await.ok().flatten()?;
         let InteractionPayload::Permission(request) = pending.payload else {
-            return Some("操作类型不匹配。".to_string());
+            return Some(locale.t("chat.permission.kind_mismatch", &[]));
         };
         let option = request.options.get(parsed.option_index)?;
         let decision = crate::permissions::decision_for_option(option);
@@ -228,7 +233,7 @@ impl CoreRuntime {
             .await
             .ok()?;
         if !resolution.applied {
-            return Some("该授权请求已失效或已处理。".to_string());
+            return Some(locale.t("chat.permission.handled", &[]));
         }
         if broker
             .tx
@@ -240,9 +245,9 @@ impl CoreRuntime {
             })
             .is_err()
         {
-            return Some("该授权请求已失效。".to_string());
+            return Some(locale.t("chat.permission.expired", &[]));
         }
-        Some("已收到你的选择。".to_string())
+        Some(locale.t("chat.permission.choice_received", &[]))
     }
 
     /// Forward a unified question option/submit click to the active run.
@@ -253,6 +258,7 @@ impl CoreRuntime {
         value: &serde_json::Map<String, Value>,
         form_value: Option<&Value>,
         clicker: &str,
+        locale: larkline_i18n::Localizer,
     ) -> Option<String> {
         use larkline_kernel::domain::interaction::parse_question_action;
 
@@ -269,10 +275,10 @@ impl CoreRuntime {
                 .unwrap_or(false)
                 != parsed.submit
         {
-            return Some("操作已失效，请重新发起。".to_string());
+            return Some(locale.t("chat.action.expired", &[]));
         }
         if clicker != parsed.operator {
-            return Some("只有发起本次任务的人可以回答。".to_string());
+            return Some(locale.t("chat.question.initiator_only", &[]));
         }
         let broker = {
             let active = lock(&self.active);
@@ -282,10 +288,10 @@ impl CoreRuntime {
                 .and_then(|run| run.interactions.clone())
         };
         let Some(broker) = broker else {
-            return Some("该问题已失效。".to_string());
+            return Some(locale.t("chat.question.expired", &[]));
         };
         if broker.operator != parsed.operator {
-            return Some("该问题已失效。".to_string());
+            return Some(locale.t("chat.question.expired", &[]));
         }
         let question_count = value
             .get("question_count")
@@ -316,12 +322,12 @@ impl CoreRuntime {
             })
             .is_err()
         {
-            return Some("该问题已失效。".to_string());
+            return Some(locale.t("chat.question.expired", &[]));
         }
         Some(if parsed.submit {
-            "已提交。".to_string()
+            locale.t("chat.question.submitted", &[])
         } else {
-            "已记录选择。".to_string()
+            locale.t("chat.question.choice_recorded", &[])
         })
     }
 

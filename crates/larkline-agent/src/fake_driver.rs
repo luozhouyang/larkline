@@ -58,7 +58,10 @@ impl Default for FakeAgentConfig {
             version: Some("0.1.0".into()),
             binary: PathBuf::from("fake-agent"),
             transport: AgentTransport::NativeStdio,
-            capabilities: larkline_kernel::domain::static_capabilities(kind),
+            capabilities: larkline_kernel::domain::static_capabilities(
+                kind,
+                larkline_i18n::Localizer::default(),
+            ),
             allow_resume: true,
             channel_capacity: 64,
         }
@@ -409,7 +412,10 @@ impl FakeAgentDriver {
             provider_id: ProviderId::from_agent_kind(kind),
             display_name: format!("Fake {}", kind.display_name()),
             transport: kind.default_transport(),
-            capabilities: larkline_kernel::domain::static_capabilities(kind),
+            capabilities: larkline_kernel::domain::static_capabilities(
+                kind,
+                larkline_i18n::Localizer::default(),
+            ),
             ..FakeAgentConfig::default()
         })
     }
@@ -2099,6 +2105,7 @@ mod tests {
             session_id: SessionId::from(session),
             workspace_id: WorkspaceId::from("workspace"),
             cwd: std::env::temp_dir(),
+            display_locale: larkline_i18n::DisplayLocale::default(),
         }
     }
 

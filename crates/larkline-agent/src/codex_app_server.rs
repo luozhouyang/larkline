@@ -23,6 +23,7 @@ use larkline_kernel::domain::permission::SandboxMode;
 use larkline_kernel::domain::{AgentError, InteractionId, PermissionOptionKind};
 
 use crate::event_context::EventContext;
+use larkline_i18n::Localizer;
 
 /// Client name/version reported by `initialize`.
 pub const CLIENT_NAME: &str = "larkline";
@@ -217,6 +218,7 @@ impl CodexAppServerTranslator {
     }
 
     pub fn translate_notification(&mut self, method: &str, params: &Value) -> Vec<AgentEvent> {
+        let locale = self.context.localizer();
         if self.thread_id.is_none()
             && let Some(thread_id) = params.get("threadId").and_then(Value::as_str)
         {
@@ -288,7 +290,11 @@ impl CodexAppServerTranslator {
                     .unwrap_or(false);
                 if will_retry {
                     vec![AgentEvent::Notice {
-                        message: format!("Codex：{}（将自动重试）", truncate_chars(message, 300)),
+                        message: larkline_i18n::tr!(
+                            locale,
+                            "agent.codex.retry",
+                            message = truncate_chars(message, 300)
+                        ),
                     }]
                 } else {
                     self.finished = true;
@@ -344,6 +350,7 @@ impl CodexAppServerTranslator {
     }
 
     fn translate_item(&mut self, params: &Value, completed: bool) -> Vec<AgentEvent> {
+        let locale = self.context.localizer();
         let Some(item) = params.get("item") else {
             return Vec::new();
         };
@@ -445,9 +452,23 @@ impl CodexAppServerTranslator {
                         .map(|changes| changes.len())
                         .unwrap_or(0);
                     let (output, is_error) = match status {
-                        "completed" => (format!("已应用 {files} 个文件变更"), false),
-                        "declined" => ("用户拒绝了文件变更".to_string(), true),
-                        _ => (format!("文件变更失败（{files} 个文件）"), true),
+                        "completed" => (
+                            larkline_i18n::tr!(
+                                locale,
+                                "agent.codex.file_change.completed",
+                                files = files
+                            ),
+                            false,
+                        ),
+                        "declined" => (locale.t("agent.codex.file_change.declined", &[]), true),
+                        _ => (
+                            larkline_i18n::tr!(
+                                locale,
+                                "agent.codex.file_change.failed",
+                                files = files
+                            ),
+                            true,
+                        ),
                     };
                     vec![AgentEvent::ToolCompleted {
                         tool_call_id: id.to_string(),
@@ -523,7 +544,10 @@ impl CodexAppServerTranslator {
                     }
                     vec![AgentEvent::ToolCompleted {
                         tool_call_id: id.to_string(),
-                        result: ToolResult::text("搜索完成", false),
+                        result: ToolResult::text(
+                            locale.t("agent.codex.web_search.done", &[]),
+                            false,
+                        ),
                     }]
                 } else {
                     if !self.started_items.insert(id.to_string()) {
@@ -552,6 +576,7 @@ impl CodexAppServerTranslator {
         method: &str,
         params: &Value,
     ) -> Option<AgentEvent> {
+        let locale = self.context.localizer();
         let request_id = request_id_string(id);
         match method {
             "item/commandExecution/requestApproval" => {
@@ -577,7 +602,7 @@ impl CodexAppServerTranslator {
                             .and_then(Value::as_str)
                             .map(str::to_string),
                         command,
-                        options: standard_permission_options(),
+                        options: standard_permission_options(locale),
                         expires_at: None,
                     },
                 })
@@ -612,7 +637,7 @@ impl CodexAppServerTranslator {
                             .map(str::to_string),
                         resource,
                         command: None,
-                        options: standard_permission_options(),
+                        options: standard_permission_options(locale),
                         expires_at: None,
                     },
                 })
@@ -635,7 +660,7 @@ impl CodexAppServerTranslator {
                         .and_then(Value::as_str)
                         .map(str::to_string),
                     command: None,
-                    options: standard_permission_options(),
+                    options: standard_permission_options(locale),
                     expires_at: None,
                 },
             }),
@@ -671,25 +696,25 @@ impl CodexAppServerTranslator {
     }
 }
 
-fn standard_permission_options() -> Vec<PermissionOption> {
+fn standard_permission_options(locale: Localizer) -> Vec<PermissionOption> {
     vec![
         PermissionOption {
             id: "allow_once".into(),
-            label: "允许一次".into(),
+            label: locale.t("agent.permission.allow_once", &[]),
             kind: PermissionOptionKind::AllowOnce,
             provider_option_id: Some("allow_once".into()),
             description: None,
         },
         PermissionOption {
             id: "allow_always".into(),
-            label: "本会话始终允许".into(),
+            label: locale.t("agent.permission.allow_always", &[]),
             kind: PermissionOptionKind::AllowAlways,
             provider_option_id: Some("allow_always".into()),
             description: None,
         },
         PermissionOption {
             id: "deny_once".into(),
-            label: "拒绝".into(),
+            label: locale.t("agent.permission.reject", &[]),
             kind: PermissionOptionKind::RejectOnce,
             provider_option_id: Some("deny_once".into()),
             description: None,

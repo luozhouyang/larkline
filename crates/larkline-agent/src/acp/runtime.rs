@@ -303,6 +303,7 @@ impl AcpLaunchSpec {
     pub fn map_capabilities(
         &self,
         response: &InitializeResponse,
+        locale: larkline_i18n::Localizer,
     ) -> Result<AgentCapabilities, AgentError> {
         let kind = self.provider_kind()?;
         Ok(map_initialize_capabilities(
@@ -310,6 +311,7 @@ impl AcpLaunchSpec {
             &self.binary,
             response,
             &self.capability_overrides,
+            locale,
         ))
     }
 }
@@ -329,13 +331,14 @@ pub fn map_initialize_capabilities(
     binary: &std::path::Path,
     response: &InitializeResponse,
     overrides: &CapabilityOverrides,
+    locale: larkline_i18n::Localizer,
 ) -> AgentCapabilities {
     let availability = AgentAvailability::available(binary.to_path_buf());
-    let mut capabilities = AgentCapabilities::from_availability(kind, &availability);
+    let mut capabilities = AgentCapabilities::from_availability(kind, &availability, locale);
     capabilities.available = true;
     capabilities.unavailable_reason = None;
-    capabilities.models = static_or_default_models(kind, &capabilities.models);
-    capabilities.efforts = static_or_default_efforts(kind, &capabilities.efforts);
+    capabilities.models = static_or_default_models(kind, &capabilities.models, locale);
+    capabilities.efforts = static_or_default_efforts(kind, &capabilities.efforts, locale);
 
     capabilities.streaming = true;
     capabilities.thinking = CapabilitySupport::Unknown;
@@ -361,19 +364,27 @@ pub fn map_initialize_capabilities(
     capabilities
 }
 
-fn static_or_default_models(kind: AgentKind, current: &[AgentOption]) -> Vec<AgentOption> {
+fn static_or_default_models(
+    kind: AgentKind,
+    current: &[AgentOption],
+    locale: larkline_i18n::Localizer,
+) -> Vec<AgentOption> {
     if current.is_empty() {
         let _ = kind;
-        vec![larkline_kernel::domain::default_option()]
+        vec![larkline_kernel::domain::default_option(locale)]
     } else {
         current.to_vec()
     }
 }
 
-fn static_or_default_efforts(kind: AgentKind, current: &[AgentOption]) -> Vec<AgentOption> {
+fn static_or_default_efforts(
+    kind: AgentKind,
+    current: &[AgentOption],
+    locale: larkline_i18n::Localizer,
+) -> Vec<AgentOption> {
     if current.is_empty() {
         let _ = kind;
-        vec![larkline_kernel::domain::default_option()]
+        vec![larkline_kernel::domain::default_option(locale)]
     } else {
         current.to_vec()
     }
@@ -595,6 +606,7 @@ mod tests {
             std::path::Path::new("/usr/bin/pi"),
             &response,
             &CapabilityOverrides::default(),
+            larkline_i18n::Localizer::zh(),
         );
         assert_eq!(caps.agent, AgentKind::Pi);
         assert!(caps.available);
@@ -626,6 +638,7 @@ mod tests {
             std::path::Path::new("/usr/bin/opencode"),
             &response,
             &CapabilityOverrides::default(),
+            larkline_i18n::Localizer::zh(),
         );
         assert!(!caps.image_input);
         assert!(caps.file_attachments);
@@ -650,6 +663,7 @@ mod tests {
             std::path::Path::new("/usr/bin/pi"),
             &response,
             &overrides,
+            larkline_i18n::Localizer::zh(),
         );
         assert_eq!(caps.thinking, CapabilitySupport::Supported);
         assert!(caps.user_questions);

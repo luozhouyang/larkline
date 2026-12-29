@@ -1,0 +1,83 @@
+{
+  "_version": 2,
+  "agent.codex.retry": {
+    "zh": "Codex：{message}（将自动重试）",
+    "en": "Codex: {message} (will retry automatically)"
+  },
+  "agent.codex.file_change.completed": {
+    "zh": "已应用 {files} 个文件变更",
+    "en": "Applied {files} file change(s)"
+  },
+  "agent.codex.file_change.declined": {
+    "zh": "用户拒绝了文件变更",
+    "en": "User declined the file changes"
+  },
+  "agent.codex.file_change.failed": {
+    "zh": "文件变更失败（{files} 个文件）",
+    "en": "File change failed ({files} file(s))"
+  },
+  "agent.codex.web_search.done": {
+    "zh": "搜索完成",
+    "en": "Search completed"
+  },
+  "agent.codex.resume_failed_new_session": {
+    "zh": "上次 Codex 会话无法恢复，已开启新会话。原因：{reason}",
+    "en": "Could not resume the previous Codex session; started a new one. Reason: {reason}"
+  },
+  "agent.permission.allow_once": {
+    "zh": "允许一次",
+    "en": "Allow once"
+  },
+  "agent.permission.allow_always": {
+    "zh": "本会话始终允许",
+    "en": "Allow for this session"
+  },
+  "agent.permission.reject": {
+    "zh": "拒绝",
+    "en": "Reject"
+  },
+  "agent.acp.stop.max_tokens": {
+    "zh": "OpenCode 达到最大输出 token 限制（max_tokens）",
+    "en": "OpenCode reached the maximum output token limit (max_tokens)"
+  },
+  "agent.acp.stop.max_turn_requests": {
+    "zh": "OpenCode 达到最大轮次限制（max_turn_requests）",
+    "en": "OpenCode reached the maximum turn limit (max_turn_requests)"
+  },
+  "agent.acp.stop.refusal": {
+    "zh": "OpenCode 拒绝了该请求（refusal）",
+    "en": "OpenCode refused the request (refusal)"
+  },
+  "agent.acp.stop.missing_reason": {
+    "zh": "OpenCode 未返回 stopReason",
+    "en": "OpenCode returned no stopReason"
+  },
+  "agent.acp.stop.unexpected": {
+    "zh": "OpenCode 异常停止（{other}）",
+    "en": "OpenCode stopped unexpectedly ({other})"
+  },
+  "agent.acp.error.auth_required": {
+    "zh": "OpenCode 需要鉴权：请在宿主机终端运行 `opencode auth login` 后重试",
+    "en": "OpenCode requires authentication: run `opencode auth login` in a terminal on the host and retry"
+  },
+  "agent.acp.error.retry_after": {
+    "zh": "请在约 {seconds} 秒后重试",
+    "en": "retry in about {seconds} seconds"
+  },
+  "agent.acp.error.json_rpc": {
+    "zh": "OpenCode JSON-RPC 错误（code={code}）",
+    "en": "OpenCode JSON-RPC error (code={code})"
+  },
+  "agent.acp.error.request_failed": {
+    "zh": "OpenCode 请求失败",
+    "en": "OpenCode request failed"
+  },
+  "agent.acp.error.with_extras": {
+    "zh": "{base}（{extras}）",
+    "en": "{base} ({extras})"
+  },
+  "agent.acp.extras_separator": {
+    "zh": "，",
+    "en": ", "
+  }
+}

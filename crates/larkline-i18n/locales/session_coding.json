@@ -1,0 +1,1095 @@
+{
+  "_version": 2,
+  "commands.coding.checks.busy": {
+    "zh": "当前会话已有本地命令运行中，请先点击停止或等待完成。",
+    "en": "A local command is already running in this session; stop it or wait for it to finish first."
+  },
+  "commands.coding.checks.card_header": {
+    "zh": "**{kind}** `{display}`\n状态：{status}\n",
+    "en": "**{kind}** `{display}`\nStatus: {status}\n"
+  },
+  "commands.coding.checks.command_not_detected": {
+    "zh": "未在 `{cwd}` 识别到 {kind} 命令。支持 Cargo、npm scripts、pyproject/pytest、go.mod。",
+    "en": "Could not detect a {kind} command in `{cwd}`. Supports Cargo, npm scripts, pyproject/pytest, and go.mod."
+  },
+  "commands.coding.checks.output_truncated": {
+    "zh": "{shown}\n（输出较长，已截断；完整日志见附件。）",
+    "en": "{shown}\n(Output is long and truncated; see the attached full log.)"
+  },
+  "commands.coding.checks.spawn_failed": {
+    "zh": "启动失败：{error}",
+    "en": "Failed to start: {error}"
+  },
+  "commands.coding.checks.status_finished": {
+    "zh": "结束",
+    "en": "Finished"
+  },
+  "commands.coding.checks.status_timed_out": {
+    "zh": "超时",
+    "en": "Timed out"
+  },
+  "commands.coding.checks.stop": {
+    "zh": "停止",
+    "en": "Stop"
+  },
+  "commands.coding.checks.submitted": {
+    "zh": "已提交 {kind}：`{display}`（日志卡片实时更新，完成后通知）。",
+    "en": "Submitted {kind}: `{display}` (the log card updates live and you'll be notified on completion)."
+  },
+  "commands.coding.checks.summary_timeout": {
+    "zh": "超时（10 分钟）",
+    "en": "Timed out (10 minutes)"
+  },
+  "commands.coding.ci.gh_missing": {
+    "zh": "未找到 GitHub CLI `gh`，无法查看 CI 状态；请在工作机运行 `gh pr checks`。",
+    "en": "GitHub CLI `gh` not found; cannot check CI status. Run `gh pr checks` on the host."
+  },
+  "commands.coding.ci.not_git_repo": {
+    "zh": "当前目录不是可用的 Git 仓库：{error}",
+    "en": "The current directory is not a usable Git repository: {error}"
+  },
+  "commands.coding.ci.spawn_failed": {
+    "zh": "CI 查询启动失败：{error}",
+    "en": "Failed to start CI query: {error}"
+  },
+  "commands.coding.ci.timeout": {
+    "zh": "CI 查询超时。",
+    "en": "CI query timed out."
+  },
+  "commands.coding.diff.no_unstaged": {
+    "zh": "没有未暂存的 diff。",
+    "en": "No unstaged diff."
+  },
+  "commands.coding.diff.truncated_note": {
+    "zh": "（diff 较长，已截断；完整内容请在工作机运行 `git diff`。）",
+    "en": "(The diff is long and truncated; run `git diff` on the host for the full output.)"
+  },
+  "commands.coding.init.exists": {
+    "zh": "`{path}` 已存在；为避免覆盖，未生成草稿。\n如需重新生成，请发送 `/init --force`。",
+    "en": "`{path}` already exists; no draft was generated to avoid overwriting it.\nTo regenerate, send `/init --force`."
+  },
+  "commands.coding.init.no_draft": {
+    "zh": "没有待确认的 `/init` 草稿。",
+    "en": "There is no pending `/init` draft."
+  },
+  "commands.coding.init.no_draft_confirm": {
+    "zh": "没有待确认的 `/init` 草稿；请先发送 `/init`。",
+    "en": "There is no pending `/init` draft; send `/init` first."
+  },
+  "commands.coding.init.preview": {
+    "zh": "建议写入 `{path}`\n\n```markdown\n{content}\n```\n确认写入请发送 `/init confirm`；取消请发送 `/init cancel`。",
+    "en": "Proposed write to `{path}`\n\n```markdown\n{content}\n```\nSend `/init confirm` to write it; send `/init cancel` to cancel."
+  },
+  "commands.coding.init.preview_cancelled": {
+    "zh": "已取消 `/init` 预览。",
+    "en": "Cancelled the `/init` preview."
+  },
+  "commands.coding.init.write_failed": {
+    "zh": "写入 `{path}` 失败：{error}",
+    "en": "Failed to write `{path}`: {error}"
+  },
+  "commands.coding.init.written": {
+    "zh": "已写入项目说明文件：`{path}`",
+    "en": "Wrote project instructions file: `{path}`"
+  },
+  "commands.coding.pr.command_failed": {
+    "zh": "PR 命令失败：{output}",
+    "en": "PR command failed: {output}"
+  },
+  "commands.coding.pr.gh_missing": {
+    "zh": "未找到 GitHub CLI `gh`；请在工作机安装并登录 `gh auth login`。",
+    "en": "GitHub CLI `gh` not found; install it and run `gh auth login` on the host."
+  },
+  "commands.coding.pr.host_hint": {
+    "zh": "可在工作机运行 `gh pr view` / `gh pr create`，或使用 `/pr create <title>`。",
+    "en": "You can run `gh pr view` / `gh pr create` on the host, or use `/pr create <title>`."
+  },
+  "commands.coding.pr.no_remote": {
+    "zh": "没有配置 git remote，无法执行 PR 操作。",
+    "en": "No git remote is configured; cannot perform PR operations."
+  },
+  "commands.coding.pr.no_remote_view": {
+    "zh": "没有配置 git remote，无法创建或查看 PR。",
+    "en": "No git remote is configured; cannot create or view a PR."
+  },
+  "commands.coding.pr.not_git_repo": {
+    "zh": "当前目录不是可用的 Git 仓库：{error}",
+    "en": "The current directory is not a usable Git repository: {error}"
+  },
+  "commands.coding.pr.result": {
+    "zh": "PR 结果：\n{output}",
+    "en": "PR result:\n{output}"
+  },
+  "commands.coding.pr.spawn_failed": {
+    "zh": "PR 命令启动失败：{error}",
+    "en": "Failed to start PR command: {error}"
+  },
+  "commands.coding.pr.timeout": {
+    "zh": "PR 命令超时。",
+    "en": "PR command timed out."
+  },
+  "commands.coding.pr.usage": {
+    "zh": "用法：`/pr create [title]`、`/pr view`、`/ci`",
+    "en": "Usage: `/pr create [title]`, `/pr view`, `/ci`"
+  },
+  "commands.coding.pr.usage_sub": {
+    "zh": "用法：`/pr create [title]` 或 `/pr view`",
+    "en": "Usage: `/pr create [title]` or `/pr view`"
+  },
+  "commands.coding.project.card_title": {
+    "zh": "项目上下文",
+    "en": "Project context"
+  },
+  "commands.coding.project.header": {
+    "zh": "项目上下文：`{cwd}`",
+    "en": "Project context: `{cwd}`"
+  },
+  "commands.coding.review.create_failed": {
+    "zh": "创建代码审查任务失败：{error}",
+    "en": "Failed to create code review task: {error}"
+  },
+  "commands.coding.review.git_diff_failed": {
+    "zh": "无法读取 Git 变更：{error}",
+    "en": "Cannot read Git changes: {error}"
+  },
+  "commands.coding.review.git_diff_failed_hint": {
+    "zh": "无法读取 Git 变更：{error}；请确认当前目录是 Git 仓库。",
+    "en": "Cannot read Git changes: {error}; confirm the current directory is a Git repository."
+  },
+  "commands.coding.review.no_changes": {
+    "zh": "没有可审查的代码变更。",
+    "en": "No code changes to review."
+  },
+  "commands.coding.review.no_staged_changes": {
+    "zh": "暂存区没有可审查的代码变更。",
+    "en": "No staged code changes to review."
+  },
+  "commands.coding.review.plan_failed": {
+    "zh": "审查任务规划失败：{error}",
+    "en": "Failed to plan review task: {error}"
+  },
+  "commands.coding.review.task_created": {
+    "zh": "已创建代码审查任务 `{id}`（agent={agent}）。\n用 `/task show {id}` 查看进度。",
+    "en": "Created code review task `{id}` (agent={agent}).\nUse `/task show {id}` to view progress."
+  },
+  "commands.coding.task.applied": {
+    "zh": "已应用任务 `{task_id}`（分支 `{branch}`）。",
+    "en": "Applied task `{task_id}` (branch `{branch}`)."
+  },
+  "commands.coding.task.applied_output": {
+    "zh": "已应用任务 `{task_id}`：\n{output}",
+    "en": "Applied task `{task_id}`:\n{output}"
+  },
+  "commands.coding.task.apply_failed": {
+    "zh": "应用任务 `{task_id}` 失败：{error}",
+    "en": "Failed to apply task `{task_id}`: {error}"
+  },
+  "commands.coding.task.apply_no_worktree": {
+    "zh": "任务 `{task_id}` 未使用 worktree，结果已在工作区 `{cwd}`。",
+    "en": "Task `{task_id}` did not use a worktree; the result is already in workspace `{cwd}`."
+  },
+  "commands.coding.task.apply_not_completed": {
+    "zh": "任务 `{task_id}` 尚未完成，当前状态：{status}",
+    "en": "Task `{task_id}` is not complete yet; current status: {status}"
+  },
+  "commands.coding.task.apply_submitted": {
+    "zh": "已提交应用任务 `{task_id}`。",
+    "en": "Submitted apply task `{task_id}`."
+  },
+  "commands.coding.task.apply_unavailable": {
+    "zh": "无法应用 `{task_id}`：{error}",
+    "en": "Cannot apply `{task_id}`: {error}"
+  },
+  "commands.coding.task.button_apply": {
+    "zh": "应用 {id}",
+    "en": "Apply {id}"
+  },
+  "commands.coding.task.button_cancel": {
+    "zh": "取消任务",
+    "en": "Cancel task"
+  },
+  "commands.coding.task.button_revert": {
+    "zh": "丢弃 {id}",
+    "en": "Discard {id}"
+  },
+  "commands.coding.task.cancel_requested": {
+    "zh": "已请求取消任务组 `{id}`（{count} 个子任务）。",
+    "en": "Requested cancellation of task group `{id}` ({count} subtasks)."
+  },
+  "commands.coding.task.cancelled": {
+    "zh": "已取消任务组 `{id}`（{count} 个子任务）。",
+    "en": "Cancelled task group `{id}` ({count} subtasks)."
+  },
+  "commands.coding.task.card_cwd_worktree": {
+    "zh": "cwd：`{cwd}` · worktree: {worktree}",
+    "en": "cwd: `{cwd}` · worktree: {worktree}"
+  },
+  "commands.coding.task.card_goal": {
+    "zh": "目标：{goal}",
+    "en": "Goal: {goal}"
+  },
+  "commands.coding.task.card_group": {
+    "zh": "**任务组** `{id}` · {agent}",
+    "en": "**Task group** `{id}` · {agent}"
+  },
+  "commands.coding.task.card_superseded": {
+    "zh": "已重试为：`{next}`",
+    "en": "Retried as: `{next}`"
+  },
+  "commands.coding.task.card_title_detail": {
+    "zh": "任务详情",
+    "en": "Task details"
+  },
+  "commands.coding.task.card_title_list": {
+    "zh": "后台任务",
+    "en": "Background tasks"
+  },
+  "commands.coding.task.card_title_progress": {
+    "zh": "任务进度",
+    "en": "Task progress"
+  },
+  "commands.coding.task.create_failed": {
+    "zh": "创建任务失败：{error}",
+    "en": "Failed to create task: {error}"
+  },
+  "commands.coding.task.created": {
+    "zh": "已创建任务组 `{id}`，共 {count} 个子任务（agent={agent}，worktree={worktree}）。\n用 `/task show {id}` 查看进度。",
+    "en": "Created task group `{id}` with {count} subtasks (agent={agent}, worktree={worktree}).\nUse `/task show {id}` to view progress."
+  },
+  "commands.coding.task.cwd_missing": {
+    "zh": "工作目录不存在：`{cwd}`",
+    "en": "Working directory does not exist: `{cwd}`"
+  },
+  "commands.coding.task.detail_group": {
+    "zh": "任务组 `{id}`",
+    "en": "Task group `{id}`"
+  },
+  "commands.coding.task.goal_empty": {
+    "zh": "任务目标不能为空。",
+    "en": "Task goal cannot be empty."
+  },
+  "commands.coding.task.group_already_retried": {
+    "zh": "任务组 `{id}` 已重试为 `{next}`",
+    "en": "Task group `{id}` was already retried as `{next}`"
+  },
+  "commands.coding.task.group_not_found": {
+    "zh": "任务组不存在：`{id}`",
+    "en": "Task group not found: `{id}`"
+  },
+  "commands.coding.task.group_wrong_scope": {
+    "zh": "任务组不属于当前会话。",
+    "en": "The task group does not belong to the current session."
+  },
+  "commands.coding.task.list_heading": {
+    "zh": "后台任务（{count}）",
+    "en": "Background tasks ({count})"
+  },
+  "commands.coding.task.no_tasks": {
+    "zh": "当前没有后台任务。",
+    "en": "There are no background tasks."
+  },
+  "commands.coding.task.plan_failed": {
+    "zh": "任务规划失败：{error}",
+    "en": "Task planning failed: {error}"
+  },
+  "commands.coding.task.retried": {
+    "zh": "已重新提交任务组 `{id}` 为 `{next}`。",
+    "en": "Resubmitted task group `{id}` as `{next}`."
+  },
+  "commands.coding.task.retry_failed": {
+    "zh": "重试任务失败：{error}",
+    "en": "Failed to retry task: {error}"
+  },
+  "commands.coding.task.revert_branch_failed": {
+    "zh": "已移除 worktree，但删除分支失败：{error}",
+    "en": "Removed the worktree, but deleting the branch failed: {error}"
+  },
+  "commands.coding.task.revert_no_worktree": {
+    "zh": "任务 `{task_id}` 未使用 worktree，不做自动删除。",
+    "en": "Task `{task_id}` did not use a worktree; no automatic deletion performed."
+  },
+  "commands.coding.task.revert_submitted": {
+    "zh": "已提交丢弃任务 `{task_id}`。",
+    "en": "Submitted discard task `{task_id}`."
+  },
+  "commands.coding.task.revert_unavailable": {
+    "zh": "无法丢弃 `{task_id}`：{error}",
+    "en": "Cannot discard `{task_id}`: {error}"
+  },
+  "commands.coding.task.reverted": {
+    "zh": "已丢弃任务 `{task_id}`（移除 worktree 与分支 `{branch}`）。",
+    "en": "Discarded task `{task_id}` (removed worktree and branch `{branch}`)."
+  },
+  "commands.coding.task.unknown_agent": {
+    "zh": "未知 agent：`{raw}`",
+    "en": "Unknown agent: `{raw}`"
+  },
+  "commands.coding.task.usage": {
+    "zh": "用法：`/task <目标>`（可加 `--worktree`、`--max-tasks N`、`--agent <provider>`、`--cwd <path>`）\n或 `/task list|show <id>|cancel <id>|retry <id>`",
+    "en": "Usage: `/task <goal>` (optionally `--worktree`, `--max-tasks N`, `--agent <provider>`, `--cwd <path>`)\nor `/task list|show <id>|cancel <id>|retry <id>`"
+  },
+  "commands.session.agent.binary_unavailable": {
+    "zh": "二进制不可用",
+    "en": "binary unavailable"
+  },
+  "commands.session.agent.default_effort_unavailable": {
+    "zh": "机器人默认思考强度 `{effort}` 对 {agent} 不可用，新会话将回落默认。",
+    "en": "The bot default effort `{effort}` is unavailable for {agent}; new sessions will fall back to the default."
+  },
+  "commands.session.agent.default_model_unavailable": {
+    "zh": "机器人默认模型 `{model}` 对 {agent} 不可用，新会话将回落默认。",
+    "en": "The bot default model `{model}` is unavailable for {agent}; new sessions will fall back to the default."
+  },
+  "commands.session.agent.not_enabled": {
+    "zh": "{agent} 当前不可用：agent {agent} is not enabled for this profile",
+    "en": "{agent} is unavailable: agent {agent} is not enabled for this profile"
+  },
+  "commands.session.agent.reason_unavailable": {
+    "zh": "不可用",
+    "en": "unavailable"
+  },
+  "commands.session.agent.switched": {
+    "zh": "会话 agent 已切换为 {agent}（上下文已清空，下一次运行生效）",
+    "en": "Switched session agent to {agent} (context cleared; takes effect on the next run)"
+  },
+  "commands.session.agent.unavailable": {
+    "zh": "{agent} 当前不可用：{reason}",
+    "en": "{agent} is unavailable: {reason}"
+  },
+  "commands.session.agent.unknown": {
+    "zh": "未知 agent：`{raw}`。可选：claude、codex、opencode。\n{usage}",
+    "en": "Unknown agent: `{raw}`. Available: claude, codex, opencode.\n{usage}"
+  },
+  "commands.session.clear.cleared": {
+    "zh": "已清空上下文，会话设置已保留。",
+    "en": "Cleared the context; session settings were preserved."
+  },
+  "commands.session.clear.interrupted": {
+    "zh": "已中断当前任务并清空上下文，会话设置已保留。",
+    "en": "Interrupted the current task and cleared the context; session settings were preserved."
+  },
+  "commands.session.compact.active_task": {
+    "zh": "当前有任务运行，请先 `/stop` 或等待完成后执行 `/compact`。",
+    "en": "A task is running; run `/stop` or wait for it to finish before `/compact`."
+  },
+  "commands.session.compact.completed": {
+    "zh": "{message}\n继续在当前会话发送消息即可。",
+    "en": "{message}\nKeep sending messages in this session."
+  },
+  "commands.session.compact.failed": {
+    "zh": "压缩失败：{message}",
+    "en": "Compaction failed: {message}"
+  },
+  "commands.session.compact.no_session": {
+    "zh": "当前会话还没有可压缩的 provider session；请先发送一条消息。",
+    "en": "This session has no provider session to compact yet; send a message first."
+  },
+  "commands.session.compact.unsupported": {
+    "zh": "{agent} 当前 transport 不支持 bridge 侧 `/compact`。\n可改用 `/clear` 开始新上下文；当前会话设置和目录会保留。",
+    "en": "{agent}'s current transport does not support bridge-side `/compact`.\nUse `/clear` to start a new context; current session settings and directory are preserved."
+  },
+  "commands.session.context.heading": {
+    "zh": "当前上下文",
+    "en": "Current context"
+  },
+  "commands.session.context.plan_on": {
+    "zh": "on（只读规划）",
+    "en": "on (read-only planning)"
+  },
+  "commands.session.context.provider_caps": {
+    "zh": "provider 能力: usage={usage}, session_resume={resume}, thinking={thinking}",
+    "en": "provider capabilities: usage={usage}, session_resume={resume}, thinking={thinking}"
+  },
+  "commands.session.context.recent_usage": {
+    "zh": "最近用量: {usage}",
+    "en": "Recent usage: {usage}"
+  },
+  "commands.session.context.recent_usage_none": {
+    "zh": "最近用量: 暂无数据",
+    "en": "Recent usage: no data"
+  },
+  "commands.session.context.window_unreported": {
+    "zh": "context: provider 未上报窗口用量（可用 `/usage` 查看最近运行用量）",
+    "en": "context: provider did not report window usage (use `/usage` to see recent run usage)"
+  },
+  "commands.session.effort.current": {
+    "zh": "当前思考强度: {current}\n可选: {options}\n用 `/effort <强度|default>` 修改。",
+    "en": "Current effort: {current}\nAvailable: {options}\nUse `/effort <effort|default>` to change."
+  },
+  "commands.session.effort.invalid": {
+    "zh": "无法修改思考强度：{error}",
+    "en": "Cannot change effort: {error}"
+  },
+  "commands.session.effort.updated": {
+    "zh": "会话思考强度已更新为 `{label}`（下一次运行生效，未中断当前任务）",
+    "en": "Session effort updated to `{label}` (takes effect on the next run; current task not interrupted)"
+  },
+  "commands.session.export.failed": {
+    "zh": "导出失败：{message}",
+    "en": "Export failed: {message}"
+  },
+  "commands.session.export.file_sent": {
+    "zh": "会话导出已生成并作为 `{filename}` 发送（{bytes} bytes）。",
+    "en": "Session export generated and sent as `{filename}` ({bytes} bytes)."
+  },
+  "commands.session.export.html_send_failed": {
+    "zh": "HTML 已生成于 `{path}`，但发送文件失败：{error}",
+    "en": "HTML was generated at `{path}`, but sending the file failed: {error}"
+  },
+  "commands.session.export.html_sent": {
+    "zh": "已导出 HTML 会话：`{path}`",
+    "en": "Exported HTML session: `{path}`"
+  },
+  "commands.session.export.html_unsupported": {
+    "zh": "{agent} 当前 transport 不支持 bridge 侧 HTML 导出；可改用 `/export markdown` 或 `/export json`。",
+    "en": "{agent}'s current transport does not support bridge-side HTML export; use `/export markdown` or `/export json` instead."
+  },
+  "commands.session.export.no_events": {
+    "zh": "当前 scope 没有可导出的持久化会话事件。",
+    "en": "The current scope has no persisted session events to export."
+  },
+  "commands.session.export.no_path": {
+    "zh": "provider 导出完成，但没有返回文件路径。",
+    "en": "The provider finished exporting but did not return a file path."
+  },
+  "commands.session.export.no_session_html": {
+    "zh": "当前会话没有 provider session，无法导出 HTML。",
+    "en": "This session has no provider session; cannot export HTML."
+  },
+  "commands.session.export.read_failed": {
+    "zh": "无法读取导出文件 `{path}`：{error}",
+    "en": "Cannot read exported file `{path}`: {error}"
+  },
+  "commands.session.export.send_failed_fallback": {
+    "zh": "导出内容较长且文件发送失败：{error}\n\n{body}",
+    "en": "The export is long and sending the file failed: {error}\n\n{body}"
+  },
+  "commands.session.export.usage": {
+    "zh": "用法：`/export [markdown|json|html]`",
+    "en": "Usage: `/export [markdown|json|html]`"
+  },
+  "commands.session.follow_default": {
+    "zh": "跟随默认",
+    "en": "Follow default"
+  },
+  "commands.session.fork.active_task": {
+    "zh": "当前有任务运行，请先 `/stop` 或等待完成后再 `/fork`。",
+    "en": "A task is running; run `/stop` or wait for it to finish before `/fork`."
+  },
+  "commands.session.fork.failed": {
+    "zh": "fork 失败：{message}",
+    "en": "Fork failed: {message}"
+  },
+  "commands.session.fork.forked": {
+    "zh": "已 fork 会话并切换当前 scope 到新分支：`{session_id}`\n原会话仍保留在 provider 历史中。",
+    "en": "Forked the session and switched the current scope to the new branch: `{session_id}`\nThe original session remains in the provider history."
+  },
+  "commands.session.fork.no_new_session": {
+    "zh": "provider 返回了 fork 结果，但没有新的 session id。",
+    "en": "The provider returned a fork result but no new session id."
+  },
+  "commands.session.fork.no_session": {
+    "zh": "当前会话还没有 native session，无法 fork。",
+    "en": "This session has no native session yet; cannot fork."
+  },
+  "commands.session.fork.switch_failed": {
+    "zh": "fork 已创建，但切换会话失败：{error}",
+    "en": "Fork created, but switching the session failed: {error}"
+  },
+  "commands.session.fork.unsupported": {
+    "zh": "{agent} 当前 transport 不支持 bridge 侧 `/fork`；不会改动当前会话。",
+    "en": "{agent}'s current transport does not support bridge-side `/fork`; the current session will not be changed."
+  },
+  "commands.session.model.current": {
+    "zh": "当前模型: {model}\n可选: {options}\n用 `/model <模型|default>` 修改。",
+    "en": "Current model: {model}\nAvailable: {options}\nUse `/model <model|default>` to change."
+  },
+  "commands.session.model.invalid": {
+    "zh": "无法修改模型：{error}",
+    "en": "Cannot change model: {error}"
+  },
+  "commands.session.model.updated": {
+    "zh": "会话模型已更新为 `{label}`（下一次运行生效，未中断当前任务）",
+    "en": "Session model updated to `{label}` (takes effect on the next run; current task not interrupted)"
+  },
+  "commands.session.new.action_invalid": {
+    "zh": "操作已失效，请重新发起。",
+    "en": "This action has expired; please start again."
+  },
+  "commands.session.new.agent_not_enabled": {
+    "zh": "{name} (`{binary}`) 未在当前 Profile 启用；请在 `agents.enabled` / `agents.providers` 中启用。",
+    "en": "{name} (`{binary}`) is not enabled in the current profile; enable it in `agents.enabled` / `agents.providers`."
+  },
+  "commands.session.new.agent_selected": {
+    "zh": "已选择 {agent}。",
+    "en": "Selected {agent}."
+  },
+  "commands.session.new.agent_unavailable": {
+    "zh": "{agent} 当前不可用",
+    "en": "{agent} is unavailable"
+  },
+  "commands.session.new.already_created": {
+    "zh": "已创建，请勿重复操作。",
+    "en": "Already created; do not repeat this action."
+  },
+  "commands.session.new.back_done": {
+    "zh": "已返回上一步。",
+    "en": "Returned to the previous step."
+  },
+  "commands.session.new.cancelled": {
+    "zh": "已取消创建会话。",
+    "en": "Session creation cancelled."
+  },
+  "commands.session.new.cancelled_detail": {
+    "zh": "未创建任何会话，也未写入设置。",
+    "en": "No session was created and no settings were written."
+  },
+  "commands.session.new.chat_alias_note": {
+    "zh": "提示：`/new chat` 已迁移为 `/new`（保留兼容别名），后续请直接使用 `/new`。",
+    "en": "Note: `/new chat` has been migrated to `/new` (kept as a compatible alias); use `/new` going forward."
+  },
+  "commands.session.new.chat_id_empty": {
+    "zh": "飞书返回的 chat_id 为空，无法写入会话设置",
+    "en": "Feishu returned an empty chat_id; cannot save session settings"
+  },
+  "commands.session.new.committed_blocked": {
+    "zh": "群聊已创建，请勿重复创建或修改；会话设置保存失败，请检查错误信息。",
+    "en": "The group chat was created; do not create or modify it again. Saving session settings failed; check the error message."
+  },
+  "commands.session.new.committed_followup": {
+    "zh": "群聊已创建，请勿重复创建；可在该群使用 /session 手动配置或检查存储权限后修复。",
+    "en": "The group chat was created; do not create it again. Use /session in that group to configure manually, or fix storage permissions and repair it."
+  },
+  "commands.session.new.control_char_value": {
+    "zh": "参数 `{flag}` 的值包含控制字符。\n{usage}",
+    "en": "The value of `{flag}` contains control characters.\n{usage}"
+  },
+  "commands.session.new.create_failed": {
+    "zh": "创建会话失败：{error}",
+    "en": "Failed to create session: {error}"
+  },
+  "commands.session.new.created": {
+    "zh": "会话已创建。",
+    "en": "Session created."
+  },
+  "commands.session.new.created_cannot_cancel": {
+    "zh": "会话已创建，无法取消。",
+    "en": "The session was already created; cannot cancel."
+  },
+  "commands.session.new.created_reply": {
+    "zh": "已创建新会话「{group}」（群 ID：{chat_id}）\n项目：{project}\nAgent：{agent}\n模型：{model}\n思考强度：{effort}",
+    "en": "Created new session \"{group}\" (group ID: {chat_id})\nProject: {project}\nAgent: {agent}\nModel: {model}\nEffort: {effort}"
+  },
+  "commands.session.new.creating": {
+    "zh": "正在创建会话，请稍候。",
+    "en": "Creating the session, please wait."
+  },
+  "commands.session.new.currently_unavailable": {
+    "zh": "当前不可用",
+    "en": "Currently unavailable"
+  },
+  "commands.session.new.default_cwd_unavailable": {
+    "zh": "默认工作目录不可用：`{cwd}`",
+    "en": "Default working directory is unavailable: `{cwd}`"
+  },
+  "commands.session.new.default_group_name": {
+    "zh": "新会话",
+    "en": "New session"
+  },
+  "commands.session.new.duplicate_flag": {
+    "zh": "参数 `{flag}` 不能重复指定。\n{usage}",
+    "en": "Option `{flag}` cannot be specified more than once.\n{usage}"
+  },
+  "commands.session.new.effort_selected": {
+    "zh": "已选择思考强度。",
+    "en": "Effort selected."
+  },
+  "commands.session.new.effort_unsupported": {
+    "zh": "{agent} 不支持思考强度 `{effort}`。",
+    "en": "{agent} does not support effort `{effort}`."
+  },
+  "commands.session.new.empty_value": {
+    "zh": "参数 `{flag}` 的值不能为空。\n{usage}",
+    "en": "The value of `{flag}` cannot be empty.\n{usage}"
+  },
+  "commands.session.new.failed_reply": {
+    "zh": "创建会话失败：{error}",
+    "en": "Failed to create session: {error}"
+  },
+  "commands.session.new.group_name_control": {
+    "zh": "群名不能包含控制字符或换行。",
+    "en": "Group name cannot contain control characters or newlines."
+  },
+  "commands.session.new.group_name_empty": {
+    "zh": "群名不能为空。",
+    "en": "Group name cannot be empty."
+  },
+  "commands.session.new.group_name_too_long": {
+    "zh": "群名过长（最多 {max} 个字符）。",
+    "en": "Group name is too long (at most {max} characters)."
+  },
+  "commands.session.new.label_project_record": {
+    "zh": "项目记录",
+    "en": "project record"
+  },
+  "commands.session.new.label_scope_settings": {
+    "zh": "会话设置",
+    "en": "session settings"
+  },
+  "commands.session.new.label_workspace": {
+    "zh": "工作目录",
+    "en": "working directory"
+  },
+  "commands.session.new.list_separator": {
+    "zh": "、",
+    "en": ", "
+  },
+  "commands.session.new.missing_context_wizard": {
+    "zh": "无法确定会话发起人或来源会话，不能打开创建向导。",
+    "en": "Cannot determine the session initiator or source session; cannot open the creation wizard."
+  },
+  "commands.session.new.missing_operator_create": {
+    "zh": "无法确定会话发起人，无法创建群聊。",
+    "en": "Cannot determine the session initiator; cannot create the group chat."
+  },
+  "commands.session.new.missing_operator_provision": {
+    "zh": "无法确定会话发起人 open_id，无法创建群聊。",
+    "en": "Cannot determine the session initiator open_id; cannot create the group chat."
+  },
+  "commands.session.new.missing_source_scope": {
+    "zh": "无法确定来源会话。",
+    "en": "Cannot determine the source session."
+  },
+  "commands.session.new.missing_value": {
+    "zh": "参数 `{flag}` 缺少值。\n{usage}",
+    "en": "Option `{flag}` is missing a value.\n{usage}"
+  },
+  "commands.session.new.model_selected": {
+    "zh": "已选择模型。",
+    "en": "Model selected."
+  },
+  "commands.session.new.model_unsupported": {
+    "zh": "{agent} 不支持模型 `{model}`。",
+    "en": "{agent} does not support model `{model}`."
+  },
+  "commands.session.new.multiple_names": {
+    "zh": "只能指定一个会话名称（多余参数：`{token}`）。\n{usage}",
+    "en": "Only one session name can be specified (extra argument: `{token}`).\n{usage}"
+  },
+  "commands.session.new.not_selected": {
+    "zh": "未选择",
+    "en": "Not selected"
+  },
+  "commands.session.new.note_suffix": {
+    "zh": "{notes}。",
+    "en": "{notes}."
+  },
+  "commands.session.new.only_operator": {
+    "zh": "只有发起本次会话创建的用户可以操作。",
+    "en": "Only the user who started this session creation can perform this action."
+  },
+  "commands.session.new.persistence_failure": {
+    "zh": "群聊「{group}」已创建（群 ID：{chat_id}），但保存会话设置失败：{detail}。已保存：{saved}；未保存：{not_saved}。",
+    "en": "Group chat \"{group}\" was created (group ID: {chat_id}), but saving session settings failed: {detail}. Saved: {saved}; not saved: {not_saved}."
+  },
+  "commands.session.new.project_entry_unavailable": {
+    "zh": "项目 `{name}` 的路径不可用：{error}",
+    "en": "The path for project `{name}` is unavailable: {error}"
+  },
+  "commands.session.new.project_name_conflict_skipped": {
+    "zh": "项目名「{name}」已被其他路径占用，未保存项目记录",
+    "en": "Project name \"{name}\" is already used by another path; project record not saved"
+  },
+  "commands.session.new.project_name_invalid": {
+    "zh": "项目名无效：{error}",
+    "en": "Invalid project name: {error}"
+  },
+  "commands.session.new.project_name_taken": {
+    "zh": "项目名 `{candidate}` 已被其他路径占用，请换一个名称。",
+    "en": "Project name `{candidate}` is already used by another path; choose another name."
+  },
+  "commands.session.new.project_path_empty": {
+    "zh": "项目路径不能为空。",
+    "en": "Project path cannot be empty."
+  },
+  "commands.session.new.project_path_invalid": {
+    "zh": "项目路径无效：{error}",
+    "en": "Invalid project path: {error}"
+  },
+  "commands.session.new.project_path_invalid_usage": {
+    "zh": "项目路径无效：请使用绝对路径或 `~/子路径`（`{input}`）。",
+    "en": "Invalid project path: use an absolute path or `~/subpath` (`{input}`)."
+  },
+  "commands.session.new.project_selected": {
+    "zh": "已选择项目「{project}」。",
+    "en": "Selected project \"{project}\"."
+  },
+  "commands.session.new.rollback_prefix": {
+    "zh": "回滚：{notes}。",
+    "en": "Rollback: {notes}."
+  },
+  "commands.session.new.rollback_project_record": {
+    "zh": "项目记录已回滚",
+    "en": "Project record rolled back"
+  },
+  "commands.session.new.rollback_project_record_failed": {
+    "zh": "项目记录回滚失败：{error}",
+    "en": "Failed to roll back project record: {error}"
+  },
+  "commands.session.new.rollback_scope_settings": {
+    "zh": "会话设置已回滚",
+    "en": "Session settings rolled back"
+  },
+  "commands.session.new.rollback_scope_settings_failed": {
+    "zh": "会话设置回滚失败：{error}",
+    "en": "Failed to roll back session settings: {error}"
+  },
+  "commands.session.new.select_model_effort": {
+    "zh": "请选择模型与思考强度。",
+    "en": "Select a model and effort."
+  },
+  "commands.session.new.select_project_required": {
+    "zh": "请选择项目或填写项目路径。",
+    "en": "Select a project or enter a project path."
+  },
+  "commands.session.new.semicolon_separator": {
+    "zh": "；",
+    "en": "; "
+  },
+  "commands.session.new.send_card_failed": {
+    "zh": "发送创建向导卡片失败：{error}",
+    "en": "Failed to send the creation wizard card: {error}"
+  },
+  "commands.session.new.session_created_no_repeat": {
+    "zh": "会话已创建，请勿重复操作。",
+    "en": "The session was already created; do not repeat this action."
+  },
+  "commands.session.new.summary": {
+    "zh": "**摘要**\n- 群名：{group_name}\n- 项目：{project_label}\n- 工作目录：`{cwd_text}`\n- Agent：{agent}\n- 模型：{model_label}\n- 思考强度：{effort_label}",
+    "en": "**Summary**\n- Group name: {group_name}\n- Project: {project_label}\n- Working directory: `{cwd_text}`\n- Agent: {agent}\n- Model: {model_label}\n- Effort: {effort_label}"
+  },
+  "commands.session.new.unclosed_quote": {
+    "zh": "参数中的引号（`{active}`）未闭合。\n{usage}",
+    "en": "Unclosed quote (`{active}`) in arguments.\n{usage}"
+  },
+  "commands.session.new.unknown": {
+    "zh": "未知",
+    "en": "Unknown"
+  },
+  "commands.session.new.unknown_agent": {
+    "zh": "未知的 agent `{other}`；可选：claude、codex、opencode、pi、omp。\n{usage}",
+    "en": "Unknown agent `{other}`; available: claude, codex, opencode, pi, omp.\n{usage}"
+  },
+  "commands.session.new.unknown_flag": {
+    "zh": "未知参数 `{flag}`。\n{usage}",
+    "en": "Unknown option `{flag}`.\n{usage}"
+  },
+  "commands.session.new.usage": {
+    "zh": "用法：/new [群名] [--project <项目名|路径>] [--agent <claude|codex|opencode>] [--model <模型>] [--effort <思考强度>]",
+    "en": "Usage: /new [name] [--project <project-name|path>] [--agent <claude|codex|opencode>] [--model <model>] [--effort <effort>]"
+  },
+  "commands.session.new.wizard_expired": {
+    "zh": "该向导已失效，请重新发送 /new 打开创建向导。",
+    "en": "This wizard has expired; send /new again to open a new creation wizard."
+  },
+  "commands.session.new.write_project_record_failed": {
+    "zh": "写入项目记录失败：{error}",
+    "en": "Failed to write project record: {error}"
+  },
+  "commands.session.new.write_scope_settings_failed": {
+    "zh": "写入会话设置失败：{error}",
+    "en": "Failed to write session settings: {error}"
+  },
+  "commands.session.new.write_workspace_failed": {
+    "zh": "写入工作目录失败：{error}",
+    "en": "Failed to write working directory: {error}"
+  },
+  "commands.session.none": {
+    "zh": "无",
+    "en": "None"
+  },
+  "commands.session.notice": {
+    "zh": "提示：{notice}",
+    "en": "Note: {notice}"
+  },
+  "commands.session.plan.disabled": {
+    "zh": "已关闭 Plan mode。",
+    "en": "Plan mode disabled."
+  },
+  "commands.session.plan.enabled": {
+    "zh": "已开启 Plan mode（只读规划，下一轮运行生效）。",
+    "en": "Plan mode enabled (read-only planning, effective next run)."
+  },
+  "commands.session.plan.status": {
+    "zh": "Plan mode: {enabled}\n用法：`/plan on`（只读规划，下一轮生效）、`/plan off`。\n规划模式会限制工具为只读并向 agent 注入规划指令；进程重启后自动关闭。",
+    "en": "Plan mode: {enabled}\nUsage: `/plan on` (read-only planning, effective next turn), `/plan off`.\nPlan mode restricts tools to read-only and injects planning instructions into the agent; it turns off automatically after a process restart."
+  },
+  "commands.session.plan.usage": {
+    "zh": "用法：`/plan [show|on|off]`",
+    "en": "Usage: `/plan [show|on|off]`"
+  },
+  "commands.session.project.custom_path": {
+    "zh": "自定义路径",
+    "en": "Custom path"
+  },
+  "commands.session.project.path_unavailable": {
+    "zh": "项目 `{name}` 路径不可用：{error}",
+    "en": "Path for project `{name}` is unavailable: {error}"
+  },
+  "commands.session.project.reset_failed": {
+    "zh": "\nsession 重置失败：{err}",
+    "en": "\nFailed to reset session: {err}"
+  },
+  "commands.session.project.switched": {
+    "zh": "会话项目已切换：{project} ({cwd})\n（上下文已清空）",
+    "en": "Switched session project: {project} ({cwd})\n(context cleared)"
+  },
+  "commands.session.reset_failed": {
+    "zh": "重置失败：{err}",
+    "en": "Reset failed: {err}"
+  },
+  "commands.session.resume.button_next_page": {
+    "zh": "下一页",
+    "en": "Next page"
+  },
+  "commands.session.resume.button_prev_page": {
+    "zh": "上一页",
+    "en": "Previous page"
+  },
+  "commands.session.resume.button_restore": {
+    "zh": "恢复 {id}",
+    "en": "Restore {id}"
+  },
+  "commands.session.resume.button_restore_short": {
+    "zh": "恢复 {id}…",
+    "en": "Restore {id}…"
+  },
+  "commands.session.resume.card_title": {
+    "zh": "历史会话",
+    "en": "Session history"
+  },
+  "commands.session.resume.current_agent": {
+    "zh": "当前 agent：{agent}",
+    "en": "Current agent: {agent}"
+  },
+  "commands.session.resume.current_cwd": {
+    "zh": "当前 cwd：`{cwd}`",
+    "en": "Current cwd: `{cwd}`"
+  },
+  "commands.session.resume.current_session": {
+    "zh": "当前 session：{current}",
+    "en": "Current session: {current}"
+  },
+  "commands.session.resume.cwd_unavailable": {
+    "zh": "工作目录不可用：{err}",
+    "en": "Working directory is unavailable: {err}"
+  },
+  "commands.session.resume.heading": {
+    "zh": "历史会话",
+    "en": "Session history"
+  },
+  "commands.session.resume.history_failed": {
+    "zh": "无法列出历史会话：{err}",
+    "en": "Cannot list session history: {err}"
+  },
+  "commands.session.resume.history_unsupported": {
+    "zh": "当前 provider 不支持原生历史列表：{err}",
+    "en": "The current provider does not support native session history: {err}"
+  },
+  "commands.session.resume.invalid_id": {
+    "zh": "无效的 session id：`{id}`",
+    "en": "Invalid session id: `{id}`"
+  },
+  "commands.session.resume.local_no_match": {
+    "zh": "本地已保存会话目录：没有匹配项。",
+    "en": "Local saved session catalog: no matches."
+  },
+  "commands.session.resume.local_summary": {
+    "zh": "本地已保存会话目录：{local_total} 个（已与历史列表合并去重）",
+    "en": "Local saved session catalog: {local_total} (merged and deduplicated with history)"
+  },
+  "commands.session.resume.no_more": {
+    "zh": "没有更多会话。",
+    "en": "No more sessions."
+  },
+  "commands.session.resume.no_recent": {
+    "zh": "没有找到该工作目录下的最近会话。",
+    "en": "No recent sessions found for this working directory."
+  },
+  "commands.session.resume.none_current": {
+    "zh": "(无)",
+    "en": "(none)"
+  },
+  "commands.session.resume.page_footer": {
+    "zh": "第 {page}/{total_pages} 页；用 `/resume page {next_page}` 翻页，或点击按钮恢复会话。",
+    "en": "Page {page}/{total_pages}; use `/resume page {next_page}` to paginate, or click a button to restore a session."
+  },
+  "commands.session.resume.page_loaded": {
+    "zh": "已加载第 {page} 页",
+    "en": "Loaded page {page}"
+  },
+  "commands.session.resume.recent": {
+    "zh": "最近 {count} 个会话（第 {page} 页）：",
+    "en": "Recent {count} sessions (page {page}):"
+  },
+  "commands.session.resume.restored": {
+    "zh": "已恢复会话 `{session_id}`",
+    "en": "Restored session `{session_id}`"
+  },
+  "commands.session.resume.restored_card": {
+    "zh": "已恢复会话\n\n会话：`{session_id}`\nAgent：{agent}\n目录：`{cwd}`\n\n请继续发送下一条消息。",
+    "en": "Session restored\n\nSession: `{session_id}`\nAgent: {agent}\nDirectory: `{cwd}`\n\nContinue by sending the next message."
+  },
+  "commands.session.resume.save_failed": {
+    "zh": "保存会话失败：{err}",
+    "en": "Failed to save session: {err}"
+  },
+  "commands.session.resume.search": {
+    "zh": "搜索：`{query}`",
+    "en": "Search: `{query}`"
+  },
+  "commands.session.resume.time_unknown": {
+    "zh": "时间未知",
+    "en": "Unknown time"
+  },
+  "commands.session.resume.untitled": {
+    "zh": "(无标题)",
+    "en": "(untitled)"
+  },
+  "commands.session.resume.use_usage": {
+    "zh": "用法：`/resume use <session-id>`",
+    "en": "Usage: `/resume use <session-id>`"
+  },
+  "commands.session.show.bot_defaults": {
+    "zh": "机器人默认: agent {agent} / model {model} / effort {effort}",
+    "en": "Bot defaults: agent {agent} / model {model} / effort {effort}"
+  },
+  "commands.session.show.context": {
+    "zh": "上下文: {context}",
+    "en": "Context: {context}"
+  },
+  "commands.session.show.effort_options": {
+    "zh": "effort 可选: {options}",
+    "en": "effort options: {options}"
+  },
+  "commands.session.show.enabled_agents": {
+    "zh": "可用 agents: {agents}",
+    "en": "Available agents: {agents}"
+  },
+  "commands.session.show.heading": {
+    "zh": "当前会话设置",
+    "en": "Current session settings"
+  },
+  "commands.session.show.model_options": {
+    "zh": "model 可选: {options}",
+    "en": "model options: {options}"
+  },
+  "commands.session.show.project": {
+    "zh": "项目: {project}",
+    "en": "Project: {project}"
+  },
+  "commands.session.show.unset_project": {
+    "zh": "(未设置)",
+    "en": "(not set)"
+  },
+  "commands.session.timeout.cleared": {
+    "zh": "已清除 session 覆盖,回退到全局({global_text})。",
+    "en": "Cleared the session override; using the global value ({global_text})."
+  },
+  "commands.session.timeout.disabled_global": {
+    "zh": "未启用",
+    "en": "Disabled"
+  },
+  "commands.session.timeout.minutes": {
+    "zh": "{minutes} 分钟",
+    "en": "{minutes} min"
+  },
+  "commands.session.timeout.not_set": {
+    "zh": "当前 session 本来就没设过覆盖,跟随全局({global_text})。",
+    "en": "This session has no override; using the global value ({global_text})."
+  },
+  "commands.session.timeout.off_current": {
+    "zh": "已关闭（当前 session）",
+    "en": "Disabled (current session)"
+  },
+  "commands.session.timeout.save_failed": {
+    "zh": "保存 timeout 失败：{err}",
+    "en": "Failed to save timeout: {err}"
+  },
+  "commands.session.timeout.set_minutes": {
+    "zh": "当前 session 探活已设为 {n} 分钟。",
+    "en": "Current session keepalive set to {n} min."
+  },
+  "commands.session.timeout.show_effective": {
+    "zh": "当前 session{label} 探活:{effective}\n全局默认:{global_text}{usage}",
+    "en": "Current session{label} keepalive: {effective}\nGlobal default: {global_text}{usage}"
+  },
+  "commands.session.timeout.show_follow_global": {
+    "zh": "当前 session{label} 探活:跟随全局({global_text}){usage}",
+    "en": "Current session{label} keepalive: follow global ({global_text}){usage}"
+  },
+  "commands.session.timeout.targeted_admin_only": {
+    "zh": "指定 scope 设置 timeout 仅管理员可用。",
+    "en": "Only admins can set a timeout for a specific scope."
+  },
+  "commands.session.timeout.turned_off": {
+    "zh": "已关闭当前 session 的探活。",
+    "en": "Disabled keepalive for the current session."
+  },
+  "commands.session.timeout.usage": {
+    "zh": "用法:`/timeout <1-120>` / `/timeout off` / `/timeout default`",
+    "en": "Usage: `/timeout <1-120>` / `/timeout off` / `/timeout default`"
+  },
+  "commands.session.undo.active_task": {
+    "zh": "当前有任务运行，请先 `/stop` 或等待完成后再 `/undo`。",
+    "en": "A task is running; run `/stop` or wait for it to finish before `/undo`."
+  },
+  "commands.session.undo.failed": {
+    "zh": "撤销失败：{error}",
+    "en": "Undo failed: {error}"
+  },
+  "commands.session.undo.unsupported": {
+    "zh": "{agent} 当前 transport 没有可验证的文件撤销协议；为避免误删/误改，未执行任何回滚。\n请先用 `/diff` 检查变更，再用 `git diff` / `git restore` 处理。",
+    "en": "{agent}'s current transport has no verifiable file undo protocol; no rollback was performed to avoid accidental deletion or modification.\nCheck changes with `/diff` first, then handle them with `git diff` / `git restore`."
+  },
+  "commands.session.usage": {
+    "zh": "用法：`/session [show|project <名称|路径>|agent <claude|codex|opencode|pi|omp>|model <模型|default>|effort <思考强度|default>]`",
+    "en": "Usage: `/session [show|project <name|path>|agent <claude|codex|opencode|pi|omp>|model <model|default>|effort <effort|default>]`"
+  },
+  "commands.session.usage.latest": {
+    "zh": "最近一次运行用量\n{usage}\n总 token: {total}",
+    "en": "Latest run usage\n{usage}\nTotal tokens: {total}"
+  },
+  "commands.session.usage.no_data": {
+    "zh": "当前会话暂无用量数据。provider 可能尚未报告 usage，或本会话还没有完成一次运行。",
+    "en": "No usage data for this session yet. The provider may not have reported usage, or this session has not completed a run."
+  },
+  "commands.session.usage_line.cached": {
+    "zh": "缓存 {value}",
+    "en": "cached {value}"
+  },
+  "commands.session.usage_line.cost": {
+    "zh": "费用 ${value}",
+    "en": "cost ${value}"
+  },
+  "commands.session.usage_line.input": {
+    "zh": "输入 {value}",
+    "en": "input {value}"
+  },
+  "commands.session.usage_line.output": {
+    "zh": "输出 {value}",
+    "en": "output {value}"
+  },
+  "commands.session.usage_line.reasoning": {
+    "zh": "推理 {value}",
+    "en": "reasoning {value}"
+  },
+  "commands.session.compact.completed_tokens": {
+    "zh": "已压缩上下文：{before} → {after} tokens（估算）",
+    "en": "Context compacted: {before} -> {after} tokens (estimated)"
+  },
+  "commands.session.compact.completed_simple": {
+    "zh": "已压缩上下文",
+    "en": "Context compacted"
+  }
+}

@@ -30,6 +30,7 @@ impl AgentDriver for StubDriver {
     ) -> Result<AgentCapabilities, AgentError> {
         Ok(larkline_kernel::domain::static_capabilities(
             larkline_kernel::config::AgentKind::Claude,
+            larkline_i18n::Localizer::default(),
         ))
     }
 
@@ -341,6 +342,7 @@ async fn provider_snapshots_cache_tracks_runtime_and_version() {
         session_id: "s".into(),
         workspace_id: "w".into(),
         cwd: std::env::temp_dir(),
+        display_locale: larkline_i18n::DisplayLocale::default(),
     };
     let snapshot = manager
         .refresh_provider_snapshot(&id_a, &context)
@@ -407,6 +409,7 @@ async fn exit_invalidates_cached_snapshot() {
         session_id: "s".into(),
         workspace_id: "w".into(),
         cwd: std::env::temp_dir(),
+        display_locale: larkline_i18n::DisplayLocale::default(),
     };
     manager
         .refresh_provider_snapshot(&id, &context)

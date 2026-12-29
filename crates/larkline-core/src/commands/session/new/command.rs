@@ -1,29 +1,32 @@
 use std::sync::Arc;
 
+use larkline_i18n::Localizer;
 use larkline_kernel::domain::message::InboundMessage;
 
 use crate::chat::{CoreRuntime, scope_key};
 use crate::commands::{CommandEffect, CommandOutcome};
 
-use super::{NewSessionRequest, new_session_context_from_message, parse_new_session_args};
+use super::{
+    NewSessionRequest, new_session_context_from_message, parse_new_session_args_localized,
+};
 
-/// Migration hint for the legacy `/new chat` compatibility alias.
-const NEW_CHAT_ALIAS_NOTE: &str =
-    "提示：`/new chat` 已迁移为 `/new`（保留兼容别名），后续请直接使用 `/new`。";
+/// Locale key for the legacy `/new chat` compatibility alias hint.
+const NEW_CHAT_ALIAS_NOTE_KEY: &str = "commands.session.new.chat_alias_note";
 
-fn with_new_chat_note(reply: impl Into<String>, aliased: bool) -> String {
+fn with_new_chat_note(reply: impl Into<String>, aliased: bool, locale: Localizer) -> String {
     let reply = reply.into();
     if !aliased {
         return reply;
     }
+    let note = locale.t(NEW_CHAT_ALIAS_NOTE_KEY, &[]);
     if reply.is_empty() {
-        NEW_CHAT_ALIAS_NOTE.to_string()
+        note
     } else {
-        format!("{reply}\n{NEW_CHAT_ALIAS_NOTE}")
+        format!("{reply}\n{note}")
     }
 }
 
-/// `/new [群名] [--project ...] [--agent ...] [--model ...] [--effort ...]`.
+/// `/new [name] [--project ...] [--agent ...] [--model ...] [--effort ...]`.
 ///
 /// With no arguments this opens the Task 6 two-step wizard card (the wizard
 /// sends the card itself, so the command outcome is silent). With arguments
@@ -36,37 +39,38 @@ pub(crate) async fn handle_new_session_command(
     message: &InboundMessage,
     args: &str,
 ) -> CommandOutcome {
+    let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     let aliased = new_chat_alias_args(args).is_some();
     let rewritten = new_chat_alias_args(args).unwrap_or(args.trim());
-    let scope = scope_key(message);
     if rewritten.trim().is_empty() {
         let context = new_session_context_from_message(message);
         return match bridge.open_new_session_wizard(context).await {
             Ok(opened) => CommandOutcome::applied(
-                with_new_chat_note("", aliased),
+                with_new_chat_note("", aliased, locale),
                 CommandEffect::SessionWizardOpened {
                     scope,
                     request_id: opened.request_id,
                 },
             ),
-            Err(error) => CommandOutcome::reply(with_new_chat_note(error, aliased)),
+            Err(error) => CommandOutcome::reply(with_new_chat_note(error, aliased, locale)),
         };
     }
-    let parsed = match parse_new_session_args(rewritten) {
+    let parsed = match parse_new_session_args_localized(rewritten, locale) {
         Ok(parsed) => parsed,
-        Err(error) => return CommandOutcome::reply(with_new_chat_note(error, aliased)),
+        Err(error) => return CommandOutcome::reply(with_new_chat_note(error, aliased, locale)),
     };
     let context = new_session_context_from_message(message);
     let request = NewSessionRequest::from_context(&context).with_args(parsed);
     match bridge.create_new_session(request).await {
         Ok(created) => CommandOutcome::applied(
-            with_new_chat_note("", aliased),
+            with_new_chat_note("", aliased, locale),
             CommandEffect::SessionCreated {
                 scope,
                 chat_id: created.chat_id,
             },
         ),
-        Err(error) => CommandOutcome::reply(with_new_chat_note(error, aliased)),
+        Err(error) => CommandOutcome::reply(with_new_chat_note(error, aliased, locale)),
     }
 }
 

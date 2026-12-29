@@ -117,7 +117,7 @@ impl OmpNativeConfig {
     }
 
     pub fn capabilities_snapshot(&self) -> AgentCapabilities {
-        omp_capabilities()
+        omp_capabilities(larkline_i18n::Localizer::default())
     }
 }
 
@@ -126,8 +126,9 @@ impl OmpNativeConfig {
 /// OMP is an independent, experimental native provider. Capabilities that
 /// require a confirmed protocol contract stay disabled or unknown rather
 /// than claiming ACP/Pi parity.
-pub fn omp_capabilities() -> AgentCapabilities {
-    let mut caps = larkline_kernel::domain::capabilities::static_capabilities(AgentKind::Omp);
+pub fn omp_capabilities(locale: larkline_i18n::Localizer) -> AgentCapabilities {
+    let mut caps =
+        larkline_kernel::domain::capabilities::static_capabilities(AgentKind::Omp, locale);
     caps.available = true;
     caps.unavailable_reason = None;
     caps.streaming = true;
@@ -664,7 +665,7 @@ impl OmpEventParser {
             ),
             resource,
             command,
-            options: parse_permission_options(payload, outer),
+            options: parse_permission_options(payload, outer, context.localizer()),
             expires_at: None,
         }
     }
@@ -1000,7 +1001,11 @@ fn classify_permission_option(
     }
 }
 
-fn parse_permission_options(payload: &Value, outer: &Value) -> Vec<PermissionOption> {
+fn parse_permission_options(
+    payload: &Value,
+    outer: &Value,
+    locale: larkline_i18n::Localizer,
+) -> Vec<PermissionOption> {
     let options = payload
         .get("options")
         .or_else(|| payload.get("permission_options"))
@@ -1057,21 +1062,21 @@ fn parse_permission_options(payload: &Value, outer: &Value) -> Vec<PermissionOpt
     vec![
         PermissionOption {
             id: "allow_once".into(),
-            label: "允许一次".into(),
+            label: locale.t("agent.permission.allow_once", &[]),
             kind: PermissionOptionKind::AllowOnce,
             provider_option_id: Some("allow_once".into()),
             description: None,
         },
         PermissionOption {
             id: "allow_always".into(),
-            label: "本会话始终允许".into(),
+            label: locale.t("agent.permission.allow_always", &[]),
             kind: PermissionOptionKind::AllowAlways,
             provider_option_id: Some("allow_always".into()),
             description: None,
         },
         PermissionOption {
             id: "deny_once".into(),
-            label: "拒绝".into(),
+            label: locale.t("agent.permission.reject", &[]),
             kind: PermissionOptionKind::RejectOnce,
             provider_option_id: Some("deny_once".into()),
             description: None,
@@ -1170,11 +1175,10 @@ impl AgentDriver for OmpNativeDriver {
         Ok(self.config.descriptor())
     }
 
-    async fn capabilities(
-        &self,
-        _context: &DriverContext,
-    ) -> Result<AgentCapabilities, AgentError> {
-        Ok(omp_capabilities())
+    async fn capabilities(&self, context: &DriverContext) -> Result<AgentCapabilities, AgentError> {
+        Ok(omp_capabilities(larkline_i18n::Localizer::new(
+            context.display_locale,
+        )))
     }
 
     async fn start_session(
@@ -1536,7 +1540,7 @@ impl AgentDriver for OmpNativeDriver {
         for (key, value) in request.options {
             state.options.insert(key, value);
         }
-        let caps = omp_capabilities();
+        let caps = omp_capabilities(larkline_i18n::Localizer::default());
         Ok(build_config_snapshot(
             &caps,
             &state.model,
@@ -1638,6 +1642,7 @@ async fn run_omp_turn(
         agent_session_id: snapshot.agent_session_id.clone(),
         turn_id: turn_id.clone(),
         provider_id: snapshot.provider_id.clone(),
+        display_locale: snapshot.context.display_locale,
     };
 
     if let Some(event) = snapshot.first_session_event {
@@ -2364,6 +2369,7 @@ mod tests {
                 ]
             }),
             &json!({}),
+            larkline_i18n::Localizer::default(),
         );
         let kinds: Vec<PermissionOptionKind> = parsed.iter().map(|option| option.kind).collect();
         assert_eq!(

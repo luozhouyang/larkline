@@ -76,7 +76,11 @@ impl FakeApi {
 
 #[async_trait]
 impl MeetingGateway for FakeApi {
-    async fn join(&self, _meeting_no: &str) -> MeetingGatewayResult<JoinResult> {
+    async fn join(
+        &self,
+        _meeting_no: &str,
+        _locale: larkline_i18n::Localizer,
+    ) -> MeetingGatewayResult<JoinResult> {
         lock(&self.state)
             .joins
             .pop_front()
@@ -1088,28 +1092,31 @@ fn meeting_push_frames_are_parsed() {
 
 #[test]
 fn preflight_and_error_hints_are_actionable() {
+    let locale = larkline_i18n::Localizer::zh();
     assert!(
-        describe_meeting_error(&MeetingGatewayError::api(20_017, "ErrNotInGray")).contains("内测")
+        describe_meeting_error(&MeetingGatewayError::api(20_017, "ErrNotInGray"), locale)
+            .contains("内测")
     );
     assert!(
-        describe_meeting_error(&MeetingGatewayError::api(
-            99_991_672,
-            "no permission: vc:meeting.message:write"
-        ))
+        describe_meeting_error(
+            &MeetingGatewayError::api(99_991_672, "no permission: vc:meeting.message:write"),
+            locale
+        )
         .contains("vc:meeting.bot.join:write")
     );
     assert_eq!(
-        describe_meeting_error(&MeetingGatewayError::message("boom")),
+        describe_meeting_error(&MeetingGatewayError::message("boom"), locale),
         "boom"
     );
     assert_eq!(
-        describe_meeting_error(&MeetingGatewayError::message(
-            "transport failed while checking scope"
-        )),
+        describe_meeting_error(
+            &MeetingGatewayError::message("transport failed while checking scope"),
+            locale
+        ),
         "transport failed while checking scope"
     );
     assert_eq!(
-        describe_meeting_error(&MeetingGatewayError::api(232001, "invalid meeting")),
+        describe_meeting_error(&MeetingGatewayError::api(232001, "invalid meeting"), locale),
         "lark api error 232001: invalid meeting"
     );
 
@@ -1449,7 +1456,10 @@ async fn meeting_run_times_out_with_a_user_visible_slot_message() {
             Duration::from_millis(25),
         )
         .await;
-    assert_eq!(answer, RUN_SLOT_TIMEOUT_REPLY);
+    assert_eq!(
+        answer,
+        larkline_i18n::Localizer::zh().t(RUN_SLOT_TIMEOUT_REPLY_KEY, &[])
+    );
     assert_eq!(limiter.active(), 1, "the held slot is untouched");
 
     drop(held);

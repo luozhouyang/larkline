@@ -13,6 +13,7 @@ pub(crate) async fn handle_review(
     args: &str,
 ) -> CommandOutcome {
     let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     let effective = bridge.resolve_effective_settings(&scope, false).await;
     let cwd = effective.cwd.clone();
     let staged = args
@@ -31,13 +32,21 @@ pub(crate) async fn handle_review(
             match git_output(&cwd, &["diff"]).await {
                 Ok(value) => value,
                 Err(_) => {
-                    return CommandOutcome::reply(format!(
-                        "无法读取 Git 变更：{error}；请确认当前目录是 Git 仓库。"
+                    return CommandOutcome::reply(larkline_i18n::tr!(
+                        locale,
+                        "commands.coding.review.git_diff_failed_hint",
+                        error = error
                     ));
                 }
             }
         }
-        Err(error) => return CommandOutcome::reply(format!("无法读取 Git 变更：{error}")),
+        Err(error) => {
+            return CommandOutcome::reply(larkline_i18n::tr!(
+                locale,
+                "commands.coding.review.git_diff_failed",
+                error = error
+            ));
+        }
     };
     let diff = if staged {
         git_output(&cwd, diff_args).await.unwrap_or_default()
@@ -49,9 +58,9 @@ pub(crate) async fn handle_review(
     };
     if stat.trim().is_empty() && diff.trim().is_empty() {
         return CommandOutcome::reply(if staged {
-            "暂存区没有可审查的代码变更。"
+            locale.t("commands.coding.review.no_staged_changes", &[])
         } else {
-            "没有可审查的代码变更。"
+            locale.t("commands.coding.review.no_changes", &[])
         });
     }
     let goal = format!(
@@ -71,11 +80,18 @@ pub(crate) async fn handle_review(
         goal: goal.clone(),
         worktree_isolated: false,
         max_tasks: 1,
+        display_locale: locale.locale(),
     };
     let planner = SequentialTaskPlanner { max_tasks: 1 };
     let specs = match planner.plan(&request) {
         Ok(specs) => specs,
-        Err(error) => return CommandOutcome::reply(format!("审查任务规划失败：{error}")),
+        Err(error) => {
+            return CommandOutcome::reply(larkline_i18n::tr!(
+                locale,
+                "commands.coding.review.plan_failed",
+                error = error
+            ));
+        }
     };
     let group = ChatTaskGroup {
         id: format!("task-{}", &uuid::Uuid::new_v4().to_string()[..8]),
@@ -95,12 +111,16 @@ pub(crate) async fn handle_review(
         superseded_by: None,
     };
     match spawn_task_group(bridge, group, specs).await {
-        Ok(group) => CommandOutcome::reply(format!(
-            "已创建代码审查任务 `{}`（agent={}）。\n用 `/task show {}` 查看进度。",
-            group.id,
-            effective.agent.display_name(),
-            group.id
+        Ok(group) => CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.coding.review.task_created",
+            id = group.id,
+            agent = effective.agent.display_name()
         )),
-        Err(error) => CommandOutcome::reply(format!("创建代码审查任务失败：{error}")),
+        Err(error) => CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.coding.review.create_failed",
+            error = error
+        )),
     }
 }

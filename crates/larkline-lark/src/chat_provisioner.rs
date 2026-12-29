@@ -9,6 +9,7 @@
 use crate::{RestClient, RestError};
 use async_trait::async_trait;
 use larkline_contract::ports::chat::ChatProvisionError;
+use larkline_i18n::Localizer;
 use serde_json::{Value, json};
 
 /// Path of the Feishu create-chat endpoint.
@@ -28,11 +29,12 @@ pub trait ChatProvisioner: Send + Sync {
     /// Create an ordinary group named `name` containing `member_open_ids`.
     ///
     /// The first member is normally the requester, who is also made the
-    /// group owner. Errors are user-facing Chinese messages.
+    /// group owner. Errors are localized user-facing messages.
     async fn create_group(
         &self,
         name: &str,
         member_open_ids: &[String],
+        locale: Localizer,
     ) -> Result<CreatedChat, ChatProvisionError>;
 }
 
@@ -54,18 +56,17 @@ impl ChatProvisioner for RestChatProvisioner {
         &self,
         name: &str,
         member_open_ids: &[String],
+        locale: Localizer,
     ) -> Result<CreatedChat, ChatProvisionError> {
-        let body = create_chat_body(name, member_open_ids).map_err(ChatProvisionError::Failed)?;
+        let body =
+            create_chat_body(name, member_open_ids, locale).map_err(ChatProvisionError::Failed)?;
         let value = self
             .rest
             .post(CREATE_CHAT_PATH_WITH_QUERY, &body)
             .await
-            .map_err(|error| map_create_chat_error(&error))?;
+            .map_err(|error| map_create_chat_error(&error, locale))?;
         let chat_id = parse_chat_id(&value).ok_or_else(|| {
-            ChatProvisionError::Failed(
-                "创建群聊失败：飞书响应缺少 chat_id，请稍后重试；若持续失败请检查应用是否已开通 `im:chat` 权限。"
-                    .to_string(),
-            )
+            ChatProvisionError::Failed(locale.t("lark.chat.create_missing_chat_id", &[]))
         })?;
         Ok(CreatedChat {
             chat_id,
@@ -85,10 +86,14 @@ impl ChatProvisioner for RestChatProvisioner {
 /// The first member is the requester and becomes `owner_id`; duplicated or
 /// blank ids are dropped while preserving order. New session chats are always
 /// ordinary (`chat_mode: "group"`) groups.
-pub fn create_chat_body(name: &str, member_open_ids: &[String]) -> Result<Value, String> {
+pub fn create_chat_body(
+    name: &str,
+    member_open_ids: &[String],
+    locale: Localizer,
+) -> Result<Value, String> {
     let name = name.trim();
     if name.is_empty() {
-        return Err("创建群聊失败：群名不能为空。".to_string());
+        return Err(locale.t("lark.chat.create_empty_name", &[]));
     }
     let mut members: Vec<&str> = Vec::new();
     for id in member_open_ids {
@@ -99,7 +104,7 @@ pub fn create_chat_body(name: &str, member_open_ids: &[String]) -> Result<Value,
         members.push(id);
     }
     if members.is_empty() {
-        return Err("创建群聊失败：缺少要邀请的成员 open_id。".to_string());
+        return Err(locale.t("lark.chat.create_missing_member", &[]));
     }
     let owner_id = members[0];
     Ok(json!({
@@ -125,9 +130,9 @@ pub fn parse_chat_id(value: &Value) -> Option<String> {
     (!id.is_empty()).then(|| id.to_string())
 }
 
-/// Translate a REST/API failure into an actionable Chinese error with the
+/// Translate a REST/API failure into an actionable localized error with the
 /// `im:chat` permission guidance.
-pub fn map_create_chat_error(error: &RestError) -> ChatProvisionError {
+pub fn map_create_chat_error(error: &RestError, locale: Localizer) -> ChatProvisionError {
     let raw = error.to_string();
     let permission = match error {
         RestError::Api { code, message } => {
@@ -137,12 +142,16 @@ pub fn map_create_chat_error(error: &RestError) -> ChatProvisionError {
         RestError::Http(_) => false,
     };
     if permission {
-        ChatProvisionError::PermissionDenied(format!(
-            "创建群聊失败：应用缺少飞书 `im:chat` 权限，或发起人不在应用可用范围内。请在飞书开发者后台「权限管理」中开通 `im:chat` 权限并重新发布应用后重试。（{raw}）"
+        ChatProvisionError::PermissionDenied(larkline_i18n::tr!(
+            locale,
+            "lark.chat.create_permission_denied",
+            raw = raw
         ))
     } else {
-        ChatProvisionError::Failed(format!(
-            "创建群聊失败：{raw}。请确认应用已开通飞书 `im:chat` 权限并重新发布应用，且发起人在应用可用范围内后重试。"
+        ChatProvisionError::Failed(larkline_i18n::tr!(
+            locale,
+            "lark.chat.create_failed",
+            raw = raw
         ))
     }
 }
@@ -174,7 +183,7 @@ mod tests {
             "ou_other".to_string(),
             " ".to_string(),
         ];
-        let body = create_chat_body("  refactor chat  ", &members).expect("body");
+        let body = create_chat_body("  refactor chat  ", &members, Localizer::zh()).expect("body");
         assert_eq!(
             body,
             json!({
@@ -193,9 +202,9 @@ mod tests {
 
     #[test]
     fn create_chat_body_rejects_blank_name_and_missing_members() {
-        assert!(create_chat_body("   ", &["ou_1".to_string()]).is_err());
-        assert!(create_chat_body("ops", &[]).is_err());
-        assert!(create_chat_body("ops", &["  ".to_string()]).is_err());
+        assert!(create_chat_body("   ", &["ou_1".to_string()], Localizer::zh()).is_err());
+        assert!(create_chat_body("ops", &[], Localizer::zh()).is_err());
+        assert!(create_chat_body("ops", &["  ".to_string()], Localizer::zh()).is_err());
     }
 
     #[test]
@@ -219,7 +228,7 @@ mod tests {
             message: "Access denied. One of the following scopes is required: [im:chat]"
                 .to_string(),
         };
-        let mapped = map_create_chat_error(&scope_err);
+        let mapped = map_create_chat_error(&scope_err, Localizer::zh());
         assert!(matches!(mapped, ChatProvisionError::PermissionDenied(_)));
         let text = mapped.to_string();
         assert!(text.contains("im:chat"), "{text}");
@@ -229,7 +238,7 @@ mod tests {
         let http_403 = RestError::Message(
             "http 403 Forbidden from /open-apis/im/v1/chats: denied".to_string(),
         );
-        let mapped = map_create_chat_error(&http_403);
+        let mapped = map_create_chat_error(&http_403, Localizer::zh());
         assert!(matches!(mapped, ChatProvisionError::PermissionDenied(_)));
         let text = mapped.to_string();
         assert!(text.contains("im:chat"), "{text}");
@@ -242,7 +251,7 @@ mod tests {
             code: 232001,
             message: "invalid chat name".to_string(),
         };
-        let mapped = map_create_chat_error(&err);
+        let mapped = map_create_chat_error(&err, Localizer::zh());
         assert!(matches!(mapped, ChatProvisionError::Failed(_)));
         let text = mapped.to_string();
         assert!(text.contains("创建群聊失败"), "{text}");

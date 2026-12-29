@@ -111,7 +111,7 @@ pub struct HelpCardEntry {
 #[derive(Debug, Clone, Default)]
 pub struct HelpCardSection {
     pub title: String,
-    /// Short emoji or symbol shown before the category title.
+    /// Feishu standard_icon token shown before the category title.
     pub icon: String,
     pub expanded: bool,
     pub entries: Vec<HelpCardEntry>,

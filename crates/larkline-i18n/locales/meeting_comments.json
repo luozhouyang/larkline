@@ -1,0 +1,211 @@
+{
+  "_version": 2,
+  "meeting.denied": {
+    "zh": "此命令仅管理员可用。",
+    "en": "This command is admin-only."
+  },
+  "meeting.disabled": {
+    "zh": "会议智能体未启用。在 profile 的 extra.meeting.enabled 设为 true 后重启 bot 即可。",
+    "en": "Meeting agent is disabled. Set extra.meeting.enabled to true in the profile and restart the bot."
+  },
+  "meeting.not_ready": {
+    "zh": "会议能力未就绪（channel 未连接或启用后尚未重启）。",
+    "en": "Meeting capability is not ready (the channel is disconnected or the bot has not been restarted after enabling it)."
+  },
+  "meeting.error.not_in_gray": {
+    "zh": "智能体入会能力尚未对本应用开通（错误码 20017）。需要先申请加入内测，再重试：{url}",
+    "en": "The bot join-meeting capability is not enabled for this app (error 20017). Apply for beta access, then retry: {url}"
+  },
+  "meeting.error.missing_scopes": {
+    "zh": "应用身份缺少 VC 相关权限（需要 {scopes}）：{error}",
+    "en": "The app identity is missing VC permissions (required: {scopes}): {error}"
+  },
+  "meeting.join.invalid_number": {
+    "zh": "会议号必须是 9 位数字：{meeting_no}",
+    "en": "Meeting number must be 9 digits: {meeting_no}"
+  },
+  "meeting.stop.stopped": {
+    "zh": "已中断当前任务。",
+    "en": "Stopped the current task."
+  },
+  "meeting.stop.none": {
+    "zh": "当前没有正在执行的任务。",
+    "en": "There is no running task."
+  },
+  "meeting.ended": {
+    "zh": "会议已结束。",
+    "en": "The meeting has ended."
+  },
+  "meeting.answer.empty": {
+    "zh": "（没有产生回答）",
+    "en": "(no answer generated)"
+  },
+  "meeting.run.timeout": {
+    "zh": "运行超时（30 分钟），已终止。",
+    "en": "Run timed out after 30 minutes and was stopped."
+  },
+  "meeting.run.start_failed": {
+    "zh": "无法启动 agent：{error}",
+    "en": "Cannot start agent: {error}"
+  },
+  "meeting.busy": {
+    "zh": "上一个任务还在执行。发「{prefix} stop」可以中断它，然后再问我。",
+    "en": "A previous task is still running. Send \"{prefix} stop\" to interrupt it, then ask again."
+  },
+  "meeting.join.usage": {
+    "zh": "用法：`/meeting join <9位会议号>`（只接受 9 位纯数字，不是会议链接）",
+    "en": "Usage: `/meeting join <9-digit meeting number>` (9 digits only, not a meeting link)"
+  },
+  "meeting.join.already_joined": {
+    "zh": "已经在会议 **{title}** 里了（会议号 {meeting_no}）。\n`/meeting notes` 总结 · `/meeting leave` 离会",
+    "en": "Already in meeting **{title}** (meeting number {meeting_no}).\nUse `/meeting notes` to summarize · `/meeting leave` to leave"
+  },
+  "meeting.join.joined": {
+    "zh": "已入会 **{title}**\n会议号 {meeting_no} · 会中发 `{trigger} 你的问题` 可以问我\n`/meeting notes` 总结 · `/meeting leave` 离会",
+    "en": "Joined **{title}**\nMeeting number {meeting_no} · Send `{trigger} <your question>` during the meeting to ask me\nUse `/meeting notes` to summarize · `/meeting leave` to leave"
+  },
+  "meeting.join.failed": {
+    "zh": "入会失败：{error}",
+    "en": "Join failed: {error}"
+  },
+  "meeting.leave.left": {
+    "zh": "已离会（会议号 {meeting_no}）",
+    "en": "Left the meeting (meeting number {meeting_no})"
+  },
+  "meeting.stop.command_stopped": {
+    "zh": "已中断该会议的当前任务。",
+    "en": "Stopped the current task in this meeting."
+  },
+  "meeting.stop.command_none": {
+    "zh": "该会议当前没有正在执行的任务。",
+    "en": "This meeting has no running task."
+  },
+  "meeting.ask.usage": {
+    "zh": "用法：`/meeting ask <问题>`",
+    "en": "Usage: `/meeting ask <question>`"
+  },
+  "meeting.ack.summarizing": {
+    "zh": "正在总结会议…",
+    "en": "Summarizing the meeting…"
+  },
+  "meeting.ack.thinking": {
+    "zh": "正在思考…",
+    "en": "Thinking…"
+  },
+  "meeting.task_interrupted": {
+    "zh": "任务已被中断。",
+    "en": "The task was interrupted."
+  },
+  "meeting.usage": {
+    "zh": "用法：\n`/meeting` — 状态\n`/meeting join <9位会议号>` — 让 bot 入会\n`/meeting leave [会议号]` — 离会\n`/meeting notes [会议号]` — 基于字幕做纪要（只发给你）\n`/meeting stop [会议号]` — 中断该会议卡住的任务\n`/meeting transcript [会议号]` — 看 agent 实际拿到的字幕上下文\n`/meeting ask <问题>` — 带会议上下文提问",
+    "en": "Usage:\n`/meeting` — status\n`/meeting join <9-digit meeting number>` — have the bot join\n`/meeting leave [meeting number]` — leave\n`/meeting notes [meeting number]` — summarize from subtitles (sent only to you)\n`/meeting stop [meeting number]` — stop the stuck task in that meeting\n`/meeting transcript [meeting number]` — view the subtitle context the agent receives\n`/meeting ask <question>` — ask with meeting context"
+  },
+  "meeting.status.push_connected": {
+    "zh": "推送：已挂载，累计收到 {count} 条{note}",
+    "en": "Push: connected, received {count} item(s){note}"
+  },
+  "meeting.status.push_note_none": {
+    "zh": "（尚未收到，可能还没在后台订阅 vc.bot.* 事件）",
+    "en": "(none yet; vc.bot.* events may not be subscribed)"
+  },
+  "meeting.status.push_disconnected": {
+    "zh": "推送：未挂载（{reason}），仅靠轮询",
+    "en": "Push: not connected ({reason}); polling only"
+  },
+  "meeting.status.unknown_reason": {
+    "zh": "未知原因",
+    "en": "unknown reason"
+  },
+  "meeting.status.none": {
+    "zh": "当前没有在跟的会议。\n{push}\n\n`/meeting join <9位会议号>` 开始。",
+    "en": "No meetings are being tracked.\n{push}\n\n`/meeting join <9-digit meeting number>` to start."
+  },
+  "meeting.status.tracking": {
+    "zh": "正在跟 {count} 场会议：",
+    "en": "Tracking {count} meeting(s):"
+  },
+  "meeting.status.session": {
+    "zh": "- **{title}**（{meeting_no}）· 来源 {source} · 字幕 {transcript} 条 · 参会 {participants} 人",
+    "en": "- **{title}** ({meeting_no}) · source {source} · transcript {transcript} item(s) · participants {participants}"
+  },
+  "meeting.source.push": {
+    "zh": "推送",
+    "en": "push"
+  },
+  "meeting.source.poll": {
+    "zh": "轮询",
+    "en": "polling"
+  },
+  "meeting.transcript.empty": {
+    "zh": "字幕缓冲为空 —— agent 这次拿到的会议上下文是「（暂无字幕）」。\n注意：同一场会里 agent 复用一个会话，**早先轮次**的字幕仍留在它自己的对话历史里，所以它可能引用缓冲里已经没有的内容。`/new` 可以清掉该会话记忆。",
+    "en": "The transcript buffer is empty — the meeting context this time is \"(no subtitles)\".\nNote: the agent reuses one session in a meeting; subtitles from **earlier turns** remain in its own conversation history, so it may reference content no longer in the buffer. `/new` can clear that session memory."
+  },
+  "meeting.transcript.buffer": {
+    "zh": "字幕缓冲共 {count} 条{suffix}：",
+    "en": "Transcript buffer has {count} item(s){suffix}:"
+  },
+  "meeting.transcript.latest_suffix": {
+    "zh": "，以下是最近 30 条",
+    "en": "; showing the latest 30"
+  },
+  "meeting.pick.not_found": {
+    "zh": "没找到会议号 {meeting_no} 对应的会议。用 `/meeting` 看当前在跟哪几场。",
+    "en": "No meeting found for number {meeting_no}. Use `/meeting` to see tracked meetings."
+  },
+  "meeting.pick.none": {
+    "zh": "当前没有在跟的会议。先 `/meeting join <9位会议号>`。",
+    "en": "No meetings are being tracked. Start with `/meeting join <9-digit meeting number>` first."
+  },
+  "meeting.pick.list_item_with_topic": {
+    "zh": "- {meeting_no}（{topic}）",
+    "en": "- {meeting_no} ({topic})"
+  },
+  "meeting.pick.ambiguous": {
+    "zh": "当前在跟 {count} 场会议，请指定会议号：\n{list}\n\n例如 `/meeting notes {meeting_no}`",
+    "en": "Tracking {count} meeting(s); specify a meeting number:\n{list}\n\nFor example: `/meeting notes {meeting_no}`"
+  },
+  "meeting.summary.header": {
+    "zh": "**会议纪要",
+    "en": "**Meeting summary"
+  },
+  "meeting.preflight.ok": {
+    "zh": "应用身份权限已就绪",
+    "en": "App identity permissions are ready"
+  },
+  "meeting.preflight.parse_error": {
+    "zh": "无法解析 lark-cli 输出",
+    "en": "Unable to parse lark-cli output"
+  },
+  "meeting.preflight.check_failed": {
+    "zh": "权限检查失败",
+    "en": "Permission check failed"
+  },
+  "meeting.preflight.not_in_beta": {
+    "zh": "智能体入会能力尚未对本应用开通（内测灰度）",
+    "en": "The bot join-meeting capability is not enabled for this app (closed beta)"
+  },
+  "meeting.scope.join_leave": {
+    "zh": "让 bot 入会 / 离会",
+    "en": "Let the bot join / leave meetings"
+  },
+  "meeting.scope.message": {
+    "zh": "在会中发消息（回答会发不出去）",
+    "en": "Send messages in a meeting (replies cannot be delivered there)"
+  },
+  "meeting.scope.events": {
+    "zh": "读会中事件（字幕/弹幕/进退会）",
+    "en": "Read in-meeting events (subtitles/chat/join-leave)"
+  },
+  "comments.reply.timeout": {
+    "zh": "本次评论任务已超时，请重新 @ 我。",
+    "en": "This comment task timed out; mention me again."
+  },
+  "comments.reply.error": {
+    "zh": "{agent_label} 报错：{error}",
+    "en": "{agent_label} error: {error}"
+  },
+  "comments.reply.empty": {
+    "zh": "（无回复内容）",
+    "en": "(no reply content)"
+  }
+}

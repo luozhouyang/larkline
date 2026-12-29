@@ -1,15 +1,12 @@
-//! Small, dependency-light display localization layer.
+//! Display localization backed by `rust-i18n`.
 //!
-//! `larkline-i18n` owns two related concerns:
-//! * a keyed message catalog (`t`) backed by `locales/zh.json` and
-//!   `locales/en.json`;
-//! * source-text phrase entries in the same locale resources for message
-//!   boundaries that still receive rendered Chinese UI text.
-
-use std::collections::HashMap;
-use std::sync::LazyLock;
+//! All user-visible strings live in keyed locale resources under `locales/`.
+//! `Localizer` is a cheap, per-scope handle that resolves the effective locale
+//! once for a request/render boundary and formats messages from stable keys.
 
 use serde::{Deserialize, Serialize};
+
+rust_i18n::i18n!("locales", fallback = "zh");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -79,17 +76,20 @@ impl Localizer {
         self.locale.native_name()
     }
 
+    /// Look up `key` in the active locale and interpolate `{name}` args.
     pub fn t(self, key: &str, args: &[(&str, &str)]) -> String {
         t(self.locale, key, args)
     }
 
-    pub fn label(self, key: &str) -> String {
-        label(self.locale, key)
+    /// Look up `key` with already-formatted owned args (used by [`tr!`]).
+    pub fn t_strings(self, key: &str, args: &[(&str, String)]) -> String {
+        let template = lookup(self.locale, key);
+        interpolate_strings(&template, args)
     }
 
-    /// Translate Larkline-authored UI text using the unified locale catalog.
-    pub fn text(self, source: &str) -> String {
-        translate_text(self.locale, source)
+    /// Look up a static label with no interpolation.
+    pub fn label(self, key: &str) -> String {
+        label(self.locale, key)
     }
 }
 
@@ -105,36 +105,30 @@ impl From<DisplayLocale> for Localizer {
     }
 }
 
-static ZH_CATALOG: LazyLock<HashMap<String, String>> =
-    LazyLock::new(|| parse_catalog(include_str!("../locales/zh.json")));
-static EN_CATALOG: LazyLock<HashMap<String, String>> =
-    LazyLock::new(|| parse_catalog(include_str!("../locales/en.json")));
-static SOURCE_PHRASES: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
-    let mut phrases: Vec<(String, String)> = EN_CATALOG
-        .iter()
-        .filter(|(source, target)| source.chars().any(is_han) && source != target)
-        .map(|(source, target)| (source.clone(), target.clone()))
-        .collect();
-    // Longest match first so complete sentences win over short fragments.
-    phrases.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
-    phrases
-});
-
-fn is_han(c: char) -> bool {
-    ('\u{4e00}'..='\u{9fff}').contains(&c)
+/// Key + formatted argument pairs helper. Expands to a localized `String`.
+#[macro_export]
+macro_rules! tr {
+    ($locale:expr, $key:expr $(, $name:ident = $value:expr)* $(,)?) => {{
+        let __args: &[(&str, String)] = &[
+            $( (stringify!($name), format!("{}", $value)) ),*
+        ];
+        $crate::Localizer::t_strings($locale, $key, __args)
+    }};
 }
 
-fn parse_catalog(source: &str) -> HashMap<String, String> {
-    serde_json::from_str(source).unwrap_or_default()
+fn lookup(locale: DisplayLocale, key: &str) -> String {
+    crate::_rust_i18n_try_translate(locale.code(), key)
+        .map(|value| value.into_owned())
+        .unwrap_or_else(|| key.to_string())
+}
+
+/// Whether `key` exists in the active locale (or its configured fallback).
+pub fn has_key(locale: DisplayLocale, key: &str) -> bool {
+    crate::_rust_i18n_try_translate(locale.code(), key).is_some()
 }
 
 pub fn t(locale: DisplayLocale, key: &str, args: &[(&str, &str)]) -> String {
-    let template = match locale {
-        DisplayLocale::Zh => ZH_CATALOG.get(key).or_else(|| EN_CATALOG.get(key)),
-        DisplayLocale::En => EN_CATALOG.get(key).or_else(|| ZH_CATALOG.get(key)),
-    }
-    .cloned()
-    .unwrap_or_else(|| key.to_string());
+    let template = lookup(locale, key);
     interpolate(&template, args)
 }
 
@@ -146,32 +140,16 @@ fn interpolate(template: &str, args: &[(&str, &str)]) -> String {
     out
 }
 
-/// Translate Larkline-authored UI text using the registered locale resources.
-///
-/// Only use this for strings authored by Larkline itself. Never pass model
-/// output, tool output, user text, file contents or provider errors here.
-pub fn translate_text(locale: DisplayLocale, text: &str) -> String {
-    if locale == DisplayLocale::Zh || text.is_empty() {
-        return text.to_string();
+fn interpolate_strings(template: &str, args: &[(&str, String)]) -> String {
+    let mut out = template.to_string();
+    for (name, value) in args {
+        out = out.replace(&format!("{{{name}}}"), value);
     }
-    let mut out = text.to_string();
-    for (source, target) in SOURCE_PHRASES.iter() {
-        if out.contains(source.as_str()) {
-            out = out.replace(source.as_str(), target.as_str());
-        }
-    }
-    out = out
-        .replace('（', " (")
-        .replace('）', ")")
-        .replace('：', ": ")
-        .replace('，', ", ")
-        .replace('。', ".")
-        .replace('；', "; ");
     out
 }
 
 /// Localize a static label, falling back to the key when no catalog entry
-/// exists. This is intended for new UI code.
+/// exists.
 pub fn label(locale: DisplayLocale, key: &str) -> String {
     t(locale, key, &[])
 }
@@ -191,7 +169,7 @@ mod tests {
     }
 
     #[test]
-    fn translates_core_keys_and_interpolates() {
+    fn translates_keyed_messages_and_interpolates() {
         assert_eq!(label(DisplayLocale::Zh, "language.title"), "展示语言");
         assert_eq!(
             label(DisplayLocale::En, "language.title"),
@@ -205,15 +183,108 @@ mod tests {
             ),
             "Display language set to English."
         );
+        assert_eq!(
+            tr!(Localizer::en(), "language.updated", locale = "English").as_str(),
+            "Display language set to English."
+        );
     }
 
     #[test]
-    fn source_translation_is_noop_for_zh() {
-        assert_eq!(
-            translate_text(DisplayLocale::Zh, "当前 cwd：/tmp"),
-            "当前 cwd：/tmp"
+    fn missing_keys_return_the_key_instead_of_empty_text() {
+        assert_eq!(Localizer::en().t("missing.key", &[]), "missing.key");
+        assert!(!has_key(DisplayLocale::En, "missing.key"));
+        assert!(has_key(DisplayLocale::Zh, "language.title"));
+        assert!(has_key(DisplayLocale::En, "language.title"));
+    }
+
+    #[test]
+    fn locale_resources_use_keyed_messages_with_parity() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+        let mut seen = std::collections::BTreeSet::new();
+        let mut count = 0usize;
+        for entry in std::fs::read_dir(&dir).expect("locales dir") {
+            let path = entry.expect("locale entry").path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let data: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).expect("read locale"))
+                    .expect("valid locale json");
+            assert_eq!(
+                data.get("_version").and_then(serde_json::Value::as_u64),
+                Some(2),
+                "{}",
+                path.display()
+            );
+            for (key, value) in data.as_object().expect("locale object") {
+                if key == "_version" {
+                    continue;
+                }
+                assert!(
+                    key.bytes().all(|b| b.is_ascii_lowercase()
+                        || b.is_ascii_digit()
+                        || b == b'.'
+                        || b == b'_')
+                        && key.contains('.'),
+                    "non-semantic key {key:?} in {}",
+                    path.display()
+                );
+                assert!(
+                    !key.chars().any(is_han),
+                    "Chinese key {key:?} in {}",
+                    path.display()
+                );
+                assert!(
+                    seen.insert(key.clone()),
+                    "duplicate key {key:?} in {}",
+                    path.display()
+                );
+                let zh = value
+                    .get("zh")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_else(|| panic!("missing zh for {key}"));
+                let en = value
+                    .get("en")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_else(|| panic!("missing en for {key}"));
+                let placeholders = |text: &str| -> std::collections::BTreeSet<String> {
+                    let mut names = std::collections::BTreeSet::new();
+                    let bytes = text.as_bytes();
+                    let mut i = 0usize;
+                    while i < bytes.len() {
+                        if bytes[i] == b'{'
+                            && let Some(rel) = text[i + 1..].find('}')
+                        {
+                            let name = &text[i + 1..i + 1 + rel];
+                            assert!(!name.is_empty(), "empty placeholder in {key}: {text}");
+                            names.insert(name.to_string());
+                            i += rel + 2;
+                            continue;
+                        }
+                        i += 1;
+                    }
+                    names
+                };
+                assert_eq!(
+                    placeholders(zh),
+                    placeholders(en),
+                    "placeholder mismatch for {key}"
+                );
+                assert!(
+                    !zh.contains("{}") && !en.contains("{}"),
+                    "positional placeholder for {key}"
+                );
+                count += 1;
+            }
+        }
+        assert!(
+            count > 100,
+            "expected a substantial locale catalog, got {count}"
         );
-        assert!(translate_text(DisplayLocale::En, "当前 cwd：/tmp").contains("Current cwd"));
+    }
+
+    fn is_han(c: char) -> bool {
+        ('\u{4e00}'..='\u{9fff}').contains(&c)
     }
 
     #[test]
@@ -221,30 +292,7 @@ mod tests {
         let en = Localizer::en();
         assert_eq!(en.locale(), DisplayLocale::En);
         assert_eq!(en.label("language.title"), "Display language");
-        assert!(en.text("当前 cwd：/tmp").contains("Current cwd"));
         assert_eq!(Localizer::default(), Localizer::zh());
         assert_eq!(Localizer::from(DisplayLocale::Zh), Localizer::zh());
-    }
-
-    #[test]
-    fn keyed_catalogs_have_identical_keys() {
-        let zh: std::collections::BTreeSet<_> = ZH_CATALOG.keys().cloned().collect();
-        let en: std::collections::BTreeSet<_> = EN_CATALOG.keys().cloned().collect();
-        assert_eq!(zh, en);
-        assert!(!zh.is_empty());
-    }
-
-    #[test]
-    fn english_source_translation_keeps_handles_and_removes_known_chinese() {
-        let translated = translate_text(
-            DisplayLocale::En,
-            "✓ 会话模型已更新为 `gpt-5`（下一次运行生效，未中断当前任务）",
-        );
-        assert!(
-            !translated
-                .chars()
-                .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
-            "{translated}"
-        );
     }
 }

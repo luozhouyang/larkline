@@ -29,7 +29,10 @@ async fn resume_uses_the_effective_agent_for_use_and_list() {
         "/resume use thread-1",
     )
     .await;
-    assert_eq!(codex.reply, RESUME_APPLIED_REPLY);
+    assert_eq!(
+        codex.reply,
+        larkline_i18n::Localizer::zh().t(crate::commands::RESUME_APPLIED_KEY, &[])
+    );
     assert!(matches!(
         codex.effect,
         CommandEffect::SessionResumed { ref session_id, .. } if session_id == "thread-1"
@@ -50,7 +53,10 @@ async fn resume_uses_the_effective_agent_for_use_and_list() {
         "/resume use sess-claude",
     )
     .await;
-    assert_eq!(claude.reply, RESUME_APPLIED_REPLY);
+    assert_eq!(
+        claude.reply,
+        larkline_i18n::Localizer::zh().t(crate::commands::RESUME_APPLIED_KEY, &[])
+    );
     assert!(matches!(
         claude.effect,
         CommandEffect::SessionResumed { ref scope, ref session_id, ref cwd }

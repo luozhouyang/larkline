@@ -86,6 +86,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
         prompt: prompt.to_string(),
         workspace: workspace.clone(),
         worktree_isolated: false,
+        display_locale: Default::default(),
     };
 
     // First real child process crashes: manager marks the runtime dead and
@@ -128,6 +129,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
             session_id: SessionId::new(format!("limit-{suffix}")),
             workspace_id: WorkspaceId::new(workspace.display().to_string()),
             cwd: workspace.clone(),
+            display_locale: larkline_i18n::DisplayLocale::default(),
         },
         agent_session_id: AgentSessionRecordId::new(format!("agent-limit-{suffix}")),
         cwd: workspace.clone(),
@@ -206,6 +208,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
             goal: "- first\n- second\n- third".into(),
             worktree_isolated: false,
             max_tasks: 3,
+            display_locale: Default::default(),
         })
         .unwrap();
     assert_eq!(plan.len(), 3);
@@ -219,6 +222,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
             goal: "- first\n- second\n- third".into(),
             worktree_isolated: false,
             max_tasks: 3,
+            display_locale: Default::default(),
         })
         .await
         .unwrap();

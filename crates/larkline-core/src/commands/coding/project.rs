@@ -40,16 +40,19 @@ pub(crate) async fn handle_project(
     message: &InboundMessage,
 ) -> CommandOutcome {
     let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     let effective = bridge.resolve_effective_settings(&scope, false).await;
-    let mut lines = vec![format!("📁 项目上下文：`{}`", effective.cwd.display())];
+    let mut lines = vec![larkline_i18n::tr!(
+        locale,
+        "commands.coding.project.header",
+        cwd = effective.cwd.display()
+    )];
     lines.extend(project_status_lines(&effective.cwd).await);
     let reply = lines.join("\n");
-    let locale = bridge.localizer_for_scope(&scope).await;
-    let localized = locale.text(&reply);
     let card = bridge.cards.panel_card(&PanelCardInput {
         locale,
-        title: "项目上下文",
-        markdown: &localized,
+        title: &locale.t("commands.coding.project.card_title", &[]),
+        markdown: &reply,
         buttons: &[],
     });
     CommandOutcome::reply(reply).with_card(card)

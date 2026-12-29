@@ -1,4 +1,5 @@
 use super::*;
+use larkline_i18n::Localizer;
 
 pub mod cd;
 
@@ -15,13 +16,16 @@ pub(crate) async fn handle_ws(
     args: &str,
 ) -> CommandOutcome {
     let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     match parse_ws(args) {
-        WsCommand::List => list_workspaces(bridge, &scope, invoked).await,
-        WsCommand::Save(name) => save_workspace(bridge, message, invoked, &name).await,
-        WsCommand::Use(name) => use_workspace(bridge, message, invoked, &name).await,
-        WsCommand::Remove(name) => remove_workspace(bridge, &scope, invoked, &name).await,
-        WsCommand::Usage => CommandOutcome::reply(format!(
-            "用法：`{invoked} [list|save <name>|use <name>|remove <name>]`"
+        WsCommand::List => list_workspaces(bridge, &scope, invoked, locale).await,
+        WsCommand::Save(name) => save_workspace(bridge, message, invoked, &name, locale).await,
+        WsCommand::Use(name) => use_workspace(bridge, message, invoked, &name, locale).await,
+        WsCommand::Remove(name) => remove_workspace(bridge, &scope, invoked, &name, locale).await,
+        WsCommand::Usage => CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.workspace.usage",
+            invoked = invoked
         )),
     }
 }
@@ -30,6 +34,7 @@ pub(crate) async fn list_workspaces(
     bridge: &Arc<CoreRuntime>,
     scope: &str,
     invoked: &str,
+    locale: Localizer,
 ) -> CommandOutcome {
     let profile = bridge.profile_name.clone();
     let current = bridge
@@ -73,25 +78,30 @@ pub(crate) async fn list_workspaces(
         .map(|entry| (entry.name.clone(), entry.realpath.clone()))
         .collect();
 
+    let current_marker = locale.t("commands.workspace.current_marker", &[]);
     let mut lines = vec![
-        "📂 工作目录".to_string(),
-        format!("当前 cwd：`{current}`"),
+        locale.t("commands.workspace.list_title", &[]),
+        larkline_i18n::tr!(locale, "commands.workspace.current_cwd", cwd = current),
         String::new(),
     ];
     if named.is_empty() {
-        lines.push("暂无命名工作目录。".to_string());
+        lines.push(locale.t("commands.workspace.no_named", &[]));
     } else {
         for (name, cwd) in &named {
-            let marker = if current == *cwd { "  ← 当前" } else { "" };
+            let marker = if current == *cwd {
+                current_marker.as_str()
+            } else {
+                ""
+            };
             lines.push(format!("**{name}** → `{cwd}`{marker}"));
         }
     }
     if !projects.is_empty() {
         lines.push(String::new());
-        lines.push("已保存项目:".to_string());
+        lines.push(locale.t("commands.workspace.saved_projects", &[]));
         for (name, realpath) in &projects {
             let marker = if current == *realpath {
-                "  ← 当前"
+                current_marker.as_str()
             } else {
                 ""
             };
@@ -99,8 +109,10 @@ pub(crate) async fn list_workspaces(
         }
     }
     lines.push(String::new());
-    lines.push(format!(
-        "💡 发送 `{invoked} save <name>` 把当前 cwd 存为命名工作目录"
+    lines.push(larkline_i18n::tr!(
+        locale,
+        "commands.workspace.save_hint",
+        invoked = invoked
     ));
     CommandOutcome::reply(lines.join("\n"))
 }
@@ -110,30 +122,42 @@ pub(crate) async fn save_workspace(
     message: &InboundMessage,
     invoked: &str,
     name: &str,
+    locale: Localizer,
 ) -> CommandOutcome {
     if name.trim().is_empty() {
-        return CommandOutcome::reply(format!("用法：`{invoked} save <name>`"));
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.workspace.usage_save",
+            invoked = invoked
+        ));
     }
     if name.contains(WORKSPACE_NAME_SEPARATOR) {
-        return CommandOutcome::reply("工作目录别名不能包含控制字符。");
+        return CommandOutcome::reply(locale.t("commands.workspace.alias_no_control", &[]));
     }
     if let Err(err) = validate_project_name(name) {
-        return CommandOutcome::reply(format!("项目名称无效：{err}"));
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.workspace.invalid_project_name",
+            error = err
+        ));
     }
     let scope = scope_key(message);
     let effective_cwd = bridge.resolve_effective_settings(&scope, false).await.cwd;
     // Canonicalize when the directory exists; otherwise keep the resolved
     // absolute path so legacy aliases still save before a workspace is created.
-    let canonical = validate_cd_target(&effective_cwd.to_string_lossy())
-        .unwrap_or_else(|_| effective_cwd.clone());
+    let canonical =
+        crate::chat::path::validate_cd_target_with_locale(&effective_cwd.to_string_lossy(), locale)
+            .unwrap_or_else(|_| effective_cwd.clone());
     let cwd = canonical.to_string_lossy().to_string();
     let previous_project = bridge.projects_store().get(name).await.ok().flatten();
     if let Some(entry) = &previous_project
         && entry.realpath != cwd
     {
-        return CommandOutcome::reply(format!(
-            "项目名 `{name}` 已被其他路径占用（{}），请换一个名称。",
-            entry.realpath
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.workspace.project_name_taken",
+            name = name,
+            path = entry.realpath
         ));
     }
     let owner = bridge.owner_state().await.owner_id;
@@ -143,17 +167,30 @@ pub(crate) async fn save_workspace(
     let alias_saved = bridge.workspace_store().save_named(&key, &cwd).await;
     if let Err(err) = alias_saved {
         restore_named_alias(bridge, &key, previous_alias).await;
-        return CommandOutcome::reply(format!("保存工作目录别名失败：{err}"));
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.workspace.alias_save_failed",
+            error = err
+        ));
     }
     let now = chrono::Utc::now().timestamp_millis() as u64;
     let project_saved = bridge.projects_store().upsert(name, &cwd, &cwd, now).await;
     if let Err(err) = project_saved {
         restore_named_alias(bridge, &key, previous_alias).await;
         restore_project(bridge, name, previous_project).await;
-        return CommandOutcome::reply(format!("保存项目失败：{err}"));
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.workspace.project_save_failed",
+            error = err
+        ));
     }
     CommandOutcome::applied(
-        format!("✓ 工作目录别名已保存：`{name}` → {cwd}"),
+        larkline_i18n::tr!(
+            locale,
+            "commands.workspace.alias_saved",
+            name = name,
+            cwd = cwd
+        ),
         CommandEffect::WorkspaceAliasSaved {
             name: name.to_string(),
             cwd,
@@ -166,9 +203,14 @@ pub(crate) async fn use_workspace(
     message: &InboundMessage,
     invoked: &str,
     name: &str,
+    locale: Localizer,
 ) -> CommandOutcome {
     if name.trim().is_empty() {
-        return CommandOutcome::reply(format!("用法：`{invoked} use <name>`"));
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.workspace.usage_use",
+            invoked = invoked
+        ));
     }
     let scope = scope_key(message);
     let owner = bridge.owner_state().await.owner_id;
@@ -183,9 +225,13 @@ pub(crate) async fn use_workspace(
         .find_map(|key| named.get(key).cloned())
         .or_else(|| named.get(name).cloned());
     let Some(cwd) = cwd else {
-        return CommandOutcome::reply(format!("未找到工作目录别名：`{name}`"));
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.workspace.alias_not_found",
+            name = name
+        ));
     };
-    let canonical = match validate_cd_target(&cwd) {
+    let canonical = match crate::chat::path::validate_cd_target_with_locale(&cwd, locale) {
         Ok(path) => path,
         Err(reply) => return CommandOutcome::reply(reply),
     };
@@ -196,13 +242,22 @@ pub(crate) async fn use_workspace(
     }
     bridge.interrupt_scope(&scope);
     bridge.bump_scope_generation(&scope);
-    let reply = format!(
-        "✓ 已切换到 `{name}` ({})\n（session 已重置）",
-        canonical.display()
+    let reply = larkline_i18n::tr!(
+        locale,
+        "commands.workspace.switched",
+        name = name,
+        path = canonical.display()
     );
     if let Err(err) = bridge.reset_scope_session(&scope).await {
         return CommandOutcome::applied(
-            format!("{reply}\n⚠️ session 重置失败：{err}"),
+            format!(
+                "{reply}\n{}",
+                larkline_i18n::tr!(
+                    locale,
+                    "commands.workspace.session_reset_failed",
+                    error = err
+                )
+            ),
             CommandEffect::WorkspaceCwd {
                 scope,
                 cwd: canonical.display().to_string(),
@@ -223,9 +278,14 @@ pub(crate) async fn remove_workspace(
     scope: &str,
     invoked: &str,
     name: &str,
+    locale: Localizer,
 ) -> CommandOutcome {
     if name.trim().is_empty() {
-        return CommandOutcome::reply(format!("用法：`{invoked} remove <name>`"));
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.workspace.usage_remove",
+            invoked = invoked
+        ));
     }
     let owner = bridge.owner_state().await.owner_id;
     let profile = bridge.profile_name.clone();
@@ -250,7 +310,11 @@ pub(crate) async fn remove_workspace(
     if aliases_to_remove.is_empty() {
         // Only an alias owned by this scope may be removed; never delete a
         // global ProjectStore entry for a scoped /ws remove that found nothing.
-        return CommandOutcome::reply(format!("未找到工作目录别名：`{name}`"));
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.workspace.alias_not_found",
+            name = name
+        ));
     }
 
     let previous_project = bridge.projects_store().get(name).await.ok().flatten();
@@ -300,7 +364,11 @@ pub(crate) async fn remove_workspace(
         for (key, previous) in &aliases_to_remove {
             restore_named_alias(bridge, key, previous.clone()).await;
         }
-        return CommandOutcome::reply(format!("删除工作目录别名失败：{err}"));
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.workspace.alias_remove_failed",
+            error = err
+        ));
     }
     if should_remove_project {
         let project_removed = bridge.projects_store().remove(name).await;
@@ -309,11 +377,15 @@ pub(crate) async fn remove_workspace(
                 restore_named_alias(bridge, key, previous.clone()).await;
             }
             restore_project(bridge, name, previous_project).await;
-            return CommandOutcome::reply(format!("删除项目失败：{err}"));
+            return CommandOutcome::reply(larkline_i18n::tr!(
+                locale,
+                "commands.workspace.project_remove_failed",
+                error = err
+            ));
         }
     }
     CommandOutcome::applied(
-        format!("✓ 已删除工作目录别名：`{name}`"),
+        larkline_i18n::tr!(locale, "commands.workspace.alias_removed", name = name),
         CommandEffect::WorkspaceAliasRemoved {
             name: name.to_string(),
         },

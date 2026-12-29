@@ -88,9 +88,10 @@ pub(crate) async fn detect_tool_command(kind: &str, cwd: &Path) -> Option<(Strin
 fn tool_stop_button(
     tokens: &Arc<dyn larkline_contract::ports::callback::CallbackTokenPort>,
     scope: &str,
+    locale: larkline_i18n::Localizer,
 ) -> PanelCardButton {
     PanelCardButton::new(
-        "停止",
+        locale.t("commands.coding.checks.stop", &[]),
         serde_json::json!({
             "__bridge_cb": true,
             "action": "tool_stop",
@@ -113,10 +114,12 @@ fn render_tool_card(
     running: bool,
     locale: larkline_i18n::Localizer,
 ) -> larkline_kernel::domain::card::RenderedCard {
-    let status = locale.text(status);
-    let mut markdown = format!(
-        "**{kind}** `{display}`\n{}：{status}\n",
-        locale.text("状态")
+    let mut markdown = larkline_i18n::tr!(
+        locale,
+        "commands.coding.checks.card_header",
+        kind = kind,
+        display = display,
+        status = status
     );
     if !body.trim().is_empty() {
         markdown.push_str("```\n");
@@ -124,7 +127,7 @@ fn render_tool_card(
         markdown.push_str("\n```");
     }
     let buttons = if running {
-        vec![tool_stop_button(tokens, scope)]
+        vec![tool_stop_button(tokens, scope, locale)]
     } else {
         Vec::new()
     };
@@ -168,21 +171,23 @@ pub(crate) async fn handle_tool_command(
     kind: &str,
 ) -> CommandOutcome {
     let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     if bridge
         .tool_runs
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .contains_key(&scope)
     {
-        return CommandOutcome::reply("当前会话已有本地命令运行中，请先点击停止或等待完成。");
+        return CommandOutcome::reply(locale.t("commands.coding.checks.busy", &[]));
     }
     let effective = bridge.resolve_effective_settings(&scope, false).await;
     let cwd = effective.cwd;
     let Some((program, args)) = detect_tool_command(kind, &cwd).await else {
-        return CommandOutcome::reply(format!(
-            "未在 `{}` 识别到 {} 命令。支持 Cargo、npm scripts、pyproject/pytest、go.mod。",
-            cwd.display(),
-            kind
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.coding.checks.command_not_detected",
+            cwd = cwd.display(),
+            kind = kind
         ));
     };
     let display = format!("{program} {}", args.join(" ")).trim().to_string();
@@ -194,14 +199,13 @@ pub(crate) async fn handle_tool_command(
     let chat_id = message.chat_id.0.clone();
     let source = message.message_id.0.clone();
     let kind = kind.to_string();
-    let locale = bridge.localizer_for_scope(&scope).await;
     let initial = render_tool_card(
         &cards,
         &tokens,
         &scope,
         &kind,
         &display,
-        "运行中",
+        &locale.t("card.tool.running", &[]),
         "",
         true,
         locale,
@@ -236,14 +240,18 @@ pub(crate) async fn handle_tool_command(
         {
             Ok(child) => child,
             Err(error) => {
-                let markdown = format!("启动失败：{error}");
+                let markdown = larkline_i18n::tr!(
+                    locale,
+                    "commands.coding.checks.spawn_failed",
+                    error = error
+                );
                 let card = render_tool_card(
                     &cards,
                     &tokens,
                     &scope_clone,
                     &kind,
                     &display,
-                    "失败",
+                    &locale.t("card.tool.failed", &[]),
                     &markdown,
                     false,
                     locale,
@@ -304,11 +312,11 @@ pub(crate) async fn handle_tool_command(
                 };
                 let (shown, _) = truncate_output(output.trim(), OUTPUT_LIMIT);
                 let status_label = if status.is_some() {
-                    "结束"
+                    locale.t("commands.coding.checks.status_finished", &[])
                 } else if timed_out {
-                    "超时"
+                    locale.t("commands.coding.checks.status_timed_out", &[])
                 } else {
-                    "运行中"
+                    locale.t("card.tool.running", &[])
                 };
                 let card = render_tool_card(
                     &cards,
@@ -316,7 +324,7 @@ pub(crate) async fn handle_tool_command(
                     &scope_clone,
                     &kind,
                     &display,
-                    status_label,
+                    &status_label,
                     &shown,
                     status.is_none() && !timed_out,
                     locale,
@@ -392,22 +400,26 @@ pub(crate) async fn handle_tool_command(
                 .await;
         }
         let (shown, truncated) = truncate_output(output.trim(), OUTPUT_LIMIT);
-        let (summary_status, label) = if timed_out {
-            ("超时（10 分钟）", "⚠️")
+        let summary_status = if timed_out {
+            locale.t("commands.coding.checks.summary_timeout", &[])
         } else if final_status.as_ref().is_some_and(|status| status.success()) {
-            ("完成", "✅")
+            locale.t("card.tool.completed", &[])
         } else {
-            ("失败", "❌")
+            locale.t("card.tool.failed", &[])
         };
         let body = if truncated {
-            format!("{shown}\n（输出较长，已截断；完整日志见附件。）")
+            larkline_i18n::tr!(
+                locale,
+                "commands.coding.checks.output_truncated",
+                shown = shown
+            )
         } else {
             shown
         };
         let status_line = final_status
             .as_ref()
-            .map(|status| format!("{label} {summary_status} · {status}"))
-            .unwrap_or_else(|| format!("{label} {summary_status}"));
+            .map(|status| format!("{summary_status} · {status}"))
+            .unwrap_or(summary_status);
         let card = render_tool_card(
             &cards,
             &tokens,
@@ -449,7 +461,10 @@ pub(crate) async fn handle_tool_command(
             .unwrap_or_else(|error| error.into_inner())
             .remove(&scope);
     }
-    CommandOutcome::reply(format!(
-        "已提交 {kind}：`{display}`（日志卡片实时更新，完成后通知）。"
+    CommandOutcome::reply(larkline_i18n::tr!(
+        locale,
+        "commands.coding.checks.submitted",
+        kind = kind,
+        display = display
     ))
 }

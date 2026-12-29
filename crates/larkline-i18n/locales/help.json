@@ -1,0 +1,691 @@
+{
+  "_version": 2,
+  "help.title": {
+    "zh": "Larkline 命令帮助",
+    "en": "Larkline command help"
+  },
+  "help.subtitle": {
+    "zh": "点击分类展开或收起。群聊中请使用 `@机器人 /命令`；管理类命令需要管理员权限。",
+    "en": "Click a category to expand or collapse it. In group chats use `@bot /command`; admin commands require administrator access."
+  },
+  "help.section.common.title": {
+    "zh": "常用",
+    "en": "Common"
+  },
+  "help.section.sessions.title": {
+    "zh": "会话与目录",
+    "en": "Sessions & directories"
+  },
+  "help.section.agents.title": {
+    "zh": "Agent 与任务",
+    "en": "Agents & tasks"
+  },
+  "help.section.development.title": {
+    "zh": "代码开发",
+    "en": "Development"
+  },
+  "help.section.admin.title": {
+    "zh": "配置、集成与管理",
+    "en": "Configuration & admin"
+  },
+  "help.entry.new.usage": {
+    "zh": "[群名] [--project <名称|路径>] [--agent <provider>] [--model <模型>] [--effort <强度>]",
+    "en": "[group-name] [--project <name|path>] [--agent <provider>] [--model <model>] [--effort <level>]"
+  },
+  "help.entry.new.description": {
+    "zh": "新建会话；无参数打开创建向导",
+    "en": "Create a session; without arguments, open the creation wizard"
+  },
+  "help.entry.clear.usage": {
+    "zh": "[/reset]",
+    "en": "[/reset]"
+  },
+  "help.entry.clear.description": {
+    "zh": "中断当前任务并清空上下文（保留会话设置）",
+    "en": "Stop the current task and clear context (keep session settings)"
+  },
+  "help.entry.session.usage": {
+    "zh": "[show|project <名称|路径>|agent <provider>|model <模型|default>|effort <强度|default>]",
+    "en": "[show|project <name|path>|agent <provider>|model <model|default>|effort <level|default>]"
+  },
+  "help.entry.session.description": {
+    "zh": "查看或修改当前会话设置",
+    "en": "Show or change current session settings"
+  },
+  "help.entry.resume.usage": {
+    "zh": "[use <session-id>|search <文本>]",
+    "en": "[use <session-id>|search <text>]"
+  },
+  "help.entry.resume.description": {
+    "zh": "查看并恢复历史会话",
+    "en": "Browse and resume historical sessions"
+  },
+  "help.entry.status.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.status.description": {
+    "zh": "查看当前项目、Agent、目录和运行状态",
+    "en": "Show current project, agent, directory and run status"
+  },
+  "help.entry.stop.usage": {
+    "zh": "[<scope>]",
+    "en": "[<scope>]"
+  },
+  "help.entry.stop.description": {
+    "zh": "中断当前任务",
+    "en": "Stop the current task"
+  },
+  "help.entry.model.usage": {
+    "zh": "[模型|default]",
+    "en": "[model|default]"
+  },
+  "help.entry.model.description": {
+    "zh": "查看或设置当前会话模型",
+    "en": "Show or set the current session model"
+  },
+  "help.entry.effort.usage": {
+    "zh": "[强度|default]",
+    "en": "[effort|default]"
+  },
+  "help.entry.effort.description": {
+    "zh": "查看或设置当前会话思考强度",
+    "en": "Show or set the current session effort"
+  },
+  "help.entry.context.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.context.description": {
+    "zh": "查看上下文用量与会话信息",
+    "en": "Show context usage and session details"
+  },
+  "help.entry.usage.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.usage.description": {
+    "zh": "查看最近一次运行的 token 用量",
+    "en": "Show token usage from the latest run"
+  },
+  "help.entry.compact.usage": {
+    "zh": "[说明]",
+    "en": "[instructions]"
+  },
+  "help.entry.compact.description": {
+    "zh": "压缩当前会话上下文（provider 支持时）",
+    "en": "Compact current session context when the provider supports it"
+  },
+  "help.entry.plan.usage": {
+    "zh": "[show|on|off]",
+    "en": "[show|on|off]"
+  },
+  "help.entry.plan.description": {
+    "zh": "切换只读规划模式",
+    "en": "Toggle read-only planning mode"
+  },
+  "help.entry.new_chat.usage": {
+    "zh": "[群名]",
+    "en": "[group-name]"
+  },
+  "help.entry.new_chat.description": {
+    "zh": "兼容旧别名；等价于 `/new`",
+    "en": "Legacy alias; equivalent to `/new`"
+  },
+  "help.entry.cd.usage": {
+    "zh": "<绝对路径|~/子路径>",
+    "en": "<absolute-path|~/subpath>"
+  },
+  "help.entry.cd.description": {
+    "zh": "切换工作目录（会重置 session）",
+    "en": "Change working directory (resets the session)"
+  },
+  "help.entry.pwd.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.pwd.description": {
+    "zh": "显示当前工作目录",
+    "en": "Show the current working directory"
+  },
+  "help.entry.ws.usage": {
+    "zh": "[list|save <name>|use <name>|remove <name>]",
+    "en": "[list|save <name>|use <name>|remove <name>]"
+  },
+  "help.entry.ws.description": {
+    "zh": "命名工作目录/项目别名（`/work` 同义）",
+    "en": "Name a working-directory/project alias (`/work` is an alias)"
+  },
+  "help.entry.timeout.usage": {
+    "zh": "[<1-120>|off|default]",
+    "en": "[<1-120>|off|default]"
+  },
+  "help.entry.timeout.description": {
+    "zh": "设置当前会话探活超时",
+    "en": "Set the current session idle timeout"
+  },
+  "help.entry.export.usage": {
+    "zh": "[markdown|json|html]",
+    "en": "[markdown|json|html]"
+  },
+  "help.entry.export.description": {
+    "zh": "导出当前 scope 的会话记录",
+    "en": "Export durable session records for this scope"
+  },
+  "help.entry.fork.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.fork.description": {
+    "zh": "fork 当前 provider 会话并切换绑定（provider 支持时）",
+    "en": "Fork the provider-native session and switch the binding when supported"
+  },
+  "help.entry.undo.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.undo.description": {
+    "zh": "请求 provider 撤销最近操作（能力可用时）",
+    "en": "Request provider-native undo of the latest action when available"
+  },
+  "help.entry.agent.usage": {
+    "zh": "[list|show|capabilities|use <provider>]",
+    "en": "[list|show|capabilities|use <provider>]"
+  },
+  "help.entry.agent.description": {
+    "zh": "查看或切换当前会话 Provider",
+    "en": "Show or switch the current session provider"
+  },
+  "help.entry.task.usage": {
+    "zh": "[goal <目标>|list|show <id>|cancel <id>|retry <id>]",
+    "en": "[goal <goal>|list|show <id>|cancel <id>|retry <id>]"
+  },
+  "help.entry.task.description": {
+    "zh": "后台子任务与多 Agent 编排",
+    "en": "Background subtasks and multi-agent orchestration"
+  },
+  "help.entry.ps.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.ps.description": {
+    "zh": "查看运行中的任务与队列状态",
+    "en": "Show running tasks and queue status"
+  },
+  "help.entry.agents.usage": {
+    "zh": "[list|show <provider>]",
+    "en": "[list|show <provider>]"
+  },
+  "help.entry.agents.description": {
+    "zh": "查看可用 Agent 与能力",
+    "en": "Show available agents and capabilities"
+  },
+  "help.entry.project.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.project.description": {
+    "zh": "查看项目上下文（分支、变更、构建命令）",
+    "en": "Show project context (branch, changes, build commands)"
+  },
+  "help.entry.diff.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.diff.description": {
+    "zh": "查看当前 Git diff 摘要",
+    "en": "Show a summary of the current Git diff"
+  },
+  "help.entry.review.usage": {
+    "zh": "[--staged]",
+    "en": "[--staged]"
+  },
+  "help.entry.review.description": {
+    "zh": "创建代码审查任务",
+    "en": "Create a code review task"
+  },
+  "help.entry.init.usage": {
+    "zh": "[confirm|cancel|--force]",
+    "en": "[confirm|cancel|--force]"
+  },
+  "help.entry.init.description": {
+    "zh": "预览并生成项目说明文件",
+    "en": "Preview and create project instruction files"
+  },
+  "help.entry.test.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.test.description": {
+    "zh": "后台运行项目测试",
+    "en": "Run project tests in the background"
+  },
+  "help.entry.build.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.build.description": {
+    "zh": "后台运行项目构建",
+    "en": "Run the project build in the background"
+  },
+  "help.entry.lint.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.lint.description": {
+    "zh": "后台运行项目检查",
+    "en": "Run project checks in the background"
+  },
+  "help.entry.pr.usage": {
+    "zh": "[create [title]|view]",
+    "en": "[create [title]|view]"
+  },
+  "help.entry.pr.description": {
+    "zh": "GitHub PR 操作",
+    "en": "GitHub pull-request operations"
+  },
+  "help.entry.ci.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.ci.description": {
+    "zh": "查看当前 PR CI 状态",
+    "en": "Show current PR CI status"
+  },
+  "help.entry.config.usage": {
+    "zh": "[set ...]",
+    "en": "[set ...]"
+  },
+  "help.entry.config.description": {
+    "zh": "查看或修改机器人级回复偏好",
+    "en": "Show or change bot-level reply preferences"
+  },
+  "help.entry.lang.usage": {
+    "zh": "[zh|en|reset]",
+    "en": "[zh|en|reset]"
+  },
+  "help.entry.lang.description": {
+    "zh": "查看或设置当前会话展示语言",
+    "en": "Show or set the display language for this session"
+  },
+  "help.entry.permissions.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.permissions.description": {
+    "zh": "只读查看当前运行权限与审批记录",
+    "en": "Read-only view of current run permissions and approval audit"
+  },
+  "help.entry.mcp.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.mcp.description": {
+    "zh": "只读查看发现的 MCP 配置",
+    "en": "Read-only view of discovered MCP configuration"
+  },
+  "help.entry.skills.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.skills.description": {
+    "zh": "只读查看发现的 skills",
+    "en": "Read-only view of discovered skills"
+  },
+  "help.entry.memory.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.memory.description": {
+    "zh": "只读查看项目与全局规则文件",
+    "en": "Read-only view of project and global memory/rule files"
+  },
+  "help.entry.doctor.usage": {
+    "zh": "[echo]",
+    "en": "[echo]"
+  },
+  "help.entry.doctor.description": {
+    "zh": "运行自检",
+    "en": "Run self-check diagnostics"
+  },
+  "help.entry.account.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.account.description": {
+    "zh": "显示当前应用信息",
+    "en": "Show current application information"
+  },
+  "help.entry.doc.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.doc.description": {
+    "zh": "查看云文档评论说明",
+    "en": "Show cloud-document comment instructions"
+  },
+  "help.entry.meeting.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.meeting.description": {
+    "zh": "会议智能体（入会/离会/纪要）",
+    "en": "Meeting agent (join/leave/summary)"
+  },
+  "help.entry.exit.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.exit.description": {
+    "zh": "查看关闭 bot 的 CLI 指引",
+    "en": "Show CLI guidance for stopping the bot"
+  },
+  "help.entry.reconnect.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.reconnect.description": {
+    "zh": "查看重连指引",
+    "en": "Show reconnect guidance"
+  },
+  "help.entry.invite.usage": {
+    "zh": "user|admin|group",
+    "en": "user|admin|group"
+  },
+  "help.entry.invite.description": {
+    "zh": "维护访问名单",
+    "en": "Maintain access lists"
+  },
+  "help.entry.remove.usage": {
+    "zh": "user|admin|group",
+    "en": "user|admin|group"
+  },
+  "help.entry.remove.description": {
+    "zh": "维护访问名单",
+    "en": "Maintain access lists"
+  },
+  "help.entry.help.usage": {
+    "zh": "",
+    "en": ""
+  },
+  "help.entry.help.description": {
+    "zh": "显示本帮助卡片",
+    "en": "Show this help card"
+  },
+  "help.notes.opencode": {
+    "zh": "OpenCode：需安装支持 `opencode acp --help` 的 OpenCode；provider 登录请在终端执行 `opencode auth login`。模型/思考强度来自当前项目 configOptions。",
+    "en": "OpenCode: install an OpenCode version supporting `opencode acp --help`; sign in with `opencode auth login` in a terminal. Model/effort come from the current project's configOptions."
+  },
+  "help.notes.slash_forwarding": {
+    "zh": "与 larkline 同名的 `/...` 斜杠命令会优先由 larkline 处理；其他 `/` 开头消息会透传给 OpenCode。",
+    "en": "Slash commands matching larkline are handled by larkline first; other `/` messages are forwarded to OpenCode."
+  },
+  "help.fallback": {
+    "zh": "帮助卡片发送失败，请发送 `/help` 重试。",
+    "en": "Failed to send the help card; send `/help` to retry."
+  },
+  "commands.common.admin_denied": {
+    "zh": "此命令仅管理员可用。",
+    "en": "This command is admin-only."
+  },
+  "commands.common.doc_reply": {
+    "zh": "云文档评论现在不需要绑定工作区；在支持的文档评论里 @bot 即可触发回复。",
+    "en": "Cloud document comments no longer require a workspace binding; mention @bot in a supported document comment to trigger a reply."
+  },
+  "commands.common.resume_applied": {
+    "zh": "已完成，请继续发送下一条消息。",
+    "en": "Done; please send your next message."
+  },
+  "commands.common.timeout_usage": {
+    "zh": "\n\n用法:\n- `/timeout 15` 当前 session 设 15 分钟\n- `/timeout off` 当前 session 关闭探活\n- `/timeout default` 清除 session 覆盖,回退全局\n- `/timeout comment:<scopeHash> 15` 管理员设置 comment scope\n\n_注:`/clear` 清空上下文时会保留当前 session 的探活覆盖_",
+    "en": "\n\nUsage:\n- `/timeout 15` set a 15-minute timeout for the current session\n- `/timeout off` disable idle timeout for the current session\n- `/timeout default` clear the session override and fall back to global\n- `/timeout comment:<scopeHash> 15` set comment scope timeout (admin)\n\n_Note: `/clear` keeps the current session's idle-timeout override_"
+  },
+  "commands.common.invite_usage": {
+    "zh": "用法：\n• `/invite user @某人` — 加入允许私聊\n• `/invite admin @某人` — 加入管理员\n• `/invite group` — 把当前群加入响应群名单\n• `/invite all group` — 把 bot 所在的所有群一键加入",
+    "en": "Usage:\n• `/invite user @user` — add to direct-message allowlist\n• `/invite admin @user` — add as admin\n• `/invite group` — add the current group to the response group allowlist\n• `/invite all group` — add every group the bot is in"
+  },
+  "commands.common.remove_usage": {
+    "zh": "用法：\n• `/remove user @某人` — 移出用户白名单\n• `/remove admin @某人` — 移出管理员\n• `/remove group` — 把当前群移出响应群名单",
+    "en": "Usage:\n• `/remove user @user` — remove from the direct-message allowlist\n• `/remove admin @user` — remove from admins\n• `/remove group` — remove the current group from the response group allowlist"
+  },
+  "commands.common.invite_all_groups_unavailable": {
+    "zh": "本构建没有移植「列出 bot 所在群」的接口（`im/v1/chats`），无法一键加入所有群。\n请在每个群里发送 `/invite group`，或在工作机上把这些群 id 加到 `config.json` 的 `access.allowedChats`。",
+    "en": "This build does not port the \"list groups the bot is in\" API (`im/v1/chats`), so it cannot add all groups at once.\nSend `/invite group` in each group, or add these group ids to `access.allowedChats` in `config.json` on the host."
+  },
+  "commands.common.account_change_guidance": {
+    "zh": "更换凭据需要走扫码/onboard 流程，本构建不支持在会话内修改凭据。\n请在工作机上执行：\n- `larkline onboard --name <新 profile>`（扫码创建新应用）\n- `larkline profile use <新 profile>`（切换并重启 bot）\n当前 profile 的凭据不会被聊天消息修改。",
+    "en": "Changing credentials requires the QR/onboard flow; this build does not support changing credentials from chat.\nRun on the host:\n- `larkline onboard --name <new profile>` (create a new app via QR)\n- `larkline profile use <new profile>` (switch and restart the bot)\nThe current profile credentials are never modified by chat messages."
+  },
+  "commands.common.exit_unavailable": {
+    "zh": "当前构建不能从聊天内关闭进程；请在工作机上执行 `larkline kill <id|#>`（先用 `larkline ps` 查看），或 `larkline stop` 停止托管服务。",
+    "en": "This build cannot stop the process from chat; run `larkline kill <id|#>` on the host (first check `larkline ps`), or run `larkline stop` to stop the managed service."
+  },
+  "commands.common.reconnect_unavailable": {
+    "zh": "当前宿主没有提供进程内连接控制接口；`/reconnect` 仅在 `larkline run` 的长连接进程中可用。\n请在工作机上执行 `larkline restart`（托管服务），或停止前台进程后重新运行 `larkline run`。",
+    "en": "The current host does not provide an in-process connection-control interface; `/reconnect` is only available in the long-running `larkline run` process.\nRun `larkline restart` on the host (managed service), or stop the foreground process and run `larkline run` again."
+  },
+  "commands.common.save_session_settings_failed": {
+    "zh": "保存会话设置失败：{err}",
+    "en": "Failed to save session settings: {err}"
+  },
+  "commands.common.save_workspace_failed": {
+    "zh": "保存工作目录失败：{err}",
+    "en": "Failed to save working directory: {err}"
+  },
+  "commands.common.runtime_started": {
+    "zh": "running",
+    "en": "running"
+  },
+  "commands.common.runtime_not_started": {
+    "zh": "未启动",
+    "en": "Not started"
+  },
+  "commands.common.runtime_not_applicable": {
+    "zh": "不适用（CLI 按次启动）",
+    "en": "not applicable (CLI starts per command)"
+  },
+  "commands.common.not_cached": {
+    "zh": "(未缓存)",
+    "en": "(not cached)"
+  },
+  "commands.common.none": {
+    "zh": "无",
+    "en": "None"
+  },
+  "commands.common.session_resumable": {
+    "zh": "可恢复（{short}）",
+    "en": "Resumable ({short})"
+  },
+  "commands.common.session_saved_mismatch": {
+    "zh": "已保存但当前不匹配（{short}）",
+    "en": "Saved but currently mismatched ({short})"
+  },
+  "commands.card_title.help": {
+    "zh": "命令帮助",
+    "en": "Command help"
+  },
+  "commands.card_title.status": {
+    "zh": "当前状态",
+    "en": "Current status"
+  },
+  "commands.card_title.session": {
+    "zh": "会话设置",
+    "en": "Session settings"
+  },
+  "commands.card_title.pwd": {
+    "zh": "当前目录",
+    "en": "Current directory"
+  },
+  "commands.card_title.cd": {
+    "zh": "切换目录",
+    "en": "Change directory"
+  },
+  "commands.card_title.clear": {
+    "zh": "会话已清理",
+    "en": "Session cleared"
+  },
+  "commands.card_title.new": {
+    "zh": "新建会话",
+    "en": "New session"
+  },
+  "commands.card_title.agent": {
+    "zh": "Agent",
+    "en": "Agent"
+  },
+  "commands.card_title.resume": {
+    "zh": "历史会话",
+    "en": "Session history"
+  },
+  "commands.card_title.task": {
+    "zh": "后台任务",
+    "en": "Background tasks"
+  },
+  "commands.card_title.diff": {
+    "zh": "Diff 摘要",
+    "en": "Diff summary"
+  },
+  "commands.card_title.project": {
+    "zh": "项目上下文",
+    "en": "Project context"
+  },
+  "commands.card_title.test": {
+    "zh": "测试",
+    "en": "Tests"
+  },
+  "commands.card_title.build": {
+    "zh": "构建",
+    "en": "Build"
+  },
+  "commands.card_title.lint": {
+    "zh": "代码检查",
+    "en": "Lint"
+  },
+  "commands.card_title.pr": {
+    "zh": "Pull Request",
+    "en": "Pull Request"
+  },
+  "commands.card_title.ci": {
+    "zh": "CI 状态",
+    "en": "CI status"
+  },
+  "commands.card_title.ws": {
+    "zh": "工作目录别名",
+    "en": "Workspace aliases"
+  },
+  "commands.card_title.timeout": {
+    "zh": "探活超时",
+    "en": "Idle timeout"
+  },
+  "commands.card_title.config": {
+    "zh": "配置",
+    "en": "Configuration"
+  },
+  "commands.card_title.doctor": {
+    "zh": "自检结果",
+    "en": "Diagnostics"
+  },
+  "commands.card_title.account": {
+    "zh": "当前应用",
+    "en": "Current application"
+  },
+  "commands.card_title.ps": {
+    "zh": "运行状态",
+    "en": "Runtime status"
+  },
+  "commands.card_title.exit": {
+    "zh": "退出指引",
+    "en": "Exit guidance"
+  },
+  "commands.card_title.reconnect": {
+    "zh": "重连指引",
+    "en": "Reconnect guidance"
+  },
+  "commands.card_title.doc": {
+    "zh": "云文档评论",
+    "en": "Cloud document comments"
+  },
+  "commands.card_title.invite": {
+    "zh": "访问名单",
+    "en": "Access lists"
+  },
+  "commands.card_title.stop": {
+    "zh": "停止任务",
+    "en": "Stop task"
+  },
+  "commands.card_title.meeting": {
+    "zh": "会议",
+    "en": "Meeting"
+  },
+  "commands.card_title.lang": {
+    "zh": "展示语言",
+    "en": "Display language"
+  },
+  "commands.card_title.model": {
+    "zh": "模型",
+    "en": "Model"
+  },
+  "commands.card_title.effort": {
+    "zh": "思考强度",
+    "en": "Effort"
+  },
+  "commands.card_title.context": {
+    "zh": "当前上下文",
+    "en": "Current context"
+  },
+  "commands.card_title.usage": {
+    "zh": "用量",
+    "en": "Usage"
+  },
+  "commands.card_title.compact": {
+    "zh": "上下文压缩",
+    "en": "Context compaction"
+  },
+  "commands.card_title.review": {
+    "zh": "代码审查",
+    "en": "Code review"
+  },
+  "commands.card_title.init": {
+    "zh": "项目初始化",
+    "en": "Project init"
+  },
+  "commands.card_title.permissions": {
+    "zh": "运行权限",
+    "en": "Run permissions"
+  },
+  "commands.card_title.mcp": {
+    "zh": "MCP",
+    "en": "MCP"
+  },
+  "commands.card_title.skills": {
+    "zh": "Skills",
+    "en": "Skills"
+  },
+  "commands.card_title.memory": {
+    "zh": "Memory / 规则",
+    "en": "Memory / rules"
+  },
+  "commands.card_title.export": {
+    "zh": "会话导出",
+    "en": "Session export"
+  },
+  "commands.card_title.plan": {
+    "zh": "Plan mode",
+    "en": "Plan mode"
+  },
+  "commands.card_title.fork": {
+    "zh": "Fork 会话",
+    "en": "Fork session"
+  },
+  "commands.card_title.undo": {
+    "zh": "↩️ 撤销",
+    "en": "↩️ Undo"
+  },
+  "commands.card_title.agents": {
+    "zh": "Agent 概览",
+    "en": "Agent overview"
+  },
+  "commands.card_title.default": {
+    "zh": "命令结果",
+    "en": "Command result"
+  }
+}

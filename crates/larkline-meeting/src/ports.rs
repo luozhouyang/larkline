@@ -73,7 +73,11 @@ pub type EventsPage = MeetingEventsPage;
 
 #[async_trait]
 pub trait MeetingGateway: Send + Sync {
-    async fn join(&self, meeting_no: &str) -> MeetingGatewayResult<JoinedMeeting>;
+    async fn join(
+        &self,
+        meeting_no: &str,
+        locale: Localizer,
+    ) -> MeetingGatewayResult<JoinedMeeting>;
     async fn leave(&self, meeting_id: &str) -> MeetingGatewayResult<()>;
     async fn send_message(&self, meeting_id: &str, text: &str) -> MeetingGatewayResult<()>;
     async fn events(

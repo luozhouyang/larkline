@@ -53,6 +53,12 @@ fn card_value(summary: impl Into<String>, elements: Vec<Value>) -> Value {
     })
 }
 
+fn card_with_header(summary: impl Into<String>, header: Value, elements: Vec<Value>) -> Value {
+    let mut card = card_value(summary, elements);
+    card["header"] = header;
+    card
+}
+
 fn notation(content: impl Into<String>) -> Value {
     json!({
         "tag": "markdown",
@@ -78,7 +84,7 @@ fn permission_option_button(
     option: &PermissionCardOption,
 ) -> Option<Value> {
     let label = permission_option_label(option.kind, &option.label, input.locale)?;
-    Some(json!({
+    let mut button = json!({
         "tag": "button",
         "text": {
             "tag": "plain_text",
@@ -98,7 +104,20 @@ fn permission_option_button(
                 "token": option.token,
             }
         }]
-    }))
+    });
+    let icon = match option.kind {
+        PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways => {
+            Some(crate::icons::standard_icon("check_outlined", "white"))
+        }
+        PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways => {
+            Some(crate::icons::standard_icon("close_outlined", "white"))
+        }
+        PermissionOptionKind::Other => None,
+    };
+    if let Some(icon) = icon {
+        button["icon"] = icon;
+    }
+    Some(button)
 }
 
 /// A unified permission request as an interactive card.
@@ -107,16 +126,18 @@ pub fn permission_card(input: &PermissionCardInput<'_>) -> Value {
     let title = truncate_chars(&mask_sensitive(input.tool_title.trim()), 200);
     let mut elements = vec![json!({
         "tag": "markdown",
-        "content": locale.text(&format!("🔐 **需要授权：{title}**")),
+        "content": larkline_i18n::tr!(locale, "cards.permission.title", title = title),
     })];
     if let Some(kind) = input
         .tool_kind
         .map(str::trim)
         .filter(|kind| !kind.is_empty())
     {
-        elements.push(notation(
-            locale.text(&format!("工具类型：{}", mask_sensitive(kind))),
-        ));
+        elements.push(notation(larkline_i18n::tr!(
+            locale,
+            "cards.permission.tool_kind",
+            kind = mask_sensitive(kind)
+        )));
     }
     if let Some(context) = input.context.map(str::trim).filter(|text| !text.is_empty()) {
         elements.push(notation(mask_sensitive(context)));
@@ -133,9 +154,11 @@ pub fn permission_card(input: &PermissionCardInput<'_>) -> Value {
         }));
     }
     if preview_truncated {
-        elements.push(notation(locale.text(&format!(
-            "预览超过 {PERMISSION_PREVIEW_MAX_CHARS} 字符，已截断显示。"
-        ))));
+        elements.push(notation(larkline_i18n::tr!(
+            locale,
+            "cards.permission.truncated",
+            max = PERMISSION_PREVIEW_MAX_CHARS
+        )));
     }
 
     for option in input.options {
@@ -144,26 +167,37 @@ pub fn permission_card(input: &PermissionCardInput<'_>) -> Value {
         }
     }
 
-    elements.push(notation(locale.text(&format!(
-        "仅发起本次任务的人或管理员可以操作；{} 分钟内未处理将自动拒绝。",
-        input.timeout_minutes
-    ))));
-    card_value(locale.text(&format!("等待授权：{title}")), elements)
+    elements.push(notation(larkline_i18n::tr!(
+        locale,
+        "cards.permission.footer",
+        minutes = input.timeout_minutes
+    )));
+    let summary = larkline_i18n::tr!(locale, "cards.permission.waiting", title = title);
+    let header = crate::icons::header(
+        locale.t("cards.permission.header", &[]),
+        "lock_outlined",
+        "orange",
+        "orange",
+    );
+    card_with_header(summary, header, elements)
 }
 
 /// The unified permission card after a decision: result and actor, no buttons.
 pub fn permission_decided_card(locale: Localizer, tool_title: &str, status: &str) -> Value {
     let title = truncate_chars(&mask_sensitive(tool_title.trim()), 200);
-    card_value(
-        locale.text("授权已处理"),
+    let summary = locale.t("cards.permission.resolved", &[]);
+    let header = crate::icons::header(summary.clone(), "lock_outlined", "green", "green");
+    card_with_header(
+        summary,
+        header,
         vec![
             json!({
                 "tag": "markdown",
-                "content": format!("🔐 **{title}**"),
+                "content": format!("**{title}**"),
             }),
             json!({
                 "tag": "markdown",
-                "content": locale.text(&mask_sensitive(status)),
+                "content": mask_sensitive(status),
             }),
         ],
     )
@@ -176,8 +210,9 @@ pub fn permission_decided_card(locale: Localizer, tool_title: &str, status: &str
 fn question_submit_button(input: &QuestionCardInput<'_>, in_form: bool) -> Value {
     let mut button = json!({
         "tag": "button",
-        "text": { "tag": "plain_text", "content": input.locale.text("提交回答") },
+        "text": { "tag": "plain_text", "content": input.locale.t("cards.question.submit", &[]) },
         "type": "primary",
+        "icon": crate::icons::standard_icon("send_outlined", "white"),
         "behaviors": [{
             "type": "callback",
             "value": {
@@ -211,14 +246,11 @@ fn question_submit_button(input: &QuestionCardInput<'_>, in_form: bool) -> Value
 pub fn question_card(input: &QuestionCardInput<'_>) -> Value {
     let locale = input.locale;
     let heading = if input.title.trim().is_empty() {
-        locale.text("需要你的选择或回答")
+        locale.t("cards.question.default_title", &[])
     } else {
         mask_sensitive(input.title.trim())
     };
-    let mut elements = vec![json!({
-        "tag": "markdown",
-        "content": format!("🙋 **{heading}**"),
-    })];
+    let mut elements = Vec::new();
     let mut form_elements = Vec::new();
     let mut has_form_inputs = false;
     let mut has_text_question = false;
@@ -253,18 +285,11 @@ pub fn question_card(input: &QuestionCardInput<'_>) -> Value {
                 .and_then(|row| row.get(option_index))
                 .cloned()
                 .unwrap_or_default();
-            let prefix = if is_selected {
-                "✅ "
-            } else if question.multi_select {
-                "◻️ "
-            } else {
-                ""
-            };
-            elements.push(json!({
+            let mut button = json!({
                 "tag": "button",
                 "text": {
                     "tag": "plain_text",
-                    "content": format!("{prefix}{}", mask_sensitive(option.label.trim()))
+                    "content": mask_sensitive(option.label.trim())
                 },
                 "type": if is_selected { "primary" } else { "default" },
                 "behaviors": [{
@@ -282,7 +307,13 @@ pub fn question_card(input: &QuestionCardInput<'_>) -> Value {
                         "token": token,
                     }
                 }]
-            }));
+            });
+            if is_selected {
+                button["icon"] = crate::icons::standard_icon("check_outlined", "white");
+            } else if question.multi_select {
+                button["icon"] = crate::icons::standard_icon("select_outlined", "blue");
+            }
+            elements.push(button);
             if let Some(description) = option
                 .description
                 .as_deref()
@@ -306,26 +337,35 @@ pub fn question_card(input: &QuestionCardInput<'_>) -> Value {
                 .filter(|header| !header.is_empty())
                 .map(mask_sensitive);
             let label = if question.options.is_empty() {
-                header
-                    .unwrap_or_else(|| locale.text(&format!("问题 {} 的回答", question_index + 1)))
+                header.unwrap_or_else(|| {
+                    larkline_i18n::tr!(
+                        locale,
+                        "cards.question.answer_label",
+                        index = question_index + 1
+                    )
+                })
             } else {
-                format!(
-                    "{}（其他回答，可选）",
-                    header.unwrap_or_else(|| {
-                        locale.text(&format!("问题 {}", question_index + 1))
-                    })
-                )
+                let header = header.unwrap_or_else(|| {
+                    larkline_i18n::tr!(
+                        locale,
+                        "cards.question.question_label",
+                        index = question_index + 1
+                    )
+                });
+                larkline_i18n::tr!(locale, "cards.question.other_label", header = header)
             };
-            let label = locale.text(&label);
-            let placeholder = locale.text(if question.options.is_empty() {
-                if question.is_secret {
-                    "输入你的回答（保密）"
+            let placeholder = locale.t(
+                if question.options.is_empty() {
+                    if question.is_secret {
+                        "cards.question.placeholder_secret"
+                    } else {
+                        "cards.question.placeholder"
+                    }
                 } else {
-                    "输入你的回答"
-                }
-            } else {
-                "也可以输入其他回答"
-            });
+                    "cards.question.placeholder_other"
+                },
+                &[],
+            );
             form_elements.push(json!({
                 "tag": "input",
                 "name": format!("q_{question_index}"),
@@ -348,18 +388,21 @@ pub fn question_card(input: &QuestionCardInput<'_>) -> Value {
         elements.push(question_submit_button(input, false));
     }
 
-    elements.push(notation(locale.text(&format!(
-            "仅发起本次任务的用户可以操作；{} 分钟内未回答将自动拒绝。选择选项后点「提交回答」生效；其他回答可填在输入框。",
-            input.timeout_minutes
-        ))));
-    card_value(
-        locale.text(if has_text_question {
-            "等待你的回答"
+    elements.push(notation(larkline_i18n::tr!(
+        locale,
+        "cards.question.footer",
+        minutes = input.timeout_minutes
+    )));
+    let summary = locale.t(
+        if has_text_question {
+            "cards.question.waiting_answer"
         } else {
-            "等待你的选择"
-        }),
-        elements,
-    )
+            "cards.question.waiting_choice"
+        },
+        &[],
+    );
+    let header = crate::icons::header(heading, "helpdesk_outlined", "blue", "wathet");
+    card_with_header(summary, header, elements)
 }
 
 /// The question card after an answer/timeout: status plus a compact Q/A log.
@@ -368,11 +411,9 @@ pub fn question_decided_card(
     status: &str,
     answers: &[(String, String)],
 ) -> Value {
-    let status = locale.text(&mask_sensitive(status.trim()));
-    let mut elements = vec![json!({
-        "tag": "markdown",
-        "content": format!("🙋 **{status}**"),
-    })];
+    let status = mask_sensitive(status.trim());
+    let header = crate::icons::header(status.clone(), "chat-done_outlined", "green", "green");
+    let mut elements = Vec::new();
     for (question, answer) in answers {
         elements.push(notation(format!(
             "**{}**\n{}",
@@ -380,7 +421,8 @@ pub fn question_decided_card(
             mask_sensitive(answer)
         )));
     }
-    card_value(status, elements)
+    let _ = locale;
+    card_with_header(status, header, elements)
 }
 
 // ---------------------------------------------------------------------------
@@ -409,17 +451,10 @@ fn new_session_button(
     scope: &str,
     operator: &str,
     request_id: &str,
-    locale: Localizer,
 ) -> Value {
-    let label = locale.text(&mask_sensitive(&button.label));
-    let label = if button.selected {
-        format!("✅ {label}")
-    } else {
-        label
-    };
     let mut value = json!({
         "tag": "button",
-        "text": { "tag": "plain_text", "content": label },
+        "text": { "tag": "plain_text", "content": mask_sensitive(&button.label) },
         "type": if button.selected { "primary" } else { "default" },
         "behaviors": [{
             "type": "callback",
@@ -432,6 +467,9 @@ fn new_session_button(
             ),
         }],
     });
+    if button.selected {
+        value["icon"] = crate::icons::standard_icon("check_outlined", "white");
+    }
     if button.disabled {
         value["disabled"] = json!(true);
     }
@@ -444,25 +482,22 @@ fn push_new_session_buttons(
     scope: &str,
     operator: &str,
     request_id: &str,
-    locale: Localizer,
 ) {
     for button in buttons {
-        elements.push(new_session_button(
-            button, scope, operator, request_id, locale,
-        ));
+        elements.push(new_session_button(button, scope, operator, request_id));
         if let Some(note) = button
             .note
             .as_deref()
             .map(str::trim)
             .filter(|note| !note.is_empty())
         {
-            elements.push(notation(locale.text(&mask_sensitive(note))));
+            elements.push(notation(mask_sensitive(note)));
         }
     }
 }
 
-fn new_session_card(summary: &str, elements: Vec<Value>) -> Value {
-    json!({
+fn new_session_card(summary: &str, header: Value, elements: Vec<Value>) -> Value {
+    let mut card = json!({
         "schema": "2.0",
         "config": {
             "update_multi": true,
@@ -470,24 +505,23 @@ fn new_session_card(summary: &str, elements: Vec<Value>) -> Value {
             "summary": { "content": summary }
         },
         "body": { "elements": elements }
-    })
+    });
+    card["header"] = header;
+    card
 }
 
 /// Step 1 wizard card: group name, project selection/input and agent choice.
 pub fn new_session_step1_card(input: &NewSessionStep1CardInput<'_>) -> Value {
     let locale = input.locale;
-    let l = |s: &str| locale.text(s);
-    let mut elements = vec![json!({
-        "tag": "markdown",
-        "content": l("🆕 **新建会话 · 第 1 步：项目与 Agent**"),
-    })];
+    let t = |key: &str| locale.t(key, &[]);
+    let mut elements = Vec::new();
     if let Some(error) = input.error.map(str::trim).filter(|error| !error.is_empty()) {
         elements.push(json!({
             "tag": "markdown",
-            "content": format!("⚠️ {}", mask_sensitive(error)),
+            "content": format!("<font color='red'>{}</font>", mask_sensitive(error)),
         }));
     }
-    let mut current = l("当前选择：");
+    let mut current = t("cards.new_session.current_selection");
     match (
         input
             .selected_project
@@ -499,29 +533,34 @@ pub fn new_session_step1_card(input: &NewSessionStep1CardInput<'_>) -> Value {
             .filter(|value| !value.is_empty()),
     ) {
         (Some(project), Some(cwd)) => {
-            current.push_str(&format!("{} `{project}` (`{cwd}`)", l("项目")));
+            current.push_str(&format!(
+                "{} `{project}` (`{cwd}`)",
+                t("cards.field.project")
+            ));
         }
-        (Some(project), None) => current.push_str(&format!("{} `{project}`", l("项目"))),
-        (None, Some(cwd)) => current.push_str(&format!("{} `{cwd}`", l("工作目录"))),
-        (None, None) => current.push_str(&l("尚未选择项目")),
+        (Some(project), None) => {
+            current.push_str(&format!("{} `{project}`", t("cards.field.project")));
+        }
+        (None, Some(cwd)) => current.push_str(&format!("{} `{cwd}`", t("cards.field.cwd"))),
+        (None, None) => current.push_str(&t("cards.new_session.no_project_selected")),
     }
     if !input.group_name.trim().is_empty() {
         current.push_str(&format!(
             "{} `{}`",
-            l("；当前群名"),
+            t("cards.new_session.current_group_name"),
             input.group_name.trim()
         ));
     }
     current.push_str(&format!(
         "{} `{}`。",
-        l("；默认群名"),
+        t("cards.new_session.default_group_name"),
         input.group_name_placeholder
     ));
     elements.push(notation(mask_sensitive(&current)));
     if !input.projects.is_empty() {
         elements.push(json!({
             "tag": "markdown",
-            "content": l("**已保存项目**"),
+            "content": t("cards.new_session.saved_projects"),
         }));
         push_new_session_buttons(
             &mut elements,
@@ -529,7 +568,6 @@ pub fn new_session_step1_card(input: &NewSessionStep1CardInput<'_>) -> Value {
             input.scope,
             input.operator,
             input.request_id,
-            locale,
         );
     }
     elements.push(json!({
@@ -542,12 +580,11 @@ pub fn new_session_step1_card(input: &NewSessionStep1CardInput<'_>) -> Value {
         input.scope,
         input.operator,
         input.request_id,
-        locale,
     );
     let mut group_name_input = json!({
         "tag": "input",
         "name": "group_name",
-        "label": { "tag": "plain_text", "content": l("群名（可选）") },
+        "label": { "tag": "plain_text", "content": t("cards.new_session.group_name_label") },
         "placeholder": { "tag": "plain_text", "content": input.group_name_placeholder },
         "max_length": 64,
         "required": false,
@@ -560,24 +597,25 @@ pub fn new_session_step1_card(input: &NewSessionStep1CardInput<'_>) -> Value {
         json!({
             "tag": "input",
             "name": "project",
-            "label": { "tag": "plain_text", "content": l("项目（已保存项目名或绝对路径，留空沿用当前选择）") },
-            "placeholder": { "tag": "plain_text", "content": l("输入项目名或 /absolute/path（支持 ~/...）") },
+            "label": { "tag": "plain_text", "content": t("cards.new_session.project_label") },
+            "placeholder": { "tag": "plain_text", "content": t("cards.new_session.project_placeholder") },
             "max_length": 500,
             "required": false,
         }),
         json!({
             "tag": "input",
             "name": "project_name",
-            "label": { "tag": "plain_text", "content": l("保存为项目名（可选，仅自定义路径）") },
-            "placeholder": { "tag": "plain_text", "content": l("留空则使用默认项目名规则") },
+            "label": { "tag": "plain_text", "content": t("cards.new_session.project_name_label") },
+            "placeholder": { "tag": "plain_text", "content": t("cards.new_session.project_name_placeholder") },
             "max_length": 64,
             "required": false,
         }),
         json!({
             "tag": "button",
             "name": larkline_contract::presentation::NEW_SESSION_FORM_NEXT_BUTTON,
-            "text": { "tag": "plain_text", "content": l("下一步 →") },
+            "text": { "tag": "plain_text", "content": t("cards.new_session.next") },
             "type": "primary",
+            "icon": crate::icons::standard_icon("right_outlined", "white"),
             "form_action_type": "submit",
         }),
     ];
@@ -588,8 +626,9 @@ pub fn new_session_step1_card(input: &NewSessionStep1CardInput<'_>) -> Value {
     }));
     elements.push(json!({
         "tag": "button",
-        "text": { "tag": "plain_text", "content": l("取消") },
+        "text": { "tag": "plain_text", "content": t("common.cancel") },
         "type": "danger",
+        "icon": crate::icons::standard_icon("close_outlined", "white"),
         "behaviors": [{
             "type": "callback",
             "value": new_session_callback_value(
@@ -601,34 +640,35 @@ pub fn new_session_step1_card(input: &NewSessionStep1CardInput<'_>) -> Value {
             ),
         }],
     }));
-    elements.push(notation(l(
-        "仅发起本次会话创建的用户可以操作；项目路径需为可访问的绝对路径或 `~/子路径`。",
-    )));
-    new_session_card(&l("新建会话 · 第 1 步"), elements)
+    elements.push(notation(t("cards.new_session.step1_footer")));
+    let header = crate::icons::header(
+        t("cards.new_session.step1_title"),
+        "folder_outlined",
+        "blue",
+        "blue",
+    );
+    new_session_card(&t("cards.new_session.step1_summary"), header, elements)
 }
 
 /// Step 2 wizard card: capability options for the chosen agent/project plus a
 /// summary and confirm/back/cancel actions.
 pub fn new_session_step2_card(input: &NewSessionStep2CardInput<'_>) -> Value {
     let locale = input.locale;
-    let l = |s: &str| locale.text(s);
-    let mut elements = vec![json!({
-        "tag": "markdown",
-        "content": l("🆕 **新建会话 · 第 2 步：模型与思考强度**"),
-    })];
+    let t = |key: &str| locale.t(key, &[]);
+    let mut elements = Vec::new();
     if let Some(error) = input.error.map(str::trim).filter(|error| !error.is_empty()) {
         elements.push(json!({
             "tag": "markdown",
-            "content": format!("⚠️ {}", mask_sensitive(error)),
+            "content": format!("<font color='red'>{}</font>", mask_sensitive(error)),
         }));
     }
     elements.push(json!({
         "tag": "markdown",
-        "content": locale.text(&mask_sensitive(input.summary)),
+        "content": mask_sensitive(input.summary),
     }));
     elements.push(json!({
         "tag": "markdown",
-        "content": l("**模型**"),
+        "content": t("cards.new_session.models_heading"),
     }));
     push_new_session_buttons(
         &mut elements,
@@ -636,14 +676,13 @@ pub fn new_session_step2_card(input: &NewSessionStep2CardInput<'_>) -> Value {
         input.scope,
         input.operator,
         input.request_id,
-        locale,
     );
     elements.push(json!({
         "tag": "markdown",
-        "content": l("**思考强度**"),
+        "content": t("cards.new_session.efforts_heading"),
     }));
     if input.efforts.is_empty() {
-        elements.push(notation(l("该 Agent 暂无可选思考强度，使用默认。")));
+        elements.push(notation(t("cards.new_session.no_efforts")));
     } else {
         push_new_session_buttons(
             &mut elements,
@@ -651,13 +690,13 @@ pub fn new_session_step2_card(input: &NewSessionStep2CardInput<'_>) -> Value {
             input.scope,
             input.operator,
             input.request_id,
-            locale,
         );
     }
     elements.push(json!({
         "tag": "button",
-        "text": { "tag": "plain_text", "content": l("✅ 确认创建") },
+        "text": { "tag": "plain_text", "content": t("cards.new_session.confirm") },
         "type": "primary",
+        "icon": crate::icons::standard_icon("check_outlined", "white"),
         "behaviors": [{
             "type": "callback",
             "value": new_session_callback_value(
@@ -671,8 +710,9 @@ pub fn new_session_step2_card(input: &NewSessionStep2CardInput<'_>) -> Value {
     }));
     elements.push(json!({
         "tag": "button",
-        "text": { "tag": "plain_text", "content": l("⬅️ 上一步") },
+        "text": { "tag": "plain_text", "content": t("cards.new_session.back") },
         "type": "default",
+        "icon": crate::icons::standard_icon("left_outlined", "blue"),
         "behaviors": [{
             "type": "callback",
             "value": new_session_callback_value(
@@ -686,8 +726,9 @@ pub fn new_session_step2_card(input: &NewSessionStep2CardInput<'_>) -> Value {
     }));
     elements.push(json!({
         "tag": "button",
-        "text": { "tag": "plain_text", "content": l("取消") },
+        "text": { "tag": "plain_text", "content": t("common.cancel") },
         "type": "danger",
+        "icon": crate::icons::standard_icon("close_outlined", "white"),
         "behaviors": [{
             "type": "callback",
             "value": new_session_callback_value(
@@ -699,53 +740,65 @@ pub fn new_session_step2_card(input: &NewSessionStep2CardInput<'_>) -> Value {
             ),
         }],
     }));
-    elements.push(notation(l(
-        "仅发起本次会话创建的用户可以操作；确认后将在飞书创建新群并写入会话设置。",
-    )));
-    new_session_card(&l("新建会话 · 第 2 步"), elements)
+    elements.push(notation(t("cards.new_session.step2_footer")));
+    let header = crate::icons::header(
+        t("cards.new_session.step2_title"),
+        "setting_outlined",
+        "blue",
+        "blue",
+    );
+    new_session_card(&t("cards.new_session.step2_summary"), header, elements)
 }
 
 /// Creation failure card: no state was written, user can retry, go back or
 /// cancel.
 pub fn new_session_error_card(input: &NewSessionErrorCardInput<'_>) -> Value {
     let locale = input.locale;
-    let l = |s: &str| locale.text(s);
+    let t = |key: &str| locale.t(key, &[]);
     let mut elements = vec![
-        json!({
-            "tag": "markdown",
-            "content": l("❌ **创建会话失败**"),
-        }),
         json!({
             "tag": "markdown",
             "content": mask_sensitive(input.error.trim()),
         }),
         json!({
             "tag": "markdown",
-            "content": l("未创建群聊，也未写入任何会话设置。可重试、返回修改或取消本次创建。"),
+            "content": t("cards.new_session.error_footer"),
             "text_size": "notation",
         }),
     ];
     let buttons = [
         (
-            l("🔄 重试"),
+            t("cards.new_session.retry"),
             "primary",
             input.retry_action,
             input.retry_token,
+            "refresh_outlined",
+            "white",
         ),
         (
-            l("⬅️ 返回修改"),
+            t("cards.new_session.back_to_edit"),
             "default",
             input.back_action,
             input.back_token,
+            "left_outlined",
+            "blue",
         ),
-        (l("取消"), "danger", input.cancel_action, input.cancel_token),
+        (
+            t("common.cancel"),
+            "danger",
+            input.cancel_action,
+            input.cancel_token,
+            "close_outlined",
+            "white",
+        ),
     ];
-    for (label, button_type, action, token) in buttons {
+    for (label, button_type, action, token, icon_token, icon_color) in buttons {
         let label = label.as_str();
         elements.push(json!({
             "tag": "button",
             "text": { "tag": "plain_text", "content": label },
             "type": button_type,
+            "icon": crate::icons::standard_icon(icon_token, icon_color),
             "behaviors": [{
                 "type": "callback",
                 "value": new_session_callback_value(
@@ -758,48 +811,72 @@ pub fn new_session_error_card(input: &NewSessionErrorCardInput<'_>) -> Value {
             }],
         }));
     }
-    new_session_card(&l("创建会话失败"), elements)
+    let header = crate::icons::header(
+        t("cards.new_session.error_title"),
+        "warning_outlined",
+        "red",
+        "red",
+    );
+    new_session_card(&t("cards.new_session.error_summary"), header, elements)
 }
 
 fn new_session_summary_lines(input: &NewSessionSummaryCardInput<'_>) -> String {
     let locale = input.locale;
-    format!(
-        "- {}：**{}**\n- {}：`{}`\n- {}：{}\n- {}：`{}`\n- Agent：{}\n- {}：{}\n- {}：{}",
-        locale.text("群名"),
-        input.group_name,
-        locale.text("群 ID"),
-        input.chat_id,
-        locale.text("项目"),
-        input.project,
-        locale.text("工作目录"),
-        input.cwd,
-        input.agent,
-        locale.text("模型"),
-        input.model,
-        locale.text("思考强度"),
-        input.effort,
-    )
+    [
+        larkline_i18n::tr!(
+            locale,
+            "cards.new_session.summary.group_name",
+            value = input.group_name
+        ),
+        larkline_i18n::tr!(
+            locale,
+            "cards.new_session.summary.group_id",
+            value = input.chat_id
+        ),
+        larkline_i18n::tr!(
+            locale,
+            "cards.new_session.summary.project",
+            value = input.project
+        ),
+        larkline_i18n::tr!(locale, "cards.new_session.summary.cwd", value = input.cwd),
+        larkline_i18n::tr!(
+            locale,
+            "cards.new_session.summary.agent",
+            value = input.agent
+        ),
+        larkline_i18n::tr!(
+            locale,
+            "cards.new_session.summary.model",
+            value = input.model
+        ),
+        larkline_i18n::tr!(
+            locale,
+            "cards.new_session.summary.effort",
+            value = input.effort
+        ),
+    ]
+    .join("\n")
 }
 
 /// Result card shown in the source conversation after successful creation.
 pub fn new_session_created_card(input: &NewSessionSummaryCardInput<'_>) -> Value {
     let locale = input.locale;
-    let l = |s: &str| locale.text(s);
+    let summary = locale.t("cards.new_session.created_title", &[]);
+    let header = crate::icons::header(summary.clone(), "yes_outlined", "green", "green");
     new_session_card(
-        &l("会话已创建"),
+        &summary,
+        header,
         vec![
             json!({
                 "tag": "markdown",
-                "content": format!(
-                    "✅ **{}：{}**",
-                    l("会话已创建"),
-                    input.group_name
+                "content": larkline_i18n::tr!(
+                    locale,
+                    "cards.new_session.created_heading",
+                    group = input.group_name
                 ),
             }),
             notation(mask_sensitive(&new_session_summary_lines(input))),
-            notation(l(
-                "已写入会话的项目、Agent、模型与思考强度设置；请到新群继续对话。",
-            )),
+            notation(locale.t("cards.new_session.created_footer", &[])),
         ],
     )
 }
@@ -812,16 +889,18 @@ pub fn new_session_committed_error_card(
     error: &str,
 ) -> Value {
     let locale = input.locale;
-    let l = |s: &str| locale.text(s);
+    let summary = locale.t("cards.new_session.committed_error_title", &[]);
+    let header = crate::icons::header(summary.clone(), "warning_outlined", "orange", "orange");
     new_session_card(
-        &l("群聊已创建，会话设置保存失败"),
+        &summary,
+        header,
         vec![
             json!({
                 "tag": "markdown",
-                "content": format!(
-                    "⚠️ **{}：{}**",
-                    l("群聊已创建，但会话设置保存失败"),
-                    input.group_name
+                "content": larkline_i18n::tr!(
+                    locale,
+                    "cards.new_session.committed_error_heading",
+                    group = input.group_name
                 ),
             }),
             notation(mask_sensitive(&new_session_summary_lines(input))),
@@ -829,9 +908,7 @@ pub fn new_session_committed_error_card(
                 "tag": "markdown",
                 "content": mask_sensitive(error.trim()),
             }),
-            notation(l(
-                "群聊已创建，不可重试创建。请在群聊内使用 `/session` 手动配置，或修复存储权限后重新配置。",
-            )),
+            notation(locale.t("cards.new_session.committed_error_footer", &[])),
         ],
     )
 }
@@ -839,36 +916,48 @@ pub fn new_session_committed_error_card(
 /// Welcome card sent to the newly created group chat.
 pub fn new_session_welcome_card(input: &NewSessionSummaryCardInput<'_>) -> Value {
     let locale = input.locale;
-    let l = |s: &str| locale.text(s);
+    let summary = larkline_i18n::tr!(
+        locale,
+        "cards.new_session.welcome_summary",
+        group = input.group_name
+    );
+    let header = crate::icons::header(
+        larkline_i18n::tr!(
+            locale,
+            "cards.new_session.welcome_heading",
+            group = input.group_name
+        ),
+        "chat_outlined",
+        "green",
+        "green",
+    );
     new_session_card(
-        &format!("{}: {}", l("新会话已就绪"), input.group_name),
+        &summary,
+        header,
         vec![
-            json!({
-                "tag": "markdown",
-                "content": format!("👋 **{}「{}」**", l("欢迎使用新会话"), input.group_name),
-            }),
-            notation(l("直接在本群发送消息即可开始对话，已自动应用以下设置：")),
+            notation(locale.t("cards.new_session.welcome_intro", &[])),
             json!({
                 "tag": "markdown",
                 "content": mask_sensitive(&new_session_summary_lines(input)),
             }),
-            notation(l(
-                "常用命令：`/clear` 清空上下文 · `/session show` 查看当前设置 · `/help` 查看全部命令。",
-            )),
+            notation(locale.t("cards.new_session.welcome_footer", &[])),
         ],
     )
 }
 
 /// Result card shown after the wizard is cancelled.
 pub fn new_session_cancelled_card(locale: Localizer, message: &str) -> Value {
+    let summary = locale.t("cards.new_session.cancelled_title", &[]);
+    let header = crate::icons::header(summary.clone(), "close_outlined", "grey", "grey");
     new_session_card(
-        &locale.text("已取消创建会话"),
+        &summary,
+        header,
         vec![
             json!({
                 "tag": "markdown",
-                "content": locale.text("已取消创建会话。"),
+                "content": locale.t("cards.new_session.cancelled_body", &[]),
             }),
-            notation(mask_sensitive(&locale.text(message.trim()))),
+            notation(mask_sensitive(message.trim())),
         ],
     )
 }
@@ -939,9 +1028,10 @@ pub fn command_card(input: &CommandCardInput<'_>) -> Value {
         "content": body
     }));
     if truncated {
-        elements.push(notation(input.locale.text("输出较长，卡片显示已截断。")));
+        elements.push(notation(input.locale.t("card.truncated", &[])));
     }
-    card_value(title, elements)
+    let header = crate::icons::header(title.clone(), "command_outlined", "blue", "wathet");
+    card_with_header(title, header, elements)
 }
 
 /// `/help` command reference: compact grouped entries inside collapsible
@@ -949,14 +1039,10 @@ pub fn command_card(input: &CommandCardInput<'_>) -> Value {
 pub fn help_card(input: &HelpCardInput) -> Value {
     let mut elements = vec![json!({
         "tag": "markdown",
-        "content": format!(
-            "📖 **{}**\n{}",
-            mask_sensitive(&input.title),
-            mask_sensitive(&input.subtitle)
-        ),
+        "content": mask_sensitive(&input.subtitle),
     })];
     for section in &input.sections {
-        let title = format!("{} {}", section.icon, section.title);
+        let title = mask_sensitive(&section.title);
         let mut lines = Vec::new();
         for entry in &section.entries {
             let usage = if entry.usage.trim().is_empty() {
@@ -977,8 +1063,13 @@ pub fn help_card(input: &HelpCardInput) -> Value {
             "header": {
                 "title": {
                     "tag": "plain_text",
-                    "content": mask_sensitive(&title)
-                }
+                    "content": title
+                },
+                "icon": crate::icons::panel_icon(
+                    &section.icon,
+                    crate::icons::help_section_icon_color(&section.icon)
+                ),
+                "icon_position": "left"
             },
             "elements": [{
                 "tag": "markdown",
@@ -995,12 +1086,18 @@ pub fn help_card(input: &HelpCardInput) -> Value {
             .join("\n");
         elements.push(notation(mask_sensitive(&notes)));
     }
-    card_value(
-        input
-            .locale
-            .text(&format!("命令帮助：{}", mask_sensitive(&input.title))),
-        elements,
-    )
+    let summary = larkline_i18n::tr!(
+        input.locale,
+        "cards.help.summary",
+        title = mask_sensitive(&input.title)
+    );
+    let header = crate::icons::header(
+        mask_sensitive(&input.title),
+        "helpdesk_outlined",
+        "blue",
+        "blue",
+    );
+    card_with_header(summary, header, elements)
 }
 
 pub fn panel_card(input: &PanelCardInput<'_>) -> Value {
@@ -1012,7 +1109,7 @@ pub fn panel_card(input: &PanelCardInput<'_>) -> Value {
     for button in input.buttons {
         let mut value = json!({
             "tag": "button",
-            "text": { "tag": "plain_text", "content": input.locale.text(&mask_sensitive(&button.label)) },
+            "text": { "tag": "plain_text", "content": mask_sensitive(&button.label) },
             "type": if button.kind.is_empty() { "default" } else { button.kind.as_str() },
             "behaviors": [{
                 "type": "callback",
@@ -1024,7 +1121,9 @@ pub fn panel_card(input: &PanelCardInput<'_>) -> Value {
         }
         elements.push(value);
     }
-    card_value(input.locale.text(&mask_sensitive(input.title)), elements)
+    let summary = mask_sensitive(input.title);
+    let header = crate::icons::header(summary.clone(), "doc_outlined", "blue", "wathet");
+    card_with_header(summary, header, elements)
 }
 
 /// CardKit JSON renderer adapter implementing the core `CardRenderer` port.

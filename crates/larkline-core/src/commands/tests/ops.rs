@@ -49,8 +49,12 @@ impl TestAgentAdapter for OpsAdapter {
         AgentAvailability::available(PathBuf::from(format!("/fake/{}", self.kind.binary_name())))
     }
 
-    async fn capabilities(&self, _project: Option<&Path>) -> AgentCapabilities {
-        larkline_kernel::domain::capabilities::static_capabilities(self.kind)
+    async fn capabilities(
+        &self,
+        _project: Option<&Path>,
+        locale: larkline_i18n::Localizer,
+    ) -> AgentCapabilities {
+        larkline_kernel::domain::capabilities::static_capabilities(self.kind, locale)
     }
 
     async fn list_sessions(&self, _cwd: &Path) -> Result<Vec<AgentSessionSummary>, AgentError> {
@@ -255,7 +259,10 @@ async fn model_and_effort_aliases_query_and_update_scope() {
         .agent
         .register(Arc::new(OpsAdapter::new(AgentKind::Claude)));
     let response = dispatch(&denied, "/model claude-sonnet-5").await;
-    assert_eq!(response.reply, crate::commands::ADMIN_DENIED_REPLY);
+    assert_eq!(
+        response.reply,
+        larkline_i18n::Localizer::zh().t(crate::commands::ADMIN_DENIED_KEY, &[])
+    );
 }
 
 #[tokio::test]
@@ -371,7 +378,10 @@ async fn plan_toggles_read_only_mode_and_requires_admin() {
     let root2 = tempfile::tempdir().unwrap();
     let denied = TestBridge::new(root2.path(), plain_profile());
     let reply = dispatch(&denied, "/plan on").await;
-    assert_eq!(reply.reply, crate::commands::ADMIN_DENIED_REPLY);
+    assert_eq!(
+        reply.reply,
+        larkline_i18n::Localizer::zh().t(crate::commands::ADMIN_DENIED_KEY, &[])
+    );
 }
 
 #[tokio::test]

@@ -45,9 +45,10 @@ impl std::fmt::Debug for AcpEventMapper {
 
 impl AcpEventMapper {
     pub fn new(context: EventContext) -> Self {
+        let translator = AcpTranslator::new().with_locale(context.display_locale);
         Self {
             context,
-            translator: AcpTranslator::new(),
+            translator,
             sequence: 0,
         }
     }

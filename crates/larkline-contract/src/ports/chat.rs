@@ -1,6 +1,7 @@
 //! Chat/group provisioning port.
 
 use async_trait::async_trait;
+use larkline_i18n::Localizer;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatInfo {
@@ -22,5 +23,6 @@ pub trait ChatProvisioner: Send + Sync {
         &self,
         name: &str,
         member_open_ids: &[String],
+        locale: Localizer,
     ) -> Result<ChatInfo, ChatProvisionError>;
 }

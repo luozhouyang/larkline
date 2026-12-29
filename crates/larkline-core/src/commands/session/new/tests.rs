@@ -60,6 +60,7 @@ fn parser_handles_quotes_paths_and_all_flags() {
 
 #[test]
 fn parser_reports_missing_duplicate_and_invalid_arguments_with_usage() {
+    let usage = larkline_i18n::Localizer::zh().t(NEW_SESSION_USAGE, &[]);
     for (input, needle) in [
         ("--project", "缺少值"),
         ("--project --agent claude", "缺少值"),
@@ -78,7 +79,7 @@ fn parser_reports_missing_duplicate_and_invalid_arguments_with_usage() {
     ] {
         let error = parse_new_session_args(input).expect_err(input);
         assert!(error.contains(needle), "{input}: {error}");
-        assert!(error.contains(NEW_SESSION_USAGE), "{input}: {error}");
+        assert!(error.contains(&usage), "{input}: {error}");
     }
     let long = "x".repeat(MAX_GROUP_NAME_CHARS + 1);
     let error = parse_new_session_args(&long).expect_err("too long");
@@ -144,21 +145,25 @@ fn wizard_actions_round_trip_and_reject_malformed_forms() {
 
 #[test]
 fn default_group_name_uses_project_basename_and_bounds_length() {
+    let locale = larkline_i18n::Localizer::zh();
     assert_eq!(
-        default_group_name("/Users/me/My Repo", AgentKind::Claude),
+        default_group_name("/Users/me/My Repo", AgentKind::Claude, locale),
         "My Repo-claude"
     );
-    assert_eq!(default_group_name("saved", AgentKind::Codex), "saved-codex");
     assert_eq!(
-        default_group_name("", AgentKind::Opencode),
+        default_group_name("saved", AgentKind::Codex, locale),
+        "saved-codex"
+    );
+    assert_eq!(
+        default_group_name("", AgentKind::Opencode, locale),
         "新会话-opencode"
     );
     let long = "a".repeat(200);
-    let name = default_group_name(&long, AgentKind::Claude);
+    let name = default_group_name(&long, AgentKind::Claude, locale);
     assert_eq!(name.chars().count(), MAX_GROUP_NAME_CHARS);
-    assert!(validate_group_name("  ops  ").unwrap() == "ops");
-    assert!(validate_group_name("   ").is_err());
-    assert!(validate_group_name("bad\nname").is_err());
+    assert!(validate_group_name("  ops  ", locale).unwrap() == "ops");
+    assert!(validate_group_name("   ", locale).is_err());
+    assert!(validate_group_name("bad\nname", locale).is_err());
 }
 
 #[test]

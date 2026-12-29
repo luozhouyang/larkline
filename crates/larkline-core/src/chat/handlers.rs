@@ -28,15 +28,16 @@ impl CoreRuntime {
             return Some(outcome);
         }
 
+        let locale = self.localizer_for_scope(&scope).await;
         match command {
             "/stop" => {
                 let target = args.trim();
                 if target.is_empty() {
                     let (stopped, _dropped) = self.stop_scope(&scope);
                     return Some(crate::commands::CommandOutcome::reply(if stopped {
-                        "已停止当前任务。".to_string()
+                        locale.t("chat.task.stopped", &[])
                     } else {
-                        "当前没有正在运行的任务。".to_string()
+                        locale.t("chat.task.none_running", &[])
                     }));
                 }
                 // Explicit scopes are admin-only, matching the TypeScript
@@ -46,7 +47,7 @@ impl CoreRuntime {
                 if !self.can_run_admin_command(message_sender_id(message)).await {
                     tracing::info!(command = "/stop", target, "admin-deny");
                     return Some(crate::commands::CommandOutcome::reply(
-                        STOP_SCOPE_DENIED_REPLY.to_string(),
+                        locale.t(STOP_SCOPE_DENIED_KEY, &[]),
                     ));
                 }
                 let (stopped, _dropped) = self.stop_scope(target);
@@ -55,27 +56,28 @@ impl CoreRuntime {
                 // `/stop meeting:<id>` and `/meeting stop` cannot race.
                 let stopped = stopped || self.interrupt_external_scope(target);
                 Some(crate::commands::CommandOutcome::reply(if stopped {
-                    format!("已请求停止 `{target}`。")
+                    larkline_i18n::tr!(locale, "chat.stop.requested", target = target)
                 } else {
-                    format!("未找到正在运行的任务：`{target}`。")
+                    larkline_i18n::tr!(locale, "chat.stop.not_found", target = target)
                 }))
             }
             "/pwd" => Some(crate::commands::CommandOutcome::reply(
-                self.handle_pwd(&scope).await,
+                self.handle_pwd(&scope, locale).await,
             )),
             "/status" => Some(crate::commands::CommandOutcome::reply(
-                self.handle_status(&scope).await,
+                self.handle_status(&scope, locale).await,
             )),
             "/config" => Some(crate::commands::CommandOutcome::reply(
-                self.handle_config(message, args).await,
+                self.handle_config(&scope, message, args, locale).await,
             )),
             "/help" => {
-                let locale = self.localizer_for_scope(&scope).await;
                 let input = crate::commands::help::help_card_input(locale);
                 let card = self.cards.help_card(&input);
                 Some(
-                    crate::commands::CommandOutcome::reply(crate::commands::help::HELP_FALLBACK)
-                        .with_card(card),
+                    crate::commands::CommandOutcome::reply(
+                        locale.t(crate::commands::help::HELP_FALLBACK_KEY, &[]),
+                    )
+                    .with_card(card),
                 )
             }
             _ => None,
@@ -84,14 +86,18 @@ impl CoreRuntime {
 
     /// `/pwd`: the effective cwd for this scope (project/ScopeSettings/
     /// legacy workspace/profile default all resolved through one path).
-    pub(super) async fn handle_pwd(&self, scope: &str) -> String {
+    pub(super) async fn handle_pwd(&self, scope: &str, locale: larkline_i18n::Localizer) -> String {
         let settings = self.resolve_effective_settings(scope, false).await;
-        format!("当前 cwd：{}", settings.cwd.display())
+        larkline_i18n::tr!(locale, "chat.pwd.current", cwd = settings.cwd.display())
     }
 
     /// `/status`: effective project/agent/model/effort plus profile/app/cwd/
     /// reply-mode/agent-context/active-scope summary.
-    pub(super) async fn handle_status(&self, scope: &str) -> String {
+    pub(super) async fn handle_status(
+        &self,
+        scope: &str,
+        locale: larkline_i18n::Localizer,
+    ) -> String {
         let settings = self.resolve_effective_settings(scope, false).await;
         let cwd_str = settings.cwd.to_string_lossy().into_owned();
         let resume = self
@@ -103,7 +109,7 @@ impl CoreRuntime {
         let availability = self.agent_registry().availability(settings.agent).await;
         let capabilities = self
             .agent_registry()
-            .capabilities(settings.agent, Some(settings.cwd.as_path()))
+            .capabilities(settings.agent, Some(settings.cwd.as_path()), locale)
             .await;
         let snapshot = self
             .agent_registry()
@@ -118,34 +124,41 @@ impl CoreRuntime {
                 .binary
                 .as_deref()
                 .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "(default)".to_string())
+                .unwrap_or_else(|| locale.t("chat.common.default", &[]))
         } else {
-            format!(
-                "(missing) {}",
-                availability.reason.as_deref().unwrap_or("unavailable")
+            larkline_i18n::tr!(
+                locale,
+                "chat.status.agent_binary_missing",
+                reason = availability.reason.as_deref().unwrap_or("unavailable")
             )
         };
         let agent_version = snapshot
             .version
             .clone()
-            .unwrap_or_else(|| "未探测".to_string());
-        let runtime = crate::commands::runtime_status_label(snapshot.runtime_started);
+            .unwrap_or_else(|| locale.t("chat.status.not_probed", &[]));
+        let runtime = crate::commands::runtime_status_label(locale, snapshot.runtime_started);
         let model_options =
-            larkline_kernel::domain::capabilities::format_options(&capabilities.models);
+            larkline_kernel::domain::capabilities::format_options(&capabilities.models, locale);
         let effort_options =
-            larkline_kernel::domain::capabilities::format_options(&capabilities.efforts);
-        let runtime_config = crate::commands::runtime_config_label(&snapshot);
-        let config_options = crate::commands::config_options_label(&snapshot);
+            larkline_kernel::domain::capabilities::format_options(&capabilities.efforts, locale);
+        let runtime_config = crate::commands::runtime_config_label(locale, &snapshot);
+        let config_options = crate::commands::config_options_label(locale, &snapshot);
 
         let profile = self.live_profile();
         let app = profile.app();
-        let app_id = app.map(|app| app.id.as_str()).unwrap_or("(未配置)");
+        let app_id = app
+            .map(|app| app.id.as_str().to_string())
+            .unwrap_or_else(|| locale.t("chat.common.not_configured", &[]));
         let tenant = app
-            .map(|app| tenant_label(app.tenant))
-            .unwrap_or("(未配置)");
+            .map(|app| tenant_label(app.tenant).to_string())
+            .unwrap_or_else(|| locale.t("chat.common.not_configured", &[]));
         let session = match resume {
-            Some(id) => format!("可恢复（{}…）", id.chars().take(8).collect::<String>()),
-            None => "不可恢复（当前 cwd/agent 下没有会话）".to_string(),
+            Some(id) => larkline_i18n::tr!(
+                locale,
+                "chat.status.resumable",
+                short = id.chars().take(8).collect::<String>()
+            ),
+            None => locale.t("chat.status.not_resumable", &[]),
         };
         // Expose every live run scope, including the comment / meeting scopes
         // that `/stop <scope>` can target. Without this, those ids would be
@@ -153,7 +166,7 @@ impl CoreRuntime {
         let active_scopes = self.active_scope_list();
         let active_run = self.is_scope_active(scope);
         let active_scopes = if active_scopes.is_empty() {
-            "(无)".to_string()
+            locale.t("chat.common.none", &[])
         } else {
             active_scopes.join(", ")
         };
@@ -168,41 +181,53 @@ impl CoreRuntime {
         let project_context = crate::commands::coding::project::project_status_lines(&settings.cwd)
             .await
             .join("\n");
-        format!(
-            "📊 当前状态\n\
-             profile: {}\n\
-             agent: {}\n\
-             model: {}\n\
-             effort: {}\n\
-             project: {}\n\
-             bot defaults: agent {} / model {} / effort {}\n\
-             available agents: {enabled_agents}\n\
-             agent binary: {agent_binary}\n\
-             agent version: {agent_version}\n\
-             runtime: {runtime}\n\
-             model options: {model_options}\n\
-             effort options: {effort_options}\n\
-             runtime config: {runtime_config}\n\
-             config options: {config_options}\n\
-             app id: {app_id}\n\
-             tenant: {tenant}\n\
-             cwd: {}\n\
-             reply mode: {}\n\
-             session: {session}\n\
-             active run: {}\n\
-             active scopes: {active_scopes}\n\
-             {project_context}",
-            self.profile_name,
-            settings.agent.display_name(),
-            settings.model.as_deref().unwrap_or("跟随默认"),
-            settings.effort.as_deref().unwrap_or("跟随默认"),
-            settings.project_name.as_deref().unwrap_or("(未设置)"),
-            default_agent.display_name(),
-            profile.default_model().unwrap_or("跟随默认"),
-            profile.default_effort().unwrap_or("跟随默认"),
-            settings.cwd.display(),
-            reply_mode_label(profile.message_reply()),
-            if active_run { "yes" } else { "no" },
+        let model = settings
+            .model
+            .clone()
+            .unwrap_or_else(|| locale.t("chat.common.use_default", &[]));
+        let effort = settings
+            .effort
+            .clone()
+            .unwrap_or_else(|| locale.t("chat.common.use_default", &[]));
+        let project = settings
+            .project_name
+            .clone()
+            .unwrap_or_else(|| locale.t("chat.common.not_set", &[]));
+        let default_model = profile
+            .default_model()
+            .map(str::to_string)
+            .unwrap_or_else(|| locale.t("chat.common.use_default", &[]));
+        let default_effort = profile
+            .default_effort()
+            .map(str::to_string)
+            .unwrap_or_else(|| locale.t("chat.common.use_default", &[]));
+        larkline_i18n::tr!(
+            locale,
+            "chat.status.template",
+            profile = self.profile_name,
+            agent = settings.agent.display_name(),
+            model = model,
+            effort = effort,
+            project = project,
+            default_agent = default_agent.display_name(),
+            default_model = default_model,
+            default_effort = default_effort,
+            enabled_agents = enabled_agents,
+            agent_binary = agent_binary,
+            agent_version = agent_version,
+            runtime = runtime,
+            model_options = model_options,
+            effort_options = effort_options,
+            runtime_config = runtime_config,
+            config_options = config_options,
+            app_id = app_id,
+            tenant = tenant,
+            cwd = settings.cwd.display(),
+            reply_mode = reply_mode_label(profile.message_reply()),
+            session = session,
+            active_run = if active_run { "yes" } else { "no" },
+            active_scopes = active_scopes,
+            project_context = project_context
         )
     }
 
@@ -216,49 +241,61 @@ impl CoreRuntime {
     /// resolved by [`crate::chat::owner`]. A denied gate never writes; an allowed one
     /// persists to the root config and reloads the live profile (including the
     /// run limiter when `maxConcurrentRuns` changed).
-    pub(super) async fn handle_config(&self, message: &InboundMessage, args: &str) -> String {
+    pub(super) async fn handle_config(
+        &self,
+        scope: &str,
+        message: &InboundMessage,
+        args: &str,
+        locale: larkline_i18n::Localizer,
+    ) -> String {
         let mut words = args.split_whitespace();
         match words.next() {
-            None => self.render_config(),
+            None => self.render_config(locale),
             Some("set") => {
                 let key = words.next().unwrap_or_default();
                 let value = words.next().unwrap_or_default();
                 if words.next().is_some() {
-                    return CONFIG_USAGE.to_string();
+                    return locale.t(crate::commands::CONFIG_USAGE_KEY, &[]);
                 }
-                let edit = match parse_config_set(key, value) {
+                let edit = match parse_config_set(key, value, locale) {
                     Ok(edit) => edit,
                     Err(reply) => return reply,
                 };
                 let sender_id = message_sender_id(message);
                 if !self.can_run_admin_command(sender_id).await {
                     tracing::info!(command = "/config set", key, "admin-deny");
-                    return CONFIG_DENIED_REPLY.to_string();
+                    return locale.t(CONFIG_DENIED_KEY, &[]);
                 }
-                match self.save_preference(edit) {
-                    Ok(()) => format!("✓ 已保存 {key} = {value}（已立即生效）"),
-                    Err(err) => format!("保存配置失败：{err}"),
+                match self.save_preference(edit, locale) {
+                    Ok(()) => {
+                        let reply_locale = self.localizer_for_scope(scope).await;
+                        larkline_i18n::tr!(
+                            reply_locale,
+                            "chat.config.saved",
+                            key = key,
+                            value = value
+                        )
+                    }
+                    Err(err) => larkline_i18n::tr!(locale, "chat.config.save_failed", error = err),
                 }
             }
-            Some(_) => CONFIG_USAGE.to_string(),
+            Some(_) => locale.t(crate::commands::CONFIG_USAGE_KEY, &[]),
         }
     }
 
     /// `/config` reply body.
-    pub(super) fn render_config(&self) -> String {
+    pub(super) fn render_config(&self, locale: larkline_i18n::Localizer) -> String {
         let profile = self.live_profile();
-        format!(
-            "⚙️ 当前配置（profile: {}）\n\
-             messageReply: {}\n\
-             showToolCalls: {}\n\
-             maxConcurrentRuns: {}\n\
-             displayLocale: {}\n\n\
-             {CONFIG_USAGE}",
-            self.profile_name,
-            reply_mode_label(profile.message_reply()),
-            profile.show_tool_calls(),
-            profile.max_concurrent_runs(),
-            profile.display_locale().code(),
+        let usage = locale.t(crate::commands::CONFIG_USAGE_KEY, &[]);
+        larkline_i18n::tr!(
+            locale,
+            "chat.config.template",
+            profile = self.profile_name,
+            message_reply = reply_mode_label(profile.message_reply()),
+            show_tool_calls = profile.show_tool_calls(),
+            max_concurrent_runs = profile.max_concurrent_runs(),
+            display_locale = profile.display_locale().code(),
+            usage = usage
         )
     }
 }

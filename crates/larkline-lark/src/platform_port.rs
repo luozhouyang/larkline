@@ -348,10 +348,15 @@ impl ChatProvisioner for RestChatProvisioner {
         &self,
         name: &str,
         member_open_ids: &[String],
+        locale: larkline_i18n::Localizer,
     ) -> Result<ChatInfo, ChatProvisionError> {
-        let chat =
-            crate::chat_provisioner::ChatProvisioner::create_group(self, name, member_open_ids)
-                .await?;
+        let chat = crate::chat_provisioner::ChatProvisioner::create_group(
+            self,
+            name,
+            member_open_ids,
+            locale,
+        )
+        .await?;
         Ok(ChatInfo {
             chat_id: chat.chat_id,
             name: chat.name,

@@ -15,6 +15,8 @@ mod command;
 mod state;
 mod wizard;
 
+use wizard::WizardActionContext;
+
 pub(crate) use command::handle_new_session_command;
 pub use command::new_chat_alias_args;
 
@@ -162,8 +164,16 @@ fn rewrite_new_provider_agent_args(input: &str) -> (String, Option<AgentKind>) {
 /// Parse `/new` arguments, accepting every stable provider id (`claude`,
 /// `codex`, `opencode`, `pi`, `omp`) plus the legacy aliases.
 pub fn parse_new_session_args(input: &str) -> Result<NewSessionArgs, String> {
+    parse_new_session_args_localized(input, larkline_i18n::Localizer::zh())
+}
+
+/// Parse `/new` arguments with localized validation errors.
+pub fn parse_new_session_args_localized(
+    input: &str,
+    locale: larkline_i18n::Localizer,
+) -> Result<NewSessionArgs, String> {
     let (rewritten, provider) = rewrite_new_provider_agent_args(input);
-    let mut args = state::parse_new_session_args(&rewritten)?;
+    let mut args = state::parse_new_session_args(&rewritten, locale)?;
     if let Some(kind) = provider
         && args.agent == Some(AgentKind::Claude)
     {
@@ -181,15 +191,37 @@ pub use state::{
 fn ensure_agent_enabled(
     profile: &crate::config::ProfileConfig,
     agent: AgentKind,
+    locale: larkline_i18n::Localizer,
 ) -> Result<(), String> {
     if profile.enabled_agents().contains(&agent) {
         Ok(())
     } else {
-        Err(format!(
-            "{} (`{}`) 未在当前 Profile 启用；请在 `agents.enabled` / `agents.providers` 中启用。",
-            agent.display_name(),
-            agent.binary_name()
+        Err(larkline_i18n::tr!(
+            locale,
+            "commands.session.new.agent_not_enabled",
+            name = agent.display_name(),
+            binary = agent.binary_name()
         ))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PersistedPart {
+    ProjectRecord,
+    ScopeSettings,
+    Workspace,
+}
+
+impl PersistedPart {
+    fn label(self, locale: larkline_i18n::Localizer) -> String {
+        locale.t(
+            match self {
+                Self::ProjectRecord => "commands.session.new.label_project_record",
+                Self::ScopeSettings => "commands.session.new.label_scope_settings",
+                Self::Workspace => "commands.session.new.label_workspace",
+            },
+            &[],
+        )
     }
 }
 
@@ -232,58 +264,82 @@ struct ResolvedNewSession {
 
 #[allow(clippy::too_many_arguments)]
 fn persistence_failure_message(
+    locale: larkline_i18n::Localizer,
     resolved: &ResolvedNewSession,
     chat_id: &str,
     failed_detail: &str,
     project_expected: bool,
-    preexisting: &[&'static str],
-    written: &[&'static str],
+    preexisting: &[PersistedPart],
+    written: &[PersistedPart],
     rollback_notes: &[String],
     skipped_notes: &[String],
 ) -> String {
-    let mut saved: Vec<&str> = Vec::new();
-    for label in preexisting.iter().chain(written.iter()) {
-        if !saved.contains(label) {
-            saved.push(label);
+    let mut saved: Vec<PersistedPart> = Vec::new();
+    for part in preexisting.iter().chain(written.iter()) {
+        if !saved.contains(part) {
+            saved.push(*part);
         }
     }
-    let mut not_saved: Vec<&str> = Vec::new();
-    if project_expected && !saved.contains(&"项目记录") {
-        not_saved.push("项目记录");
+    let mut not_saved: Vec<PersistedPart> = Vec::new();
+    if project_expected && !saved.contains(&PersistedPart::ProjectRecord) {
+        not_saved.push(PersistedPart::ProjectRecord);
     }
-    if !saved.contains(&"会话设置") {
-        not_saved.push("会话设置");
+    if !saved.contains(&PersistedPart::ScopeSettings) {
+        not_saved.push(PersistedPart::ScopeSettings);
     }
-    if !saved.contains(&"工作目录") {
-        not_saved.push("工作目录");
+    if !saved.contains(&PersistedPart::Workspace) {
+        not_saved.push(PersistedPart::Workspace);
     }
     let chat_display = if chat_id.trim().is_empty() {
-        "未知"
+        locale.t("commands.session.new.unknown", &[])
     } else {
-        chat_id.trim()
+        chat_id.trim().to_string()
     };
+    let separator = locale.t("commands.session.new.list_separator", &[]);
+    let none_label = locale.t("commands.session.none", &[]);
     let saved_text = if saved.is_empty() {
-        "无".to_string()
+        none_label.clone()
     } else {
-        saved.join("、")
+        saved
+            .iter()
+            .map(|part| part.label(locale))
+            .collect::<Vec<_>>()
+            .join(&separator)
     };
     let not_saved_text = if not_saved.is_empty() {
-        "无".to_string()
+        none_label
     } else {
-        not_saved.join("、")
+        not_saved
+            .iter()
+            .map(|part| part.label(locale))
+            .collect::<Vec<_>>()
+            .join(&separator)
     };
-    let mut message = format!(
-        "群聊「{}」已创建（群 ID：{chat_display}），但保存会话设置失败：{failed_detail}。已保存：{saved_text}；未保存：{not_saved_text}。",
-        resolved.group_name,
+    let mut message = larkline_i18n::tr!(
+        locale,
+        "commands.session.new.persistence_failure",
+        group = resolved.group_name,
+        chat_id = chat_display,
+        detail = failed_detail,
+        saved = saved_text,
+        not_saved = not_saved_text
     );
+    let note_separator = locale.t("commands.session.new.semicolon_separator", &[]);
     if !rollback_notes.is_empty() {
-        message.push_str(&format!("回滚：{}。", rollback_notes.join("；")));
+        message.push_str(&larkline_i18n::tr!(
+            locale,
+            "commands.session.new.rollback_prefix",
+            notes = rollback_notes.join(&note_separator)
+        ));
     }
     if !skipped_notes.is_empty() {
-        message.push_str(&format!("{}。", skipped_notes.join("；")));
+        message.push_str(&larkline_i18n::tr!(
+            locale,
+            "commands.session.new.note_suffix",
+            notes = skipped_notes.join(&note_separator)
+        ));
     }
-    message
-        .push_str("群聊已创建，请勿重复创建；可在该群使用 /session 手动配置或检查存储权限后修复。");
+    message.push_str(&locale.t("commands.session.new.committed_followup", &[]));
     message
 }
 
@@ -296,12 +352,13 @@ impl CoreRuntime {
         let operator = context.operator.trim().to_string();
         let scope = context.scope.trim().to_string();
         let chat_id = context.chat_id.trim().to_string();
+        let locale = self.localizer_for_scope(&scope).await;
         if operator.is_empty() || scope.is_empty() || chat_id.is_empty() {
-            return Err("无法确定会话发起人或来源会话，不能打开创建向导。".to_string());
+            return Err(locale.t("commands.session.new.missing_context_wizard", &[]));
         }
         let defaults = self.effective_defaults(&scope).await;
         let default_project = self
-            .resolve_default_project(defaults.project_name.as_deref(), &defaults.cwd)
+            .resolve_default_project(locale, defaults.project_name.as_deref(), &defaults.cwd)
             .await
             .ok();
         let request_id = next_request_id();
@@ -329,7 +386,7 @@ impl CoreRuntime {
             card_message_id: None,
         };
         self.new_session_broker().insert(pending.clone());
-        let card = match self.render_wizard_step1_card(&pending, None).await {
+        let card = match self.render_wizard_step1_card(&pending, None, locale).await {
             Ok(card) => card,
             Err(error) => {
                 self.new_session_broker().remove_any(&request_id);
@@ -355,7 +412,11 @@ impl CoreRuntime {
             }
             Err(error) => {
                 self.new_session_broker().remove_any(&request_id);
-                Err(format!("发送创建向导卡片失败：{error}"))
+                Err(larkline_i18n::tr!(
+                    locale,
+                    "commands.session.new.send_card_failed",
+                    error = error
+                ))
             }
         }
     }
@@ -372,10 +433,11 @@ impl CoreRuntime {
         &self,
         request: NewSessionRequest,
     ) -> Result<NewSessionCreated, String> {
-        let resolved = self.resolve_request_selection(&request).await?;
-        let provisioned = self.provision_new_session_group(&resolved).await?;
+        let locale = self.localizer_for_scope(&request.scope).await;
+        let resolved = self.resolve_request_selection(&request, locale).await?;
+        let provisioned = self.provision_new_session_group(&resolved, locale).await?;
         let created = self.new_session_created_value(&resolved, &provisioned.chat_id);
-        self.persist_new_session_stores(&resolved, &created.chat_id)
+        self.persist_new_session_stores(&resolved, &created.chat_id, locale)
             .await?;
         self.send_new_session_success_effects(&resolved, &created)
             .await;
@@ -422,8 +484,9 @@ impl CoreRuntime {
             .get("token")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        let locale = self.localizer_for_scope(scope).await;
         if scope.is_empty() || operator.is_empty() || request_id.is_empty() {
-            return Some("操作已失效，请重新发起。".to_string());
+            return Some(locale.t("commands.session.new.action_invalid", &[]));
         }
         if !self.callback_tokens().verify(scope, action_name, token) {
             tracing::warn!(
@@ -431,25 +494,25 @@ impl CoreRuntime {
                 action_name,
                 "rejected new-session wizard callback with bad token"
             );
-            return Some("操作已失效，请重新发起。".to_string());
+            return Some(locale.t("commands.session.new.action_invalid", &[]));
         }
         let Some(action) = WizardAction::parse(action_name) else {
-            return Some("操作已失效，请重新发起。".to_string());
+            return Some(locale.t("commands.session.new.action_invalid", &[]));
         };
         if action.request_id() != request_id {
-            return Some("操作已失效，请重新发起。".to_string());
+            return Some(locale.t("commands.session.new.action_invalid", &[]));
         }
         if clicker.is_empty() || clicker != operator {
-            return Some("只有发起本次会话创建的用户可以操作。".to_string());
+            return Some(locale.t("commands.session.new.only_operator", &[]));
         }
         let clicked_chat = card_context
             .and_then(|context| context.open_chat_id.as_deref())
             .unwrap_or_default();
         let Some(snapshot) = self.new_session_broker().get(request_id) else {
-            return Some("该向导已失效，请重新发送 /new 打开创建向导。".to_string());
+            return Some(locale.t("commands.session.new.wizard_expired", &[]));
         };
         if snapshot.operator != operator || snapshot.scope != scope {
-            return Some("操作已失效，请重新发起。".to_string());
+            return Some(locale.t("commands.session.new.action_invalid", &[]));
         }
         if clicked_chat.is_empty() || clicked_chat != snapshot.chat_id {
             tracing::warn!(
@@ -458,79 +521,46 @@ impl CoreRuntime {
                 expected_chat = %snapshot.chat_id,
                 "rejected new-session wizard callback from another chat"
             );
-            return Some("操作已失效，请重新发起。".to_string());
+            return Some(locale.t("commands.session.new.action_invalid", &[]));
         }
-        if let Some(blocked) = blocked_state_message(snapshot.state) {
+        if let Some(blocked) = blocked_state_message(snapshot.state, locale) {
             return Some(blocked);
         }
 
+        let context = WizardActionContext {
+            request_id,
+            operator,
+            scope,
+            snapshot: &snapshot,
+            card_context,
+            locale,
+        };
         match action {
-            WizardAction::Next { .. } => {
-                self.handle_wizard_next(
-                    request_id,
-                    operator,
-                    scope,
-                    &snapshot,
-                    form_value,
-                    card_context,
-                )
-                .await
-            }
+            WizardAction::Next { .. } => self.handle_wizard_next(&context, form_value).await,
             WizardAction::SelectProject { value, .. } => {
-                self.handle_wizard_select_project(
-                    request_id,
-                    operator,
-                    scope,
-                    &snapshot,
-                    &value,
-                    card_context,
-                )
-                .await
+                self.handle_wizard_select_project(&context, &value).await
             }
             WizardAction::SelectAgent { value, .. } => {
-                self.handle_wizard_select_agent(
-                    request_id,
-                    operator,
-                    scope,
-                    &snapshot,
-                    &value,
-                    card_context,
-                )
-                .await
+                self.handle_wizard_select_agent(&context, &value).await
             }
             WizardAction::SelectModel { value, .. } => {
-                self.handle_wizard_select_model(
-                    request_id,
-                    operator,
-                    scope,
-                    &snapshot,
-                    &value,
-                    card_context,
-                )
-                .await
+                self.handle_wizard_select_model(&context, &value).await
             }
             WizardAction::SelectEffort { value, .. } => {
-                self.handle_wizard_select_effort(
+                self.handle_wizard_select_effort(&context, &value).await
+            }
+            WizardAction::Back { .. } => self.handle_wizard_back(&context).await,
+            WizardAction::Cancel { .. } => self.handle_wizard_cancel(&context).await,
+            WizardAction::Confirm { .. } | WizardAction::Retry { .. } => {
+                self.handle_wizard_confirm(
                     request_id,
                     operator,
                     scope,
                     &snapshot,
-                    &value,
                     card_context,
+                    locale,
                 )
                 .await
-            }
-            WizardAction::Back { .. } => {
-                self.handle_wizard_back(request_id, operator, scope, &snapshot, card_context)
-                    .await
-            }
-            WizardAction::Cancel { .. } => {
-                self.handle_wizard_cancel(request_id, operator, scope, &snapshot, card_context)
-                    .await
-            }
-            WizardAction::Confirm { .. } | WizardAction::Retry { .. } => {
-                self.handle_wizard_confirm(request_id, operator, scope, &snapshot, card_context)
-                    .await
             }
         }
     }
@@ -549,8 +579,15 @@ impl CoreRuntime {
         if form_name != NEW_SESSION_FORM_NEXT_BUTTON {
             return None;
         }
+        let locale = self
+            .localizer_for_scope(
+                card_context
+                    .and_then(|context| context.open_chat_id.as_deref())
+                    .unwrap_or_default(),
+            )
+            .await;
         let Some(context) = card_context else {
-            return Some("操作已失效，请重新发起。".to_string());
+            return Some(locale.t("commands.session.new.action_invalid", &[]));
         };
         let message_id = context
             .open_message_id
@@ -563,29 +600,29 @@ impl CoreRuntime {
             .filter(|value| !value.is_empty())
             .unwrap_or_default();
         if message_id.is_empty() || chat_id.is_empty() || clicker.trim().is_empty() {
-            return Some("操作已失效，请重新发起。".to_string());
+            return Some(locale.t("commands.session.new.action_invalid", &[]));
         }
         let Some(snapshot) = self
             .new_session_broker()
             .find_pending_by_card(message_id, clicker, chat_id)
         else {
-            return Some("该向导已失效，请重新发送 /new 打开创建向导。".to_string());
+            return Some(locale.t("commands.session.new.wizard_expired", &[]));
         };
         if snapshot.step != WizardStep::Step1 {
-            return Some("操作已失效，请重新发起。".to_string());
+            return Some(locale.t("commands.session.new.action_invalid", &[]));
         }
-        if let Some(blocked) = blocked_state_message(snapshot.state) {
+        if let Some(blocked) = blocked_state_message(snapshot.state, locale) {
             return Some(blocked);
         }
-        self.handle_wizard_next(
-            &snapshot.request_id,
-            &snapshot.operator,
-            &snapshot.scope,
-            &snapshot,
-            form_value,
+        let context = WizardActionContext {
+            request_id: &snapshot.request_id,
+            operator: &snapshot.operator,
+            scope: &snapshot.scope,
+            snapshot: &snapshot,
             card_context,
-        )
-        .await
+            locale,
+        };
+        self.handle_wizard_next(&context, form_value).await
     }
 
     /// Render the current wizard card to attach to the immediate callback
@@ -611,9 +648,16 @@ impl CoreRuntime {
         let snapshot = self
             .new_session_broker()
             .find_pending_by_card(message_id, operator, chat_id)?;
+        let locale = self.localizer_for_scope(&snapshot.scope).await;
         match snapshot.step {
-            WizardStep::Step1 => self.render_wizard_step1_card(&snapshot, None).await.ok(),
-            WizardStep::Step2 => self.render_wizard_step2_card(&snapshot, None).await.ok(),
+            WizardStep::Step1 => self
+                .render_wizard_step1_card(&snapshot, None, locale)
+                .await
+                .ok(),
+            WizardStep::Step2 => self
+                .render_wizard_step2_card(&snapshot, None, locale)
+                .await
+                .ok(),
         }
     }
 
@@ -651,6 +695,7 @@ impl CoreRuntime {
 
     async fn resolve_default_project(
         &self,
+        locale: larkline_i18n::Localizer,
         project_name: Option<&str>,
         cwd: &Path,
     ) -> Result<ResolvedProject, String> {
@@ -663,32 +708,43 @@ impl CoreRuntime {
                 .flatten()
                 .is_some();
             if exists {
-                return self.resolve_project_input(name, None).await;
+                return self.resolve_project_input(locale, name, None).await;
             }
         }
         let cwd_text = cwd.to_string_lossy().to_string();
-        if validate_project_path(&cwd_text).is_ok() {
-            return self.resolve_project_input(&cwd_text, None).await;
+        if validate_project_path(&cwd_text, locale).is_ok() {
+            return self.resolve_project_input(locale, &cwd_text, None).await;
         }
         if cwd.is_absolute() && std::fs::create_dir_all(cwd).is_ok() {
-            return self.resolve_project_input(&cwd_text, None).await;
+            return self.resolve_project_input(locale, &cwd_text, None).await;
         }
-        Err(format!("默认工作目录不可用：`{}`", cwd.display()))
+        Err(larkline_i18n::tr!(
+            locale,
+            "commands.session.new.default_cwd_unavailable",
+            cwd = cwd.display()
+        ))
     }
 
     async fn resolve_project_input(
         &self,
+        locale: larkline_i18n::Localizer,
         input: &str,
         explicit_save_name: Option<&str>,
     ) -> Result<ResolvedProject, String> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
-            return Err("项目路径不能为空。".to_string());
+            return Err(locale.t("commands.session.new.project_path_empty", &[]));
         }
         let saved_entry = self.projects_store().get(trimmed).await.ok().flatten();
         if let Some(entry) = saved_entry {
-            let canonical = validate_project_path(&entry.realpath)
-                .map_err(|error| format!("项目 `{}` 的路径不可用：{error}", entry.name))?;
+            let canonical = validate_project_path(&entry.realpath, locale).map_err(|error| {
+                larkline_i18n::tr!(
+                    locale,
+                    "commands.session.new.project_entry_unavailable",
+                    name = entry.name,
+                    error = error
+                )
+            })?;
             return Ok(ResolvedProject {
                 name: Some(entry.name.clone()),
                 label: entry.name.clone(),
@@ -696,7 +752,7 @@ impl CoreRuntime {
                 save: None,
             });
         }
-        let canonical = validate_project_path(trimmed)?;
+        let canonical = validate_project_path(trimmed, locale)?;
         let canonical_text = canonical.to_string_lossy().to_string();
         let existing_match = self
             .projects_store()
@@ -705,7 +761,10 @@ impl CoreRuntime {
             .unwrap_or_default()
             .into_iter()
             .find(|entry| {
-                validate_project_path(&entry.realpath).ok().as_deref() == Some(canonical.as_path())
+                validate_project_path(&entry.realpath, locale)
+                    .ok()
+                    .as_deref()
+                    == Some(canonical.as_path())
                     || entry.realpath == canonical_text
             });
         if let Some(entry) = existing_match {
@@ -721,7 +780,13 @@ impl CoreRuntime {
             .map(str::trim)
             .filter(|name| !name.is_empty());
         if let Some(name) = explicit {
-            validate_project_name(name).map_err(|error| format!("项目名无效：{error}"))?;
+            validate_project_name(name).map_err(|error| {
+                larkline_i18n::tr!(
+                    locale,
+                    "commands.session.new.project_name_invalid",
+                    error = error
+                )
+            })?;
         }
         let derived = canonical
             .file_name()
@@ -741,8 +806,10 @@ impl CoreRuntime {
                     label = candidate;
                 }
                 Some(_) if explicit.is_some() => {
-                    return Err(format!(
-                        "项目名 `{candidate}` 已被其他路径占用，请换一个名称。"
+                    return Err(larkline_i18n::tr!(
+                        locale,
+                        "commands.session.new.project_name_taken",
+                        candidate = candidate
                     ));
                 }
                 Some(_) => {}
@@ -767,6 +834,7 @@ impl CoreRuntime {
 
     async fn resolve_pending_project(
         &self,
+        locale: larkline_i18n::Localizer,
         wizard: &PendingWizard,
     ) -> Result<ResolvedProject, String> {
         if let Some(project) = wizard
@@ -782,7 +850,7 @@ impl CoreRuntime {
                 .flatten()
                 .is_some();
             if saved {
-                return self.resolve_project_input(project, None).await;
+                return self.resolve_project_input(locale, project, None).await;
             }
         }
         if let Some(cwd) = wizard
@@ -791,7 +859,7 @@ impl CoreRuntime {
             .filter(|value| !value.trim().is_empty())
         {
             return self
-                .resolve_project_input(cwd, wizard.save_project_name.as_deref())
+                .resolve_project_input(locale, cwd, wizard.save_project_name.as_deref())
                 .await;
         }
         if let Some(project) = wizard
@@ -800,35 +868,40 @@ impl CoreRuntime {
             .filter(|value| !value.trim().is_empty())
         {
             return self
-                .resolve_project_input(project, wizard.save_project_name.as_deref())
+                .resolve_project_input(locale, project, wizard.save_project_name.as_deref())
                 .await;
         }
-        Err("请选择项目或填写项目路径。".to_string())
+        Err(locale.t("commands.session.new.select_project_required", &[]))
     }
 
     async fn revalidate_wizard_selection(
         &self,
         wizard: &PendingWizard,
+        locale: larkline_i18n::Localizer,
     ) -> Result<ResolvedNewSession, String> {
-        let project = self.resolve_pending_project(wizard).await?;
+        let project = self.resolve_pending_project(locale, wizard).await?;
         let caps = self
             .agent_registry()
-            .capabilities(wizard.selected_agent, Some(project.canonical.as_path()))
+            .capabilities(
+                wizard.selected_agent,
+                Some(project.canonical.as_path()),
+                locale,
+            )
             .await;
         let validated = validate_selection(
             &caps,
             wizard.selected_model.as_deref(),
             wizard.selected_effort.as_deref(),
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.localized(locale))?;
         let group_name = match wizard
             .group_name
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            Some(name) => validate_group_name(name)?,
-            None => default_group_name(&project.label, validated.agent),
+            Some(name) => validate_group_name(name, locale)?,
+            None => default_group_name(&project.label, validated.agent, locale),
         };
         Ok(ResolvedNewSession {
             operator: wizard.operator.trim().to_string(),
@@ -846,15 +919,16 @@ impl CoreRuntime {
     async fn resolve_request_selection(
         &self,
         request: &NewSessionRequest,
+        locale: larkline_i18n::Localizer,
     ) -> Result<ResolvedNewSession, String> {
         let operator = request.operator.trim().to_string();
         if operator.is_empty() {
-            return Err("无法确定会话发起人，无法创建群聊。".to_string());
+            return Err(locale.t("commands.session.new.missing_operator_create", &[]));
         }
         let scope = request.scope.trim().to_string();
         let chat_id = request.chat_id.trim().to_string();
         if scope.is_empty() || chat_id.is_empty() {
-            return Err("无法确定来源会话。".to_string());
+            return Err(locale.t("commands.session.new.missing_source_scope", &[]));
         }
         let defaults = self.effective_defaults(&scope).await;
         let project = match request
@@ -864,25 +938,35 @@ impl CoreRuntime {
             .filter(|value| !value.is_empty())
         {
             Some(project) => {
-                self.resolve_project_input(project, request.save_project_name.as_deref())
+                self.resolve_project_input(locale, project, request.save_project_name.as_deref())
                     .await?
             }
             None => {
-                self.resolve_default_project(defaults.project_name.as_deref(), &defaults.cwd)
-                    .await?
+                self.resolve_default_project(
+                    locale,
+                    defaults.project_name.as_deref(),
+                    &defaults.cwd,
+                )
+                .await?
             }
         };
         let agent = request.agent.unwrap_or(defaults.agent);
-        ensure_agent_enabled(&self.live_profile(), agent)?;
+        ensure_agent_enabled(&self.live_profile(), agent, locale)?;
         let caps = self
             .agent_registry()
-            .capabilities(agent, Some(project.canonical.as_path()))
+            .capabilities(agent, Some(project.canonical.as_path()), locale)
             .await;
         if !caps.available {
             let error = validate_selection(&caps, None, None)
                 .err()
-                .map(|error| error.to_string())
-                .unwrap_or_else(|| format!("{} 当前不可用", agent.display_name()));
+                .map(|error| error.localized(locale))
+                .unwrap_or_else(|| {
+                    larkline_i18n::tr!(
+                        locale,
+                        "commands.session.new.agent_unavailable",
+                        agent = agent.display_name()
+                    )
+                });
             return Err(error);
         }
         let explicit_model = request.model.as_deref().map(normalize_selection_value);
@@ -897,15 +981,15 @@ impl CoreRuntime {
         };
         let validated =
             validate_selection(&caps, desired_model.as_deref(), desired_effort.as_deref())
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| error.localized(locale))?;
         let group_name = match request
             .group_name
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            Some(name) => validate_group_name(name)?,
-            None => default_group_name(&project.label, validated.agent),
+            Some(name) => validate_group_name(name, locale)?,
+            None => default_group_name(&project.label, validated.agent, locale),
         };
         Ok(ResolvedNewSession {
             operator,
@@ -925,14 +1009,15 @@ impl CoreRuntime {
     async fn provision_new_session_group(
         &self,
         resolved: &ResolvedNewSession,
+        locale: larkline_i18n::Localizer,
     ) -> Result<CreatedChat, String> {
         let operator = resolved.operator.trim();
         if operator.is_empty() {
-            return Err("无法确定会话发起人 open_id，无法创建群聊。".to_string());
+            return Err(locale.t("commands.session.new.missing_operator_provision", &[]));
         }
         let provisioner = self.chat_provisioner();
         let created = provisioner
-            .create_group(&resolved.group_name, &[operator.to_string()])
+            .create_group(&resolved.group_name, &[operator.to_string()], locale)
             .await
             .map_err(|error| error.to_string())?;
         Ok(CreatedChat {
@@ -964,34 +1049,40 @@ impl CoreRuntime {
 
     async fn rollback_project_save(
         &self,
+        locale: larkline_i18n::Localizer,
         save: Option<&ProjectSave>,
-        written: &mut Vec<&'static str>,
+        written: &mut Vec<PersistedPart>,
         rollback_notes: &mut Vec<String>,
     ) {
-        if !written.contains(&"项目记录") {
+        if !written.contains(&PersistedPart::ProjectRecord) {
             return;
         }
         let Some(save) = save else {
-            written.retain(|label| *label != "项目记录");
+            written.retain(|part| *part != PersistedPart::ProjectRecord);
             return;
         };
         match self.projects_store().remove(&save.name).await {
             Ok(_) => {
-                written.retain(|label| *label != "项目记录");
-                rollback_notes.push("项目记录已回滚".to_string());
+                written.retain(|part| *part != PersistedPart::ProjectRecord);
+                rollback_notes.push(locale.t("commands.session.new.rollback_project_record", &[]));
             }
-            Err(error) => rollback_notes.push(format!("项目记录回滚失败：{error}")),
+            Err(error) => rollback_notes.push(larkline_i18n::tr!(
+                locale,
+                "commands.session.new.rollback_project_record_failed",
+                error = error
+            )),
         }
     }
 
     async fn rollback_scope_save(
         &self,
+        locale: larkline_i18n::Localizer,
         chat_id: &str,
         previous: Option<ScopeSettings>,
-        written: &mut Vec<&'static str>,
+        written: &mut Vec<PersistedPart>,
         rollback_notes: &mut Vec<String>,
     ) {
-        if !written.contains(&"会话设置") {
+        if !written.contains(&PersistedPart::ScopeSettings) {
             return;
         }
         let store = self.scope_settings_store();
@@ -1001,10 +1092,14 @@ impl CoreRuntime {
         };
         match result {
             Ok(()) => {
-                written.retain(|label| *label != "会话设置");
-                rollback_notes.push("会话设置已回滚".to_string());
+                written.retain(|part| *part != PersistedPart::ScopeSettings);
+                rollback_notes.push(locale.t("commands.session.new.rollback_scope_settings", &[]));
             }
-            Err(error) => rollback_notes.push(format!("会话设置回滚失败：{error}")),
+            Err(error) => rollback_notes.push(larkline_i18n::tr!(
+                locale,
+                "commands.session.new.rollback_scope_settings_failed",
+                error = error
+            )),
         }
     }
 
@@ -1016,18 +1111,20 @@ impl CoreRuntime {
         &self,
         resolved: &ResolvedNewSession,
         chat_id: &str,
+        locale: larkline_i18n::Localizer,
     ) -> Result<(), String> {
         let chat_id = chat_id.trim();
         let project_expected = resolved.project.save.is_some();
-        let mut preexisting: Vec<&'static str> = Vec::new();
-        let mut written: Vec<&'static str> = Vec::new();
+        let mut preexisting: Vec<PersistedPart> = Vec::new();
+        let mut written: Vec<PersistedPart> = Vec::new();
         let mut rollback_notes: Vec<String> = Vec::new();
         let mut skipped_notes: Vec<String> = Vec::new();
         if chat_id.is_empty() {
             return Err(persistence_failure_message(
+                locale,
                 resolved,
                 chat_id,
-                "飞书返回的 chat_id 为空，无法写入会话设置",
+                &locale.t("commands.session.new.chat_id_empty", &[]),
                 project_expected,
                 &preexisting,
                 &written,
@@ -1061,10 +1158,11 @@ impl CoreRuntime {
                 None => ProjectAction::Write,
             };
             match action {
-                ProjectAction::Already => preexisting.push("项目记录"),
-                ProjectAction::Conflict => skipped_notes.push(format!(
-                    "项目名「{}」已被其他路径占用，未保存项目记录",
-                    save.name
+                ProjectAction::Already => preexisting.push(PersistedPart::ProjectRecord),
+                ProjectAction::Conflict => skipped_notes.push(larkline_i18n::tr!(
+                    locale,
+                    "commands.session.new.project_name_conflict_skipped",
+                    name = save.name
                 )),
                 ProjectAction::Write => {
                     let projects = self.projects_store();
@@ -1081,9 +1179,14 @@ impl CoreRuntime {
                             );
                         }
                         return Err(persistence_failure_message(
+                            locale,
                             resolved,
                             chat_id,
-                            &format!("写入项目记录失败：{error}"),
+                            &larkline_i18n::tr!(
+                                locale,
+                                "commands.session.new.write_project_record_failed",
+                                error = error
+                            ),
                             project_expected,
                             &preexisting,
                             &written,
@@ -1091,7 +1194,7 @@ impl CoreRuntime {
                             &skipped_notes,
                         ));
                     }
-                    written.push("项目记录");
+                    written.push(PersistedPart::ProjectRecord);
                 }
             }
         }
@@ -1120,15 +1223,21 @@ impl CoreRuntime {
                 }
             }
             self.rollback_project_save(
+                locale,
                 resolved.project.save.as_ref(),
                 &mut written,
                 &mut rollback_notes,
             )
             .await;
             return Err(persistence_failure_message(
+                locale,
                 resolved,
                 chat_id,
-                &format!("写入会话设置失败：{error}"),
+                &larkline_i18n::tr!(
+                    locale,
+                    "commands.session.new.write_scope_settings_failed",
+                    error = error
+                ),
                 project_expected,
                 &preexisting,
                 &written,
@@ -1136,7 +1245,7 @@ impl CoreRuntime {
                 &skipped_notes,
             ));
         }
-        written.push("会话设置");
+        written.push(PersistedPart::ScopeSettings);
 
         // 3. Workspace cwd mirror (existing compatibility store).
         let previous_workspace = self.workspace_store().cwd_for(chat_id).await;
@@ -1160,6 +1269,7 @@ impl CoreRuntime {
                 }
             }
             self.rollback_scope_save(
+                locale,
                 chat_id,
                 previous_scope.clone(),
                 &mut written,
@@ -1167,15 +1277,21 @@ impl CoreRuntime {
             )
             .await;
             self.rollback_project_save(
+                locale,
                 resolved.project.save.as_ref(),
                 &mut written,
                 &mut rollback_notes,
             )
             .await;
             return Err(persistence_failure_message(
+                locale,
                 resolved,
                 chat_id,
-                &format!("写入工作目录失败：{error}"),
+                &larkline_i18n::tr!(
+                    locale,
+                    "commands.session.new.write_workspace_failed",
+                    error = error
+                ),
                 project_expected,
                 &preexisting,
                 &written,
@@ -1183,7 +1299,7 @@ impl CoreRuntime {
                 &skipped_notes,
             ));
         }
-        written.push("工作目录");
+        written.push(PersistedPart::Workspace);
         Ok(())
     }
 
@@ -1194,8 +1310,9 @@ impl CoreRuntime {
     ) {
         let cwd_text = created.cwd.to_string_lossy().to_string();
         let locale = self.localizer_for_scope(&created.chat_id).await;
-        let model_label = created.model.as_deref().unwrap_or("跟随默认");
-        let effort_label = created.effort.as_deref().unwrap_or("跟随默认");
+        let follow_default = locale.t("commands.session.follow_default", &[]);
+        let model_label = created.model.as_deref().unwrap_or(&follow_default);
+        let effort_label = created.effort.as_deref().unwrap_or(&follow_default);
         let summary = NewSessionSummaryCardInput {
             locale,
             group_name: &created.group_name,
@@ -1223,15 +1340,19 @@ impl CoreRuntime {
             );
         }
         let source_locale = self.localizer_for_scope(&resolved.source_scope).await;
-        let source_text = source_locale.text(&format!(
-            "✅ 已创建新会话「{}」（群 ID：{}）\n项目：{}\nAgent：{}\n模型：{}\n思考强度：{}",
-            created.group_name,
-            created.chat_id,
-            created.project_label,
-            created.agent.display_name(),
-            model_label,
-            effort_label,
-        ));
+        let source_follow_default = source_locale.t("commands.session.follow_default", &[]);
+        let source_model = created.model.as_deref().unwrap_or(&source_follow_default);
+        let source_effort = created.effort.as_deref().unwrap_or(&source_follow_default);
+        let source_text = larkline_i18n::tr!(
+            source_locale,
+            "commands.session.new.created_reply",
+            group = created.group_name,
+            chat_id = created.chat_id,
+            project = created.project_label,
+            agent = created.agent.display_name(),
+            model = source_model,
+            effort = source_effort
+        );
         if let Err(error) = reply::send_text(
             &*self.transport,
             &resolved.source_scope,

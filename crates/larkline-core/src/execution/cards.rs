@@ -28,18 +28,28 @@ impl CoreRuntime {
         locale: larkline_i18n::Localizer,
     ) -> String {
         let status = match view.status {
-            larkline_contract::model::view_model::ConversationStatus::Running => "⏳ 正在生成",
-            larkline_contract::model::view_model::ConversationStatus::WaitingForInteraction => {
-                "⏳ 等待交互"
+            larkline_contract::model::view_model::ConversationStatus::Running => {
+                locale.t("card.metadata.running", &[])
             }
-            larkline_contract::model::view_model::ConversationStatus::Completed => "✅ 已完成",
-            larkline_contract::model::view_model::ConversationStatus::Failed => "❌ 失败",
-            larkline_contract::model::view_model::ConversationStatus::Cancelled => "⏹ 已取消",
-            larkline_contract::model::view_model::ConversationStatus::Idle => "空闲",
+            larkline_contract::model::view_model::ConversationStatus::WaitingForInteraction => {
+                locale.t("execution.card.status_waiting", &[])
+            }
+            larkline_contract::model::view_model::ConversationStatus::Completed => {
+                locale.t("card.metadata.completed", &[])
+            }
+            larkline_contract::model::view_model::ConversationStatus::Failed => {
+                locale.t("card.metadata.failed", &[])
+            }
+            larkline_contract::model::view_model::ConversationStatus::Cancelled => {
+                locale.t("card.metadata.cancelled", &[])
+            }
+            larkline_contract::model::view_model::ConversationStatus::Idle => {
+                locale.t("execution.card.status_idle", &[])
+            }
         };
         let mut parts = vec![
             profile.agent_kind.display_name().to_string(),
-            status.to_string(),
+            status,
             Self::format_card_elapsed(started.elapsed()),
         ];
         let model = view
@@ -49,7 +59,7 @@ impl CoreRuntime {
             .filter(|value| !value.is_empty())
             .or_else(|| Self::config_option_current(view, "model"));
         if let Some(model) = model {
-            parts.push(format!("模型：{model}"));
+            parts.push(locale.t("card.metadata.model", &[("model", model)]));
         }
         let effort = view
             .effort
@@ -58,12 +68,16 @@ impl CoreRuntime {
             .filter(|value| !value.is_empty())
             .or_else(|| Self::config_option_current(view, "effort"));
         if let Some(effort) = effort {
-            parts.push(format!("effort：{effort}"));
+            parts.push(locale.t("card.metadata.effort", &[("effort", effort)]));
         }
         if let Some(output_tokens) = view.usage.output_tokens {
-            parts.push(format!("输出：{output_tokens} tokens"));
+            parts.push(larkline_i18n::tr!(
+                locale,
+                "card.metadata.output_tokens",
+                tokens = output_tokens
+            ));
         }
-        locale.text(&parts.join(" · "))
+        parts.join(" · ")
     }
 
     fn markdown_card_options(
@@ -120,8 +134,10 @@ impl CoreRuntime {
                     stop_value: stop.map(Self::stop_callback_value),
                     answer_element_id: Some(STREAMING_ELEMENT_ID.to_string()),
                     max_bytes: 0,
-                    summary_override: paused.then_some(locale.text("已暂停更新")),
-                    trailing_note: paused.then(|| locale.text(STREAM_PAUSED_NOTE)),
+                    summary_override: paused
+                        .then_some(locale.t("execution.card.paused_summary", &[])),
+                    trailing_note: paused
+                        .then(|| locale.t(crate::chat::STREAM_PAUSED_NOTE_KEY, &[])),
                 };
                 let _ = scope;
                 self.cards.render_conversation_card(view, &options)

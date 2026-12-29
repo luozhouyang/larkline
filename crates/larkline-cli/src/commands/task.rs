@@ -20,6 +20,7 @@ use crate::runtime::worktree::GitWorktreeManager;
 pub async fn execute(cli: &Cli, args: &TaskArgs) -> anyhow::Result<()> {
     let ctx = AppContext::load(cli)?;
     let profile = ctx.require_profile()?.clone();
+    let display_locale = profile.display_locale();
     let agent = args
         .agent
         .map(Into::into)
@@ -59,6 +60,7 @@ pub async fn execute(cli: &Cli, args: &TaskArgs) -> anyhow::Result<()> {
         goal: args.prompt.clone(),
         worktree_isolated: args.worktree,
         max_tasks: args.max_tasks,
+        display_locale,
     };
     let states = executor.execute(&request).await?;
     let mut failed = false;

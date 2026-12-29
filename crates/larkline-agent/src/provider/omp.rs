@@ -212,7 +212,7 @@ impl OmpProvider {
     }
 
     pub fn capabilities(&self) -> AgentCapabilities {
-        omp_capabilities()
+        omp_capabilities(larkline_i18n::Localizer::default())
     }
 
     pub fn driver(&self) -> OmpNativeDriver {

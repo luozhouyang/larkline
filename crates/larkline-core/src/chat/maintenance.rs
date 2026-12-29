@@ -321,6 +321,7 @@ impl CoreRuntime {
             session_id,
             workspace_id: larkline_kernel::domain::WorkspaceId::new(cwd.display().to_string()),
             cwd: cwd.to_path_buf(),
+            display_locale: profile.display_locale(),
         };
         let session = driver
             .start_session(StartSessionRequest {

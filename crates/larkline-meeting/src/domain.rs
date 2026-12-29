@@ -219,13 +219,11 @@ pub const MEETING_BETA_CHAT_URL: &str =
     "https://go.larkoffice.com/join-chat/2f4nb0e1-fe00-4f67-bed7-25beaf533fbd";
 
 /// App-identity scopes the feature needs (`src/meeting/preflight.ts`).
+/// The second tuple element is the locale key for the scope description.
 pub const MEETING_REQUIRED_SCOPES: [(&str, &str); 3] = [
-    ("vc:meeting.bot.join:write", "让 bot 入会 / 离会"),
-    ("vc:meeting.message:write", "在会中发消息（回答会发不出去）"),
-    (
-        "vc:meeting.meetingevent:read",
-        "读会中事件（字幕/弹幕/进退会）",
-    ),
+    ("vc:meeting.bot.join:write", "meeting.scope.join_leave"),
+    ("vc:meeting.message:write", "meeting.scope.message"),
+    ("vc:meeting.meetingevent:read", "meeting.scope.events"),
 ];
 
 /// Events the app must subscribe to in the console for push to arrive.
@@ -306,17 +304,31 @@ impl MeetingPreflightStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeetingPreflight {
     pub status: MeetingPreflightStatus,
+    /// Raw provider message when `message_key` is `None`, otherwise empty.
     pub message: String,
+    /// Locale key for a Larkline-authored message.
+    pub message_key: Option<&'static str>,
     pub missing_scopes: Vec<String>,
     pub console_url: Option<String>,
     pub beta_chat_url: Option<String>,
 }
 
+impl MeetingPreflight {
+    /// Localized user-visible message for this preflight result.
+    pub fn localized(&self, locale: larkline_i18n::Localizer) -> String {
+        match self.message_key {
+            Some(key) => locale.label(key),
+            None => self.message.clone(),
+        }
+    }
+}
+
 /// Classify an already-parsed `lark-cli vc +meeting-list-active` response.
 pub fn classify_preflight(payload: &Value) -> MeetingPreflight {
-    let base = |status, message: String| MeetingPreflight {
+    let base = |status, message_key: &'static str| MeetingPreflight {
         status,
-        message,
+        message: String::new(),
+        message_key: Some(message_key),
         missing_scopes: Vec::new(),
         console_url: None,
         beta_chat_url: None,
@@ -324,11 +336,11 @@ pub fn classify_preflight(payload: &Value) -> MeetingPreflight {
     let Some(object) = payload.as_object() else {
         return base(
             MeetingPreflightStatus::Unknown,
-            "无法解析 lark-cli 输出".to_string(),
+            "meeting.preflight.parse_error",
         );
     };
     if object.get("ok").and_then(Value::as_bool) == Some(true) {
-        return base(MeetingPreflightStatus::Ok, "应用身份权限已就绪".to_string());
+        return base(MeetingPreflightStatus::Ok, "meeting.preflight.ok");
     }
 
     let error = object.get("error").and_then(Value::as_object);
@@ -339,11 +351,10 @@ pub fn classify_preflight(payload: &Value) -> MeetingPreflight {
         .and_then(|error| error.get("subtype"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let message = error
+    let raw_message = error
         .and_then(|error| error.get("message"))
         .and_then(Value::as_str)
-        .unwrap_or("权限检查失败")
-        .to_string();
+        .map(str::to_string);
     let console_url = error
         .and_then(|error| error.get("console_url"))
         .and_then(Value::as_str)
@@ -361,22 +372,32 @@ pub fn classify_preflight(payload: &Value) -> MeetingPreflight {
         .unwrap_or_default();
 
     if code == Some(20_017)
-        || message.to_ascii_lowercase().contains("errnotingray")
+        || raw_message
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains("errnotingray")
         || subtype.to_ascii_lowercase().contains("notingray")
     {
         return MeetingPreflight {
             status: MeetingPreflightStatus::NotInBeta,
-            message: "智能体入会能力尚未对本应用开通（内测灰度）".to_string(),
+            message: String::new(),
+            message_key: Some("meeting.preflight.not_in_beta"),
             missing_scopes: Vec::new(),
             console_url,
             beta_chat_url: Some(MEETING_BETA_CHAT_URL.to_string()),
         };
     }
+    let (message, message_key) = match raw_message {
+        Some(message) => (message, None),
+        None => (String::new(), Some("meeting.preflight.check_failed")),
+    };
     if subtype == "app_scope_not_applied" || code == Some(99_991_672) || !missing_scopes.is_empty()
     {
         return MeetingPreflight {
             status: MeetingPreflightStatus::ScopeMissing,
             message,
+            message_key,
             missing_scopes: if missing_scopes.is_empty() {
                 vec![MEETING_REQUIRED_SCOPES[0].0.to_string()]
             } else {
@@ -389,6 +410,7 @@ pub fn classify_preflight(payload: &Value) -> MeetingPreflight {
     MeetingPreflight {
         status: MeetingPreflightStatus::Unknown,
         message,
+        message_key,
         missing_scopes: Vec::new(),
         console_url,
         beta_chat_url: None,
@@ -529,7 +551,7 @@ pub fn resolve_summary_target(
 
 /// `**会议纪要 · <title>**\n\n<answer>` — the IM summary body.
 pub fn format_summary(title: &str, answer: &str, locale: larkline_i18n::Localizer) -> String {
-    let header = locale.text("**会议纪要");
+    let header = locale.label("meeting.summary.header");
     format!("{header} · {title}**\n\n{answer}")
 }
 

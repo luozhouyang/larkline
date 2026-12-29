@@ -68,64 +68,40 @@ use larkline_contract::model::ScopeSettings;
 use larkline_contract::model::project::validate_project_name;
 use larkline_kernel::domain::message::{ChatType, InboundMessage, MessageSenderType};
 
-use crate::chat::{
-    CoreRuntime, message_sender_id, profile_default_workspace, scope_key, validate_cd_target,
-};
+use crate::chat::{CoreRuntime, message_sender_id, profile_default_workspace, scope_key};
 use larkline_kernel::domain::capabilities::{
     format_options, normalize_selection_value, resolve_selection_with_fallback, validate_selection,
 };
 
-/// Reply used for a denied admin command (same text as
-/// `src/commands/index.ts` and [`crate::meeting::MEETING_DENIED_REPLY`]).
-pub const ADMIN_DENIED_REPLY: &str = "❌ 此命令仅管理员可用。";
+/// Key for the reply used for a denied admin command.
+pub const ADMIN_DENIED_KEY: &str = "commands.common.admin_denied";
 
-/// `/doc` reply, copied verbatim from the TypeScript handler.
-pub const DOC_REPLY: &str =
-    "云文档评论现在不需要绑定工作区；在支持的文档评论里 @bot 即可触发回复。";
+/// Key for the `/doc` reply.
+pub const DOC_REPLY_KEY: &str = "commands.common.doc_reply";
 
-/// Reply after `/resume use <id>` applied a session (TS `RESUME_APPLIED_REPLY`).
-pub const RESUME_APPLIED_REPLY: &str = "已完成，请继续发送下一条消息。";
+/// Key for the reply after `/resume use <id>` applied a session.
+pub const RESUME_APPLIED_KEY: &str = "commands.common.resume_applied";
 
-/// Reply for `/timeout` display mode, copied from the TS handler with the
-/// note updated for the new command semantics: `/clear` keeps the override.
-const TIMEOUT_USAGE: &str = "\n\n用法:\n\
-- `/timeout 15` 当前 session 设 15 分钟\n\
-- `/timeout off` 当前 session 关闭探活\n\
-- `/timeout default` 清除 session 覆盖,回退全局\n\
-- `/timeout comment:<scopeHash> 15` 管理员设置 comment scope\n\
-\n\
-_注:`/clear` 清空上下文时会保留当前 session 的探活覆盖_";
+/// Key for the `/timeout` usage note appended to display-mode replies.
+pub const TIMEOUT_USAGE_KEY: &str = "commands.common.timeout_usage";
 
-const INVITE_USAGE: &str = "用法：\n\
-• `/invite user @某人` — 加入允许私聊\n\
-• `/invite admin @某人` — 加入管理员\n\
-• `/invite group` — 把当前群加入响应群名单\n\
-• `/invite all group` — 把 bot 所在的所有群一键加入";
+/// Key for `/invite` usage text.
+pub const INVITE_USAGE_KEY: &str = "commands.common.invite_usage";
 
-const REMOVE_USAGE: &str = "用法：\n\
-• `/remove user @某人` — 移出用户白名单\n\
-• `/remove admin @某人` — 移出管理员\n\
-• `/remove group` — 把当前群移出响应群名单";
+/// Key for `/remove` usage text.
+pub const REMOVE_USAGE_KEY: &str = "commands.common.remove_usage";
 
-/// Reply for `/invite all group`: the port has no chat-list API.
-const INVITE_ALL_GROUPS_UNAVAILABLE: &str = "⚠️ 本构建没有移植「列出 bot 所在群」的接口（`im/v1/chats`），无法一键加入所有群。\n\
-请在每个群里发送 `/invite group`，或在工作机上把这些群 id 加到 `config.json` 的 \
-`access.allowedChats`。";
+/// Key for `/invite all group`: the port has no chat-list API.
+pub const INVITE_ALL_GROUPS_UNAVAILABLE_KEY: &str = "commands.common.invite_all_groups_unavailable";
 
-/// Reply for `/account change` and the form submits the port cannot serve.
-const ACCOUNT_CHANGE_GUIDANCE: &str = "更换凭据需要走扫码/onboard 流程，本构建不支持在会话内修改凭据。\n\
-请在工作机上执行：\n\
-- `larkline onboard --name <新 profile>`（扫码创建新应用）\n\
-- `larkline profile use <新 profile>`（切换并重启 bot）\n\
-当前 profile 的凭据不会被聊天消息修改。";
+/// Key for `/account change` and form submissions the port cannot serve.
+pub const ACCOUNT_CHANGE_GUIDANCE_KEY: &str = "commands.common.account_change_guidance";
 
-/// `/exit` cannot stop this process from inside a command handler.
-const EXIT_UNAVAILABLE: &str = "当前构建不能从聊天内关闭进程；请在工作机上执行 `larkline kill <id|#>`\
-（先用 `larkline ps` 查看），或 `larkline stop` 停止托管服务。";
+/// Key for `/exit` when this command handler cannot stop the process.
+pub const EXIT_UNAVAILABLE_KEY: &str = "commands.common.exit_unavailable";
 
-/// `/reconnect` when the embedding host did not inject connection control.
-const RECONNECT_UNAVAILABLE: &str = "⚠️ 当前宿主没有提供进程内连接控制接口；`/reconnect` 仅在 `larkline run` 的长连接进程中可用。\n\
-请在工作机上执行 `larkline restart`（托管服务），或停止前台进程后重新运行 `larkline run`。";
+/// Key for `/reconnect` when the embedding host did not inject connection control.
+pub const RECONNECT_UNAVAILABLE_KEY: &str = "commands.common.reconnect_unavailable";
 
 /// Guard against a copied separator in a user-supplied alias.
 #[cfg(test)]
@@ -281,21 +257,27 @@ pub async fn handle(
             .await
     {
         tracing::info!(command = canonical, "admin-deny");
-        return Some(CommandOutcome::reply(ADMIN_DENIED_REPLY));
+        let scope = scope_key(message);
+        let locale = bridge.localizer_for_scope(&scope).await;
+        return Some(CommandOutcome::reply(locale.t(ADMIN_DENIED_KEY, &[])));
     }
 
     let outcome = match canonical {
-        "/account" => settings::account::handle_account(bridge, args).await,
+        "/account" => settings::account::handle_account(bridge, message, args).await,
         "/agent" => agent::handle_agent(bridge, message, args).await,
         "/cd" => workspace::cd::handle_cd(bridge, message, args).await,
-        "/doc" => CommandOutcome::reply(DOC_REPLY),
+        "/doc" => {
+            let scope = scope_key(message);
+            let locale = bridge.localizer_for_scope(&scope).await;
+            CommandOutcome::reply(locale.t(DOC_REPLY_KEY, &[]))
+        }
         "/doctor" => ops::doctor::handle_doctor(bridge, message, args).await,
-        "/exit" => ops::exit::handle_exit(args),
+        "/exit" => ops::exit::handle_exit(bridge, message, args).await,
         "/invite" => settings::invite::handle_invite(bridge, message, args).await,
         "/clear" | "/reset" => session::clear::handle_clear(bridge, message).await,
         "/new" => session::new::handle_new_session_command(bridge, message, args).await,
-        "/ps" => ops::ps::handle_ps(bridge),
-        "/reconnect" => ops::reconnect::handle_reconnect(bridge, args),
+        "/ps" => ops::ps::handle_ps(bridge, message).await,
+        "/reconnect" => ops::reconnect::handle_reconnect(bridge, message, args).await,
         "/remove" => settings::remove::handle_remove(bridge, message, args).await,
         "/resume" => session::resume::handle_resume(bridge, message, args).await,
         "/session" => session::handle_session(bridge, message, args).await,
@@ -332,57 +314,58 @@ pub async fn handle(
     Some(outcome)
 }
 
-/// Human-facing card title for a slash command result card. This is only
-/// used for the card preview/summary; command output remains in the body.
-pub(crate) fn command_card_title(command: &str) -> &'static str {
+/// Locale key for the card title of a slash command result card. This is
+/// only used for the card preview/summary; command output remains in the
+/// body.
+pub(crate) fn command_card_title_key(command: &str) -> &'static str {
     match command {
-        "/help" => "📖 命令帮助",
-        "/status" => "📊 当前状态",
-        "/session" => "⚙️ 会话设置",
-        "/pwd" => "📁 当前目录",
-        "/cd" => "📁 切换目录",
-        "/clear" | "/reset" => "🧹 会话已清理",
-        "/new" => "🆕 新建会话",
-        "/agent" => "🤖 Agent",
-        "/resume" => "📚 历史会话",
-        "/task" => "📋 后台任务",
-        "/diff" => "🧾 Diff 摘要",
-        "/project" => "📦 项目上下文",
-        "/test" => "🧪 测试",
-        "/build" => "🏗️ 构建",
-        "/lint" => "🧹 代码检查",
-        "/pr" => "🔀 Pull Request",
-        "/ci" => "✅ CI 状态",
-        "/ws" | "/work" => "📁 工作目录别名",
-        "/timeout" => "⏱️ 探活超时",
-        "/config" => "⚙️ 配置",
-        "/doctor" => "🩺 自检结果",
-        "/account" => "👤 当前应用",
-        "/ps" => "🧭 运行状态",
-        "/exit" => "🚪 退出指引",
-        "/reconnect" => "🔌 重连指引",
-        "/doc" => "📄 云文档评论",
-        "/invite" | "/remove" => "👥 访问名单",
-        "/stop" => "⏹️ 停止任务",
-        "/meeting" => "📝 会议",
-        "/lang" | "/language" => "🌐 展示语言",
-        "/model" | "/models" => "🧠 模型",
-        "/effort" => "⚙️ 思考强度",
-        "/context" => "📐 当前上下文",
-        "/usage" => "📊 用量",
-        "/compact" => "🗜️ 上下文压缩",
-        "/review" => "🔎 代码审查",
-        "/init" => "📝 项目初始化",
-        "/permissions" => "🔐 运行权限",
-        "/mcp" => "🔌 MCP",
-        "/skills" => "🧩 Skills",
-        "/memory" => "🧠 Memory / 规则",
-        "/export" => "📤 会话导出",
-        "/plan" => "🧭 Plan mode",
-        "/fork" => "🌿 Fork 会话",
-        "/undo" => "↩️ 撤销",
-        "/agents" => "🤖 Agent 概览",
-        _ => "✨ 命令结果",
+        "/help" => "commands.card_title.help",
+        "/status" => "commands.card_title.status",
+        "/session" => "commands.card_title.session",
+        "/pwd" => "commands.card_title.pwd",
+        "/cd" => "commands.card_title.cd",
+        "/clear" | "/reset" => "commands.card_title.clear",
+        "/new" => "commands.card_title.new",
+        "/agent" => "commands.card_title.agent",
+        "/resume" => "commands.card_title.resume",
+        "/task" => "commands.card_title.task",
+        "/diff" => "commands.card_title.diff",
+        "/project" => "commands.card_title.project",
+        "/test" => "commands.card_title.test",
+        "/build" => "commands.card_title.build",
+        "/lint" => "commands.card_title.lint",
+        "/pr" => "commands.card_title.pr",
+        "/ci" => "commands.card_title.ci",
+        "/ws" | "/work" => "commands.card_title.ws",
+        "/timeout" => "commands.card_title.timeout",
+        "/config" => "commands.card_title.config",
+        "/doctor" => "commands.card_title.doctor",
+        "/account" => "commands.card_title.account",
+        "/ps" => "commands.card_title.ps",
+        "/exit" => "commands.card_title.exit",
+        "/reconnect" => "commands.card_title.reconnect",
+        "/doc" => "commands.card_title.doc",
+        "/invite" | "/remove" => "commands.card_title.invite",
+        "/stop" => "commands.card_title.stop",
+        "/meeting" => "commands.card_title.meeting",
+        "/lang" | "/language" => "commands.card_title.lang",
+        "/model" | "/models" => "commands.card_title.model",
+        "/effort" => "commands.card_title.effort",
+        "/context" => "commands.card_title.context",
+        "/usage" => "commands.card_title.usage",
+        "/compact" => "commands.card_title.compact",
+        "/review" => "commands.card_title.review",
+        "/init" => "commands.card_title.init",
+        "/permissions" => "commands.card_title.permissions",
+        "/mcp" => "commands.card_title.mcp",
+        "/skills" => "commands.card_title.skills",
+        "/memory" => "commands.card_title.memory",
+        "/export" => "commands.card_title.export",
+        "/plan" => "commands.card_title.plan",
+        "/fork" => "commands.card_title.fork",
+        "/undo" => "commands.card_title.undo",
+        "/agents" => "commands.card_title.agents",
+        _ => "commands.card_title.default",
     }
 }
 
@@ -400,9 +383,16 @@ async fn update_scope_settings(
     edit: impl FnOnce(&mut ScopeSettings),
 ) -> Result<(), String> {
     let store = bridge.scope_settings_store();
+    let locale = bridge.localizer_for_scope(scope).await;
     let previous = match store.get(scope).await {
         Ok(value) => value,
-        Err(err) => return Err(format!("保存会话设置失败：{err}")),
+        Err(err) => {
+            return Err(larkline_i18n::tr!(
+                locale,
+                "commands.common.save_session_settings_failed",
+                err = err
+            ));
+        }
     };
     let mut entry = previous.clone().unwrap_or_default();
     edit(&mut entry);
@@ -411,7 +401,11 @@ async fn update_scope_settings(
             Some(prev) => store.set(scope, prev).await,
             None => store.remove(scope).await.map(|_| ()),
         };
-        return Err(format!("保存会话设置失败：{err}"));
+        return Err(larkline_i18n::tr!(
+            locale,
+            "commands.common.save_session_settings_failed",
+            err = err
+        ));
     }
     Ok(())
 }
@@ -514,7 +508,12 @@ async fn apply_scope_location(
     if let Err(err) = workspace_saved {
         restore_scope_settings(bridge, scope, previous_settings).await;
         restore_workspace_cwd(bridge, scope, previous_workspace).await;
-        return Err(format!("保存工作目录失败：{err}"));
+        let locale = bridge.localizer_for_scope(scope).await;
+        return Err(larkline_i18n::tr!(
+            locale,
+            "commands.common.save_workspace_failed",
+            err = err
+        ));
     }
     Ok(())
 }
@@ -525,20 +524,24 @@ fn short_session_id(id: &str) -> String {
 }
 
 /// Human-readable shared-runtime state for `/status` / `/doctor`.
-pub(crate) fn runtime_status_label(started: Option<bool>) -> &'static str {
+pub(crate) fn runtime_status_label(
+    locale: larkline_i18n::Localizer,
+    started: Option<bool>,
+) -> String {
     match started {
-        Some(true) => "running",
-        Some(false) => "未启动",
-        None => "不适用（CLI 按次启动）",
+        Some(true) => locale.t("commands.common.runtime_started", &[]),
+        Some(false) => locale.t("commands.common.runtime_not_started", &[]),
+        None => locale.t("commands.common.runtime_not_applicable", &[]),
     }
 }
 
 /// Render cached config options (`id=current`) for `/status` / `/doctor`.
 pub(crate) fn config_options_label(
+    locale: larkline_i18n::Localizer,
     snapshot: &larkline_contract::ports::agent::AgentRuntimeSnapshot,
 ) -> String {
     if snapshot.config_options.is_empty() {
-        return "(未缓存)".to_string();
+        return locale.t("commands.common.not_cached", &[]);
     }
     snapshot
         .config_options
@@ -550,6 +553,7 @@ pub(crate) fn config_options_label(
 
 /// Render the runtime's current model/effort selection for status replies.
 pub(crate) fn runtime_config_label(
+    locale: larkline_i18n::Localizer,
     snapshot: &larkline_contract::ports::agent::AgentRuntimeSnapshot,
 ) -> String {
     let mut parts = Vec::new();
@@ -560,7 +564,7 @@ pub(crate) fn runtime_config_label(
         parts.push(format!("effort={effort}"));
     }
     if parts.is_empty() {
-        "(未缓存)".to_string()
+        locale.t("commands.common.not_cached", &[])
     } else {
         parts.join(", ")
     }
@@ -571,17 +575,22 @@ pub(crate) fn short_path_label(path: &Path, max_chars: usize) -> String {
 }
 
 async fn context_status(bridge: &CoreRuntime, scope: &str, agent: AgentKind, cwd: &str) -> String {
+    let locale = bridge.localizer_for_scope(scope).await;
     let Ok(Some(entry)) = bridge.sessions.raw(scope).await else {
-        return "无".to_string();
+        return locale.t("commands.common.none", &[]);
     };
     let Some(id) = entry.session_id.as_deref() else {
-        return "无".to_string();
+        return locale.t("commands.common.none", &[]);
     };
     let short = short_session_id(id);
     if entry.agent_id == Some(agent) && entry.cwd.as_deref() == Some(cwd) {
-        format!("可恢复（{short}）")
+        larkline_i18n::tr!(locale, "commands.common.session_resumable", short = short)
     } else {
-        format!("已保存但当前不匹配（{short}）")
+        larkline_i18n::tr!(
+            locale,
+            "commands.common.session_saved_mismatch",
+            short = short
+        )
     }
 }
 
@@ -590,8 +599,8 @@ async fn context_status(bridge: &CoreRuntime, scope: &str, agent: AgentKind, cwd
 // ---------------------------------------------------------------------------
 
 pub use agent::{
-    AGENT_USAGE, AgentCommand, agent_kind_label, agent_transport, agent_transport_is_configured,
-    parse_agent, parse_provider_id, parse_session_agent,
+    AGENT_USAGE_KEY, AgentCommand, agent_kind_label, agent_transport,
+    agent_transport_is_configured, parse_agent, parse_provider_id, parse_session_agent,
 };
 pub(crate) use coding::checks::detect_tool_command;
 pub use ops::exit::parse_exit_target;
@@ -611,7 +620,7 @@ pub use settings::access::{
 };
 pub use settings::account::mask_app_id;
 pub use settings::account::{AccountCommand, parse_account};
-pub use settings::config::{CONFIG_USAGE, PreferenceEdit, parse_config_set};
+pub use settings::config::{CONFIG_USAGE_KEY, PreferenceEdit, parse_config_set};
 pub use workspace::{WsCommand, parse_ws};
 
 #[cfg(test)]

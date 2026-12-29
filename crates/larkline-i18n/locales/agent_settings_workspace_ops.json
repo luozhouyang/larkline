@@ -1,0 +1,471 @@
+{
+  "_version": 2,
+  "commands.agent.usage": {
+    "zh": "用法：`/agent [list|show|use <provider>|capabilities]`\n可用 Provider：claude、codex、opencode、pi、omp",
+    "en": "Usage: `/agent [list|show|use <provider>|capabilities]`\nAvailable providers: claude, codex, opencode, pi, omp"
+  },
+  "commands.agent.unknown_provider": {
+    "zh": "未知 Provider：`{raw}`。可选：claude、codex、opencode、pi、omp。\n{usage}",
+    "en": "Unknown provider: `{raw}`. Available: claude, codex, opencode, pi, omp.\n{usage}"
+  },
+  "commands.agent.provider_line": {
+    "zh": "- {binary} — {name}{marker} · transport={transport} ({source})",
+    "en": "- {binary} — {name}{marker} · transport={transport} ({source})"
+  },
+  "commands.agent.default_marker": {
+    "zh": "（默认）",
+    "en": "(default)"
+  },
+  "commands.agent.source_configured": {
+    "zh": "configured",
+    "en": "configured"
+  },
+  "commands.agent.source_default": {
+    "zh": "default",
+    "en": "default"
+  },
+  "commands.agent.list_header": {
+    "zh": "可用 Provider（profile: {profile}）",
+    "en": "Available providers (profile: {profile})"
+  },
+  "commands.agent.list_no_available": {
+    "zh": "当前没有可用且已启用的 Provider。",
+    "en": "No enabled provider is currently available."
+  },
+  "commands.agent.list_unavailable_others": {
+    "zh": "另有 {count} 个已启用 Provider 当前不可用，可用 `/doctor` 查看原因。",
+    "en": "Also {count} enabled providers are currently unavailable; use `/doctor` for details."
+  },
+  "commands.agent.list_default_provider": {
+    "zh": "默认 Provider：{name} (`{binary}`)",
+    "en": "Default provider: {name} (`{binary}`)"
+  },
+  "commands.agent.show_header": {
+    "zh": "当前 Provider",
+    "en": "Current provider"
+  },
+  "commands.agent.follow_default": {
+    "zh": "跟随默认",
+    "en": "Use default"
+  },
+  "commands.agent.none": {
+    "zh": "(无)",
+    "en": "(none)"
+  },
+  "commands.agent.hint_notice": {
+    "zh": "提示：{notice}",
+    "en": "Hint: {notice}"
+  },
+  "commands.agent.capabilities_header": {
+    "zh": "{name} (`{binary}`) 能力",
+    "en": "{name} (`{binary}`) capabilities"
+  },
+  "commands.agent.not_enabled_in_profile": {
+    "zh": "{name} (`{binary}`) 未在当前 Profile 启用；请在 `agents.enabled` / `agents.providers` 中启用。",
+    "en": "{name} (`{binary}`) is not enabled in the current profile; enable it in `agents.enabled` / `agents.providers`."
+  },
+  "commands.agent.not_enabled": {
+    "zh": "{name} (`{binary}`) 未在当前 Profile 启用。",
+    "en": "{name} (`{binary}`) is not enabled in the current profile."
+  },
+  "commands.agent.currently_unavailable": {
+    "zh": "{name} 当前不可用：{reason}",
+    "en": "{name} is currently unavailable: {reason}"
+  },
+  "commands.agent.binary_unavailable": {
+    "zh": "二进制不可用",
+    "en": "binary unavailable"
+  },
+  "commands.agent.unavailable": {
+    "zh": "不可用",
+    "en": "unavailable"
+  },
+  "commands.agent.default_model_unavailable": {
+    "zh": "机器人默认模型 `{model}` 对 {name} 不可用，新会话将回落默认。",
+    "en": "Bot default model `{model}` is unavailable for {name}; new sessions fall back to the default."
+  },
+  "commands.agent.default_effort_unavailable": {
+    "zh": "机器人默认思考强度 `{effort}` 对 {name} 不可用，新会话将回落默认。",
+    "en": "Bot default effort `{effort}` is unavailable for {name}; new sessions fall back to the default."
+  },
+  "commands.agent.switched": {
+    "zh": "会话 Provider 已切换为 {name}（`{binary}`，transport={transport}，下一次运行生效）",
+    "en": "Session provider switched to {name} (`{binary}`, transport={transport}, effective on the next run)"
+  },
+  "commands.agent.run_interrupted": {
+    "zh": "已中断当前运行。",
+    "en": "The current run was interrupted."
+  },
+  "commands.agent.reusable_session_hint": {
+    "zh": "提示：该 Provider 已有可恢复的原生会话。",
+    "en": "Hint: this provider has a resumable native session."
+  },
+  "commands.agent.no_reuse_hint": {
+    "zh": "提示：不会复用其他 Provider 的原生 Session ID。",
+    "en": "Hint: native session IDs are not reused across providers."
+  },
+  "commands.agent.list_title": {
+    "zh": "可用 Agent",
+    "en": "Available agents"
+  },
+  "commands.agent.current": {
+    "zh": "当前: {name}",
+    "en": "Current: {name}"
+  },
+  "commands.agent.default": {
+    "zh": "默认: {name}",
+    "en": "Default: {name}"
+  },
+  "commands.agent.list_tip": {
+    "zh": "使用 `/agents show <provider>` 查看详情；`/task` 提供 Larkline 侧多Agent编排。",
+    "en": "Use `/agents show <provider>` for details; `/task` provides Larkline-side multi-agent orchestration."
+  },
+  "commands.agent.unknown_agent": {
+    "zh": "未知 agent：`{raw}`。可用：claude、codex、opencode、pi、omp",
+    "en": "Unknown agent: `{raw}`. Available: claude, codex, opencode, pi, omp"
+  },
+  "commands.agent.agents_usage": {
+    "zh": "用法：`/agents [list]` 或 `/agents show <provider>`",
+    "en": "Usage: `/agents [list]` or `/agents show <provider>`"
+  },
+  "commands.agent.mcp_header": {
+    "zh": "MCP（当前 agent: {name}）",
+    "en": "MCP (current agent: {name})"
+  },
+  "commands.agent.mcp_intro": {
+    "zh": "配置由各 provider CLI 管理；Larkline 只读展示发现的配置。",
+    "en": "Configuration is managed by each provider CLI; Larkline only shows discovered settings."
+  },
+  "commands.agent.mcp_unparsed": {
+    "zh": "- `{label}`：未解析到 mcpServers 条目",
+    "en": "- `{label}`: no mcpServers entries parsed"
+  },
+  "commands.agent.labeled_entries": {
+    "zh": "- `{label}`：{entries}",
+    "en": "- `{label}`: {entries}"
+  },
+  "commands.agent.mcp_none": {
+    "zh": "未发现 MCP 配置文件。可在 provider CLI 中配置 MCP server。",
+    "en": "No MCP configuration files found. Configure MCP servers in the provider CLI."
+  },
+  "commands.agent.memory_title": {
+    "zh": "Memory / 项目规则（只读）",
+    "en": "Memory / project rules (read-only)"
+  },
+  "commands.agent.memory_project_files": {
+    "zh": "项目文件:",
+    "en": "Project files:"
+  },
+  "commands.agent.memory_project_none": {
+    "zh": "未发现 AGENTS.md / CLAUDE.md 等规则文件",
+    "en": "No AGENTS.md / CLAUDE.md rule files found"
+  },
+  "commands.agent.memory_global_files": {
+    "zh": "全局文件:",
+    "en": "Global files:"
+  },
+  "commands.agent.memory_global_none": {
+    "zh": "未发现全局规则文件",
+    "en": "No global rule files found"
+  },
+  "commands.agent.memory_init_hint": {
+    "zh": "可用 `/init` 预览并生成项目说明文件。",
+    "en": "Use `/init` to preview and create project instruction files."
+  },
+  "commands.agent.skills_header": {
+    "zh": "Skills（当前 agent: {name}）",
+    "en": "Skills (current agent: {name})"
+  },
+  "commands.agent.skills_intro": {
+    "zh": "Larkline 只读扫描常见 skills 目录，不修改 provider 配置。",
+    "en": "Larkline scans common skill directories read-only and does not modify provider config."
+  },
+  "commands.agent.skills_none": {
+    "zh": "未发现 skills 目录（常见路径：`.claude/skills`、`.agents/skills`、`~/.claude/skills`）。",
+    "en": "No skills directories found (common paths: `.claude/skills`, `.agents/skills`, `~/.claude/skills`)."
+  },
+  "commands.agent.permissions_title": {
+    "zh": "当前运行权限（只读查看）",
+    "en": "Current run permissions (read-only)"
+  },
+  "commands.agent.permissions_policy_hint": {
+    "zh": "修改策略请调整 profile 的 permissions/sandbox 配置；运行时工具审批仍通过交互卡片处理。",
+    "en": "Change the profile permissions/sandbox config to adjust policy; runtime tool approvals still use interaction cards."
+  },
+  "commands.agent.permissions_recent": {
+    "zh": "最近决策:",
+    "en": "Recent decisions:"
+  },
+  "commands.settings.access_save_failed": {
+    "zh": "保存访问名单失败：{error}",
+    "en": "Failed to save access list: {error}"
+  },
+  "commands.settings.access_reload_failed": {
+    "zh": "访问名单已写入，但重新加载 profile 失败：{error}（重启 bot 后生效）",
+    "en": "Access list written, but reloading the profile failed: {error} (takes effect after restarting the bot)"
+  },
+  "commands.settings.access_kind_user": {
+    "zh": "用户白名单",
+    "en": "user allowlist"
+  },
+  "commands.settings.access_kind_admin": {
+    "zh": "管理员",
+    "en": "admin list"
+  },
+  "commands.settings.access_kind_group": {
+    "zh": "响应群名单",
+    "en": "response group allowlist"
+  },
+  "commands.settings.list_separator": {
+    "zh": "、",
+    "en": ", "
+  },
+  "commands.settings.access_added": {
+    "zh": "已把 {names} 加入{label}。",
+    "en": "Added {names} to {label}."
+  },
+  "commands.settings.access_already": {
+    "zh": "_{names} 已经在{label}里，跳过。_",
+    "en": "_{names} is already in {label}; skipped._"
+  },
+  "commands.settings.access_unchanged": {
+    "zh": "未做任何修改。",
+    "en": "No changes were made."
+  },
+  "commands.settings.access_removed": {
+    "zh": "已把 {names} 移出{label}。",
+    "en": "Removed {names} from {label}."
+  },
+  "commands.settings.access_not_there": {
+    "zh": "{names} 本来就不在{label}里，无需移除。",
+    "en": "{names} was not in {label}; no need to remove."
+  },
+  "commands.settings.not_configured": {
+    "zh": "(未配置)",
+    "en": "(not configured)"
+  },
+  "commands.settings.unknown_bot": {
+    "zh": "(未知)",
+    "en": "(unknown)"
+  },
+  "commands.settings.account_summary": {
+    "zh": "当前应用\nApp ID: {app_id}\nBot 名: {bot}\nTenant: {tenant}\nprofile: {profile}",
+    "en": "Current application\nApp ID: {app_id}\nBot name: {bot}\nTenant: {tenant}\nprofile: {profile}"
+  },
+  "commands.settings.account_usage": {
+    "zh": "用法：`/account` 或 `/account change`",
+    "en": "Usage: `/account` or `/account change`"
+  },
+  "commands.settings.invite_group_p2p": {
+    "zh": "`/invite group` 只能在群里发，在私聊里没有 chat_id 可以加。",
+    "en": "`/invite group` can only be sent in a group; there is no chat_id in a private chat."
+  },
+  "commands.settings.invite_group_already": {
+    "zh": "当前群已在白名单里，无需重复添加。",
+    "en": "This group is already in the allowlist; no need to add it again."
+  },
+  "commands.settings.invite_group_added": {
+    "zh": "已把当前群（`{chat_id}`）加入响应群名单。",
+    "en": "Added this group (`{chat_id}`) to the response group allowlist."
+  },
+  "commands.settings.invite_missing_mention": {
+    "zh": "没检测到 @ 的用户。请像这样发：`/invite {kind} @某人`（注意 @ 用户不是 @ bot）。",
+    "en": "No @-mentioned user detected. Send it like this: `/invite {kind} @user` (mention the user, not the bot)."
+  },
+  "commands.settings.remove_group_p2p": {
+    "zh": "`/remove group` 请在要移除的群里发，私聊里没有可移除的群。",
+    "en": "`/remove group` must be sent in the group being removed; there is no group in a private chat."
+  },
+  "commands.settings.remove_group_missing": {
+    "zh": "当前群本来就不在响应名单里，无需移除。",
+    "en": "This group is not in the response allowlist; no need to remove it."
+  },
+  "commands.settings.remove_group_removed": {
+    "zh": "已把当前群移出响应群名单。",
+    "en": "Removed this group from the response group allowlist."
+  },
+  "commands.settings.remove_missing_mention": {
+    "zh": "请 @ 上要移除的人，例如：`/remove {kind} @某人`。",
+    "en": "Mention the user to remove, for example `/remove {kind} @user`."
+  },
+  "commands.config.usage": {
+    "zh": "用法：\n/config 查看当前配置\n/config set messageReply <card|markdown|text>\n/config set showToolCalls <true|false>\n/config set maxConcurrentRuns <1-50>\n/config set displayLocale <zh|en>\n（修改需管理员）",
+    "en": "Usage:\n/config show current configuration\n/config set messageReply <card|markdown|text>\n/config set showToolCalls <true|false>\n/config set maxConcurrentRuns <1-50>\n/config set displayLocale <zh|en>\n(admin required to change)"
+  },
+  "commands.config.message_reply_invalid": {
+    "zh": "messageReply 只接受 card|markdown|text，收到 `{value}`。",
+    "en": "messageReply accepts only card|markdown|text, got `{value}`."
+  },
+  "commands.config.show_tool_calls_invalid": {
+    "zh": "showToolCalls 只接受 true|false，收到 `{value}`。",
+    "en": "showToolCalls accepts only true|false, got `{value}`."
+  },
+  "commands.config.display_locale_invalid": {
+    "zh": "displayLocale 只接受 zh|en，收到 `{value}`。",
+    "en": "displayLocale accepts only zh|en, got `{value}`."
+  },
+  "commands.config.max_concurrent_runs_invalid": {
+    "zh": "maxConcurrentRuns 只接受 1-50 的整数，收到 `{value}`。",
+    "en": "maxConcurrentRuns accepts only an integer from 1-50, got `{value}`."
+  },
+  "commands.config.unknown_key": {
+    "zh": "未知配置项 `{key}`。",
+    "en": "Unknown config key `{key}`."
+  },
+  "commands.workspace.usage": {
+    "zh": "用法：`{invoked} [list|save <name>|use <name>|remove <name>]`",
+    "en": "Usage: `{invoked} [list|save <name>|use <name>|remove <name>]`"
+  },
+  "commands.workspace.usage_save": {
+    "zh": "用法：`{invoked} save <name>`",
+    "en": "Usage: `{invoked} save <name>`"
+  },
+  "commands.workspace.usage_use": {
+    "zh": "用法：`{invoked} use <name>`",
+    "en": "Usage: `{invoked} use <name>`"
+  },
+  "commands.workspace.usage_remove": {
+    "zh": "用法：`{invoked} remove <name>`",
+    "en": "Usage: `{invoked} remove <name>`"
+  },
+  "commands.workspace.list_title": {
+    "zh": "工作目录",
+    "en": "Working directories"
+  },
+  "commands.workspace.current_cwd": {
+    "zh": "当前 cwd：`{cwd}`",
+    "en": "Current cwd: `{cwd}`"
+  },
+  "commands.workspace.no_named": {
+    "zh": "暂无命名工作目录。",
+    "en": "No named workspaces yet."
+  },
+  "commands.workspace.current_marker": {
+    "zh": "← 当前",
+    "en": "← current"
+  },
+  "commands.workspace.saved_projects": {
+    "zh": "已保存项目:",
+    "en": "Saved projects:"
+  },
+  "commands.workspace.save_hint": {
+    "zh": "发送 `{invoked} save <name>` 把当前 cwd 存为命名工作目录",
+    "en": "Send `{invoked} save <name>` to save the current cwd as a named workspace"
+  },
+  "commands.workspace.alias_no_control": {
+    "zh": "工作目录别名不能包含控制字符。",
+    "en": "Workspace alias cannot contain control characters."
+  },
+  "commands.workspace.invalid_project_name": {
+    "zh": "项目名称无效：{error}",
+    "en": "Invalid project name: {error}"
+  },
+  "commands.workspace.project_name_taken": {
+    "zh": "项目名 `{name}` 已被其他路径占用（{path}），请换一个名称。",
+    "en": "Project name `{name}` is already used by another path ({path}); choose a different name."
+  },
+  "commands.workspace.alias_save_failed": {
+    "zh": "保存工作目录别名失败：{error}",
+    "en": "Failed to save workspace alias: {error}"
+  },
+  "commands.workspace.project_save_failed": {
+    "zh": "保存项目失败：{error}",
+    "en": "Failed to save project: {error}"
+  },
+  "commands.workspace.alias_saved": {
+    "zh": "工作目录别名已保存：`{name}` → {cwd}",
+    "en": "Workspace alias saved: `{name}` → {cwd}"
+  },
+  "commands.workspace.alias_not_found": {
+    "zh": "未找到工作目录别名：`{name}`",
+    "en": "Workspace alias not found: `{name}`"
+  },
+  "commands.workspace.switched": {
+    "zh": "已切换到 `{name}` ({path})\n（session 已重置）",
+    "en": "Switched to `{name}` ({path})\n(session reset)"
+  },
+  "commands.workspace.session_reset_failed": {
+    "zh": "session 重置失败：{error}",
+    "en": "session reset failed: {error}"
+  },
+  "commands.workspace.alias_remove_failed": {
+    "zh": "删除工作目录别名失败：{error}",
+    "en": "Failed to delete workspace alias: {error}"
+  },
+  "commands.workspace.project_remove_failed": {
+    "zh": "删除项目失败：{error}",
+    "en": "Failed to delete project: {error}"
+  },
+  "commands.workspace.alias_removed": {
+    "zh": "已删除工作目录别名：`{name}`",
+    "en": "Deleted workspace alias: `{name}`"
+  },
+  "commands.workspace.cd_switched": {
+    "zh": "已切换 cwd 到 `{path}`\n（session 已重置）",
+    "en": "Switched cwd to `{path}`\n(session reset)"
+  },
+  "commands.ops.exit_usage": {
+    "zh": "用法：`/exit <id|#>`\n\n{unavailable}",
+    "en": "Usage: `/exit <id|#>`\n\n{unavailable}"
+  },
+  "commands.ops.exit_target_unavailable": {
+    "zh": "当前构建不能从聊天内关闭进程 `{target}`。\n请在工作机上执行 `larkline kill {target}`（先用 `larkline ps` 查看），或 `larkline stop` 停止托管服务。",
+    "en": "This build cannot stop process `{target}` from chat.\nRun `larkline kill {target}` on the host (first check `larkline ps`), or run `larkline stop` to stop the managed service."
+  },
+  "commands.ops.reconnect_requested": {
+    "zh": "已请求重连: 正在断开当前 WebSocket 并重新连接。",
+    "en": "Reconnect requested: disconnecting the current WebSocket and reconnecting."
+  },
+  "commands.ops.reconnect_wait_note": {
+    "zh": "（`--wait` 不阻塞本轮命令；请稍后用 `/doctor` 查看连接状态。）",
+    "en": "(`--wait` does not block this command; use `/doctor` later to check connection status.)"
+  },
+  "commands.ops.reconnect_wait_unavailable": {
+    "zh": "（`--wait` 在当前宿主中不生效：没有连接控制接口。）",
+    "en": "(`--wait` has no effect in this host: no connection-control interface.)"
+  },
+  "commands.ops.ps_header": {
+    "zh": "Bridge 运行状态（profile: {profile}）",
+    "en": "Bridge runtime status (profile: {profile})"
+  },
+  "commands.ops.ps_run_slots": {
+    "zh": "运行槽：{active}/{cap} active",
+    "en": "Run slots: {active}/{cap} active"
+  },
+  "commands.ops.ps_idle": {
+    "zh": "当前没有正在运行或排队的任务。",
+    "en": "There are no running or queued tasks."
+  },
+  "commands.ops.ps_active_header": {
+    "zh": "活动运行：",
+    "en": "Active runs: "
+  },
+  "commands.ops.ps_active_item": {
+    "zh": "- `{scope}`（排队 {count} 条）",
+    "en": "- `{scope}` ({count} queued)"
+  },
+  "commands.ops.ps_queued_header": {
+    "zh": "排队中（尚未运行）：",
+    "en": "Queued (not started yet): "
+  },
+  "commands.ops.ps_queued_item": {
+    "zh": "- `{scope}`：{count} 条",
+    "en": "- `{scope}`: {count}"
+  },
+  "commands.ops.ps_stop_hint": {
+    "zh": "用 `/stop <scope>` 中断指定运行（需管理员）。",
+    "en": "Use `/stop <scope>` to stop a specific run (admin only)."
+  },
+  "commands.ops.ps_host_hint": {
+    "zh": "本构建不支持从聊天内关闭进程；请在工作机执行 `larkline ps` / `larkline kill <id|#>`。",
+    "en": "This build cannot stop the process from chat; run `larkline ps` / `larkline kill <id|#>` on the host."
+  },
+  "commands.settings.not_set": {
+    "zh": "(未设置)",
+    "en": "(not set)"
+  },
+  "commands.ops.not_probed": {
+    "zh": "未探测",
+    "en": "Not probed"
+  }
+}

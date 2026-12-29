@@ -186,8 +186,11 @@ async fn english_command_replies_and_help_use_english_labels() {
     dispatch(&bridge, &p2p("/lang en"), "/lang en").await;
 
     let session = dispatch(&bridge, &p2p("/session show"), "/session show").await;
-    let localized = larkline_i18n::Localizer::en().text(&session.reply);
-    assert!(localized.contains("Current session"), "{localized}");
+    assert!(
+        session.reply.contains("Current session"),
+        "{}",
+        session.reply
+    );
 
     let help = crate::commands::help::help_card_input(larkline_i18n::Localizer::en());
     assert_eq!(help.title, "Larkline command help");
@@ -233,6 +236,13 @@ async fn english_help_contains_no_legacy_chinese_in_static_labels() {
     }
 }
 
+#[test]
+fn english_config_usage_is_localized() {
+    let usage = larkline_i18n::Localizer::en().t(crate::commands::CONFIG_USAGE_KEY, &[]);
+    assert!(usage.contains("Usage:"), "{usage}");
+    assert!(!usage.chars().any(is_han), "{usage}");
+}
+
 fn is_han(c: char) -> bool {
     ('\u{4e00}'..='\u{9fff}').contains(&c)
 }
@@ -241,6 +251,7 @@ fn is_han(c: char) -> bool {
 async fn english_localizes_representative_command_replies() {
     let root = tempfile::tempdir().unwrap();
     let bridge = test_bridge(root.path(), admin_profile());
+    dispatch(&bridge, &p2p("/lang en"), "/lang en").await;
     for command in [
         "/session show",
         "/agent list",
@@ -255,12 +266,15 @@ async fn english_localizes_representative_command_replies() {
         "/account",
         "/timeout",
         "/ws list",
+        "/exit #2",
+        "/invite user",
+        "/remove user",
     ] {
         let outcome = dispatch(&bridge, &p2p(command), command).await;
-        let localized = larkline_i18n::Localizer::en().text(&outcome.reply);
         assert!(
-            !localized.chars().any(is_han),
-            "{command} still contains Chinese: {localized}"
+            !outcome.reply.chars().any(is_han),
+            "{command} still contains Chinese: {}",
+            outcome.reply
         );
     }
 }

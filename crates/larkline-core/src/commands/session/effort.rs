@@ -6,21 +6,30 @@ pub(crate) async fn handle_effort(
     args: &str,
 ) -> CommandOutcome {
     let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     let trimmed = args.trim();
     if trimmed.is_empty() {
         let effective = bridge.resolve_effective_settings(&scope, false).await;
         let capabilities = bridge
             .agent_registry()
-            .capabilities(effective.agent, Some(effective.cwd.as_path()))
+            .capabilities(effective.agent, Some(effective.cwd.as_path()), locale)
             .await;
-        let options = larkline_kernel::domain::capabilities::format_options(&capabilities.efforts);
-        return CommandOutcome::reply(format!(
-            "⚙️ 当前思考强度: {}\n可选: {options}\n用 `/effort <强度|default>` 修改。",
-            effective.effort.as_deref().unwrap_or("跟随默认")
+        let options =
+            larkline_kernel::domain::capabilities::format_options(&capabilities.efforts, locale);
+        let current = effective
+            .effort
+            .as_deref()
+            .map(str::to_string)
+            .unwrap_or_else(|| locale.t("commands.session.follow_default", &[]));
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.session.effort.current",
+            current = current,
+            options = options
         ));
     }
     if !require_admin(bridge, message).await {
-        return CommandOutcome::reply(ADMIN_DENIED_REPLY);
+        return CommandOutcome::reply(locale.t(crate::commands::ADMIN_DENIED_KEY, &[]));
     }
-    handle_session_effort(bridge, &scope, trimmed).await
+    handle_session_effort(bridge, &scope, trimmed, locale).await
 }

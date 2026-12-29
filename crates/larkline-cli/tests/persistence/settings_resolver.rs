@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use larkline_contract::model::scope_settings::ScopeSettings;
 use larkline_core::settings::SettingsSources;
+use larkline_i18n::Localizer;
 use larkline_kernel::config::{AgentKind, ProfileConfig};
 use larkline_kernel::config::{AgentsConfig, Preferences, SessionDefaults};
 use larkline_kernel::domain::capabilities::static_capabilities;
@@ -120,7 +121,7 @@ fn scope_override_wins_over_profile_defaults_and_legacy_workspace() {
     let settings = stores.sources(&profile, &default_ws).resolve(
         "oc_1",
         false,
-        Some(&static_capabilities(AgentKind::Claude)),
+        Some(&static_capabilities(AgentKind::Claude, Localizer::zh())),
     );
     assert_eq!(settings.agent, AgentKind::Claude);
     assert_eq!(settings.model.as_deref(), Some("claude-sonnet-5"));
@@ -149,7 +150,7 @@ fn profile_defaults_apply_and_legacy_agent_model_fill_gaps() {
     let settings = stores.sources(&profile, &default_ws).resolve(
         "oc_legacy",
         false,
-        Some(&static_capabilities(AgentKind::Codex)),
+        Some(&static_capabilities(AgentKind::Codex, Localizer::zh())),
     );
     assert_eq!(settings.agent, AgentKind::Codex);
     assert_eq!(settings.model.as_deref(), Some("gpt-5-codex"));
@@ -168,7 +169,7 @@ fn profile_defaults_apply_and_legacy_agent_model_fill_gaps() {
     let settings = stores.sources(&legacy, &default_ws).resolve(
         "oc_legacy",
         false,
-        Some(&static_capabilities(AgentKind::Codex)),
+        Some(&static_capabilities(AgentKind::Codex, Localizer::zh())),
     );
     assert_eq!(settings.agent, AgentKind::Codex);
     assert_eq!(settings.model.as_deref(), Some("gpt-5"));
@@ -199,7 +200,7 @@ fn disabled_scope_agent_falls_back_to_profile_default_with_notice() {
     let settings = stores.sources(&profile, &default_ws).resolve(
         "oc_1",
         false,
-        Some(&static_capabilities(AgentKind::Claude)),
+        Some(&static_capabilities(AgentKind::Claude, Localizer::zh())),
     );
     assert_eq!(settings.agent, AgentKind::Claude);
     assert!(
@@ -423,7 +424,7 @@ fn headless_ignores_interactive_scope_and_uses_robot_defaults() {
     let settings = sources.resolve(
         "comment:abc",
         true,
-        Some(&static_capabilities(AgentKind::Codex)),
+        Some(&static_capabilities(AgentKind::Codex, Localizer::zh())),
     );
     assert!(settings.headless);
     assert_eq!(settings.agent, AgentKind::Codex);
@@ -491,7 +492,7 @@ fn invalid_model_and_effort_fall_back_with_notices() {
     let settings = stores.sources(&profile, &default_ws).resolve(
         "oc_1",
         false,
-        Some(&static_capabilities(AgentKind::Claude)),
+        Some(&static_capabilities(AgentKind::Claude, Localizer::zh())),
     );
     assert_eq!(settings.model.as_deref(), Some("claude-sonnet-5"));
     assert_eq!(settings.effort.as_deref(), Some("high"));

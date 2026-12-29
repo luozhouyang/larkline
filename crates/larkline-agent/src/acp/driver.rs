@@ -276,12 +276,15 @@ impl AcpDriver {
         event_sink: Arc<dyn AgentEventSink>,
         resumed: bool,
     ) -> Result<AgentSessionHandle, AgentError> {
-        let mut mapper = AcpEventMapper::new(EventContext::new(
-            context.session_id.as_str(),
-            agent_session_id.as_str(),
-            "",
-            self.spec.provider_id.as_str(),
-        ));
+        let mut mapper = AcpEventMapper::new(
+            EventContext::new(
+                context.session_id.as_str(),
+                agent_session_id.as_str(),
+                "",
+                self.spec.provider_id.as_str(),
+            )
+            .with_locale(context.display_locale),
+        );
         mapper.bind_native_session_id(native_session_id.clone());
         mapper
             .translator_mut()
@@ -459,6 +462,7 @@ impl AgentDriver for AcpDriver {
             &self.spec.binary,
             &initialize,
             &self.spec.capability_overrides,
+            larkline_i18n::Localizer::from(context.display_locale),
         ))
     }
 
@@ -1853,6 +1857,7 @@ mod tests {
             session_id: SessionId::new("session-1"),
             workspace_id: WorkspaceId::new("ws-1"),
             cwd: PathBuf::from("/tmp/workspace"),
+            display_locale: larkline_i18n::DisplayLocale::default(),
         }
     }
 

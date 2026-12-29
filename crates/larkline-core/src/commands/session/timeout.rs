@@ -6,6 +6,7 @@ pub(crate) async fn handle_timeout(
     args: &str,
 ) -> CommandOutcome {
     let current_scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&current_scope).await;
     let parsed = parse_timeout(args, &current_scope);
     if parsed.targeted
         && !bridge
@@ -13,16 +14,23 @@ pub(crate) async fn handle_timeout(
             .await
     {
         tracing::info!(command = "/timeout", target = %parsed.scope, "admin-deny");
-        return CommandOutcome::reply("❌ 指定 scope 设置 timeout 仅管理员可用。");
+        return CommandOutcome::reply(
+            locale.t("commands.session.timeout.targeted_admin_only", &[]),
+        );
     }
 
     let profile = bridge.live_profile();
     let global_minutes = global_idle_timeout_minutes(&profile);
     let global_text = if global_minutes > 0 {
-        format!("{global_minutes} 分钟")
+        larkline_i18n::tr!(
+            locale,
+            "commands.session.timeout.minutes",
+            minutes = global_minutes
+        )
     } else {
-        "未启用".to_string()
+        locale.t("commands.session.timeout.disabled_global", &[])
     };
+    let timeout_usage = locale.t(crate::commands::TIMEOUT_USAGE_KEY, &[]);
 
     // Display mode: effective value + source.
     if parsed.value.is_empty() {
@@ -40,15 +48,30 @@ pub(crate) async fn handle_timeout(
         return CommandOutcome::reply(match scope_minutes {
             Some(minutes) => {
                 let effective = if minutes > 0 {
-                    format!("{minutes} 分钟")
+                    larkline_i18n::tr!(
+                        locale,
+                        "commands.session.timeout.minutes",
+                        minutes = minutes
+                    )
                 } else {
-                    "已关闭（当前 session）".to_string()
+                    locale.t("commands.session.timeout.off_current", &[])
                 };
-                format!(
-                    "⏱ 当前 session{label} 探活:{effective}\n全局默认:{global_text}{TIMEOUT_USAGE}"
+                larkline_i18n::tr!(
+                    locale,
+                    "commands.session.timeout.show_effective",
+                    label = label,
+                    effective = effective,
+                    global_text = global_text,
+                    usage = timeout_usage
                 )
             }
-            None => format!("⏱ 当前 session{label} 探活:跟随全局({global_text}){TIMEOUT_USAGE}"),
+            None => larkline_i18n::tr!(
+                locale,
+                "commands.session.timeout.show_follow_global",
+                label = label,
+                global_text = global_text,
+                usage = timeout_usage
+            ),
         });
     }
 
@@ -59,12 +82,26 @@ pub(crate) async fn handle_timeout(
             .await
         {
             Ok(cleared) => cleared,
-            Err(err) => return CommandOutcome::reply(format!("保存 timeout 失败：{err}")),
+            Err(err) => {
+                return CommandOutcome::reply(larkline_i18n::tr!(
+                    locale,
+                    "commands.session.timeout.save_failed",
+                    err = err
+                ));
+            }
         };
         let reply = if cleared {
-            format!("✅ 已清除 session 覆盖,回退到全局({global_text})。")
+            larkline_i18n::tr!(
+                locale,
+                "commands.session.timeout.cleared",
+                global_text = global_text
+            )
         } else {
-            format!("当前 session 本来就没设过覆盖,跟随全局({global_text})。")
+            larkline_i18n::tr!(
+                locale,
+                "commands.session.timeout.not_set",
+                global_text = global_text
+            )
         };
         return if cleared {
             CommandOutcome::applied(
@@ -85,10 +122,14 @@ pub(crate) async fn handle_timeout(
             .set_idle_timeout_minutes(&parsed.scope, 0)
             .await
         {
-            return CommandOutcome::reply(format!("保存 timeout 失败：{err}"));
+            return CommandOutcome::reply(larkline_i18n::tr!(
+                locale,
+                "commands.session.timeout.save_failed",
+                err = err
+            ));
         }
         return CommandOutcome::applied(
-            "✅ 已关闭当前 session 的探活。",
+            locale.t("commands.session.timeout.turned_off", &[]),
             CommandEffect::TimeoutOverride {
                 scope: parsed.scope,
                 minutes: Some(0),
@@ -104,19 +145,21 @@ pub(crate) async fn handle_timeout(
                 .set_idle_timeout_minutes(&parsed.scope, n)
                 .await
             {
-                return CommandOutcome::reply(format!("保存 timeout 失败：{err}"));
+                return CommandOutcome::reply(larkline_i18n::tr!(
+                    locale,
+                    "commands.session.timeout.save_failed",
+                    err = err
+                ));
             }
             CommandOutcome::applied(
-                format!("✅ 当前 session 探活已设为 {n} 分钟。"),
+                larkline_i18n::tr!(locale, "commands.session.timeout.set_minutes", n = n),
                 CommandEffect::TimeoutOverride {
                     scope: parsed.scope,
                     minutes: Some(n),
                 },
             )
         }
-        _ => CommandOutcome::reply(
-            "❌ 用法:`/timeout <1-120>` / `/timeout off` / `/timeout default`",
-        ),
+        _ => CommandOutcome::reply(locale.t("commands.session.timeout.usage", &[])),
     }
 }
 

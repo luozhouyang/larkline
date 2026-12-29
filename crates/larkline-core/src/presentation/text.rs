@@ -6,7 +6,6 @@ use larkline_kernel::domain::text::{mask_emails, truncate_chars};
 
 pub const DEFAULT_REASONING_MAX_CHARS: usize = 3_000;
 pub const DEFAULT_TEXT_MAX_CHARS: usize = 100_000;
-const TRUNCATION_SUFFIX: &str = "\n\n…（内容过长已截断）";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TextFormat {
@@ -59,21 +58,29 @@ pub fn render_conversation_text(view: &ConversationView, options: &TextRenderOpt
     if options.reasoning {
         let reasoning = truncate_chars(view.reasoning_text().trim(), options.reasoning_max_chars);
         if !reasoning.is_empty() {
-            let label = locale.text("💭 思考过程");
+            let label = locale.t("card.thinking", &[]);
             sections.push(match options.format {
                 TextFormat::Markdown => format!("> **{label}**\n{}", quote_lines(&reasoning)),
-                TextFormat::Plain => format!("{label}：\n{reasoning}"),
+                TextFormat::Plain => larkline_i18n::tr!(
+                    locale,
+                    "presentation.text.plain_reasoning",
+                    label = label,
+                    reasoning = reasoning
+                ),
             });
         }
     }
 
     if options.show_tool_calls && !view.tools.is_empty() {
-        let mut lines = vec![format!("🔧 **{}**", locale.text("工具调用"))];
+        let mut lines = vec![format!(
+            "**{}**",
+            locale.t("presentation.text.tool_calls", &[])
+        )];
         for tool in &view.tools {
             let marker = match tool.status {
-                ToolViewStatus::Running => "⏳",
-                ToolViewStatus::Completed => "✅",
-                ToolViewStatus::Error => "❌",
+                ToolViewStatus::Running => "…",
+                ToolViewStatus::Completed => "✓",
+                ToolViewStatus::Error => "✗",
             };
             let input = summarize_tool_input(tool);
             if input.is_empty() {
@@ -96,17 +103,17 @@ pub fn render_conversation_text(view: &ConversationView, options: &TextRenderOpt
     }
 
     for notice in &view.notices {
-        sections.push(format!("⚠️ {notice}"));
+        sections.push(notice.clone());
     }
     if let Some(error) = &view.error {
-        sections.push(format!("❌ {}", error.message));
+        sections.push(error.message.clone());
     }
     match view.status {
-        ConversationStatus::Running => sections.push(locale.text("⏳ 正在生成…").to_string()),
+        ConversationStatus::Running => sections.push(locale.t("presentation.status.running", &[])),
         ConversationStatus::WaitingForInteraction => {
-            sections.push(locale.text("⏳ 等待用户处理交互…").to_string())
+            sections.push(locale.t("presentation.status.waiting_interaction", &[]))
         }
-        ConversationStatus::Cancelled => sections.push(locale.text("⏹ 已取消").to_string()),
+        ConversationStatus::Cancelled => sections.push(locale.t("card.metadata.cancelled", &[])),
         _ => {}
     }
 
@@ -120,7 +127,7 @@ pub fn render_conversation_text(view: &ConversationView, options: &TextRenderOpt
         return String::new();
     }
     if text.chars().count() > options.max_chars {
-        let suffix = locale.text(TRUNCATION_SUFFIX);
+        let suffix = locale.t("presentation.text.truncation_suffix", &[]);
         let keep = options.max_chars.saturating_sub(suffix.chars().count());
         let mut capped: String = text.chars().take(keep).collect();
         capped.push_str(&suffix);
@@ -186,9 +193,9 @@ mod tests {
         view.notices.push("retrying".into());
         let rendered =
             render_conversation_text(&view, &TextRenderOptions::default().with_reasoning(true));
-        assert!(rendered.contains("💭 思考过程"));
+        assert!(rendered.contains("思考过程"));
         assert!(rendered.contains("hello"));
-        assert!(rendered.contains("⚠️ retrying"));
+        assert!(rendered.contains("retrying"));
     }
 
     #[test]
@@ -225,7 +232,7 @@ mod tests {
             });
         let rendered =
             render_conversation_text(&view, &TextRenderOptions::default().with_reasoning(true));
-        let thinking = rendered.find("💭 思考过程").expect("thinking label");
+        let thinking = rendered.find("思考过程").expect("thinking label");
         let tools = rendered.find("工具调用").expect("tools label");
         let answer = rendered.find("hello").expect("answer");
         assert!(thinking < tools && tools < answer, "{rendered}");

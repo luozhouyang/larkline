@@ -118,7 +118,7 @@ impl PiNativeConfig {
     }
 
     pub fn capabilities_snapshot(&self) -> AgentCapabilities {
-        pi_capabilities()
+        pi_capabilities(larkline_i18n::Localizer::default())
     }
 
     pub(crate) fn resolved_args(
@@ -148,8 +148,9 @@ impl PiNativeConfig {
 }
 
 /// Static capability snapshot for the Pi RPC integration.
-pub fn pi_capabilities() -> AgentCapabilities {
-    let mut caps = larkline_kernel::domain::capabilities::static_capabilities(AgentKind::Pi);
+pub fn pi_capabilities(locale: larkline_i18n::Localizer) -> AgentCapabilities {
+    let mut caps =
+        larkline_kernel::domain::capabilities::static_capabilities(AgentKind::Pi, locale);
     caps.available = true;
     caps.unavailable_reason = None;
     caps.streaming = true;
@@ -1430,9 +1431,11 @@ impl AgentDriver for PiNativeDriver {
 
     async fn capabilities(
         &self,
-        _context: &DriverContext,
+        context: &DriverContext,
     ) -> Result<AgentCapabilities, larkline_kernel::domain::AgentError> {
-        Ok(pi_capabilities())
+        Ok(pi_capabilities(larkline_i18n::Localizer::new(
+            context.display_locale,
+        )))
     }
 
     async fn start_session(
@@ -1759,7 +1762,7 @@ impl AgentDriver for PiNativeDriver {
         }
         let snapshot_state = lock(&resolved.state);
         Ok(build_config_snapshot(
-            &pi_capabilities(),
+            &pi_capabilities(larkline_i18n::Localizer::default()),
             &snapshot_state.model,
             &snapshot_state.effort,
             &snapshot_state.options,

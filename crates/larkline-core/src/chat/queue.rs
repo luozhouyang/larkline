@@ -41,7 +41,8 @@ impl CoreRuntime {
             tokio::spawn(async move {
                 for (scope, count) in scopes {
                     let chat_id = scope.split(':').next().unwrap_or(scope.as_str());
-                    let text = format!("🔄 已恢复 {count} 条重启前排队的消息，正在继续处理。");
+                    let locale = bridge.localizer_for_scope(&scope).await;
+                    let text = larkline_i18n::tr!(locale, "chat.queue.restored", count = count);
                     if let Err(err) =
                         reply::send_text(&*bridge.transport, &scope, chat_id, None, text).await
                     {

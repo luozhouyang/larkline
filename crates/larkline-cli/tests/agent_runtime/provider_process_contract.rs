@@ -69,6 +69,7 @@ fn context(session: &str, cwd: &Path) -> DriverContext {
         session_id: SessionId::from(session),
         workspace_id: WorkspaceId::from("workspace"),
         cwd: cwd.to_path_buf(),
+        display_locale: larkline_i18n::DisplayLocale::default(),
     }
 }
 

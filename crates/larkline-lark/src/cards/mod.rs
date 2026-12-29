@@ -5,6 +5,7 @@
 //! bridge sends so existing chats render identically.
 
 use lark_channel::Card;
+use larkline_i18n::Localizer;
 
 pub mod render;
 pub use render::LarkCardRenderer;
@@ -37,13 +38,27 @@ pub fn final_card(title: &str, body_markdown: &str) -> Card {
 }
 
 /// Error card with the same visual language as the running card.
-pub fn error_card(title: &str, message: &str) -> Card {
+pub fn error_card(locale: Localizer, title: &str, message: &str) -> Card {
+    let title = crate::view_model::mask_sensitive(title);
     card(json!({
         "schema": "2.0",
-        "config": { "update_multi": true, "summary": { "content": title } },
+        "config": { "update_multi": true, "summary": { "content": title.clone() } },
+        "header": crate::icons::header(
+            title,
+            "warning_outlined",
+            "red",
+            "red"
+        ),
         "body": {
             "elements": [
-                { "tag": "markdown", "content": format!("❌ **{title}**\n{message}") }
+                {
+                    "tag": "markdown",
+                    "content": larkline_i18n::tr!(
+                        locale,
+                        "cards.error_card",
+                        message = message
+                    )
+                }
             ]
         }
     }))
@@ -64,7 +79,7 @@ mod tests {
         for card in [
             running_card("t", "d"),
             final_card("t", "body"),
-            error_card("t", "boom"),
+            error_card(Localizer::zh(), "t", "boom"),
         ] {
             assert_eq!(card.as_value()["schema"], "2.0");
         }

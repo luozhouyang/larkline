@@ -17,6 +17,7 @@
 //! passed through unchanged as [`RestError::Api`]; [`is_not_in_gray`] detects
 //! the allowlisted-beta gate (code `20017`).
 
+use larkline_i18n::Localizer;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -71,15 +72,17 @@ impl<'a> VcBotClient<'a> {
     /// `join_type` is fixed to `1` by the protocol. The response's long
     /// `meeting.id` is required by every subsequent call and is returned as
     /// [`JoinResult::meeting_id`].
-    pub async fn join(&self, meeting_no: &str) -> RestResult<JoinResult> {
+    pub async fn join(&self, meeting_no: &str, locale: Localizer) -> RestResult<JoinResult> {
         let meeting_no = meeting_no.trim();
         if !is_meeting_no(meeting_no) {
-            return Err(RestError::Message(format!(
-                "会议号必须是 9 位数字：{meeting_no}"
+            return Err(RestError::Message(larkline_i18n::tr!(
+                locale,
+                "lark.meeting.invalid_number",
+                meeting_no = meeting_no
             )));
         }
         let data = self.rest.post(JOIN_PATH, &join_body(meeting_no)).await?;
-        JoinResult::from_data(data, meeting_no)
+        JoinResult::from_data(data, meeting_no, locale)
     }
 
     /// Leave a meeting by its long meeting id (not the 9-digit number).
@@ -142,14 +145,14 @@ impl JoinResult {
     /// `meeting_no` is supplied by the caller because the API only returns the
     /// long meeting id. A missing `meeting.id` is an error even though `code`
     /// was `0`: without it, no later VC bot call can target this meeting.
-    pub fn from_data(data: Value, meeting_no: &str) -> RestResult<Self> {
+    pub fn from_data(data: Value, meeting_no: &str, locale: Localizer) -> RestResult<Self> {
         let data: JoinData = serde_json::from_value(object_or_empty(data))
             .map_err(|err| RestError::Message(format!("invalid VC join response: {err}")))?;
         let meeting = data.meeting.unwrap_or_default();
         let meeting_id = meeting
             .id
             .filter(|id| !id.is_empty())
-            .ok_or_else(|| RestError::Message("入会成功但未返回 meeting.id".to_string()))?;
+            .ok_or_else(|| RestError::Message(locale.t("lark.meeting.missing_id", &[])))?;
         Ok(Self {
             meeting_id,
             meeting_no: meeting_no.trim().to_string(),
@@ -323,16 +326,21 @@ mod tests {
         let joined = JoinResult::from_data(
             json!({ "meeting": { "id": "70001", "topic": "周会" } }),
             " 123456789 ",
+            Localizer::zh(),
         )
         .unwrap();
         assert_eq!(joined.meeting_id, "70001");
         assert_eq!(joined.meeting_no, "123456789");
         assert_eq!(joined.topic.as_deref(), Some("周会"));
 
-        let err = JoinResult::from_data(json!({ "meeting": { "topic": "no id" } }), "123456789")
-            .unwrap_err();
+        let err = JoinResult::from_data(
+            json!({ "meeting": { "topic": "no id" } }),
+            "123456789",
+            Localizer::zh(),
+        )
+        .unwrap_err();
         assert!(matches!(err, RestError::Message(message) if message.contains("meeting.id")));
-        assert!(JoinResult::from_data(Value::Null, "123456789").is_err());
+        assert!(JoinResult::from_data(Value::Null, "123456789", Localizer::zh()).is_err());
     }
 
     #[test]

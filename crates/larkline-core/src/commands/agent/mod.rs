@@ -17,6 +17,7 @@ pub mod permissions;
 pub mod skills;
 
 use crate::config::ProfileConfig;
+use larkline_i18n::Localizer;
 use larkline_kernel::domain::AgentTransport;
 use larkline_kernel::domain::capabilities::{AgentCapabilities, CapabilitySupport};
 
@@ -28,49 +29,61 @@ pub(super) async fn handle_agent(
     args: &str,
 ) -> CommandOutcome {
     let parsed = parse_agent(args);
+    let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     if matches!(parsed, AgentCommand::Use(_))
         && !bridge
             .can_run_admin_command(message_sender_id(message))
             .await
     {
         tracing::info!(command = "/agent use", "admin-deny");
-        return CommandOutcome::reply(ADMIN_DENIED_REPLY);
+        return CommandOutcome::reply(locale.t(ADMIN_DENIED_KEY, &[]));
     }
-    let scope = scope_key(message);
     match parsed {
-        AgentCommand::List => handle_agent_list(bridge).await,
-        AgentCommand::Show => handle_agent_show(bridge, &scope).await,
-        AgentCommand::Use(raw) => handle_agent_use(bridge, &scope, &raw).await,
-        AgentCommand::Capabilities => handle_agent_capabilities(bridge, &scope).await,
-        AgentCommand::Usage => CommandOutcome::reply(AGENT_USAGE),
+        AgentCommand::List => handle_agent_list(bridge, locale).await,
+        AgentCommand::Show => handle_agent_show(bridge, &scope, locale).await,
+        AgentCommand::Use(raw) => handle_agent_use(bridge, &scope, &raw, locale).await,
+        AgentCommand::Capabilities => handle_agent_capabilities(bridge, &scope, locale).await,
+        AgentCommand::Usage => CommandOutcome::reply(locale.t(AGENT_USAGE_KEY, &[])),
     }
 }
 
-fn provider_line(kind: AgentKind, profile: &ProfileConfig, default: AgentKind) -> String {
+fn provider_line(
+    locale: Localizer,
+    kind: AgentKind,
+    profile: &ProfileConfig,
+    default: AgentKind,
+) -> String {
     let transport = agent_transport(profile, kind);
     let source = if agent_transport_is_configured(profile, kind) {
-        "configured"
+        locale.t("commands.agent.source_configured", &[])
     } else {
-        "default"
+        locale.t("commands.agent.source_default", &[])
     };
-    let marker = if kind == default { "（默认）" } else { "" };
-    format!(
-        "- {} — {}{} · transport={} ({})",
-        kind.binary_name(),
-        kind.display_name(),
-        marker,
-        transport.as_str(),
-        source
+    let marker = if kind == default {
+        locale.t("commands.agent.default_marker", &[])
+    } else {
+        String::new()
+    };
+    larkline_i18n::tr!(
+        locale,
+        "commands.agent.provider_line",
+        binary = kind.binary_name(),
+        name = kind.display_name(),
+        marker = marker,
+        transport = transport.as_str(),
+        source = source
     )
 }
 
-async fn handle_agent_list(bridge: &Arc<CoreRuntime>) -> CommandOutcome {
+async fn handle_agent_list(bridge: &Arc<CoreRuntime>, locale: Localizer) -> CommandOutcome {
     let profile = bridge.live_profile();
     let registry = bridge.agent_registry();
     let default = profile.default_agent();
-    let mut lines = vec![format!(
-        "🤖 可用 Provider（profile: {}）",
-        bridge.profile_name
+    let mut lines = vec![larkline_i18n::tr!(
+        locale,
+        "commands.agent.list_header",
+        profile = bridge.profile_name
     )];
     let mut available = Vec::new();
     let mut unavailable = 0usize;
@@ -80,7 +93,7 @@ async fn handle_agent_list(bridge: &Arc<CoreRuntime>) -> CommandOutcome {
         }
         let availability = registry.availability(kind).await;
         if availability.available {
-            let mut line = provider_line(kind, &profile, default);
+            let mut line = provider_line(locale, kind, &profile, default);
             if let Some(binary) = availability.binary.as_deref() {
                 line.push_str(&format!(" · binary={}", binary.display()));
             }
@@ -90,30 +103,37 @@ async fn handle_agent_list(bridge: &Arc<CoreRuntime>) -> CommandOutcome {
         }
     }
     if available.is_empty() {
-        lines.push("当前没有可用且已启用的 Provider。".to_string());
+        lines.push(locale.t("commands.agent.list_no_available", &[]));
     } else {
         lines.extend(available);
     }
     if unavailable > 0 {
-        lines.push(format!(
-            "另有 {unavailable} 个已启用 Provider 当前不可用，可用 `/doctor` 查看原因。"
+        lines.push(larkline_i18n::tr!(
+            locale,
+            "commands.agent.list_unavailable_others",
+            count = unavailable
         ));
     }
-    lines.push(format!(
-        "默认 Provider：{} (`{}`)",
-        default.display_name(),
-        default.binary_name()
+    lines.push(larkline_i18n::tr!(
+        locale,
+        "commands.agent.list_default_provider",
+        name = default.display_name(),
+        binary = default.binary_name()
     ));
     CommandOutcome::reply(lines.join("\n"))
 }
 
-async fn handle_agent_show(bridge: &Arc<CoreRuntime>, scope: &str) -> CommandOutcome {
+async fn handle_agent_show(
+    bridge: &Arc<CoreRuntime>,
+    scope: &str,
+    locale: Localizer,
+) -> CommandOutcome {
     let profile = bridge.live_profile();
     let effective = bridge.resolve_effective_settings(scope, false).await;
     let registry = bridge.agent_registry();
     let availability = registry.availability(effective.agent).await;
     let capabilities = registry
-        .capabilities(effective.agent, Some(effective.cwd.as_path()))
+        .capabilities(effective.agent, Some(effective.cwd.as_path()), locale)
         .await;
     let transport = agent_transport(&profile, effective.agent);
     let transport_source = if agent_transport_is_configured(&profile, effective.agent) {
@@ -152,8 +172,9 @@ async fn handle_agent_show(bridge: &Arc<CoreRuntime>, scope: &str) -> CommandOut
             availability.reason.as_deref().unwrap_or("unavailable")
         )
     };
+    let follow_default = locale.t("commands.agent.follow_default", &[]);
     let mut lines = vec![
-        "📋 当前 Provider".to_string(),
+        locale.t("commands.agent.show_header", &[]),
         format!(
             "provider: {} (`{}`)",
             effective.agent.display_name(),
@@ -170,38 +191,47 @@ async fn handle_agent_show(bridge: &Arc<CoreRuntime>, scope: &str) -> CommandOut
         format!("binary: {binary}"),
         format!(
             "model: {} / effort: {}",
-            effective.model.as_deref().unwrap_or("跟随默认"),
-            effective.effort.as_deref().unwrap_or("跟随默认")
+            effective.model.as_deref().unwrap_or(&follow_default),
+            effective.effort.as_deref().unwrap_or(&follow_default)
         ),
         format!(
             "session: {}",
             session_id
                 .as_deref()
                 .map(short_session_id)
-                .unwrap_or_else(|| "(无)".to_string())
+                .unwrap_or_else(|| locale.t("commands.agent.none", &[]))
         ),
         "capabilities:".to_string(),
     ];
     lines.extend(capability_lines(&capabilities));
     for notice in &effective.notices {
-        lines.push(format!("提示：{notice}"));
+        lines.push(larkline_i18n::tr!(
+            locale,
+            "commands.agent.hint_notice",
+            notice = notice
+        ));
     }
     CommandOutcome::reply(lines.join("\n"))
 }
 
-async fn handle_agent_capabilities(bridge: &Arc<CoreRuntime>, scope: &str) -> CommandOutcome {
+async fn handle_agent_capabilities(
+    bridge: &Arc<CoreRuntime>,
+    scope: &str,
+    locale: Localizer,
+) -> CommandOutcome {
     let profile = bridge.live_profile();
     let effective = bridge.resolve_effective_settings(scope, false).await;
     let capabilities = bridge
         .agent_registry()
-        .capabilities(effective.agent, Some(effective.cwd.as_path()))
+        .capabilities(effective.agent, Some(effective.cwd.as_path()), locale)
         .await;
     let transport = agent_transport(&profile, effective.agent);
     let mut lines = vec![
-        format!(
-            "🧩 {} (`{}`) 能力",
-            effective.agent.display_name(),
-            effective.agent.binary_name()
+        larkline_i18n::tr!(
+            locale,
+            "commands.agent.capabilities_header",
+            name = effective.agent.display_name(),
+            binary = effective.agent.binary_name()
         ),
         format!("transport: {}", transport.as_str()),
         format!(
@@ -221,27 +251,38 @@ async fn handle_agent_capabilities(bridge: &Arc<CoreRuntime>, scope: &str) -> Co
     CommandOutcome::reply(lines.join("\n"))
 }
 
-async fn handle_agent_use(bridge: &Arc<CoreRuntime>, scope: &str, raw: &str) -> CommandOutcome {
+async fn handle_agent_use(
+    bridge: &Arc<CoreRuntime>,
+    scope: &str,
+    raw: &str,
+    locale: Localizer,
+) -> CommandOutcome {
     let raw = raw.trim();
     let Some(kind) = parse_provider_id(raw) else {
-        return CommandOutcome::reply(format!(
-            "未知 Provider：`{raw}`。可选：claude、codex、opencode、pi、omp。\n{AGENT_USAGE}"
+        let usage = locale.t(AGENT_USAGE_KEY, &[]);
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.agent.unknown_provider",
+            raw = raw,
+            usage = usage
         ));
     };
     let profile = bridge.live_profile();
     if !profile.enabled_agents().contains(&kind) {
-        return CommandOutcome::reply(format!(
-            "{} (`{}`) 未在当前 Profile 启用；请在 `agents.enabled` / `agents.providers` 中启用。",
-            kind.display_name(),
-            kind.binary_name()
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.agent.not_enabled_in_profile",
+            name = kind.display_name(),
+            binary = kind.binary_name()
         ));
     }
     let registry = bridge.agent_registry();
     if !registry.is_enabled(kind) {
-        return CommandOutcome::reply(format!(
-            "{} (`{}`) 未在当前 Profile 启用。",
-            kind.display_name(),
-            kind.binary_name()
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.agent.not_enabled",
+            name = kind.display_name(),
+            binary = kind.binary_name()
         ));
     }
     let availability = registry.availability(kind).await;
@@ -249,20 +290,30 @@ async fn handle_agent_use(bridge: &Arc<CoreRuntime>, scope: &str, raw: &str) -> 
         let reason = availability
             .reason
             .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| "二进制不可用".to_string());
-        return CommandOutcome::reply(format!("{} 当前不可用：{reason}", kind.display_name()));
+            .unwrap_or_else(|| locale.t("commands.agent.binary_unavailable", &[]));
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.agent.currently_unavailable",
+            name = kind.display_name(),
+            reason = reason
+        ));
     }
     let effective = bridge.resolve_effective_settings(scope, false).await;
     let capabilities = registry
-        .capabilities(kind, Some(effective.cwd.as_path()))
+        .capabilities(kind, Some(effective.cwd.as_path()), locale)
         .await;
     if !capabilities.available {
         let reason = capabilities
             .unavailable_reason
             .clone()
             .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| "不可用".to_string());
-        return CommandOutcome::reply(format!("{} 当前不可用：{reason}", kind.display_name()));
+            .unwrap_or_else(|| locale.t("commands.agent.unavailable", &[]));
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.agent.currently_unavailable",
+            name = kind.display_name(),
+            reason = reason
+        ));
     }
     let stored = bridge
         .scope_settings_store()
@@ -275,24 +326,29 @@ async fn handle_agent_use(bridge: &Arc<CoreRuntime>, scope: &str, raw: &str) -> 
         &capabilities,
         stored.model.as_deref(),
         stored.effort.as_deref(),
+        locale,
     );
     let mut notices = fallback.notices.clone();
     if stored.model.is_none()
         && let Some(default_model) = profile.default_model()
         && !capabilities.has_model(default_model)
     {
-        notices.push(format!(
-            "机器人默认模型 `{default_model}` 对 {} 不可用，新会话将回落默认。",
-            kind.display_name()
+        notices.push(larkline_i18n::tr!(
+            locale,
+            "commands.agent.default_model_unavailable",
+            model = default_model,
+            name = kind.display_name()
         ));
     }
     if stored.effort.is_none()
         && let Some(default_effort) = profile.default_effort()
         && !capabilities.has_effort(default_effort)
     {
-        notices.push(format!(
-            "机器人默认思考强度 `{default_effort}` 对 {} 不可用，新会话将回落默认。",
-            kind.display_name()
+        notices.push(larkline_i18n::tr!(
+            locale,
+            "commands.agent.default_effort_unavailable",
+            effort = default_effort,
+            name = kind.display_name()
         ));
     }
     if let Err(err) = update_scope_settings(bridge, scope, |settings| {
@@ -319,22 +375,31 @@ async fn handle_agent_use(bridge: &Arc<CoreRuntime>, scope: &str, raw: &str) -> 
         .and_then(|entry| entry.resume_for_agent(kind, &cwd_text).map(str::to_string))
         .is_some();
     let transport = agent_transport(&profile, kind);
-    let mut reply = format!(
-        "✓ 会话 Provider 已切换为 {}（`{}`，transport={}，下一次运行生效）",
-        kind.display_name(),
-        kind.binary_name(),
-        transport.as_str()
+    let mut reply = larkline_i18n::tr!(
+        locale,
+        "commands.agent.switched",
+        name = kind.display_name(),
+        binary = kind.binary_name(),
+        transport = transport.as_str()
     );
     if interrupted {
-        reply.push_str("\n已中断当前运行。");
+        reply.push('\n');
+        reply.push_str(&locale.t("commands.agent.run_interrupted", &[]));
     }
     if reusable {
-        reply.push_str("\n提示：该 Provider 已有可恢复的原生会话。");
+        reply.push('\n');
+        reply.push_str(&locale.t("commands.agent.reusable_session_hint", &[]));
     } else {
-        reply.push_str("\n提示：不会复用其他 Provider 的原生 Session ID。");
+        reply.push('\n');
+        reply.push_str(&locale.t("commands.agent.no_reuse_hint", &[]));
     }
     for notice in &notices {
-        reply.push_str(&format!("\n提示：{notice}"));
+        reply.push('\n');
+        reply.push_str(&larkline_i18n::tr!(
+            locale,
+            "commands.agent.hint_notice",
+            notice = notice
+        ));
     }
     CommandOutcome::applied(
         reply,
@@ -414,9 +479,8 @@ fn capability_lines(capabilities: &AgentCapabilities) -> Vec<String> {
     ]
 }
 
-/// `/agent` usage text.
-pub const AGENT_USAGE: &str = "用法：`/agent [list|show|use <provider>|capabilities]`\n\
-可用 Provider：claude、codex、opencode、pi、omp";
+/// Locale key for `/agent` usage text.
+pub const AGENT_USAGE_KEY: &str = "commands.agent.usage";
 
 /// Parsed `/agent` subcommand.
 #[derive(Debug, Clone, PartialEq, Eq)]

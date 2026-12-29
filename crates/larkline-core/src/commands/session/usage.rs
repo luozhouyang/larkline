@@ -5,6 +5,7 @@ pub(crate) async fn handle_usage(
     message: &InboundMessage,
 ) -> CommandOutcome {
     let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     let effective = bridge.resolve_effective_settings(&scope, false).await;
     let stats = provider_stats(
         bridge,
@@ -19,17 +20,16 @@ pub(crate) async fn handle_usage(
         .and_then(|value| value.usage.clone())
         .or_else(|| bridge.scope_usage(&scope));
     let Some(usage) = usage else {
-        return CommandOutcome::reply(
-            "📊 当前会话暂无用量数据。provider 可能尚未报告 usage，或本会话还没有完成一次运行。"
-                .to_string(),
-        );
+        return CommandOutcome::reply(locale.t("commands.session.usage.no_data", &[]));
     };
     let total = usage
         .input_tokens
         .unwrap_or(0)
         .saturating_add(usage.output_tokens.unwrap_or(0));
-    CommandOutcome::reply(format!(
-        "📊 最近一次运行用量\n{}\n总 token: {total}",
-        usage_line(&usage)
+    CommandOutcome::reply(larkline_i18n::tr!(
+        locale,
+        "commands.session.usage.latest",
+        usage = usage_line(locale, &usage),
+        total = total
     ))
 }

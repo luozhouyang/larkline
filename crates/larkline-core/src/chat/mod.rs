@@ -29,7 +29,7 @@
 //! no matching `tool_result` — a long-running tool (for example an OAuth flow
 //! blocked on a browser) is legitimate agent silence, not a hang. On expiry
 //! the agent child is killed, the partial answer is kept and the card reports
-//! `⏱ N 分钟无响应,已自动终止` (TS `markIdleTimeout`). TypeScript has no wall
+//! the idle-timeout notice (TS `markIdleTimeout`). TypeScript has no wall
 //! clock at all; the Rust bridge keeps [`RUN_TIMEOUT`] only as a final safety
 //! net for runs where the watchdog is disabled, so an actively streaming run
 //! is never cut at 30 minutes when a timeout is configured.
@@ -53,7 +53,7 @@
 //!
 //! IM runs are interrupted cooperatively: `stop_scope` sets the run's
 //! [`RunInterrupt`], the loop kills the agent child, keeps the partial answer,
-//! finalizes the progress card with `⏹ 已被中断` and the run guard then removes
+//! finalizes the progress card with the interrupted notice and the run guard then removes
 //! the `active` entry and releases the global permit. A 5-second abort watchdog
 //! covers a hung finalize. Comment and meeting runs keep the immediate abort
 //! path (their own loops own the agent); their guard and permit cleanup is
@@ -142,9 +142,8 @@ pub const RUN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// the user without an answer; the queue-driven IM path still waits
 /// indefinitely because its messages stay queued.
 pub const RUN_SLOT_WAIT: Duration = Duration::from_secs(30);
-/// User-visible result when [`RUN_SLOT_WAIT`] expires.
-pub const RUN_SLOT_TIMEOUT_REPLY: &str =
-    "⏳ 当前并发任务已达上限，等待空闲运行槽超时，请稍后重试。";
+/// Locale key for the user-visible result when [`RUN_SLOT_WAIT`] expires.
+pub const RUN_SLOT_TIMEOUT_REPLY_KEY: &str = "chat.run_slot_timeout_reply";
 /// Quiet window before a batch of messages starts a run. The TypeScript bridge
 /// uses the same 600ms (`DEBOUNCE_MS` in `src/bot/channel.ts`).
 const DEBOUNCE: Duration = Duration::from_millis(600);
@@ -160,8 +159,7 @@ const STOP_WATCHDOG: Duration = Duration::from_millis(50);
 /// Final frame written when a progress card reaches [`CARD_SAFE_AGE`] while the
 /// run is still live (port of TS `STREAM_CARD_PAUSE_NOTE`). The answer is then
 /// delivered as a separate message/card when the run finishes.
-pub(crate) const STREAM_PAUSED_NOTE: &str =
-    "⏳ 任务仍在运行，过程消息已停止更新；完成后会单独发送最终答案。";
+pub(crate) const STREAM_PAUSED_NOTE_KEY: &str = "chat.stream_paused_note";
 /// Upper bound on messages queued per scope.
 ///
 /// The TypeScript queue is unbounded; this is a Rust-only memory guard for a
@@ -183,11 +181,11 @@ pub(crate) const BRIDGE_TOKEN_FIELD: &str = larkline_contract::ports::callback::
 pub(crate) const AGENT_CALLBACK_ACTION: &str =
     larkline_contract::ports::callback::AGENT_CALLBACK_ACTION;
 
-/// Reply for a `/config set` from a sender outside the admin gate.
-const CONFIG_DENIED_REPLY: &str = "❌ 只有管理员可以修改配置。";
+/// Key for the reply to a `/config set` from a sender outside the admin gate.
+const CONFIG_DENIED_KEY: &str = "chat.config_admin_only";
 
-/// Reply for `/stop <scope>` from a sender outside the admin gate.
-const STOP_SCOPE_DENIED_REPLY: &str = "❌ 指定 scope 停止任务仅管理员可用。";
+/// Key for the reply to `/stop <scope>` from a sender outside the admin gate.
+const STOP_SCOPE_DENIED_KEY: &str = "chat.stop_scope_admin_only";
 
 /// Callback used by `/stop <scope>` so external run owners can synchronously
 /// abort their own tracked runs (for example the meeting manager).
@@ -320,7 +318,5 @@ fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// effective-settings resolver in `session_settings`.
 pub(crate) use larkline_contract::model::settings::profile_default_workspace;
 
-pub(crate) use crate::commands::settings::config::{
-    CONFIG_USAGE, PreferenceEdit, parse_config_set,
-};
-pub(crate) use path::validate_cd_target;
+pub(crate) use crate::commands::settings::config::{PreferenceEdit, parse_config_set};
+pub(crate) use path::validate_cd_target_with_locale;

@@ -75,7 +75,7 @@ pub(crate) fn text_final_body(
 ) -> String {
     let body = render_conversation_text(view, &text_render_options(profile, locale));
     if body.trim().is_empty() {
-        locale.text("（没有输出）")
+        locale.t("execution.render.no_output", &[])
     } else {
         body
     }
@@ -88,7 +88,7 @@ pub(crate) fn markdown_final_body(
 ) -> String {
     let body = render_conversation_text(view, &markdown_render_options(profile, locale));
     if body.trim().is_empty() {
-        locale.text("（没有输出）")
+        locale.t("execution.render.no_output", &[])
     } else {
         body
     }

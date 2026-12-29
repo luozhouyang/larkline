@@ -140,13 +140,17 @@ fn agent_preserves_pending_only_for_read_only_subcommands() {
 #[test]
 fn display_locale_is_a_valid_config_preference() {
     assert_eq!(
-        parse_config_set("displayLocale", "en").unwrap(),
+        parse_config_set("displayLocale", "en", larkline_i18n::Localizer::zh()).unwrap(),
         PreferenceEdit::DisplayLocale(larkline_i18n::DisplayLocale::En)
     );
     assert_eq!(
-        parse_config_set("displayLocale", "中文").unwrap(),
+        parse_config_set("displayLocale", "中文", larkline_i18n::Localizer::zh()).unwrap(),
         PreferenceEdit::DisplayLocale(larkline_i18n::DisplayLocale::Zh)
     );
-    assert!(parse_config_set("displayLocale", "fr").is_err());
-    assert!(CONFIG_USAGE.contains("displayLocale <zh|en>"));
+    assert!(parse_config_set("displayLocale", "fr", larkline_i18n::Localizer::zh()).is_err());
+    assert!(
+        larkline_i18n::Localizer::zh()
+            .t(crate::commands::CONFIG_USAGE_KEY, &[])
+            .contains("displayLocale <zh|en>")
+    );
 }

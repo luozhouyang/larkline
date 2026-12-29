@@ -236,6 +236,7 @@ impl ClaudeStreamTranslator {
             return;
         }
 
+        let locale = context.localizer();
         let suggestions = request
             .get("permission_suggestions")
             .and_then(Value::as_array)
@@ -260,14 +261,14 @@ impl ClaudeStreamTranslator {
         let mut options = vec![
             PermissionOption {
                 id: "allow_once".into(),
-                label: "允许一次".into(),
+                label: locale.t("agent.permission.allow_once", &[]),
                 kind: PermissionOptionKind::AllowOnce,
                 provider_option_id: Some("allow_once".into()),
                 description: None,
             },
             PermissionOption {
                 id: "deny_once".into(),
-                label: "拒绝".into(),
+                label: locale.t("agent.permission.reject", &[]),
                 kind: PermissionOptionKind::RejectOnce,
                 provider_option_id: Some("deny_once".into()),
                 description: None,
@@ -278,7 +279,7 @@ impl ClaudeStreamTranslator {
                 1,
                 PermissionOption {
                     id: "allow_always".into(),
-                    label: "本会话始终允许".into(),
+                    label: locale.t("agent.permission.allow_always", &[]),
                     kind: PermissionOptionKind::AllowAlways,
                     provider_option_id: Some("allow_always".into()),
                     description: None,

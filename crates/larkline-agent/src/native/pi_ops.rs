@@ -142,9 +142,9 @@ pub(crate) async fn execute(
             let summary = data.get("summary").and_then(Value::as_str).unwrap_or("");
             let message = match (before, after) {
                 (Some(before), Some(after)) => {
-                    format!("已压缩上下文：{before} → {after} tokens（估算）")
+                    format!("context compacted: {before} -> {after} tokens (estimated)")
                 }
-                _ => "已压缩上下文".to_string(),
+                _ => "context compacted".to_string(),
             };
             Ok(SessionOperationOutcome {
                 message,
@@ -216,7 +216,7 @@ pub(crate) async fn execute(
                     AgentError::with_kind(AgentErrorKind::Protocol, "Pi fork returned no sessionId")
                 })?;
             Ok(SessionOperationOutcome {
-                message: format!("已创建 Pi 分支会话 `{new_session_id}`"),
+                message: format!("created Pi forked session `{new_session_id}`"),
                 native_session_id: Some(new_session_id),
                 metadata: state,
                 ..Default::default()
@@ -249,7 +249,7 @@ pub(crate) async fn execute(
                 .map(str::to_string)
                 .unwrap_or_else(|| path.to_string_lossy().into_owned());
             Ok(SessionOperationOutcome {
-                message: "已导出 Pi 会话 HTML".to_string(),
+                message: "exported Pi session HTML".to_string(),
                 path: Some(path),
                 metadata: data,
                 ..Default::default()

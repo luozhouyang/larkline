@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use larkline_i18n::Localizer;
 use larkline_kernel::config::AgentKind;
 use larkline_kernel::domain::{
     AgentAvailability, AgentCapabilities, AgentTransport, ConfigOption, ProfileId, RunPermissions,
@@ -81,6 +82,7 @@ pub struct HeadlessAgentRequest {
     pub effort: Option<String>,
     pub permissions: RunPermissions,
     pub images: Vec<String>,
+    pub display_locale: larkline_i18n::DisplayLocale,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -117,7 +119,12 @@ pub trait AgentRuntime: Send + Sync {
 
     async fn availability(&self, kind: AgentKind) -> AgentAvailability;
 
-    async fn capabilities(&self, kind: AgentKind, project: Option<&Path>) -> AgentCapabilities;
+    async fn capabilities(
+        &self,
+        kind: AgentKind,
+        project: Option<&Path>,
+        locale: Localizer,
+    ) -> AgentCapabilities;
 
     async fn runtime_snapshot(
         &self,

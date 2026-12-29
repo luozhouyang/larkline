@@ -119,7 +119,10 @@ async fn assert_admin_denied(root: &Path, text: &str) {
     let bridge = test_bridge(root, plain_profile());
     let message = message("group", "oc_1", "ou_visitor", text);
     let outcome = dispatch(&bridge, &message, text).await;
-    assert_eq!(outcome.reply, ADMIN_DENIED_REPLY);
+    assert_eq!(
+        outcome.reply,
+        larkline_i18n::Localizer::zh().t(crate::commands::ADMIN_DENIED_KEY, &[])
+    );
     assert_eq!(outcome.effect, CommandEffect::None);
 }
 
@@ -159,10 +162,14 @@ impl TestAgentAdapter for FakeOpenCodeAdapter {
         AgentAvailability::available(PathBuf::from("/fake/opencode"))
     }
 
-    async fn capabilities(&self, _project: Option<&Path>) -> AgentCapabilities {
-        let mut capabilities = static_capabilities(AgentKind::Opencode);
-        capabilities.models = vec![default_option(), option("p/m2", "Model 2")];
-        capabilities.efforts = vec![default_option(), option("high", "High")];
+    async fn capabilities(
+        &self,
+        _project: Option<&Path>,
+        locale: larkline_i18n::Localizer,
+    ) -> AgentCapabilities {
+        let mut capabilities = static_capabilities(AgentKind::Opencode, locale);
+        capabilities.models = vec![default_option(locale), option("p/m2", "Model 2")];
+        capabilities.efforts = vec![default_option(locale), option("high", "High")];
         capabilities
     }
 

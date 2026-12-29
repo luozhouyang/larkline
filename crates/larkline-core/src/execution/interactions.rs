@@ -1,27 +1,65 @@
 use super::*;
 
+/// Immutable run/session context shared by unified permission and question
+/// interactions.
+pub(super) struct InteractionContext<'a> {
+    pub scope: &'a str,
+    pub chat_id: &'a str,
+    pub source_message_id: &'a str,
+    pub operator: &'a str,
+    pub run_id: u64,
+    pub session: &'a AgentSessionHandle,
+    pub driver: &'a dyn larkline_contract::ports::agent_driver::AgentDriver,
+    pub interrupt: &'a Arc<RunInterrupt>,
+}
+
+/// Mutable run state advanced by an interaction handler.
+pub(super) struct InteractionState<'a> {
+    pub rx: &'a mut tokio::sync::mpsc::UnboundedReceiver<InteractionDecision>,
+    pub watchdog: &'a mut IdleWatchdog,
+    pub view: &'a mut ConversationView,
+    pub durable_run: &'a mut crate::durable::DurableRun,
+}
+
+/// Permission-specific context layered over [`InteractionContext`].
+pub(super) struct PermissionInteraction<'a> {
+    pub context: InteractionContext<'a>,
+    pub profile: &'a ProfileConfig,
+    pub cwd: &'a str,
+    pub started: Instant,
+    pub streaming: &'a mut Option<Box<dyn PlatformStream>>,
+}
+
 impl CoreRuntime {
     pub(super) async fn handle_unified_permission(
         &self,
-        scope: &str,
-        chat_id: &str,
-        source_message_id: &str,
-        operator: &str,
-        run_id: u64,
-        profile: &ProfileConfig,
-        cwd: &str,
-        session: &AgentSessionHandle,
-        driver: &dyn larkline_contract::ports::agent_driver::AgentDriver,
+        interaction: PermissionInteraction<'_>,
+        state: InteractionState<'_>,
         request: UnifiedPermissionRequest,
-        started: Instant,
-        rx: &mut tokio::sync::mpsc::UnboundedReceiver<InteractionDecision>,
-        interrupt: &Arc<RunInterrupt>,
-        watchdog: &mut IdleWatchdog,
-        view: &mut ConversationView,
-        streaming: &mut Option<Box<dyn PlatformStream>>,
-        _message_id: Option<&str>,
-        durable_run: &mut crate::durable::DurableRun,
     ) -> anyhow::Result<()> {
+        let PermissionInteraction {
+            context,
+            profile,
+            cwd,
+            started,
+            streaming,
+        } = interaction;
+        let InteractionContext {
+            scope,
+            chat_id,
+            source_message_id,
+            operator,
+            run_id,
+            session,
+            driver,
+            interrupt,
+        } = context;
+        let InteractionState {
+            rx,
+            watchdog,
+            view,
+            durable_run,
+        } = state;
         let request_id = request.id.to_string();
         // Non-interactive runs (no operator) deny immediately.
         if operator.trim().is_empty() {
@@ -61,14 +99,14 @@ impl CoreRuntime {
                 }
             })
             .collect();
-        let preview = permission_preview(&request);
+        let locale = self.localizer_for_scope(scope).await;
+        let preview = permission_preview(&request, locale);
         let kind_label = permission_kind_label(&request.kind);
         let context = format!(
             "{} · {}",
             profile.agent_kind.display_name(),
             cwd_display(cwd)
         );
-        let locale = self.localizer_for_scope(scope).await;
         let card = self.cards.permission_card(&PermissionCardInput {
             locale,
             scope,
@@ -144,11 +182,13 @@ impl CoreRuntime {
             .iter()
             .find(|option| crate::permissions::decision_for_option(option) == result);
         let label = selected
-            .map(|option| option.label.as_str())
-            .unwrap_or("拒绝");
-        let card =
-            self.cards
-                .permission_decided_card(locale, &request.title, &format!("已选择：{label}"));
+            .map(|option| option.label.clone())
+            .unwrap_or_else(|| locale.t("execution.permission.deny_label", &[]));
+        let card = self.cards.permission_decided_card(
+            locale,
+            &request.title,
+            &larkline_i18n::tr!(locale, "execution.permission.selected", label = label),
+        );
         let _ = self.transport.update_card_message(&message_id, &card).await;
         let _ = view.resolve_interaction(
             &request.id,
@@ -174,24 +214,28 @@ impl CoreRuntime {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn handle_unified_question(
         &self,
-        scope: &str,
-        chat_id: &str,
-        source_message_id: &str,
-        operator: &str,
-        run_id: u64,
-        profile: &ProfileConfig,
-        session: &AgentSessionHandle,
-        driver: &dyn larkline_contract::ports::agent_driver::AgentDriver,
+        context: InteractionContext<'_>,
+        state: InteractionState<'_>,
         request: UnifiedQuestionRequest,
-        rx: &mut tokio::sync::mpsc::UnboundedReceiver<InteractionDecision>,
-        interrupt: &Arc<RunInterrupt>,
-        watchdog: &mut IdleWatchdog,
-        view: &mut ConversationView,
-        durable_run: &mut crate::durable::DurableRun,
     ) -> anyhow::Result<()> {
+        let InteractionContext {
+            scope,
+            chat_id,
+            source_message_id,
+            operator,
+            run_id,
+            session,
+            driver,
+            interrupt,
+        } = context;
+        let InteractionState {
+            rx,
+            watchdog,
+            view,
+            durable_run,
+        } = state;
         let request_id = request.id.to_string();
         if operator.trim().is_empty() {
             let _ = driver.decline_interaction(session, &request_id).await;
@@ -302,9 +346,11 @@ impl CoreRuntime {
             else {
                 let _ = self.permissions.expire_due().await;
                 let _ = driver.decline_interaction(session, &request_id).await;
-                let decided = self
-                    .cards
-                    .question_decided_card(locale, "⌛ 超时/中断", &[]);
+                let decided = self.cards.question_decided_card(
+                    locale,
+                    &locale.t("execution.question.timed_out", &[]),
+                    &[],
+                );
                 let _ = self.transport.update_card_message(&card_id, &decided).await;
                 break;
             };
@@ -337,6 +383,7 @@ impl CoreRuntime {
                     let answer = if !typed.trim().is_empty() {
                         typed
                     } else {
+                        let separator = locale.t("execution.question.answer_separator", &[]);
                         selected
                             .get(index)
                             .into_iter()
@@ -344,7 +391,7 @@ impl CoreRuntime {
                             .filter_map(|option_index| question.options.get(*option_index))
                             .map(|option| option.label.clone())
                             .collect::<Vec<_>>()
-                            .join("、")
+                            .join(&separator)
                     };
                     KernelQuestionAnswer {
                         question_id: question.id.clone(),
@@ -368,17 +415,20 @@ impl CoreRuntime {
                 .await;
             if resolution.is_ok_and(|resolution| resolution.applied) {
                 let _ = driver.respond_question(session, response.clone()).await;
+                let separator = locale.t("execution.question.answer_separator", &[]);
                 let pairs: Vec<(String, String)> = request
                     .questions
                     .iter()
                     .zip(response.answers.iter())
                     .map(|(question, answer)| {
-                        (question.question.clone(), answer.answers.join("、"))
+                        (question.question.clone(), answer.answers.join(&separator))
                     })
                     .collect();
-                let decided = self
-                    .cards
-                    .question_decided_card(locale, "✅ 已回答", &pairs);
+                let decided = self.cards.question_decided_card(
+                    locale,
+                    &locale.t("execution.question.answered", &[]),
+                    &pairs,
+                );
                 let _ = self.transport.update_card_message(&card_id, &decided).await;
                 answered = true;
             }
@@ -400,7 +450,6 @@ impl CoreRuntime {
             Utc::now(),
         );
         watchdog.interaction_resolved(&request_id, tokio::time::Instant::now());
-        let _ = profile;
         Ok(())
     }
 }
@@ -422,7 +471,10 @@ fn permission_kind_label(kind: &larkline_kernel::domain::PermissionKind) -> &'st
     }
 }
 
-fn permission_preview(request: &UnifiedPermissionRequest) -> String {
+fn permission_preview(
+    request: &UnifiedPermissionRequest,
+    locale: larkline_i18n::Localizer,
+) -> String {
     let mut parts = Vec::new();
     if let Some(command) = request.command.as_deref() {
         parts.push(format!(
@@ -431,9 +483,10 @@ fn permission_preview(request: &UnifiedPermissionRequest) -> String {
         ));
     }
     if let Some(resource) = request.resource.as_deref() {
-        parts.push(format!(
-            "资源: {}",
-            larkline_kernel::domain::redaction::redact_sensitive_text(resource)
+        parts.push(larkline_i18n::tr!(
+            locale,
+            "execution.permission.resource",
+            resource = larkline_kernel::domain::redaction::redact_sensitive_text(resource)
         ));
     }
     if let Some(description) = request.description.as_deref() {

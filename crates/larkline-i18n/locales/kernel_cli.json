@@ -1,0 +1,195 @@
+{
+  "_version": 2,
+  "kernel.capabilities.default_option": {
+    "zh": "跟随默认（不指定）",
+    "en": "Follow default (unspecified)"
+  },
+  "kernel.capabilities.claude.model.opus_4_8": {
+    "zh": "Opus 4.8（最新）",
+    "en": "Opus 4.8 (latest)"
+  },
+  "kernel.capabilities.claude.model.opus_4_7": {
+    "zh": "Opus 4.7",
+    "en": "Opus 4.7"
+  },
+  "kernel.capabilities.claude.model.sonnet_5": {
+    "zh": "Sonnet 5（最新）",
+    "en": "Sonnet 5 (latest)"
+  },
+  "kernel.capabilities.claude.model.sonnet_4_6": {
+    "zh": "Sonnet 4.6",
+    "en": "Sonnet 4.6"
+  },
+  "kernel.capabilities.claude.model.haiku_4_5": {
+    "zh": "Haiku 4.5（最新）",
+    "en": "Haiku 4.5 (latest)"
+  },
+  "kernel.capabilities.claude.model.opus_plan": {
+    "zh": "Opus Plan（规划用 Opus，执行用 Sonnet）",
+    "en": "Opus Plan (Opus for planning, Sonnet for execution)"
+  },
+  "kernel.capabilities.codex.model.gpt_5_codex": {
+    "zh": "GPT-5 Codex",
+    "en": "GPT-5 Codex"
+  },
+  "kernel.capabilities.codex.model.gpt_5": {
+    "zh": "GPT-5",
+    "en": "GPT-5"
+  },
+  "kernel.capabilities.codex.model.o3": {
+    "zh": "o3",
+    "en": "o3"
+  },
+  "kernel.capabilities.effort.minimal": {
+    "zh": "Minimal",
+    "en": "Minimal"
+  },
+  "kernel.capabilities.effort.low": {
+    "zh": "Low",
+    "en": "Low"
+  },
+  "kernel.capabilities.effort.medium": {
+    "zh": "Medium",
+    "en": "Medium"
+  },
+  "kernel.capabilities.effort.high": {
+    "zh": "High",
+    "en": "High"
+  },
+  "kernel.capabilities.effort.xhigh": {
+    "zh": "XHigh",
+    "en": "XHigh"
+  },
+  "kernel.capabilities.effort.max": {
+    "zh": "Max",
+    "en": "Max"
+  },
+  "kernel.selection.agent_unavailable": {
+    "zh": "{agent} 当前不可用",
+    "en": "{agent} is currently unavailable"
+  },
+  "kernel.selection.agent_unavailable_reason": {
+    "zh": "{agent} 当前不可用：{reason}",
+    "en": "{agent} is currently unavailable: {reason}"
+  },
+  "kernel.selection.unknown_model": {
+    "zh": "{agent} 不支持模型 `{model}`",
+    "en": "{agent} does not support model `{model}`"
+  },
+  "kernel.selection.unknown_effort": {
+    "zh": "{agent} 不支持思考强度 `{effort}`",
+    "en": "{agent} does not support effort `{effort}`"
+  },
+  "kernel.selection.model_fallback": {
+    "zh": "模型 `{value}` 对 {agent} 不可用，已回落默认。",
+    "en": "Model `{value}` is not supported by {agent}; falling back to default."
+  },
+  "kernel.selection.effort_fallback": {
+    "zh": "思考强度 `{value}` 对 {agent} 不可用，已回落默认。",
+    "en": "Effort `{value}` is not supported by {agent}; falling back to default."
+  },
+  "kernel.elicitation.submission_not_object": {
+    "zh": "提交内容必须是对象",
+    "en": "Submission must be an object"
+  },
+  "kernel.elicitation.custom_too_short": {
+    "zh": "自定义答案过短",
+    "en": "Custom answer is too short"
+  },
+  "kernel.elicitation.custom_too_long": {
+    "zh": "自定义答案过长",
+    "en": "Custom answer is too long"
+  },
+  "kernel.elicitation.custom_must_be_string": {
+    "zh": "自定义答案必须是字符串",
+    "en": "Custom answer must be a string"
+  },
+  "kernel.elicitation.required": {
+    "zh": "此项为必填",
+    "en": "This field is required"
+  },
+  "kernel.elicitation.too_short": {
+    "zh": "内容过短",
+    "en": "Content is too short"
+  },
+  "kernel.elicitation.too_long": {
+    "zh": "内容过长",
+    "en": "Content is too long"
+  },
+  "kernel.elicitation.must_be_string": {
+    "zh": "必须是字符串",
+    "en": "Must be a string"
+  },
+  "kernel.elicitation.must_be_boolean": {
+    "zh": "必须是布尔值",
+    "en": "Must be a boolean"
+  },
+  "kernel.elicitation.must_be_integer": {
+    "zh": "必须是整数",
+    "en": "Must be an integer"
+  },
+  "kernel.elicitation.must_be_number": {
+    "zh": "必须是数字",
+    "en": "Must be a number"
+  },
+  "kernel.elicitation.invalid_option": {
+    "zh": "不是有效选项",
+    "en": "Not a valid option"
+  },
+  "kernel.elicitation.below_minimum": {
+    "zh": "小于允许的最小值",
+    "en": "Below the allowed minimum"
+  },
+  "kernel.elicitation.above_maximum": {
+    "zh": "大于允许的最大值",
+    "en": "Above the allowed maximum"
+  },
+  "kernel.elicitation.must_exceed_minimum": {
+    "zh": "必须大于最小值",
+    "en": "Must be greater than the minimum"
+  },
+  "kernel.elicitation.must_be_below_maximum": {
+    "zh": "必须小于最大值",
+    "en": "Must be less than the maximum"
+  },
+  "contract.conversation.status.idle": {
+    "zh": "空闲",
+    "en": "Idle"
+  },
+  "contract.conversation.status.running": {
+    "zh": "运行中",
+    "en": "Running"
+  },
+  "contract.conversation.status.waiting_interaction": {
+    "zh": "等待交互",
+    "en": "Waiting for interaction"
+  },
+  "contract.conversation.status.completed": {
+    "zh": "已完成",
+    "en": "Completed"
+  },
+  "contract.conversation.status.failed": {
+    "zh": "出错",
+    "en": "Error"
+  },
+  "contract.conversation.status.cancelled": {
+    "zh": "已中断",
+    "en": "Interrupted"
+  },
+  "contract.permission.allow_once": {
+    "zh": "允许一次",
+    "en": "Allow once"
+  },
+  "contract.permission.allow_always": {
+    "zh": "始终允许",
+    "en": "Always allow"
+  },
+  "contract.permission.reject_once": {
+    "zh": "拒绝一次",
+    "en": "Deny once"
+  },
+  "contract.permission.reject_always": {
+    "zh": "始终拒绝",
+    "en": "Always deny"
+  }
+}

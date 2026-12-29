@@ -49,6 +49,7 @@ pub(crate) async fn handle_export(
     args: &str,
 ) -> CommandOutcome {
     let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     let format = args.trim().to_ascii_lowercase();
     let format = if format.is_empty() || format == "md" || format == "markdown" {
         "markdown"
@@ -57,7 +58,7 @@ pub(crate) async fn handle_export(
     } else if format == "html" {
         "html"
     } else {
-        return CommandOutcome::reply("用法：`/export [markdown|json|html]`");
+        return CommandOutcome::reply(locale.t("commands.session.export.usage", &[]));
     };
     let effective = bridge.resolve_effective_settings(&scope, false).await;
     let cwd_text = effective.cwd.to_string_lossy().to_string();
@@ -75,7 +76,7 @@ pub(crate) async fn handle_export(
                     .map(str::to_string)
             });
         let Some(session_id) = session_id else {
-            return CommandOutcome::reply("当前会话没有 provider session，无法导出 HTML。");
+            return CommandOutcome::reply(locale.t("commands.session.export.no_session_html", &[]));
         };
         return match bridge
             .agent_registry()
@@ -90,7 +91,7 @@ pub(crate) async fn handle_export(
         {
             Ok(outcome) => {
                 let Some(path) = outcome.path.as_deref() else {
-                    return CommandOutcome::reply("provider 导出完成，但没有返回文件路径。");
+                    return CommandOutcome::reply(locale.t("commands.session.export.no_path", &[]));
                 };
                 match tokio::fs::read(path).await {
                     Ok(bytes) => {
@@ -104,20 +105,28 @@ pub(crate) async fn handle_export(
                             .send_file(&message.chat_id.0, filename, bytes)
                             .await
                         {
-                            Ok(_) => {
-                                CommandOutcome::reply(format!("✅ 已导出 HTML 会话：`{}`", path))
-                            }
-                            Err(error) => CommandOutcome::reply(format!(
-                                "HTML 已生成于 `{path}`，但发送文件失败：{error}"
+                            Ok(_) => CommandOutcome::reply(larkline_i18n::tr!(
+                                locale,
+                                "commands.session.export.html_sent",
+                                path = path
+                            )),
+                            Err(error) => CommandOutcome::reply(larkline_i18n::tr!(
+                                locale,
+                                "commands.session.export.html_send_failed",
+                                path = path,
+                                error = error
                             )),
                         }
                     }
-                    Err(error) => {
-                        CommandOutcome::reply(format!("无法读取导出文件 `{path}`：{error}"))
-                    }
+                    Err(error) => CommandOutcome::reply(larkline_i18n::tr!(
+                        locale,
+                        "commands.session.export.read_failed",
+                        path = path,
+                        error = error
+                    )),
                 }
             }
-            Err(error) => unsupported_export(effective.agent.display_name(), error),
+            Err(error) => unsupported_export(locale, effective.agent.display_name(), error),
         };
     }
 
@@ -135,7 +144,7 @@ pub(crate) async fn handle_export(
         .await
         .unwrap_or_default();
     if turns.is_empty() && events.is_empty() {
-        return CommandOutcome::reply("当前 scope 没有可导出的持久化会话事件。");
+        return CommandOutcome::reply(locale.t("commands.session.export.no_events", &[]));
     }
     let body = if format == "json" {
         serde_json::to_string_pretty(&serde_json::json!({
@@ -200,27 +209,41 @@ pub(crate) async fn handle_export(
             )
             .await
         {
-            Ok(_) => CommandOutcome::reply(format!(
-                "✅ 会话导出已生成并作为 `{filename}` 发送（{} bytes）。",
-                body.len()
+            Ok(_) => CommandOutcome::reply(larkline_i18n::tr!(
+                locale,
+                "commands.session.export.file_sent",
+                filename = filename,
+                bytes = body.len()
             )),
-            Err(error) => CommandOutcome::reply(format!(
-                "导出内容较长且文件发送失败：{error}\n\n{}",
-                body.chars().take(3000).collect::<String>()
+            Err(error) => CommandOutcome::reply(larkline_i18n::tr!(
+                locale,
+                "commands.session.export.send_failed_fallback",
+                error = error,
+                body = body.chars().take(3000).collect::<String>()
             )),
         }
     } else {
         CommandOutcome::reply(body)
     }
 }
-fn unsupported_export(agent: &str, error: larkline_kernel::domain::AgentError) -> CommandOutcome {
+fn unsupported_export(
+    locale: larkline_i18n::Localizer,
+    agent: &str,
+    error: larkline_kernel::domain::AgentError,
+) -> CommandOutcome {
     if error.kind == Some(larkline_kernel::domain::AgentErrorKind::Unsupported)
         || error.message.to_ascii_lowercase().contains("unsupported")
     {
-        CommandOutcome::reply(format!(
-            "⚠️ {agent} 当前 transport 不支持 bridge 侧 HTML 导出；可改用 `/export markdown` 或 `/export json`。"
+        CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.session.export.html_unsupported",
+            agent = agent
         ))
     } else {
-        CommandOutcome::reply(format!("导出失败：{}", error.message))
+        CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.session.export.failed",
+            message = error.message
+        ))
     }
 }

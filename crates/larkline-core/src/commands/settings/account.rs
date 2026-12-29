@@ -1,30 +1,39 @@
 use super::*;
-pub(crate) async fn handle_account(bridge: &Arc<CoreRuntime>, args: &str) -> CommandOutcome {
+pub(crate) async fn handle_account(
+    bridge: &Arc<CoreRuntime>,
+    message: &InboundMessage,
+    args: &str,
+) -> CommandOutcome {
+    let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     match parse_account(args) {
         AccountCommand::Show => {
             let profile = bridge.live_profile();
             let app = profile.app();
-            let app_id = app.map(|app| app.id.as_str()).unwrap_or("(未配置)");
-            let app_id = if app_id == "(未配置)" {
-                app_id.to_string()
-            } else {
-                format!("`{}`", mask_app_id(app_id))
-            };
+            let not_configured = locale.t("commands.settings.not_configured", &[]);
+            let app_id = app
+                .map(|app| format!("`{}`", mask_app_id(&app.id)))
+                .unwrap_or_else(|| not_configured.clone());
             let tenant = app
-                .map(|app| tenant_label(app.tenant))
-                .unwrap_or("(未配置)");
-            CommandOutcome::reply(format!(
-                "📋 当前应用\n\
-                 App ID: {app_id}\n\
-                 Bot 名: {}\n\
-                 Tenant: {tenant}\n\
-                 profile: {}",
-                bridge.bot_name.as_deref().unwrap_or("(未知)"),
-                bridge.profile_name,
+                .map(|app| tenant_label(app.tenant).to_string())
+                .unwrap_or(not_configured);
+            let bot = bridge
+                .bot_name
+                .clone()
+                .unwrap_or_else(|| locale.t("commands.settings.unknown_bot", &[]));
+            CommandOutcome::reply(larkline_i18n::tr!(
+                locale,
+                "commands.settings.account_summary",
+                app_id = app_id,
+                bot = bot,
+                tenant = tenant,
+                profile = bridge.profile_name
             ))
         }
-        AccountCommand::Change => CommandOutcome::reply(ACCOUNT_CHANGE_GUIDANCE),
-        AccountCommand::Usage => CommandOutcome::reply("用法：`/account` 或 `/account change`"),
+        AccountCommand::Change => CommandOutcome::reply(locale.t(ACCOUNT_CHANGE_GUIDANCE_KEY, &[])),
+        AccountCommand::Usage => {
+            CommandOutcome::reply(locale.t("commands.settings.account_usage", &[]))
+        }
     }
 }
 

@@ -680,6 +680,8 @@ fn renderers_resolve_localizer_at_boundaries_not_raw_locale_helpers() {
                 for banned in [
                     "larkline_i18n::translate_text(",
                     "translate_text(",
+                    "locale.text(",
+                    "Localizer::text",
                     "larkline_i18n::t(",
                     "display_locale_for_scope(",
                 ] {

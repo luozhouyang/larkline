@@ -403,6 +403,7 @@ impl ManagedAgentRuntime {
             session_id: SessionId::new("diagnostic-snapshot"),
             workspace_id: key.workspace_id.clone(),
             cwd: project.map(Path::to_path_buf).unwrap_or_default(),
+            display_locale: larkline_i18n::DisplayLocale::default(),
         }
     }
 
@@ -472,14 +473,22 @@ impl AgentRuntime for ManagedAgentRuntime {
         self.inner.availability(kind).await
     }
 
-    async fn capabilities(&self, kind: AgentKind, _project: Option<&Path>) -> AgentCapabilities {
+    async fn capabilities(
+        &self,
+        kind: AgentKind,
+        _project: Option<&Path>,
+        locale: larkline_i18n::Localizer,
+    ) -> AgentCapabilities {
         let availability = self.availability(kind).await;
         if !availability.available {
-            return AgentCapabilities::from_availability(kind, &availability);
+            return AgentCapabilities::from_availability(kind, &availability, locale);
         }
         self.manager
             .provider_capabilities_for(&ProviderId::from_agent_kind(kind))
-            .unwrap_or_else(|| larkline_kernel::domain::static_capabilities(kind))
+            .map(|capabilities| {
+                larkline_kernel::domain::capabilities::localize_capabilities(capabilities, locale)
+            })
+            .unwrap_or_else(|| larkline_kernel::domain::static_capabilities(kind, locale))
     }
 
     fn snapshot_cache_age_secs(&self, kind: AgentKind) -> Option<i64> {

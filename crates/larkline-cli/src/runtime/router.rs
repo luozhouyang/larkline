@@ -6,7 +6,7 @@ use larkline_comments::domain::is_file_comment_event;
 use larkline_contract::model::action::CardActionEvent;
 use larkline_kernel::domain::message::InboundMessage;
 use larkline_meeting::ports::ImReplyTarget;
-use larkline_meeting::{MEETING_DENIED_REPLY, MEETING_DISABLED_REPLY, MEETING_NOT_READY_REPLY};
+use larkline_meeting::{MEETING_DENIED_KEY, MEETING_DISABLED_KEY, MEETING_NOT_READY_KEY};
 use serde_json::Value;
 
 use crate::runtime::Runtime;
@@ -57,7 +57,7 @@ impl Runtime {
         let scope = larkline_core::chat::scope_key(message);
         let locale = self.core.localizer_for_scope(&scope).await;
         if !config.enabled {
-            return locale.text(MEETING_DISABLED_REPLY);
+            return locale.t(MEETING_DISABLED_KEY, &[]);
         }
         let sender = if message.sender.open_id.is_empty() {
             message.sender_id.0.as_str()
@@ -66,10 +66,10 @@ impl Runtime {
         };
         if !self.core.can_run_admin_command(sender).await {
             tracing::info!(command = "/meeting", "admin-deny");
-            return locale.text(MEETING_DENIED_REPLY);
+            return locale.t(MEETING_DENIED_KEY, &[]);
         }
         if !self.start_meeting() {
-            return locale.text(MEETING_NOT_READY_REPLY);
+            return locale.t(MEETING_NOT_READY_KEY, &[]);
         }
         let text = message.text.trim();
         let command = text.split_whitespace().next().unwrap_or_default();

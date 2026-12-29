@@ -4,7 +4,8 @@ pub(crate) async fn handle_permissions(
     bridge: &Arc<CoreRuntime>,
     message: &InboundMessage,
 ) -> CommandOutcome {
-    let _scope = scope_key(message);
+    let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     let profile = bridge.live_profile();
     let permissions = RunPermissions::from_profile(&profile);
     let pending = bridge
@@ -14,7 +15,7 @@ pub(crate) async fn handle_permissions(
         .map(|items| items.len())
         .unwrap_or(0);
     let mut lines = vec![
-        "🔐 当前运行权限（只读查看）".to_string(),
+        locale.t("commands.agent.permissions_title", &[]),
         format!("default access: {}", permissions.default_access.as_str()),
         format!("max access: {}", permissions.max_access.as_str()),
         format!(
@@ -27,12 +28,11 @@ pub(crate) async fn handle_permissions(
             permissions.claude_permission_mode().as_str()
         ),
         format!("pending interactions: {pending}"),
-        "修改策略请调整 profile 的 permissions/sandbox 配置；运行时工具审批仍通过交互卡片处理。"
-            .to_string(),
+        locale.t("commands.agent.permissions_policy_hint", &[]),
     ];
     let audit = bridge.permissions.audit_events();
     if !audit.is_empty() {
-        lines.push("最近决策:".to_string());
+        lines.push(locale.t("commands.agent.permissions_recent", &[]));
         for event in audit.iter().rev().take(5) {
             lines.push(format!(
                 "- {} · {} · {} · {}{}",

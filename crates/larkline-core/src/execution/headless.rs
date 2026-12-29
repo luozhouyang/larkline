@@ -39,6 +39,7 @@ impl CoreRuntime {
             session_id: durable_run.session_id().clone(),
             workspace_id: WorkspaceId::new(format!("workspace:{}", request.cwd.display())),
             cwd: request.cwd.clone(),
+            display_locale: request.display_locale,
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentEventEnvelope>();
         let sink: Arc<dyn AgentEventSink> = Arc::new(ChannelEventSink { tx });

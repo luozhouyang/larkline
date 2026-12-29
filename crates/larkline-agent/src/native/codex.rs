@@ -160,13 +160,13 @@ impl CodexNativeConfig {
     }
 
     pub fn capabilities_snapshot(&self) -> AgentCapabilities {
-        codex_capabilities()
+        codex_capabilities(larkline_i18n::Localizer::default())
     }
 }
 
 /// Static capability snapshot for Codex with native protocol metadata.
-pub fn codex_capabilities() -> AgentCapabilities {
-    let mut caps = larkline_kernel::domain::static_capabilities(AgentKind::Codex);
+pub fn codex_capabilities(locale: larkline_i18n::Localizer) -> AgentCapabilities {
+    let mut caps = larkline_kernel::domain::static_capabilities(AgentKind::Codex, locale);
     caps.native_extensions = vec![
         "codex.exec_json".into(),
         "codex.app_server".into(),
@@ -232,8 +232,8 @@ impl NativeProvider for CodexNativeConfig {
         CodexNativeConfig::descriptor(self)
     }
 
-    fn capabilities(&self, _context: &DriverContext) -> AgentCapabilities {
-        codex_capabilities()
+    fn capabilities(&self, context: &DriverContext) -> AgentCapabilities {
+        codex_capabilities(larkline_i18n::Localizer::new(context.display_locale))
     }
 
     fn session_transport(&self, permissions: &RunPermissions) -> AgentTransport {
@@ -286,6 +286,7 @@ impl CodexNativeConfig {
             agent_session_id: plan.agent_session_id.clone(),
             turn_id: plan.turn_id.clone(),
             provider_id: plan.provider_id.clone(),
+            display_locale: plan.context.display_locale,
         };
         let translator = NativeTranslator::new(AgentKind::Codex)?;
         Ok(Box::new(LineRun::new(process, translator, None, context)))
@@ -336,8 +337,10 @@ impl CodexNativeConfig {
                             "cannot resume the codex thread; starting a new one"
                         );
                         let reason: String = err.message.chars().take(300).collect();
-                        resume_notice = Some(format!(
-                            "上次 Codex 会话无法恢复，已开启新会话。原因：{reason}"
+                        resume_notice = Some(larkline_i18n::tr!(
+                            larkline_i18n::Localizer::new(plan.context.display_locale),
+                            "agent.codex.resume_failed_new_session",
+                            reason = reason
                         ));
                         let id = next_id;
                         next_id += 1;
@@ -399,6 +402,7 @@ impl CodexNativeConfig {
             agent_session_id: plan.agent_session_id.clone(),
             turn_id: plan.turn_id.clone(),
             provider_id: plan.provider_id.clone(),
+            display_locale: plan.context.display_locale,
         };
         let mut translator = CodexAppServerTranslator::new().with_context(context);
         translator.set_thread_id(thread_id);
@@ -809,7 +813,7 @@ mod tests {
 
     #[test]
     fn codex_capabilities_keep_static_tables_and_extensions() {
-        let caps = codex_capabilities();
+        let caps = codex_capabilities(larkline_i18n::Localizer::default());
         assert_eq!(caps.agent, AgentKind::Codex);
         assert!(caps.has_model("gpt-5-codex"));
         assert!(caps.has_effort("minimal"));

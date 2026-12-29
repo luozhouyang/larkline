@@ -8,7 +8,7 @@ pub mod service;
 pub use domain::*;
 pub use ports::*;
 pub use service::{
-    AgentSettings, EVENTS_PAGE_SIZE, JoinOutcome, MEETING_DENIED_REPLY, MEETING_DISABLED_REPLY,
-    MEETING_NOT_READY_REPLY, MeetingHandle, MeetingManager, MeetingPushHealth, MeetingService,
+    AgentSettings, EVENTS_PAGE_SIZE, JoinOutcome, MEETING_DENIED_KEY, MEETING_DISABLED_KEY,
+    MEETING_NOT_READY_KEY, MeetingHandle, MeetingManager, MeetingPushHealth, MeetingService,
     can_run_meeting_command, describe_meeting_error,
 };

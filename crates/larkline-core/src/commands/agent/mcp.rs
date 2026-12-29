@@ -7,6 +7,7 @@ pub(crate) async fn handle_mcp(
     message: &InboundMessage,
 ) -> CommandOutcome {
     let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     let effective = bridge.resolve_effective_settings(&scope, false).await;
     let home = home();
     let mut candidates: Vec<PathBuf> = vec![
@@ -24,8 +25,12 @@ pub(crate) async fn handle_mcp(
         ]);
     }
     let mut lines = vec![
-        format!("🔌 MCP（当前 agent: {}）", effective.agent.display_name()),
-        "配置由各 provider CLI 管理；Larkline 只读展示发现的配置。".to_string(),
+        larkline_i18n::tr!(
+            locale,
+            "commands.agent.mcp_header",
+            name = effective.agent.display_name()
+        ),
+        locale.t("commands.agent.mcp_intro", &[]),
     ];
     let mut found = false;
     for path in candidates {
@@ -43,13 +48,22 @@ pub(crate) async fn handle_mcp(
             })
             .unwrap_or_else(|| path.display().to_string());
         if names.is_empty() {
-            lines.push(format!("- `{label}`：未解析到 mcpServers 条目"));
+            lines.push(larkline_i18n::tr!(
+                locale,
+                "commands.agent.mcp_unparsed",
+                label = label
+            ));
         } else {
-            lines.push(format!("- `{label}`：{}", names.join(", ")));
+            lines.push(larkline_i18n::tr!(
+                locale,
+                "commands.agent.labeled_entries",
+                label = label,
+                entries = names.join(", ")
+            ));
         }
     }
     if !found {
-        lines.push("未发现 MCP 配置文件。可在 provider CLI 中配置 MCP server。".to_string());
+        lines.push(locale.t("commands.agent.mcp_none", &[]));
     }
     CommandOutcome::reply(lines.join("\n"))
 }

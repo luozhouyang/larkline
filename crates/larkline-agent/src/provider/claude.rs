@@ -181,7 +181,7 @@ impl ClaudeProvider {
     }
 
     pub fn capabilities(&self) -> AgentCapabilities {
-        claude_capabilities()
+        claude_capabilities(larkline_i18n::Localizer::default())
     }
 
     pub fn driver(&self) -> ClaudeNativeDriver {

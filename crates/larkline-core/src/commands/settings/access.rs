@@ -1,3 +1,5 @@
+use larkline_i18n::Localizer;
+
 use super::*;
 /// Human-visible mentions on a message, excluding the bot itself.
 pub(crate) fn mention_targets(message: &InboundMessage) -> Vec<CommandTarget> {
@@ -17,6 +19,7 @@ pub(crate) fn mention_targets(message: &InboundMessage) -> Vec<CommandTarget> {
 /// profile. Mirrors `saveAccessConfig` in `src/config/config-ops.ts`.
 pub(crate) fn mutate_access(
     bridge: &Arc<CoreRuntime>,
+    locale: Localizer,
     mutate: impl FnOnce(&mut Access),
 ) -> Result<CommandEffect, String> {
     let profile_name = bridge.profile_repo.profile_name();
@@ -37,10 +40,14 @@ pub(crate) fn mutate_access(
             }
             Ok(())
         })
-        .map_err(|err| format!("保存访问名单失败：{err}"))?;
+        .map_err(|err| {
+            larkline_i18n::tr!(locale, "commands.settings.access_save_failed", error = err)
+        })?;
     if let Err(err) = bridge.reload_profile() {
-        return Err(format!(
-            "访问名单已写入，但重新加载 profile 失败：{err}（重启 bot 后生效）"
+        return Err(larkline_i18n::tr!(
+            locale,
+            "commands.settings.access_reload_failed",
+            error = err
         ));
     }
     Ok(access_effect(bridge))
@@ -81,12 +88,16 @@ pub enum AccessKind {
 }
 
 impl AccessKind {
-    pub fn label(self) -> &'static str {
+    pub fn label_key(self) -> &'static str {
         match self {
-            AccessKind::User => "用户白名单",
-            AccessKind::Admin => "管理员",
-            AccessKind::Group => "响应群名单",
+            AccessKind::User => "commands.settings.access_kind_user",
+            AccessKind::Admin => "commands.settings.access_kind_admin",
+            AccessKind::Group => "commands.settings.access_kind_group",
         }
+    }
+
+    pub fn label(self, locale: Localizer) -> String {
+        locale.t(self.label_key(), &[])
     }
 }
 
@@ -168,34 +179,63 @@ pub fn normalize_target_id(raw: &str) -> Option<String> {
     Some(id.to_string())
 }
 
-pub fn access_targets_reply(label: &str, added: &[String], already: &[String]) -> String {
+pub fn access_targets_reply(
+    locale: Localizer,
+    label: &str,
+    added: &[String],
+    already: &[String],
+) -> String {
+    let separator = locale.t("commands.settings.list_separator", &[]);
     let mut parts: Vec<String> = Vec::new();
     if !added.is_empty() {
-        parts.push(format!("✅ 已把 {} 加入{label}。", added.join("、")));
+        parts.push(larkline_i18n::tr!(
+            locale,
+            "commands.settings.access_added",
+            names = added.join(&separator),
+            label = label
+        ));
     }
     if !already.is_empty() {
-        parts.push(format!("_{} 已经在{label}里，跳过。_", already.join("、")));
+        parts.push(larkline_i18n::tr!(
+            locale,
+            "commands.settings.access_already",
+            names = already.join(&separator),
+            label = label
+        ));
     }
     if parts.is_empty() {
-        "未做任何修改。".to_string()
+        locale.t("commands.settings.access_unchanged", &[])
     } else {
         parts.join("\n")
     }
 }
 
-pub fn access_remove_reply(label: &str, removed: &[String], not_there: &[String]) -> String {
+pub fn access_remove_reply(
+    locale: Localizer,
+    label: &str,
+    removed: &[String],
+    not_there: &[String],
+) -> String {
+    let separator = locale.t("commands.settings.list_separator", &[]);
     let mut parts: Vec<String> = Vec::new();
     if !removed.is_empty() {
-        parts.push(format!("✅ 已把 {} 移出{label}。", removed.join("、")));
+        parts.push(larkline_i18n::tr!(
+            locale,
+            "commands.settings.access_removed",
+            names = removed.join(&separator),
+            label = label
+        ));
     }
     if !not_there.is_empty() {
-        parts.push(format!(
-            "{} 本来就不在{label}里，无需移除。",
-            not_there.join("、")
+        parts.push(larkline_i18n::tr!(
+            locale,
+            "commands.settings.access_not_there",
+            names = not_there.join(&separator),
+            label = label
         ));
     }
     if parts.is_empty() {
-        "未做任何修改。".to_string()
+        locale.t("commands.settings.access_unchanged", &[])
     } else {
         parts.join("\n")
     }

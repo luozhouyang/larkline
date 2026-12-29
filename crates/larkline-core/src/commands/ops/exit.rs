@@ -3,13 +3,26 @@ use super::*;
 // /exit and /reconnect — process control guidance
 // ---------------------------------------------------------------------------
 
-pub(crate) fn handle_exit(args: &str) -> CommandOutcome {
+pub(crate) async fn handle_exit(
+    bridge: &Arc<CoreRuntime>,
+    message: &InboundMessage,
+    args: &str,
+) -> CommandOutcome {
+    let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     match parse_exit_target(args) {
-        None => CommandOutcome::reply(format!("用法：`/exit <id|#>`\n\n{EXIT_UNAVAILABLE}")),
-        Some(target) => CommandOutcome::reply(format!(
-            "⚠️ 当前构建不能从聊天内关闭进程 `{target}`。\n\
-             请在工作机上执行 `larkline kill {target}`（先用 `larkline ps` 查看），\
-             或 `larkline stop` 停止托管服务。"
+        None => {
+            let unavailable = locale.t(EXIT_UNAVAILABLE_KEY, &[]);
+            CommandOutcome::reply(larkline_i18n::tr!(
+                locale,
+                "commands.ops.exit_usage",
+                unavailable = unavailable
+            ))
+        }
+        Some(target) => CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.ops.exit_target_unavailable",
+            target = target
         )),
     }
 }

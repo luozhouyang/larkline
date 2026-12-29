@@ -1,27 +1,33 @@
 use super::access::{mention_targets, mutate_access};
 use super::*;
+use larkline_i18n::Localizer;
 pub(crate) async fn handle_remove(
     bridge: &Arc<CoreRuntime>,
     message: &InboundMessage,
     args: &str,
 ) -> CommandOutcome {
+    let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     match parse_remove(args, mention_targets(message)) {
-        RemoveCommand::Usage => CommandOutcome::reply(REMOVE_USAGE),
-        RemoveCommand::Group => remove_current_group(bridge, message).await,
-        RemoveCommand::Targets { kind, targets } => remove_targets(bridge, kind, targets).await,
+        RemoveCommand::Usage => CommandOutcome::reply(locale.t(REMOVE_USAGE_KEY, &[])),
+        RemoveCommand::Group => remove_current_group(bridge, message, locale).await,
+        RemoveCommand::Targets { kind, targets } => {
+            remove_targets(bridge, kind, targets, locale).await
+        }
     }
 }
 
 pub(crate) async fn remove_current_group(
     bridge: &Arc<CoreRuntime>,
     message: &InboundMessage,
+    locale: Localizer,
 ) -> CommandOutcome {
     if message.chat_type == ChatType::P2p {
-        return CommandOutcome::reply("`/remove group` 请在要移除的群里发，私聊里没有可移除的群。");
+        return CommandOutcome::reply(locale.t("commands.settings.remove_group_p2p", &[]));
     }
     let chat_id = message.chat_id.0.clone();
     let mut missing = false;
-    let result = mutate_access(bridge, |access| {
+    let result = mutate_access(bridge, locale, |access| {
         let mut chats = dedupe(&access.allowed_chats);
         missing = !chats.iter().any(|id| id == &chat_id);
         chats.retain(|id| id != &chat_id);
@@ -30,9 +36,9 @@ pub(crate) async fn remove_current_group(
     match result {
         Ok(effect) => {
             let reply = if missing {
-                "✅ 当前群本来就不在响应名单里，无需移除。".to_string()
+                locale.t("commands.settings.remove_group_missing", &[])
             } else {
-                "✅ 已把当前群移出响应群名单。".to_string()
+                locale.t("commands.settings.remove_group_removed", &[])
             };
             CommandOutcome::applied(reply, effect)
         }
@@ -44,17 +50,19 @@ pub(crate) async fn remove_targets(
     bridge: &Arc<CoreRuntime>,
     kind: AccessKind,
     targets: Vec<CommandTarget>,
+    locale: Localizer,
 ) -> CommandOutcome {
     if targets.is_empty() {
-        return CommandOutcome::reply(format!(
-            "请 @ 上要移除的人，例如：`/remove {} @某人`。",
-            kind_name(kind)
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.settings.remove_missing_mention",
+            kind = kind_name(kind)
         ));
     }
 
     let mut removed: Vec<String> = Vec::new();
     let mut not_there: Vec<String> = Vec::new();
-    let result = mutate_access(bridge, |access| {
+    let result = mutate_access(bridge, locale, |access| {
         let list = match kind {
             AccessKind::User => &mut access.allowed_users,
             AccessKind::Admin => &mut access.admins,
@@ -74,7 +82,7 @@ pub(crate) async fn remove_targets(
 
     match result {
         Ok(effect) => CommandOutcome::applied(
-            access_remove_reply(kind.label(), &removed, &not_there),
+            access_remove_reply(locale, &kind.label(locale), &removed, &not_there),
             effect,
         ),
         Err(err) => CommandOutcome::reply(err),

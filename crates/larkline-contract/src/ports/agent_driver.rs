@@ -10,6 +10,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use larkline_i18n::DisplayLocale;
 use larkline_kernel::domain::interaction::PermissionRequest;
 use larkline_kernel::domain::{
     AgentCapabilities, AgentError, AgentEventEnvelope, AgentSessionRecordId, AgentTransport,
@@ -32,6 +33,10 @@ pub struct DriverContext {
     pub session_id: SessionId,
     pub workspace_id: WorkspaceId,
     pub cwd: PathBuf,
+    /// Effective display language for Larkline-authored notices and errors
+    /// emitted by the driver.
+    #[serde(default)]
+    pub display_locale: DisplayLocale,
 }
 
 #[derive(Clone)]

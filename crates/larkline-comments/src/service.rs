@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use larkline_core::chat::{RUN_SLOT_TIMEOUT_REPLY, RUN_SLOT_WAIT, RUN_TIMEOUT};
+use larkline_core::chat::{RUN_SLOT_WAIT, RUN_TIMEOUT};
 use larkline_core::execution::reaction::ReactionState;
 use larkline_kernel::domain::permission::RunPermissions;
 use serde_json::Value;
@@ -183,7 +183,7 @@ impl CommentService {
                     "comment run timed out waiting for a global run slot"
                 );
                 return CommentAgentOutcome {
-                    error: Some(RUN_SLOT_TIMEOUT_REPLY.to_string()),
+                    slot_timed_out: true,
                     ..Default::default()
                 };
             }
@@ -211,6 +211,7 @@ impl CommentService {
         let section = CommentPromptSection::new(mention, thread_scope);
         let prompt = build_comment_agent_prompt(&context, &section, &build_comment_prompt(mention));
         let profile = self.host.live_profile();
+        let locale = self.host.localizer(&document_scope).await;
         let request = HeadlessAgentRequest {
             profile_id: ProfileId::new(self.host.profile_name()),
             scope: document_scope.clone(),
@@ -223,6 +224,7 @@ impl CommentService {
             effort: effective.effort.clone(),
             permissions: RunPermissions::from_profile(&profile),
             images: Vec::new(),
+            display_locale: locale.locale(),
         };
         tracing::info!(
             thread = %thread_scope,
@@ -236,7 +238,6 @@ impl CommentService {
         );
         match tokio::time::timeout(RUN_TIMEOUT, self.host.run_headless(request)).await {
             Err(_) => CommentAgentOutcome {
-                error: Some("运行超时（30 分钟），已终止。".to_string()),
                 timed_out: true,
                 ..Default::default()
             },

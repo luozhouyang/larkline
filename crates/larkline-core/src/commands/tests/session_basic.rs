@@ -20,7 +20,10 @@ async fn resume_use_persists_the_session_and_interrupts_the_live_run() {
         "/resume use sess-abc",
     )
     .await;
-    assert_eq!(outcome.reply, RESUME_APPLIED_REPLY);
+    assert_eq!(
+        outcome.reply,
+        larkline_i18n::Localizer::zh().t(crate::commands::RESUME_APPLIED_KEY, &[])
+    );
     assert_eq!(
         bridge
             .sessions
@@ -55,7 +58,10 @@ async fn resume_use_persists_the_session_and_interrupts_the_live_run() {
         "/resume sess-direct",
     )
     .await;
-    assert_eq!(direct.reply, RESUME_APPLIED_REPLY);
+    assert_eq!(
+        direct.reply,
+        larkline_i18n::Localizer::zh().t(crate::commands::RESUME_APPLIED_KEY, &[])
+    );
     assert_eq!(
         bridge
             .sessions
@@ -123,7 +129,10 @@ async fn resume_use_persists_the_session_and_interrupts_the_live_run() {
         "/resume use sess-user",
     )
     .await;
-    assert_eq!(outcome.reply, RESUME_APPLIED_REPLY);
+    assert_eq!(
+        outcome.reply,
+        larkline_i18n::Localizer::zh().t(crate::commands::RESUME_APPLIED_KEY, &[])
+    );
 }
 
 #[tokio::test]
@@ -423,7 +432,10 @@ async fn resume_accepts_codex_threads_now() {
         "/resume use thread-1",
     )
     .await;
-    assert_eq!(outcome.reply, RESUME_APPLIED_REPLY);
+    assert_eq!(
+        outcome.reply,
+        larkline_i18n::Localizer::zh().t(crate::commands::RESUME_APPLIED_KEY, &[])
+    );
     assert!(matches!(
         outcome.effect,
         CommandEffect::SessionResumed { ref scope, ref session_id, ref cwd }
@@ -514,7 +526,7 @@ async fn timeout_display_set_off_default_and_targeted_scope() {
     let invalid = dispatch(&bridge, &group("/timeout 999"), "/timeout 999").await;
     assert_eq!(
         invalid.reply,
-        "❌ 用法:`/timeout <1-120>` / `/timeout off` / `/timeout default`"
+        "用法:`/timeout <1-120>` / `/timeout off` / `/timeout default`"
     );
     assert_eq!(
         bridge.sessions.lock().await.idle_timeout_minutes("oc_1"),
@@ -546,7 +558,7 @@ async fn timeout_display_set_off_default_and_targeted_scope() {
         "/timeout comment:abc 2",
     )
     .await;
-    assert_eq!(denied.reply, "❌ 指定 scope 设置 timeout 仅管理员可用。");
+    assert_eq!(denied.reply, "指定 scope 设置 timeout 仅管理员可用。");
     assert_eq!(
         outsider
             .sessions
@@ -688,11 +700,7 @@ async fn ws_manages_named_aliases_for_the_scope_and_work_is_an_alias() {
 
     // `/work` is the same command with its own usage spelling.
     let work_list = dispatch(&bridge, &group("/work list"), "/work list").await;
-    assert!(
-        work_list.reply.contains("📂 工作目录"),
-        "{}",
-        work_list.reply
-    );
+    assert!(work_list.reply.contains("工作目录"), "{}", work_list.reply);
     let work_usage = dispatch(&bridge, &group("/work nope"), "/work nope").await;
     assert!(
         work_usage.reply.contains("`/work ["),
@@ -790,7 +798,11 @@ async fn session_show_is_open_but_modifications_require_admin() {
         "/session agent codex",
     ] {
         let outcome = dispatch(&bridge, &group(text), text).await;
-        assert_eq!(outcome.reply, ADMIN_DENIED_REPLY, "{text}");
+        assert_eq!(
+            outcome.reply,
+            larkline_i18n::Localizer::zh().t(crate::commands::ADMIN_DENIED_KEY, &[]),
+            "{text}"
+        );
         assert_eq!(outcome.effect, CommandEffect::None, "{text}");
     }
     assert_eq!(

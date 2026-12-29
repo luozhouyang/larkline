@@ -5,8 +5,9 @@ pub(crate) async fn handle_undo(
     message: &InboundMessage,
 ) -> CommandOutcome {
     let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     if bridge.is_scope_active(&scope) {
-        return CommandOutcome::reply("当前有任务运行，请先 `/stop` 或等待完成后再 `/undo`。");
+        return CommandOutcome::reply(locale.t("commands.session.undo.active_task", &[]));
     }
     let effective = bridge.resolve_effective_settings(&scope, false).await;
     let cwd_text = effective.cwd.to_string_lossy().to_string();
@@ -37,11 +38,16 @@ pub(crate) async fn handle_undo(
             if error.kind == Some(larkline_kernel::domain::AgentErrorKind::Unsupported)
                 || error.message.to_ascii_lowercase().contains("unsupported") =>
         {
-            CommandOutcome::reply(format!(
-                "⚠️ {} 当前 transport 没有可验证的文件撤销协议；为避免误删/误改，未执行任何回滚。\n请先用 `/diff` 检查变更，再用 `git diff` / `git restore` 处理。",
-                effective.agent.display_name()
+            CommandOutcome::reply(larkline_i18n::tr!(
+                locale,
+                "commands.session.undo.unsupported",
+                agent = effective.agent.display_name()
             ))
         }
-        Err(error) => CommandOutcome::reply(format!("撤销失败：{}", error.message)),
+        Err(error) => CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.session.undo.failed",
+            error = error.message
+        )),
     }
 }

@@ -109,7 +109,7 @@ pub fn migrate_legacy_state(
                 );
                 report
                     .warnings
-                    .push(format!("项目 `{name}` 迁移失败：{err}"));
+                    .push(format!("failed to migrate project `{name}`: {err}"));
             }
         }
     }
@@ -130,7 +130,7 @@ pub fn migrate_legacy_state(
                 );
                 report
                     .warnings
-                    .push(format!("scope `{scope}` 迁移失败：{err}"));
+                    .push(format!("failed to migrate scope `{scope}`: {err}"));
             }
         }
     }

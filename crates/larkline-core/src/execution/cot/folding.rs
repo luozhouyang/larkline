@@ -37,14 +37,13 @@ pub const COT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Bound on waiting for the worker to flush + complete during [`CotPublisher::finish`].
 pub const COT_FINISH_TIMEOUT: Duration = Duration::from_secs(35);
 
-/// Notice sent when COT publishing degraded mid-run (TS
+/// Locale key for the notice sent when COT publishing degraded mid-run (TS
 /// `sendCotDegradedNotice`).
-pub const COT_DEGRADED_NOTICE: &str =
-    "COT 过程消息更新失败，已停止展示过程；最终答案仍会继续发送。";
+pub const COT_DEGRADED_NOTICE_KEY: &str = "execution.cot.degraded_notice";
 
-pub const UNDERSTAND_STEP_NAME: &str = "理解用户问题";
-pub const FINAL_STEP_NAME: &str = "输出过程";
-pub const TOOL_FALLBACK_RESULT: &str = "工具调用已完成";
+pub const UNDERSTAND_STEP_NAME_KEY: &str = "execution.cot.understand_step";
+pub const FINAL_STEP_NAME_KEY: &str = "execution.cot.final_step";
+pub const TOOL_FALLBACK_RESULT_KEY: &str = "execution.cot.tool_fallback_result";
 
 /// How the run is mirrored into the bubble.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,7 +186,7 @@ impl CotStream {
                 CotEventType::StepStarted,
                 json!({
                     "stepId": format!("step-understand-{}", self.run_id),
-                    "stepName": self.locale.text(UNDERSTAND_STEP_NAME),
+                    "stepName": self.locale.t(UNDERSTAND_STEP_NAME_KEY, &[]),
                 }),
             ),
         ]
@@ -260,7 +259,7 @@ impl CotStream {
                 CotEventType::StepFinished,
                 json!({
                     "stepId": self.final_step_id,
-                    "stepName": self.locale.text(FINAL_STEP_NAME),
+                    "stepName": self.locale.t(FINAL_STEP_NAME_KEY, &[]),
                 }),
             ));
         }
@@ -292,13 +291,18 @@ impl CotStream {
                         "status": "timeout",
                     }),
                 )),
-                CotTermination::Failed => events.push(CotEvent::now(
-                    CotEventType::RunError,
-                    json!({
-                        "message": error_message.unwrap_or("运行失败"),
-                        "code": "failed",
-                    }),
-                )),
+                CotTermination::Failed => {
+                    let message = error_message
+                        .map(str::to_string)
+                        .unwrap_or_else(|| self.locale.t("execution.cot.run_failed", &[]));
+                    events.push(CotEvent::now(
+                        CotEventType::RunError,
+                        json!({
+                            "message": message,
+                            "code": "failed",
+                        }),
+                    ));
+                }
             }
         }
         events
@@ -402,7 +406,7 @@ impl CotStream {
             };
             cot_brief_tool_title(&brief.name, &brief.input, status)
         } else {
-            self.locale.text(TOOL_FALLBACK_RESULT)
+            self.locale.t(TOOL_FALLBACK_RESULT_KEY, &[])
         };
         vec![CotEvent::now(
             CotEventType::ToolCallResult,
@@ -423,7 +427,7 @@ impl CotStream {
                 CotEventType::StepStarted,
                 json!({
                     "stepId": self.final_step_id,
-                    "stepName": self.locale.text(FINAL_STEP_NAME),
+                    "stepName": self.locale.t(FINAL_STEP_NAME_KEY, &[]),
                 }),
             ));
         }
@@ -493,14 +497,10 @@ pub fn cot_brief_tool_title(name: &str, input: &Value, status: CotToolStatus) ->
     .find_map(|key| input.get(*key).and_then(Value::as_str))
     .map(|value| larkline_kernel::domain::redaction::redact_sensitive_text(value.trim()))
     .filter(|value| !value.is_empty());
-    let icon = match status {
-        CotToolStatus::Running => "⏳",
-        CotToolStatus::Done => "✅",
-        CotToolStatus::Error => "❌",
-    };
+    let _ = status;
     match summary {
-        Some(summary) => format!("{icon} {name} · {summary}"),
-        None => format!("{icon} {name}"),
+        Some(summary) => format!("{name} · {summary}"),
+        None => name.to_string(),
     }
 }
 

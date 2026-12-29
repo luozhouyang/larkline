@@ -36,7 +36,7 @@
 //! | `brief`/`detailed` | `auto`/`inline`/`bubble` | process bubble with reasoning |
 //!
 //! A reasoning-only bubble is created on the first reasoning event so a run
-//! without thinking leaves no empty "理解用户问题" bubble behind (TS
+//! without thinking leaves no empty "understand" step bubble behind (TS
 //! `ensureStarted`). When a process bubble is live, reasoning is *not*
 //! published twice: the caller skips the progress card for the run (the
 //! TypeScript COT branch returns before the card branch), and the final answer
@@ -53,10 +53,10 @@ use tokio::sync::{mpsc, oneshot};
 mod folding;
 
 pub use folding::{
-    COT_DEGRADED_NOTICE, COT_FINISH_TIMEOUT, COT_REQUEST_TIMEOUT, COT_TEXT_MAX_CHARS,
+    COT_DEGRADED_NOTICE_KEY, COT_FINISH_TIMEOUT, COT_REQUEST_TIMEOUT, COT_TEXT_MAX_CHARS,
     COT_TOOL_OUTPUT_MAX_CHARS, COT_UPDATE_THROTTLE, CotCompleteReason, CotEvent, CotEventType,
     CotPlan, CotRef, CotRunMode, CotRunParams, CotStream, CotTermination, CotToolStatus,
-    FINAL_STEP_NAME, TOOL_FALLBACK_RESULT, UNDERSTAND_STEP_NAME, cot_brief_tool_title,
+    FINAL_STEP_NAME_KEY, TOOL_FALLBACK_RESULT_KEY, UNDERSTAND_STEP_NAME_KEY, cot_brief_tool_title,
     cot_tool_icon,
 };
 pub use larkline_contract::model::cot::now_ms;

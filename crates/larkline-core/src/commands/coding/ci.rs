@@ -7,12 +7,17 @@ pub(crate) async fn handle_ci(
     message: &InboundMessage,
 ) -> CommandOutcome {
     let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     let effective = bridge.resolve_effective_settings(&scope, false).await;
     let cwd = effective.cwd;
     let branch = match git_output(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).await {
         Ok(branch) => branch,
         Err(error) => {
-            return CommandOutcome::reply(format!("当前目录不是可用的 Git 仓库：{error}"));
+            return CommandOutcome::reply(larkline_i18n::tr!(
+                locale,
+                "commands.coding.ci.not_git_repo",
+                error = error
+            ));
         }
     };
     let gh_available = tokio::process::Command::new("gh")
@@ -22,9 +27,7 @@ pub(crate) async fn handle_ci(
         .map(|out| out.status.success())
         .unwrap_or(false);
     if !gh_available {
-        return CommandOutcome::reply(
-            "未找到 GitHub CLI `gh`，无法查看 CI 状态；请在工作机运行 `gh pr checks`。",
-        );
+        return CommandOutcome::reply(locale.t("commands.coding.ci.gh_missing", &[]));
     }
     match tokio::time::timeout(
         Duration::from_secs(60),
@@ -46,7 +49,11 @@ pub(crate) async fn handle_ci(
                 truncate_output(text.trim(), OUTPUT_LIMIT).0
             ))
         }
-        Ok(Err(error)) => CommandOutcome::reply(format!("CI 查询启动失败：{error}")),
-        Err(_) => CommandOutcome::reply("CI 查询超时。"),
+        Ok(Err(error)) => CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.coding.ci.spawn_failed",
+            error = error
+        )),
+        Err(_) => CommandOutcome::reply(locale.t("commands.coding.ci.timeout", &[])),
     }
 }

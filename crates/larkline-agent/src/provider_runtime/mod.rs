@@ -117,12 +117,17 @@ impl AgentRuntime for DriverAgentRuntime {
         }
     }
 
-    async fn capabilities(&self, kind: AgentKind, _project: Option<&Path>) -> AgentCapabilities {
+    async fn capabilities(
+        &self,
+        kind: AgentKind,
+        _project: Option<&Path>,
+        locale: larkline_i18n::Localizer,
+    ) -> AgentCapabilities {
         let availability = self.availability(kind).await;
         if !availability.available {
-            return AgentCapabilities::from_availability(kind, &availability);
+            return AgentCapabilities::from_availability(kind, &availability, locale);
         }
-        larkline_kernel::domain::static_capabilities(kind)
+        larkline_kernel::domain::static_capabilities(kind, locale)
     }
 
     async fn runtime_snapshot(

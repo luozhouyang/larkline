@@ -108,7 +108,7 @@ impl ClaudeNativeConfig {
     }
 
     pub fn capabilities_snapshot(&self) -> AgentCapabilities {
-        claude_capabilities()
+        claude_capabilities(larkline_i18n::Localizer::default())
     }
 }
 
@@ -117,8 +117,9 @@ impl ClaudeNativeConfig {
 /// All model/effort tables and boolean flags come from the shared static
 /// Claude capability table; native-only protocol details are exposed through
 /// `native_extensions` instead of altering top-level semantics.
-pub fn claude_capabilities() -> AgentCapabilities {
-    let mut caps = larkline_kernel::domain::capabilities::static_capabilities(AgentKind::Claude);
+pub fn claude_capabilities(locale: larkline_i18n::Localizer) -> AgentCapabilities {
+    let mut caps =
+        larkline_kernel::domain::capabilities::static_capabilities(AgentKind::Claude, locale);
     caps.native_extensions = vec![
         "claude.stream_json".into(),
         "claude.partial_messages".into(),
@@ -169,8 +170,8 @@ impl NativeProvider for ClaudeNativeConfig {
         ClaudeNativeConfig::descriptor(self)
     }
 
-    fn capabilities(&self, _context: &DriverContext) -> AgentCapabilities {
-        claude_capabilities()
+    fn capabilities(&self, context: &DriverContext) -> AgentCapabilities {
+        claude_capabilities(larkline_i18n::Localizer::new(context.display_locale))
     }
 
     fn session_transport(&self, _permissions: &RunPermissions) -> AgentTransport {
@@ -220,6 +221,7 @@ impl NativeProvider for ClaudeNativeConfig {
             agent_session_id: plan.agent_session_id.clone(),
             turn_id: plan.turn_id.clone(),
             provider_id: plan.provider_id.clone(),
+            display_locale: plan.context.display_locale,
         };
         let translator = NativeTranslator::new(AgentKind::Claude)?;
         Ok(Box::new(LineRun::new(
@@ -350,7 +352,7 @@ mod tests {
 
     #[test]
     fn claude_capabilities_keep_static_tables() {
-        let caps = claude_capabilities();
+        let caps = claude_capabilities(larkline_i18n::Localizer::default());
         assert!(
             caps.models
                 .iter()

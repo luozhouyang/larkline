@@ -82,7 +82,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use larkline_contract::ports::agent::HeadlessAgentRequest;
-use larkline_core::chat::{RUN_SLOT_TIMEOUT_REPLY, RUN_SLOT_WAIT, RUN_TIMEOUT, RunLimiter};
+use larkline_core::chat::{RUN_SLOT_TIMEOUT_REPLY_KEY, RUN_SLOT_WAIT, RUN_TIMEOUT, RunLimiter};
 use larkline_i18n::Localizer;
 use larkline_kernel::config::ProfileConfig;
 use larkline_kernel::domain::AgentErrorKind;
@@ -101,13 +101,12 @@ use crate::ports::{ImReplyTarget, MeetingGateway, MeetingGatewayError, MeetingHo
 /// Page size for `bots/events`.
 pub const EVENTS_PAGE_SIZE: u32 = 100;
 
-/// Reply used for a denied sensitive command (`canRunAdminCommand` in TS).
-pub const MEETING_DENIED_REPLY: &str = "❌ 此命令仅管理员可用。";
-/// Reply when the capability is switched off for the profile.
-pub const MEETING_DISABLED_REPLY: &str =
-    "会议智能体未启用。在 profile 的 extra.meeting.enabled 设为 true 后重启 bot 即可。";
-/// Reply when enabled but the manager is not running.
-pub const MEETING_NOT_READY_REPLY: &str = "会议能力未就绪（channel 未连接或启用后尚未重启）。";
+/// Reply key used for a denied sensitive command (`canRunAdminCommand` in TS).
+pub const MEETING_DENIED_KEY: &str = "meeting.denied";
+/// Reply key when the capability is switched off for the profile.
+pub const MEETING_DISABLED_KEY: &str = "meeting.disabled";
+/// Reply key when enabled but the manager is not running.
+pub const MEETING_NOT_READY_KEY: &str = "meeting.not_ready";
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -156,23 +155,27 @@ pub fn can_run_meeting_command(profile: &ProfileConfig, sender_id: &str) -> bool
 // ---------------------------------------------------------------------------
 
 /// Human-readable hint for the allowlisted-beta failure, else the raw message.
-pub fn describe_meeting_error(err: &MeetingGatewayError) -> String {
+pub fn describe_meeting_error(err: &MeetingGatewayError, locale: Localizer) -> String {
     if err.is_not_in_gray() {
-        return format!(
-            "智能体入会能力尚未对本应用开通（错误码 20017）。需要先申请加入内测，再重试：{MEETING_BETA_CHAT_URL}"
+        return larkline_i18n::tr!(
+            locale,
+            "meeting.error.not_in_gray",
+            url = MEETING_BETA_CHAT_URL
         );
     }
     if let Some(code) = err.code {
         let lower = err.message.to_ascii_lowercase();
         if code == 99_991_672 || lower.contains("scope") || lower.contains("permission") {
-            return format!(
-                "应用身份缺少 VC 相关权限（需要 {}）：{}",
-                MEETING_REQUIRED_SCOPES
-                    .iter()
-                    .map(|(scope, _)| *scope)
-                    .collect::<Vec<_>>()
-                    .join(" / "),
-                err.message
+            let scopes = MEETING_REQUIRED_SCOPES
+                .iter()
+                .map(|(scope, _)| *scope)
+                .collect::<Vec<_>>()
+                .join(" / ");
+            return larkline_i18n::tr!(
+                locale,
+                "meeting.error.missing_scopes",
+                scopes = scopes,
+                error = err.message
             );
         }
     }
@@ -247,6 +250,17 @@ struct AnswerPlan {
     asked_by: Option<String>,
     used_prefix: Option<String>,
     deliver: AnswerDelivery,
+}
+
+/// Deferred busy reply so synchronous callers can localize in the right scope.
+struct BusyHint {
+    prefix: String,
+}
+
+impl BusyHint {
+    fn localized(&self, locale: Localizer) -> String {
+        larkline_i18n::tr!(locale, "meeting.busy", prefix = self.prefix)
+    }
 }
 
 /// Owns every live meeting plus the push health and the agent runs.
@@ -382,9 +396,23 @@ impl MeetingService {
         meeting_no: &str,
         origin_chat_id: Option<&str>,
     ) -> Result<JoinOutcome, String> {
+        let locale = self
+            .host
+            .localizer(origin_chat_id.unwrap_or_default())
+            .await;
+        self.join_with_locale(meeting_no, origin_chat_id, locale)
+            .await
+    }
+
+    async fn join_with_locale(
+        self: &Arc<Self>,
+        meeting_no: &str,
+        origin_chat_id: Option<&str>,
+        locale: Localizer,
+    ) -> Result<JoinOutcome, String> {
         let meeting_no = meeting_no.trim();
         if !is_meeting_no(meeting_no) {
-            return Err(format!("会议号必须是 9 位数字：{meeting_no}"));
+            return Err(locale.t("meeting.join.invalid_number", &[("meeting_no", meeting_no)]));
         }
         if let Some(session) = self.find_by_meeting_no(meeting_no)
             && !session.ended
@@ -397,9 +425,9 @@ impl MeetingService {
 
         let joined = self
             .api
-            .join(meeting_no)
+            .join(meeting_no, locale)
             .await
-            .map_err(|err| describe_meeting_error(&err))?;
+            .map_err(|err| describe_meeting_error(&err, locale))?;
         let started_at_ms = now_ms();
         let bot_open_id = self
             .agent
@@ -442,7 +470,7 @@ impl MeetingService {
         if let Err(err) = self.api.leave(meeting_id).await {
             tracing::warn!(
                 meeting_id,
-                error = %describe_meeting_error(&err),
+                error = %describe_meeting_error(&err, Localizer::en()),
                 "cannot leave meeting"
             );
         }
@@ -604,7 +632,7 @@ impl MeetingService {
                 session.note_error(now);
                 tracing::warn!(
                     meeting_id,
-                    error = %describe_meeting_error(&err),
+                    error = %describe_meeting_error(&err, Localizer::en()),
                     "meeting poll failed"
                 );
             }
@@ -631,7 +659,10 @@ impl MeetingService {
                 if self.config.auto_join_on_invite {
                     let manager = Arc::clone(self);
                     tokio::spawn(async move {
-                        if let Err(err) = manager.join(&meeting_no, None).await {
+                        if let Err(err) = manager
+                            .join_with_locale(&meeting_no, None, Localizer::en())
+                            .await
+                        {
                             tracing::warn!(
                                 meeting_no = %meeting_no,
                                 error = %err,
@@ -713,16 +744,16 @@ impl MeetingService {
 
             if is_stop_word(&question) {
                 let stopped = self.interrupt(meeting_id);
-                let text = if stopped {
-                    "已中断当前任务。"
+                let key = if stopped {
+                    "meeting.stop.stopped"
                 } else {
-                    "当前没有正在执行的任务。"
+                    "meeting.stop.none"
                 };
                 let manager = Arc::clone(self);
                 let meeting_id = meeting_id.to_string();
                 tokio::spawn(async move {
                     let locale = manager.host.localizer(&meeting_scope_id(&meeting_id)).await;
-                    let text = locale.text(text);
+                    let text = locale.label(key);
                     manager.send_meeting_text(&meeting_id, &text).await;
                 });
                 continue;
@@ -740,7 +771,7 @@ impl MeetingService {
                 let meeting_id = meeting_id.to_string();
                 tokio::spawn(async move {
                     let locale = manager.host.localizer(&meeting_scope_id(&meeting_id)).await;
-                    let text = locale.text(&busy);
+                    let text = busy.localized(locale);
                     manager.send_meeting_text(&meeting_id, &text).await;
                 });
             }
@@ -752,11 +783,11 @@ impl MeetingService {
     /// The active-run entry is inserted while the map lock is held, so a
     /// concurrent `/meeting stop` either sees the run and aborts it or sees
     /// nothing at all.
-    fn spawn_answer(self: &Arc<Self>, plan: AnswerPlan) -> Result<(), String> {
+    fn spawn_answer(self: &Arc<Self>, plan: AnswerPlan) -> Result<(), BusyHint> {
         let scope = meeting_scope_id(&plan.meeting_id);
         let mut runs = lock(&self.runs);
         if runs.contains_key(&scope) {
-            return Err(self.busy_reply(plan.used_prefix.as_deref()));
+            return Err(self.busy_hint(plan.used_prefix.as_deref()));
         }
         let id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
         let manager = Arc::clone(self);
@@ -784,7 +815,7 @@ impl MeetingService {
             if let AnswerDelivery::Caller(sender) = plan.deliver {
                 let locale_scope = meeting_scope_id(&plan.meeting_id);
                 let locale = self.host.localizer(&locale_scope).await;
-                let _ = sender.send(locale.text("会议已结束。"));
+                let _ = sender.send(locale.label("meeting.ended"));
             }
             return;
         };
@@ -804,7 +835,7 @@ impl MeetingService {
         match plan.deliver {
             AnswerDelivery::Caller(sender) => {
                 let answer = if answer.is_empty() {
-                    locale.text("（没有产生回答）")
+                    locale.label("meeting.answer.empty")
                 } else {
                     answer
                 };
@@ -840,7 +871,7 @@ impl MeetingService {
     ///
     /// The global run permit is held for the whole agent run and dropped on
     /// completion, spawn error, timeout or task abort. When no permit is free
-    /// within the budget the user gets [`RUN_SLOT_TIMEOUT_REPLY`] instead of
+    /// within the budget the user gets [`RUN_SLOT_TIMEOUT_REPLY_KEY`] instead of
     /// an over-cap spawn.
     async fn run_agent_with_wait(
         &self,
@@ -858,7 +889,7 @@ impl MeetingService {
                         timeout_ms = slot_wait.as_millis(),
                         "meeting run timed out waiting for a global run slot"
                     );
-                    return locale.text(RUN_SLOT_TIMEOUT_REPLY);
+                    return locale.t(RUN_SLOT_TIMEOUT_REPLY_KEY, &[]);
                 }
             },
             None => None,
@@ -880,6 +911,7 @@ impl MeetingService {
             effort: effective.effort.clone(),
             permissions: self.agent.permissions,
             images: Vec::new(),
+            display_locale: locale.locale(),
         };
         tracing::info!(
             scope,
@@ -891,13 +923,13 @@ impl MeetingService {
             "starting meeting run"
         );
         match tokio::time::timeout(RUN_TIMEOUT, self.host.run_headless(request)).await {
-            Err(_) => locale.text("运行超时（30 分钟），已终止。"),
+            Err(_) => locale.label("meeting.run.timeout"),
             Ok(Err(error)) => {
                 tracing::warn!(scope, error = %error, "meeting agent run failed");
                 if error.kind == Some(AgentErrorKind::Timeout) {
-                    locale.text("运行超时（30 分钟），已终止。")
+                    locale.label("meeting.run.timeout")
                 } else {
-                    locale.text(&format!("无法启动 agent：{}", error.message))
+                    larkline_i18n::tr!(locale, "meeting.run.start_failed", error = error.message)
                 }
             }
             Ok(Ok(outcome)) => {
@@ -913,7 +945,7 @@ impl MeetingService {
         if let Err(err) = self.api.send_message(meeting_id, text).await {
             tracing::warn!(
                 meeting_id,
-                error = %describe_meeting_error(&err),
+                error = %describe_meeting_error(&err, Localizer::en()),
                 "cannot send in-meeting message"
             );
         }
@@ -994,7 +1026,7 @@ impl MeetingService {
         runs.insert(scope, ActiveMeetingRun { id, handle });
     }
 
-    fn busy_reply(&self, used_prefix: Option<&str>) -> String {
+    fn busy_hint(&self, used_prefix: Option<&str>) -> BusyHint {
         let prefix = used_prefix
             .map(str::to_string)
             .or_else(|| {
@@ -1003,7 +1035,7 @@ impl MeetingService {
                     .next()
             })
             .unwrap_or_else(|| self.config.trigger.clone());
-        format!("上一个任务还在执行。发「{prefix} stop」可以中断它，然后再问我。")
+        BusyHint { prefix }
     }
 
     // -- commands -----------------------------------------------------------
@@ -1035,53 +1067,60 @@ impl MeetingService {
         let locale = self.host.localizer(locale_scope).await;
         let (sub, rest) = split_command(args);
         match sub {
-            "" | "status" => locale.text(&self.status_text()),
+            "" | "status" => self.status_text(locale),
             "join" => {
                 let meeting_no = strip_whitespace(rest);
                 if !is_meeting_no(&meeting_no) {
-                    return locale.text(
-                        "用法：`/meeting join <9位会议号>`（只接受 9 位纯数字，不是会议链接）",
-                    );
+                    return locale.label("meeting.join.usage");
                 }
-                match self.join(&meeting_no, Some(chat_id)).await {
+                match self
+                    .join_with_locale(&meeting_no, Some(chat_id), locale)
+                    .await
+                {
                     Ok(outcome) => {
                         if outcome.already_joined {
-                            return locale.text(&format!(
-                                    "已经在会议 **{}** 里了（会议号 {}）。\n`/meeting notes` 总结 · `/meeting leave` 离会",
-                                    outcome.session.title(),
-                                    outcome.session.meeting_no
-                                ));
+                            return larkline_i18n::tr!(
+                                locale,
+                                "meeting.join.already_joined",
+                                title = outcome.session.title(),
+                                meeting_no = outcome.session.meeting_no
+                            );
                         }
-                        locale.text(&format!(
-                                "✅ 已入会 **{}**\n会议号 {} · 会中发 `{} 你的问题` 可以问我\n`/meeting notes` 总结 · `/meeting leave` 离会",
-                                outcome.session.title(),
-                                outcome.session.meeting_no,
-                                self.config.trigger
-                            ))
+                        larkline_i18n::tr!(
+                            locale,
+                            "meeting.join.joined",
+                            title = outcome.session.title(),
+                            meeting_no = outcome.session.meeting_no,
+                            trigger = self.config.trigger
+                        )
                     }
-                    Err(err) => locale.text(&format!("入会失败：{err}")),
+                    Err(err) => larkline_i18n::tr!(locale, "meeting.join.failed", error = err),
                 }
             }
-            "leave" => match self.pick(chat_id, rest) {
+            "leave" => match self.pick(chat_id, rest, locale) {
                 Ok(session) => {
                     self.leave(&session.meeting_id).await;
-                    locale.text(&format!("✅ 已离会（会议号 {}）", session.meeting_no))
+                    larkline_i18n::tr!(
+                        locale,
+                        "meeting.leave.left",
+                        meeting_no = session.meeting_no
+                    )
                 }
-                Err(message) => locale.text(&message),
+                Err(message) => message,
             },
-            "transcript" => match self.pick(chat_id, rest) {
-                Ok(session) => locale.text(&self.transcript_text(&session)),
-                Err(message) => locale.text(&message),
+            "transcript" => match self.pick(chat_id, rest, locale) {
+                Ok(session) => self.transcript_text(&session, locale),
+                Err(message) => message,
             },
-            "stop" => match self.pick(chat_id, rest) {
+            "stop" => match self.pick(chat_id, rest, locale) {
                 Ok(session) => {
                     if self.interrupt(&session.meeting_id) {
-                        locale.text("✅ 已中断该会议的当前任务。")
+                        locale.label("meeting.stop.command_stopped")
                     } else {
-                        locale.text("该会议当前没有正在执行的任务。")
+                        locale.label("meeting.stop.command_none")
                     }
                 }
-                Err(message) => locale.text(&message),
+                Err(message) => message,
             },
             "notes" | "ask" => {
                 let question = if sub == "notes" {
@@ -1090,24 +1129,22 @@ impl MeetingService {
                     rest.trim().to_string()
                 };
                 if question.is_empty() {
-                    return locale.text("用法：`/meeting ask <问题>`");
+                    return locale.label("meeting.ask.usage");
                 }
-                let session = match self.pick(chat_id, if sub == "notes" { rest } else { "" }) {
-                    Ok(session) => session,
-                    Err(message) => return locale.text(&message),
-                };
+                let session =
+                    match self.pick(chat_id, if sub == "notes" { rest } else { "" }, locale) {
+                        Ok(session) => session,
+                        Err(message) => return message,
+                    };
                 // Immediate acknowledgement: the run itself can take minutes,
                 // and this command is detached from the event loop.
+                let ack = if sub == "notes" {
+                    locale.label("meeting.ack.summarizing")
+                } else {
+                    locale.label("meeting.ack.thinking")
+                };
                 self.host
-                    .send_im_text_reply(
-                        chat_id,
-                        reply_target,
-                        &locale.text(if sub == "notes" {
-                            "正在总结会议…"
-                        } else {
-                            "正在思考…"
-                        }),
-                    )
+                    .send_im_text_reply(chat_id, reply_target, &ack)
                     .await;
                 let (sender, receiver) = oneshot::channel();
                 let plan = AnswerPlan {
@@ -1118,68 +1155,63 @@ impl MeetingService {
                     deliver: AnswerDelivery::Caller(sender),
                 };
                 if let Err(busy) = self.spawn_answer(plan) {
-                    return locale.text(&busy);
+                    return busy.localized(locale);
                 }
                 match receiver.await {
                     Ok(answer) => answer,
-                    Err(_) => locale.text("任务已被中断。"),
+                    Err(_) => locale.label("meeting.task_interrupted"),
                 }
             }
-            _ => locale.text(
-                "用法：\n\
-                 `/meeting` — 状态\n\
-                 `/meeting join <9位会议号>` — 让 bot 入会\n\
-                 `/meeting leave [会议号]` — 离会\n\
-                 `/meeting notes [会议号]` — 基于字幕做纪要（只发给你）\n\
-                 `/meeting stop [会议号]` — 中断该会议卡住的任务\n\
-                 `/meeting transcript [会议号]` — 看 agent 实际拿到的字幕上下文\n\
-                 `/meeting ask <问题>` — 带会议上下文提问",
-            ),
+            _ => locale.label("meeting.usage"),
         }
     }
 
-    fn status_text(&self) -> String {
+    fn status_text(&self, locale: Localizer) -> String {
         let sessions = self.statuses();
         let push = self.push_health();
         let push_line = if push.hooked {
-            format!(
-                "推送：已挂载，累计收到 {} 条{}",
-                push.received,
-                if push.received == 0 {
-                    "（尚未收到，可能还没在后台订阅 vc.bot.* 事件）"
-                } else {
-                    ""
-                }
+            let note = if push.received == 0 {
+                locale.label("meeting.status.push_note_none")
+            } else {
+                String::new()
+            };
+            larkline_i18n::tr!(
+                locale,
+                "meeting.status.push_connected",
+                count = push.received,
+                note = note
             )
         } else {
-            format!(
-                "推送：未挂载（{}），仅靠轮询",
-                push.reason.as_deref().unwrap_or("未知原因")
-            )
+            let reason = push
+                .reason
+                .as_deref()
+                .map(str::to_string)
+                .unwrap_or_else(|| locale.label("meeting.status.unknown_reason"));
+            larkline_i18n::tr!(locale, "meeting.status.push_disconnected", reason = reason)
         };
 
         if sessions.is_empty() {
-            return [
-                "当前没有在跟的会议。".to_string(),
-                push_line,
-                String::new(),
-                "`/meeting join <9位会议号>` 开始。".to_string(),
-            ]
-            .join("\n");
+            return larkline_i18n::tr!(locale, "meeting.status.none", push = push_line);
         }
-        let mut lines = vec![format!("正在跟 {} 场会议：", sessions.len())];
+        let mut lines = vec![larkline_i18n::tr!(
+            locale,
+            "meeting.status.tracking",
+            count = sessions.len()
+        )];
         for session in &sessions {
-            lines.push(format!(
-                "- **{}**（{}）· 来源 {} · 字幕 {} 条 · 参会 {} 人",
-                session.topic.as_deref().unwrap_or(&session.meeting_no),
-                session.meeting_no,
-                if session.source == MeetingEventSource::Push {
-                    "推送"
-                } else {
-                    "轮询"
-                },
-                session.transcript_lines,
-                session.participants,
+            let source = if session.source == MeetingEventSource::Push {
+                locale.label("meeting.source.push")
+            } else {
+                locale.label("meeting.source.poll")
+            };
+            lines.push(larkline_i18n::tr!(
+                locale,
+                "meeting.status.session",
+                title = session.topic.as_deref().unwrap_or(&session.meeting_no),
+                meeting_no = session.meeting_no,
+                source = source,
+                transcript = session.transcript_lines,
+                participants = session.participants
             ));
         }
         lines.push(String::new());
@@ -1187,27 +1219,26 @@ impl MeetingService {
         lines.join("\n")
     }
 
-    fn transcript_text(&self, session: &SessionSnapshot) -> String {
+    fn transcript_text(&self, session: &SessionSnapshot, locale: Localizer) -> String {
         let lines: Vec<String> = session
             .transcript
             .iter()
             .map(TranscriptLine::render)
             .collect();
         if lines.is_empty() {
-            return "字幕缓冲为空 —— agent 这次拿到的会议上下文是「（暂无字幕）」。\n\
-                    注意：同一场会里 agent 复用一个会话，**早先轮次**的字幕仍留在它自己的对话历史里，\
-                    所以它可能引用缓冲里已经没有的内容。`/new` 可以清掉该会话记忆。"
-                .to_string();
+            return locale.label("meeting.transcript.empty");
         }
         let tail = lines.len().saturating_sub(30);
-        let mut reply = vec![format!(
-            "字幕缓冲共 {} 条{}：",
-            lines.len(),
-            if tail > 0 {
-                "，以下是最近 30 条".to_string()
-            } else {
-                String::new()
-            }
+        let suffix = if tail > 0 {
+            locale.label("meeting.transcript.latest_suffix")
+        } else {
+            String::new()
+        };
+        let mut reply = vec![larkline_i18n::tr!(
+            locale,
+            "meeting.transcript.buffer",
+            count = lines.len(),
+            suffix = suffix
         )];
         reply.push("```".to_string());
         reply.extend(lines[tail..].iter().cloned());
@@ -1219,16 +1250,21 @@ impl MeetingService {
     ///
     /// Order: explicit 9-digit number → the only meeting → the only meeting
     /// joined from *this* chat → otherwise ask, listing the candidates.
-    fn pick(&self, chat_id: &str, explicit: &str) -> Result<SessionSnapshot, String> {
+    fn pick(
+        &self,
+        chat_id: &str,
+        explicit: &str,
+        locale: Localizer,
+    ) -> Result<SessionSnapshot, String> {
         let wanted = strip_whitespace(explicit);
         if !wanted.is_empty() {
             return self.find_by_meeting_no(&wanted).ok_or_else(|| {
-                format!("没找到会议号 {wanted} 对应的会议。用 `/meeting` 看当前在跟哪几场。")
+                locale.t("meeting.pick.not_found", &[("meeting_no", wanted.as_str())])
             });
         }
         let all = self.all_snapshots();
         match all.len() {
-            0 => Err("当前没有在跟的会议。先 `/meeting join <9位会议号>`。".to_string()),
+            0 => Err(locale.label("meeting.pick.none")),
             1 => Ok(all.into_iter().next().expect("length checked")),
             _ => {
                 let from_here: Vec<&SessionSnapshot> = all
@@ -1240,23 +1276,23 @@ impl MeetingService {
                 }
                 let list = all
                     .iter()
-                    .map(|session| {
-                        format!(
-                            "- {}{}",
-                            session.meeting_no,
-                            session
-                                .topic
-                                .as_deref()
-                                .map(|topic| format!("（{topic}）"))
-                                .unwrap_or_default()
-                        )
+                    .map(|session| match session.topic.as_deref() {
+                        Some(topic) => larkline_i18n::tr!(
+                            locale,
+                            "meeting.pick.list_item_with_topic",
+                            meeting_no = session.meeting_no,
+                            topic = topic
+                        ),
+                        None => format!("- {}", session.meeting_no),
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                Err(format!(
-                    "当前在跟 {} 场会议，请指定会议号：\n{list}\n\n例如 `/meeting notes {}`",
-                    all.len(),
-                    all[0].meeting_no
+                Err(larkline_i18n::tr!(
+                    locale,
+                    "meeting.pick.ambiguous",
+                    count = all.len(),
+                    list = list,
+                    meeting_no = all[0].meeting_no
                 ))
             }
         }

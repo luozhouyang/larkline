@@ -10,6 +10,7 @@ pub(crate) async fn handle_doctor(
 ) -> CommandOutcome {
     let profile = bridge.live_profile();
     let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     let effective = bridge.resolve_effective_settings(&scope, false).await;
     let availability = bridge.agent_registry().availability(effective.agent).await;
     let stored_session_id = bridge
@@ -21,7 +22,7 @@ pub(crate) async fn handle_doctor(
         .and_then(|entry| entry.session_id);
     let capabilities = bridge
         .agent_registry()
-        .capabilities(effective.agent, Some(effective.cwd.as_path()))
+        .capabilities(effective.agent, Some(effective.cwd.as_path()), locale)
         .await;
     let snapshot = bridge
         .agent_registry()
@@ -228,11 +229,18 @@ pub(crate) async fn handle_doctor(
     };
     let app = match profile.app() {
         Some(app) => format!("app id: {} (tenant: {})", app.id, tenant_label(app.tenant)),
-        None => "app id: (未配置)".to_string(),
+        None => format!(
+            "app id: {}",
+            locale.t("commands.settings.not_configured", &[])
+        ),
     };
+    let not_set = locale.t("commands.settings.not_set", &[]);
     let keystore = bridge.profile_repo.keystore_status();
     let owner = bridge.owner_state().await;
     let limiter = bridge.run_limiter();
+    let not_probed = locale.t("commands.ops.not_probed", &[]);
+    let follow_default = locale.t("commands.agent.follow_default", &[]);
+    let none = locale.t("commands.agent.none", &[]);
     let agent_binary = if availability.available {
         format!(
             "agent binary: {} (found)",
@@ -264,7 +272,7 @@ pub(crate) async fn handle_doctor(
             ),
             format!(
                 "project: {}",
-                effective.project_name.as_deref().unwrap_or("(未设置)")
+                effective.project_name.as_deref().unwrap_or(&not_set)
             ),
             app,
             secret_status(&profile).to_string(),
@@ -280,7 +288,7 @@ pub(crate) async fn handle_doctor(
             agent_binary,
             format!(
                 "agent version: {} · provider cache age={}",
-                snapshot.version.as_deref().unwrap_or("未探测"),
+                snapshot.version.as_deref().unwrap_or(&not_probed),
                 bridge
                     .agent_registry()
                     .snapshot_cache_age_secs(effective.agent)
@@ -289,24 +297,33 @@ pub(crate) async fn handle_doctor(
             ),
             format!(
                 "runtime: {}",
-                runtime_status_label(snapshot.runtime_started)
+                runtime_status_label(locale, snapshot.runtime_started)
             ),
             format!(
                 "session: {} (cwd: {})",
                 stored_session_id
                     .as_deref()
                     .map(short_session_id)
-                    .unwrap_or_else(|| "(无)".to_string()),
+                    .unwrap_or_else(|| none.clone()),
                 short_path_label(&effective.cwd, 60)
             ),
             format!(
                 "model/effort: {} / {}",
-                effective.model.as_deref().unwrap_or("跟随默认"),
-                effective.effort.as_deref().unwrap_or("跟随默认")
+                effective.model.as_deref().unwrap_or(&follow_default),
+                effective.effort.as_deref().unwrap_or(&follow_default)
             ),
-            format!("model options: {}", format_options(&capabilities.models)),
-            format!("effort options: {}", format_options(&capabilities.efforts)),
-            format!("config options: {}", config_options_label(&snapshot)),
+            format!(
+                "model options: {}",
+                format_options(&capabilities.models, locale)
+            ),
+            format!(
+                "effort options: {}",
+                format_options(&capabilities.efforts, locale)
+            ),
+            format!(
+                "config options: {}",
+                config_options_label(locale, &snapshot)
+            ),
             workspace,
             format!("workspace default: {workspace_default}"),
             "admin: yes".to_string(),

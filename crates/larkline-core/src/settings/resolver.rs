@@ -21,6 +21,7 @@ use larkline_contract::model::settings::{
     EffectiveSessionSettings, ProjectView, ScopeSettingsView, WorkspaceView,
     profile_default_workspace,
 };
+use larkline_i18n::Localizer;
 use larkline_kernel::config::{AgentKind, ProfileConfig};
 use larkline_kernel::domain::capabilities::{
     AgentCapabilities, normalize_selection_value, static_capabilities,
@@ -34,6 +35,8 @@ pub struct SettingsSources<'a> {
     pub projects: &'a dyn ProjectView,
     pub scope_settings: &'a dyn ScopeSettingsView,
     pub default_workspace_dir: &'a Path,
+    /// Display locale for resolver notices; defaults to the profile setting.
+    pub locale: Localizer,
 }
 
 impl<'a> SettingsSources<'a> {
@@ -50,7 +53,14 @@ impl<'a> SettingsSources<'a> {
             projects,
             scope_settings,
             default_workspace_dir,
+            locale: Localizer::new(profile.display_locale()),
         }
+    }
+
+    /// Override the locale used for resolver notices.
+    pub fn with_locale(mut self, locale: Localizer) -> Self {
+        self.locale = locale;
+        self
     }
 
     /// Resolve settings for `scope`.
@@ -71,15 +81,20 @@ impl<'a> SettingsSources<'a> {
         } else {
             self.scope_settings.get(scope)
         };
+        let locale = scope_entry
+            .and_then(|settings| settings.display_locale)
+            .map(Localizer::new)
+            .unwrap_or(self.locale);
         let mut notices = Vec::new();
 
         let default_agent = self.profile.default_agent();
         let agent = match scope_entry.and_then(|settings| settings.agent_id) {
             Some(selected) if !self.profile.enabled_agents().contains(&selected) => {
-                notices.push(format!(
-                    "会话选择的 agent {} 已禁用，已回落默认 {}。",
-                    selected.display_name(),
-                    default_agent.display_name()
+                notices.push(larkline_i18n::tr!(
+                    locale,
+                    "settings.notice.agent_disabled",
+                    selected = selected.display_name(),
+                    fallback = default_agent.display_name()
                 ));
                 default_agent
             }
@@ -87,9 +102,11 @@ impl<'a> SettingsSources<'a> {
             None => default_agent,
         };
 
-        let (project_name, cwd) = self.resolve_location(scope, scope_entry, &mut notices);
+        let (project_name, cwd) = self.resolve_location(scope, scope_entry, &mut notices, locale);
 
-        let static_caps = capabilities.is_none().then(|| static_capabilities(agent));
+        let static_caps = capabilities
+            .is_none()
+            .then(|| static_capabilities(agent, locale));
         let effective_caps = capabilities.or(static_caps.as_ref());
         let validate_options = capabilities.is_some() || agent != AgentKind::Opencode;
         let caps = if validate_options {
@@ -106,7 +123,8 @@ impl<'a> SettingsSources<'a> {
             caps,
             validate_options,
             true,
-            "模型",
+            locale,
+            "settings.label.model",
             agent,
             &mut notices,
         );
@@ -116,7 +134,8 @@ impl<'a> SettingsSources<'a> {
             caps,
             validate_options,
             false,
-            "思考强度",
+            locale,
+            "settings.label.effort",
             agent,
             &mut notices,
         );
@@ -137,6 +156,7 @@ impl<'a> SettingsSources<'a> {
         scope: &str,
         scope_entry: Option<&ScopeSettings>,
         notices: &mut Vec<String>,
+        locale: Localizer,
     ) -> (Option<String>, PathBuf) {
         let mut project_name = None;
         let mut scope_cwd = None;
@@ -145,7 +165,11 @@ impl<'a> SettingsSources<'a> {
             if let Some(raw) = settings.cwd.as_deref() {
                 match parse_cwd_candidate(raw) {
                     Some(path) => scope_cwd = Some(path),
-                    None => notices.push(format!("会话工作目录无效：`{raw}`，已回落默认。")),
+                    None => notices.push(larkline_i18n::tr!(
+                        locale,
+                        "settings.notice.scope_cwd_invalid",
+                        raw = raw
+                    )),
                 }
             }
             if let Some(name) = settings.project_name.as_deref() {
@@ -157,16 +181,22 @@ impl<'a> SettingsSources<'a> {
                                     scope_cwd = Some(path);
                                     project_name = Some(project.name.clone());
                                 }
-                                None => {
-                                    notices.push(format!("项目 `{name}` 的路径无效，已回落默认。"))
-                                }
+                                None => notices.push(larkline_i18n::tr!(
+                                    locale,
+                                    "settings.notice.project_path_invalid",
+                                    name = name
+                                )),
                             }
                         } else {
                             project_name = Some(project.name.clone());
                         }
                     }
                     None => {
-                        notices.push(format!("项目 `{name}` 不存在，已忽略该设置。"));
+                        notices.push(larkline_i18n::tr!(
+                            locale,
+                            "settings.notice.project_missing",
+                            name = name
+                        ));
                     }
                 }
             }
@@ -181,7 +211,11 @@ impl<'a> SettingsSources<'a> {
         if let Some(raw) = self.workspaces.cwd_for(scope) {
             match parse_cwd_candidate(raw) {
                 Some(path) => return (None, path),
-                None => notices.push(format!("旧工作目录无效：`{raw}`，已回落默认。")),
+                None => notices.push(larkline_i18n::tr!(
+                    locale,
+                    "settings.notice.legacy_cwd_invalid",
+                    raw = raw
+                )),
             }
         }
 
@@ -190,15 +224,19 @@ impl<'a> SettingsSources<'a> {
             if let Some(project) = self.projects.get(default_project) {
                 match parse_cwd_candidate(&project.realpath) {
                     Some(path) => return (Some(project.name.clone()), path),
-                    None => notices.push(format!(
-                        "默认项目 `{default_project}` 的路径无效，已回落默认工作目录。"
+                    None => notices.push(larkline_i18n::tr!(
+                        locale,
+                        "settings.notice.default_project_path_invalid",
+                        default_project = default_project
                     )),
                 }
             } else if let Some(path) = parse_cwd_candidate(default_project) {
                 return (None, path);
             } else {
-                notices.push(format!(
-                    "默认项目 `{default_project}` 未找到，已回落默认工作目录。"
+                notices.push(larkline_i18n::tr!(
+                    locale,
+                    "settings.notice.default_project_missing",
+                    default_project = default_project
                 ));
             }
         }
@@ -207,7 +245,11 @@ impl<'a> SettingsSources<'a> {
         if let Some(raw) = self.workspaces.default_dir() {
             match parse_cwd_candidate(raw) {
                 Some(path) => return (None, path),
-                None => notices.push(format!("默认工作目录无效：`{raw}`，已回落。")),
+                None => notices.push(larkline_i18n::tr!(
+                    locale,
+                    "settings.notice.default_cwd_invalid",
+                    raw = raw
+                )),
             }
         }
         if let Some(path) = profile_default_workspace(self.profile)
@@ -249,7 +291,8 @@ fn pick_option(
     capabilities: Option<&AgentCapabilities>,
     validate: bool,
     is_model: bool,
-    label: &str,
+    locale: Localizer,
+    label_key: &str,
     agent: AgentKind,
     notices: &mut Vec<String>,
 ) -> Option<String> {
@@ -268,9 +311,13 @@ fn pick_option(
             if valid {
                 return Some(value);
             }
-            notices.push(format!(
-                "会话选择的{label} `{value}` 对 {} 不可用，已忽略。",
-                agent.display_name()
+            let label = locale.t(label_key, &[]);
+            notices.push(larkline_i18n::tr!(
+                locale,
+                "settings.notice.scope_option_unavailable",
+                label = label,
+                value = value,
+                agent = agent.display_name()
             ));
         }
     }

@@ -190,8 +190,10 @@ fn question_card_renders_choices_and_top_level_submit() {
         .collect();
     assert_eq!(buttons.len(), 3, "{text}");
 
-    assert_eq!(buttons[0]["text"]["content"], "✅ A");
+    assert_eq!(buttons[0]["text"]["content"], "A");
     assert_eq!(buttons[0]["type"], "primary");
+    assert_eq!(buttons[0]["icon"]["tag"], "standard_icon");
+    assert_eq!(buttons[0]["icon"]["token"], "check_outlined");
     let value = &buttons[0]["behaviors"][0]["value"];
     assert_eq!(value["__bridge_cb"], true);
     assert_eq!(value["action"], "answer:req-1:0:0:option:ou_1:7");
@@ -204,8 +206,9 @@ fn question_card_renders_choices_and_top_level_submit() {
     assert_eq!(value["submit"], false);
     assert_eq!(value["token"], "tok-0");
 
-    assert_eq!(buttons[1]["text"]["content"], "◻️ B");
+    assert_eq!(buttons[1]["text"]["content"], "B");
     assert_eq!(buttons[1]["type"], "default");
+    assert_eq!(buttons[1]["icon"]["token"], "select_outlined");
     assert_eq!(buttons[1]["behaviors"][0]["value"]["option_index"], 1);
     assert_eq!(buttons[1]["behaviors"][0]["value"]["token"], "tok-1");
 
@@ -290,7 +293,7 @@ fn question_card_puts_free_text_and_other_inputs_in_a_form() {
 fn question_decided_card_masks_answers_and_has_no_buttons() {
     let card = question_decided_card(
         larkline_i18n::Localizer::zh(),
-        "✅ 已回答",
+        "已回答",
         &[(
             "Mail alice@example.com?".into(),
             "yes for bob@example.com".into(),
@@ -426,13 +429,18 @@ fn step1_card_marks_the_selected_agent_from_input() {
         error: None,
     });
     let text = serde_json::to_string(&card).unwrap();
-    assert!(text.contains("✅ Codex"), "{text}");
-    assert!(!text.contains("✅ Claude Code"), "{text}");
+    assert!(!text.contains("✅"), "{text}");
     let codex = elements(&card)
         .iter()
-        .find(|element| element["tag"] == "button" && element["text"]["content"] == "✅ Codex")
+        .find(|element| element["tag"] == "button" && element["text"]["content"] == "Codex")
         .expect("selected Codex button");
     assert_eq!(codex["type"], "primary");
+    assert_eq!(codex["icon"]["token"], "check_outlined");
+    let claude = elements(&card)
+        .iter()
+        .find(|element| element["tag"] == "button" && element["text"]["content"] == "Claude Code")
+        .expect("unselected Claude button");
+    assert!(claude.get("icon").is_none());
 }
 
 #[test]
@@ -627,7 +635,7 @@ fn help_card_renders_collapsible_sections_and_concise_entries() {
         sections: vec![
             HelpCardSection {
                 title: "常用".into(),
-                icon: "🚀".into(),
+                icon: "list_outlined".into(),
                 expanded: true,
                 entries: vec![HelpCardEntry {
                     command: "/new".into(),
@@ -637,7 +645,7 @@ fn help_card_renders_collapsible_sections_and_concise_entries() {
             },
             HelpCardSection {
                 title: "代码开发".into(),
-                icon: "🛠️".into(),
+                icon: "code_outlined".into(),
                 expanded: false,
                 entries: vec![HelpCardEntry {
                     command: "/diff".into(),
@@ -651,17 +659,15 @@ fn help_card_renders_collapsible_sections_and_concise_entries() {
 
     let card = help_card(&input);
     assert_eq!(card["schema"], "2.0");
+    assert_eq!(card["header"]["title"]["content"], "Larkline 命令帮助");
+    assert_eq!(card["header"]["icon"]["token"], "helpdesk_outlined");
     let els = elements(&card);
     assert_eq!(els[0]["tag"], "markdown");
-    assert!(
-        els[0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("Larkline 命令帮助")
-    );
+    assert!(els[0]["content"].as_str().unwrap().contains("点击分类"));
     assert_eq!(els[1]["tag"], "collapsible_panel");
     assert_eq!(els[1]["expanded"], true);
-    assert_eq!(els[1]["header"]["title"]["content"], "🚀 常用");
+    assert_eq!(els[1]["header"]["title"]["content"], "常用");
+    assert_eq!(els[1]["header"]["icon"]["token"], "list_outlined");
     let common = els[1]["elements"][0]["content"].as_str().unwrap();
     assert!(
         common.contains("**`/new`** `[群名]` — 新建会话"),
@@ -669,7 +675,9 @@ fn help_card_renders_collapsible_sections_and_concise_entries() {
     );
     assert_eq!(els[2]["tag"], "collapsible_panel");
     assert_eq!(els[2]["expanded"], false);
-    assert_eq!(els[2]["header"]["title"]["content"], "🛠️ 代码开发");
+    assert_eq!(els[2]["header"]["title"]["content"], "代码开发");
+    assert_eq!(els[2]["header"]["icon"]["token"], "code_outlined");
+    assert_eq!(els[2]["header"]["icon"]["color"], "green");
     let dev = els[2]["elements"][0]["content"].as_str().unwrap();
     assert!(
         dev.contains("**`/diff`** — 查看当前 Git diff 摘要"),
@@ -689,7 +697,7 @@ fn command_card_formats_command_header_and_bullet_lists() {
     let card = command_card(&CommandCardInput {
         locale: larkline_i18n::Localizer::zh(),
         command: "/status",
-        title: "📊 当前状态",
+        title: "当前状态",
         body: "profile: test\nagent: Claude Code\ncwd: /work\n当前没有正在运行的任务。",
     });
     let els = elements(&card);
@@ -702,12 +710,14 @@ fn command_card_formats_command_header_and_bullet_lists() {
     assert!(body.contains("- agent: Claude Code"), "{body}");
     assert!(body.contains("- cwd: /work"), "{body}");
     assert!(body.contains("当前没有正在运行的任务。"), "{body}");
-    assert_eq!(card["config"]["summary"]["content"], "📊 当前状态");
+    assert_eq!(card["config"]["summary"]["content"], "当前状态");
+    assert_eq!(card["header"]["title"]["content"], "当前状态");
+    assert_eq!(card["header"]["icon"]["token"], "command_outlined");
 
     let short = command_card(&CommandCardInput {
         locale: larkline_i18n::Localizer::zh(),
         command: "/stop",
-        title: "⏹️ 停止任务",
+        title: "停止任务",
         body: "已停止当前任务。",
     });
     assert_eq!(

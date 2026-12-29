@@ -1,0 +1,311 @@
+{
+  "_version": 2,
+  "chat.run_slot_timeout_reply": {
+    "zh": "当前并发任务已达上限，等待空闲运行槽超时，请稍后重试。",
+    "en": "Concurrent task limit reached; timed out waiting for a free run slot. Please try again later."
+  },
+  "chat.stream_paused_note": {
+    "zh": "任务仍在运行，过程消息已停止更新；完成后会单独发送最终答案。",
+    "en": "Task still running; process updates have stopped. The final answer will be sent separately when done."
+  },
+  "chat.config_admin_only": {
+    "zh": "只有管理员可以修改配置。",
+    "en": "Only administrators can change the configuration."
+  },
+  "chat.stop_scope_admin_only": {
+    "zh": "指定 scope 停止任务仅管理员可用。",
+    "en": "Stopping a task for an explicit scope is admin-only."
+  },
+  "chat.action.expired": {
+    "zh": "操作已失效，请重新发起。",
+    "en": "This action has expired; please start again."
+  },
+  "chat.task.stopped": {
+    "zh": "已停止当前任务。",
+    "en": "Stopped the current task."
+  },
+  "chat.task.none_running": {
+    "zh": "当前没有正在运行的任务。",
+    "en": "There is no running task."
+  },
+  "chat.stop.requested": {
+    "zh": "已请求停止 `{target}`。",
+    "en": "Requested stop for `{target}`."
+  },
+  "chat.stop.not_found": {
+    "zh": "未找到正在运行的任务：`{target}`。",
+    "en": "No running task found: `{target}`."
+  },
+  "chat.pwd.current": {
+    "zh": "当前 cwd：{cwd}",
+    "en": "Current cwd: {cwd}"
+  },
+  "chat.status.not_probed": {
+    "zh": "未探测",
+    "en": "Not probed"
+  },
+  "chat.common.not_configured": {
+    "zh": "(未配置)",
+    "en": "(not configured)"
+  },
+  "chat.common.none": {
+    "zh": "(无)",
+    "en": "(none)"
+  },
+  "chat.common.use_default": {
+    "zh": "跟随默认",
+    "en": "Use default"
+  },
+  "chat.common.not_set": {
+    "zh": "(未设置)",
+    "en": "(not set)"
+  },
+  "chat.common.default": {
+    "zh": "(default)",
+    "en": "(default)"
+  },
+  "chat.status.resumable": {
+    "zh": "可恢复（{short}…）",
+    "en": "Resumable ({short}…)"
+  },
+  "chat.status.not_resumable": {
+    "zh": "不可恢复（当前 cwd/agent 下没有会话）",
+    "en": "Not resumable (no session under the current cwd/agent)"
+  },
+  "chat.status.agent_binary_missing": {
+    "zh": "(missing) {reason}",
+    "en": "(missing) {reason}"
+  },
+  "chat.status.template": {
+    "zh": "当前状态\nprofile: {profile}\nagent: {agent}\nmodel: {model}\neffort: {effort}\nproject: {project}\nbot defaults: agent {default_agent} / model {default_model} / effort {default_effort}\navailable agents: {enabled_agents}\nagent binary: {agent_binary}\nagent version: {agent_version}\nruntime: {runtime}\nmodel options: {model_options}\neffort options: {effort_options}\nruntime config: {runtime_config}\nconfig options: {config_options}\napp id: {app_id}\ntenant: {tenant}\ncwd: {cwd}\nreply mode: {reply_mode}\nsession: {session}\nactive run: {active_run}\nactive scopes: {active_scopes}\n{project_context}",
+    "en": "Current status\nprofile: {profile}\nagent: {agent}\nmodel: {model}\neffort: {effort}\nproject: {project}\nbot defaults: agent {default_agent} / model {default_model} / effort {default_effort}\navailable agents: {enabled_agents}\nagent binary: {agent_binary}\nagent version: {agent_version}\nruntime: {runtime}\nmodel options: {model_options}\neffort options: {effort_options}\nruntime config: {runtime_config}\nconfig options: {config_options}\napp id: {app_id}\ntenant: {tenant}\ncwd: {cwd}\nreply mode: {reply_mode}\nsession: {session}\nactive run: {active_run}\nactive scopes: {active_scopes}\n{project_context}"
+  },
+  "chat.config.saved": {
+    "zh": "已保存 {key} = {value}（已立即生效）",
+    "en": "Saved {key} = {value} (applied immediately)"
+  },
+  "chat.config.save_failed": {
+    "zh": "保存配置失败：{error}",
+    "en": "Failed to save configuration: {error}"
+  },
+  "chat.config.template": {
+    "zh": "当前配置（profile: {profile}）\nmessageReply: {message_reply}\nshowToolCalls: {show_tool_calls}\nmaxConcurrentRuns: {max_concurrent_runs}\ndisplayLocale: {display_locale}\n\n{usage}",
+    "en": "Current configuration (profile: {profile})\nmessageReply: {message_reply}\nshowToolCalls: {show_tool_calls}\nmaxConcurrentRuns: {max_concurrent_runs}\ndisplayLocale: {display_locale}\n\n{usage}"
+  },
+  "chat.profile.not_found_in_path": {
+    "zh": "{path} 中没有 profile {profile_name}",
+    "en": "{path} has no profile {profile_name}"
+  },
+  "chat.profile.not_found": {
+    "zh": "配置中没有 profile {profile_name}",
+    "en": "Configuration has no profile {profile_name}"
+  },
+  "chat.path.home_unavailable": {
+    "zh": "无法定位用户主目录，请使用绝对路径。",
+    "en": "Cannot determine the home directory; use an absolute path."
+  },
+  "chat.path.absolute_or_tilde": {
+    "zh": "请使用绝对路径，或 `~/xxx` 表示 home 下的子路径：`{input}`",
+    "en": "Use an absolute path, or `~/...` for a path under your home directory: `{input}`"
+  },
+  "chat.path.cd_usage": {
+    "zh": "用法：`/cd <绝对路径>` 或 `/cd ~/子路径`",
+    "en": "Usage: `/cd <absolute path>` or `/cd ~/subpath`"
+  },
+  "chat.path.cwd_missing": {
+    "zh": "工作目录不存在或不可访问：`{path}`",
+    "en": "Working directory does not exist or is inaccessible: `{path}`"
+  },
+  "chat.path.not_directory": {
+    "zh": "路径不是目录：`{path}`",
+    "en": "Path is not a directory: `{path}`"
+  },
+  "chat.queue.restored": {
+    "zh": "已恢复 {count} 条重启前排队的消息，正在继续处理。",
+    "en": "Restored {count} queued message(s) from before restart; continuing."
+  },
+  "chat.permission.initiator_only": {
+    "zh": "只有发起本次任务的人可以处理授权。",
+    "en": "Only the task initiator can handle this permission request."
+  },
+  "chat.permission.expired": {
+    "zh": "该授权请求已失效。",
+    "en": "This permission request has expired."
+  },
+  "chat.permission.kind_mismatch": {
+    "zh": "操作类型不匹配。",
+    "en": "Interaction type mismatch."
+  },
+  "chat.permission.handled": {
+    "zh": "该授权请求已失效或已处理。",
+    "en": "This permission request has expired or was already handled."
+  },
+  "chat.permission.choice_received": {
+    "zh": "已收到你的选择。",
+    "en": "Your choice has been received."
+  },
+  "chat.question.initiator_only": {
+    "zh": "只有发起本次任务的人可以回答。",
+    "en": "Only the task initiator can answer this question."
+  },
+  "chat.question.expired": {
+    "zh": "该问题已失效。",
+    "en": "This question has expired."
+  },
+  "chat.question.submitted": {
+    "zh": "已提交。",
+    "en": "Submitted."
+  },
+  "chat.question.choice_recorded": {
+    "zh": "已记录选择。",
+    "en": "Choice recorded."
+  },
+  "execution.card.status_waiting": {
+    "zh": "等待交互",
+    "en": "Waiting for interaction"
+  },
+  "execution.card.status_idle": {
+    "zh": "空闲",
+    "en": "Idle"
+  },
+  "execution.card.paused_summary": {
+    "zh": "已暂停更新",
+    "en": "Updates paused"
+  },
+  "execution.render.no_output": {
+    "zh": "（没有输出）",
+    "en": "(no output)"
+  },
+  "execution.permission.deny_label": {
+    "zh": "拒绝",
+    "en": "Deny"
+  },
+  "execution.permission.selected": {
+    "zh": "已选择：{label}",
+    "en": "Selected: {label}"
+  },
+  "execution.permission.resource": {
+    "zh": "资源: {resource}",
+    "en": "Resource: {resource}"
+  },
+  "execution.question.timed_out": {
+    "zh": "超时/中断",
+    "en": "Timed out/interrupted"
+  },
+  "execution.question.answered": {
+    "zh": "已回答",
+    "en": "Answered"
+  },
+  "execution.question.answer_separator": {
+    "zh": "、",
+    "en": ", "
+  },
+  "execution.notice.resume_unsupported": {
+    "zh": "{agent} 不支持恢复旧会话，已开始新会话",
+    "en": "{agent} does not support resuming old sessions; a new session was started"
+  },
+  "execution.notice.interrupted": {
+    "zh": "已被中断",
+    "en": "Interrupted"
+  },
+  "execution.notice.idle_timeout": {
+    "zh": "{minutes} 分钟无响应，已自动终止",
+    "en": "{minutes} minutes without response; automatically stopped"
+  },
+  "execution.notice.run_timeout": {
+    "zh": "运行超时（30 分钟），已终止。",
+    "en": "Run timed out after 30 minutes and was stopped."
+  },
+  "execution.notice.start_failed": {
+    "zh": "{agent} 启动失败：{error}",
+    "en": "{agent} failed to start: {error}"
+  },
+  "execution.cot.degraded_notice": {
+    "zh": "COT 过程消息更新失败，已停止展示过程；最终答案仍会继续发送。",
+    "en": "COT process updates failed; process display stopped. The final answer will still be sent."
+  },
+  "execution.cot.understand_step": {
+    "zh": "理解用户问题",
+    "en": "Understand the user request"
+  },
+  "execution.cot.final_step": {
+    "zh": "输出过程",
+    "en": "Output process"
+  },
+  "execution.cot.tool_fallback_result": {
+    "zh": "工具调用已完成",
+    "en": "Tool call completed"
+  },
+  "execution.cot.run_failed": {
+    "zh": "运行失败",
+    "en": "Run failed"
+  },
+  "presentation.text.tool_calls": {
+    "zh": "工具调用",
+    "en": "Tool calls"
+  },
+  "presentation.text.truncation_suffix": {
+    "zh": "\n\n…（内容过长已截断）",
+    "en": "\n\n… (content truncated due to length)"
+  },
+  "presentation.text.plain_reasoning": {
+    "zh": "{label}：\n{reasoning}",
+    "en": "{label}:\n{reasoning}"
+  },
+  "presentation.status.running": {
+    "zh": "正在生成…",
+    "en": "Generating…"
+  },
+  "presentation.status.waiting_interaction": {
+    "zh": "等待用户处理交互…",
+    "en": "Waiting for user interaction…"
+  },
+  "permissions.allow_always_scope_note": {
+    "zh": "仅对当前 Provider / 会话 / 资源生效，不等同于全局永久授权",
+    "en": "Applies only to the current Provider / session / resource; it is not a global permanent grant"
+  },
+  "settings.label.model": {
+    "zh": "模型",
+    "en": "Model"
+  },
+  "settings.label.effort": {
+    "zh": "思考强度",
+    "en": "Effort"
+  },
+  "settings.notice.scope_option_unavailable": {
+    "zh": "会话选择的{label} `{value}` 对 {agent} 不可用，已忽略。",
+    "en": "Session-selected {label} `{value}` is unavailable for {agent}; ignored."
+  },
+  "settings.notice.agent_disabled": {
+    "zh": "会话选择的 agent {selected} 已禁用，已回落默认 {fallback}。",
+    "en": "The agent selected for this session {selected} is disabled; falling back to default {fallback}."
+  },
+  "settings.notice.scope_cwd_invalid": {
+    "zh": "会话工作目录无效：`{raw}`，已回落默认。",
+    "en": "Invalid session working directory: `{raw}`; falling back to default."
+  },
+  "settings.notice.project_path_invalid": {
+    "zh": "项目 `{name}` 的路径无效，已回落默认。",
+    "en": "Project `{name}` path is invalid; falling back to default."
+  },
+  "settings.notice.project_missing": {
+    "zh": "项目 `{name}` 不存在，已忽略该设置。",
+    "en": "Project `{name}` does not exist; ignoring this setting."
+  },
+  "settings.notice.legacy_cwd_invalid": {
+    "zh": "旧工作目录无效：`{raw}`，已回落默认。",
+    "en": "Invalid legacy working directory: `{raw}`; falling back to default."
+  },
+  "settings.notice.default_project_path_invalid": {
+    "zh": "默认项目 `{default_project}` 的路径无效，已回落默认工作目录。",
+    "en": "Default project `{default_project}` path is invalid; falling back to the default working directory."
+  },
+  "settings.notice.default_project_missing": {
+    "zh": "默认项目 `{default_project}` 未找到，已回落默认工作目录。",
+    "en": "Default project `{default_project}` was not found; falling back to the default working directory."
+  },
+  "settings.notice.default_cwd_invalid": {
+    "zh": "默认工作目录无效：`{raw}`，已回落。",
+    "en": "Invalid default working directory: `{raw}`; falling back."
+  }
+}

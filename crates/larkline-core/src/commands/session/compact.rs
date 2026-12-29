@@ -7,18 +7,15 @@ pub(crate) async fn handle_compact(
     args: &str,
 ) -> CommandOutcome {
     let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     if bridge.is_scope_active(&scope) {
-        return CommandOutcome::reply(
-            "当前有任务运行，请先 `/stop` 或等待完成后执行 `/compact`。".to_string(),
-        );
+        return CommandOutcome::reply(locale.t("commands.session.compact.active_task", &[]));
     }
     let effective = bridge.resolve_effective_settings(&scope, false).await;
     let cwd_text = effective.cwd.to_string_lossy().to_string();
     let Some(session_id) = latest_session_id(bridge, &scope, effective.agent, &cwd_text).await
     else {
-        return CommandOutcome::reply(
-            "当前会话还没有可压缩的 provider session；请先发送一条消息。".to_string(),
-        );
+        return CommandOutcome::reply(locale.t("commands.session.compact.no_session", &[]));
     };
     let instructions = (!args.trim().is_empty()).then(|| args.trim().to_string());
     match bridge
@@ -32,19 +29,44 @@ pub(crate) async fn handle_compact(
         )
         .await
     {
-        Ok(outcome) => CommandOutcome::reply(format!(
-            "✅ {}\n继续在当前会话发送消息即可。",
-            outcome.message
-        )),
+        Ok(outcome) => {
+            let before = outcome
+                .metadata
+                .get("tokens_before")
+                .and_then(serde_json::Value::as_u64);
+            let after = outcome
+                .metadata
+                .get("estimated_tokens_after")
+                .and_then(serde_json::Value::as_u64);
+            let message = match (before, after) {
+                (Some(before), Some(after)) => larkline_i18n::tr!(
+                    locale,
+                    "commands.session.compact.completed_tokens",
+                    before = before,
+                    after = after
+                ),
+                _ => locale.t("commands.session.compact.completed_simple", &[]),
+            };
+            CommandOutcome::reply(larkline_i18n::tr!(
+                locale,
+                "commands.session.compact.completed",
+                message = message
+            ))
+        }
         Err(error)
             if error.kind == Some(larkline_kernel::domain::AgentErrorKind::Unsupported)
                 || error.message.to_ascii_lowercase().contains("unsupported") =>
         {
-            CommandOutcome::reply(format!(
-                "⚠️ {} 当前 transport 不支持 bridge 侧 `/compact`。\n可改用 `/clear` 开始新上下文；当前会话设置和目录会保留。",
-                effective.agent.display_name()
+            CommandOutcome::reply(larkline_i18n::tr!(
+                locale,
+                "commands.session.compact.unsupported",
+                agent = effective.agent.display_name()
             ))
         }
-        Err(error) => CommandOutcome::reply(format!("压缩失败：{}", error.message)),
+        Err(error) => CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.session.compact.failed",
+            message = error.message
+        )),
     }
 }

@@ -5,8 +5,9 @@ pub(crate) async fn handle_fork(
     message: &InboundMessage,
 ) -> CommandOutcome {
     let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     if bridge.is_scope_active(&scope) {
-        return CommandOutcome::reply("当前有任务运行，请先 `/stop` 或等待完成后再 `/fork`。");
+        return CommandOutcome::reply(locale.t("commands.session.fork.active_task", &[]));
     }
     let effective = bridge.resolve_effective_settings(&scope, false).await;
     let cwd_text = effective.cwd.to_string_lossy().to_string();
@@ -22,7 +23,7 @@ pub(crate) async fn handle_fork(
                 .map(str::to_string)
         })
     else {
-        return CommandOutcome::reply("当前会话还没有 native session，无法 fork。");
+        return CommandOutcome::reply(locale.t("commands.session.fork.no_session", &[]));
     };
     match bridge
         .agent_registry()
@@ -37,18 +38,25 @@ pub(crate) async fn handle_fork(
     {
         Ok(outcome) => {
             let Some(new_session_id) = outcome.native_session_id.as_deref() else {
-                return CommandOutcome::reply("provider 返回了 fork 结果，但没有新的 session id。");
+                return CommandOutcome::reply(
+                    locale.t("commands.session.fork.no_new_session", &[]),
+                );
             };
             if let Err(error) = bridge.reset_scope_session(&scope).await {
-                return CommandOutcome::reply(format!("fork 已创建，但切换会话失败：{error}"));
+                return CommandOutcome::reply(larkline_i18n::tr!(
+                    locale,
+                    "commands.session.fork.switch_failed",
+                    error = error
+                ));
             }
             bridge
                 .save_scope_session_for_host(&scope, effective.agent, new_session_id, &cwd_text)
                 .await;
             CommandOutcome::applied(
-                format!(
-                    "✓ 已 fork 会话并切换当前 scope 到新分支：`{}`\n原会话仍保留在 provider 历史中。",
-                    new_session_id
+                larkline_i18n::tr!(
+                    locale,
+                    "commands.session.fork.forked",
+                    session_id = new_session_id
                 ),
                 CommandEffect::SessionForked {
                     scope,
@@ -57,11 +65,16 @@ pub(crate) async fn handle_fork(
             )
         }
         Err(error) if error.kind == Some(larkline_kernel::domain::AgentErrorKind::Unsupported) => {
-            CommandOutcome::reply(format!(
-                "⚠️ {} 当前 transport 不支持 bridge 侧 `/fork`；不会改动当前会话。",
-                effective.agent.display_name()
+            CommandOutcome::reply(larkline_i18n::tr!(
+                locale,
+                "commands.session.fork.unsupported",
+                agent = effective.agent.display_name()
             ))
         }
-        Err(error) => CommandOutcome::reply(format!("fork 失败：{}", error.message)),
+        Err(error) => CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.session.fork.failed",
+            message = error.message
+        )),
     }
 }

@@ -1,5 +1,15 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) struct WizardActionContext<'a> {
+    pub request_id: &'a str,
+    pub operator: &'a str,
+    pub scope: &'a str,
+    pub snapshot: &'a PendingWizard,
+    pub card_context: Option<&'a CardActionContext>,
+    pub locale: larkline_i18n::Localizer,
+}
+
 impl CoreRuntime {
     pub(super) fn wizard_button(
         &self,
@@ -21,6 +31,7 @@ impl CoreRuntime {
         &self,
         wizard: &PendingWizard,
         error: Option<&str>,
+        locale: larkline_i18n::Localizer,
     ) -> Result<RenderedCard, String> {
         let project_entries = self.projects_store().list().await.unwrap_or_default();
         let project_buttons: Vec<NewSessionCardButton> = project_entries
@@ -47,7 +58,7 @@ impl CoreRuntime {
         for kind in kinds {
             let caps = self
                 .agent_registry()
-                .capabilities(kind, cwd_path.as_deref())
+                .capabilities(kind, cwd_path.as_deref(), locale)
                 .await;
             let available = caps.available;
             let note = if available {
@@ -57,7 +68,9 @@ impl CoreRuntime {
                     caps.unavailable_reason
                         .clone()
                         .filter(|reason| !reason.trim().is_empty())
-                        .unwrap_or_else(|| "当前不可用".to_string()),
+                        .unwrap_or_else(|| {
+                            locale.t("commands.session.new.currently_unavailable", &[])
+                        }),
                 )
             };
             let action = WizardAction::SelectAgent {
@@ -76,11 +89,11 @@ impl CoreRuntime {
         let project_label = wizard
             .selected_project
             .clone()
-            .unwrap_or_else(|| "新会话".to_string());
+            .unwrap_or_else(|| locale.t("commands.session.new.default_group_name", &[]));
         let current_group = wizard
             .group_name
             .clone()
-            .unwrap_or_else(|| default_group_name(&project_label, wizard.selected_agent));
+            .unwrap_or_else(|| default_group_name(&project_label, wizard.selected_agent, locale));
         let next_action = WizardAction::Next {
             request_id: wizard.request_id.clone(),
         }
@@ -91,7 +104,6 @@ impl CoreRuntime {
         }
         .encode();
         let cancel_token = self.callback_tokens().sign(&wizard.scope, &cancel_action);
-        let locale = self.localizer_for_scope(&wizard.scope).await;
         Ok(self
             .cards
             .new_session_step1_card(&NewSessionStep1CardInput {
@@ -117,18 +129,19 @@ impl CoreRuntime {
         &self,
         wizard: &PendingWizard,
         error: Option<&str>,
+        locale: larkline_i18n::Localizer,
     ) -> Result<RenderedCard, String> {
         let cwd_path = wizard.selected_cwd.as_deref().map(PathBuf::from);
         let caps = self
             .agent_registry()
-            .capabilities(wizard.selected_agent, cwd_path.as_deref())
+            .capabilities(wizard.selected_agent, cwd_path.as_deref(), locale)
             .await;
         let mut model_options = caps.models.clone();
         if model_options.is_empty() {
-            model_options.push(default_option());
+            model_options.push(default_option(locale));
         }
         if !model_options.iter().any(|option| option.is_default) {
-            model_options.insert(0, default_option());
+            model_options.insert(0, default_option(locale));
         }
         let model_buttons: Vec<NewSessionCardButton> = model_options
             .iter()
@@ -153,7 +166,7 @@ impl CoreRuntime {
             .collect();
         let mut effort_options = caps.efforts.clone();
         if !effort_options.is_empty() && !effort_options.iter().any(|option| option.is_default) {
-            effort_options.insert(0, default_option());
+            effort_options.insert(0, default_option(locale));
         }
         let effort_buttons: Vec<NewSessionCardButton> =
             if effort_options.is_empty() || effort_options.iter().all(|option| option.is_default) {
@@ -181,21 +194,28 @@ impl CoreRuntime {
                     })
                     .collect()
             };
-        let project_label = wizard.selected_project.as_deref().unwrap_or("未选择");
-        let cwd_text = wizard.selected_cwd.as_deref().unwrap_or("未选择");
+        let not_selected = locale.t("commands.session.new.not_selected", &[]);
+        let project_label = wizard.selected_project.as_deref().unwrap_or(&not_selected);
+        let cwd_text = wizard.selected_cwd.as_deref().unwrap_or(&not_selected);
         let group_name = wizard
             .group_name
             .clone()
-            .unwrap_or_else(|| default_group_name(project_label, wizard.selected_agent));
-        let model_label = option_label(&model_options, wizard.selected_model.as_deref());
+            .unwrap_or_else(|| default_group_name(project_label, wizard.selected_agent, locale));
+        let model_label = option_label(&model_options, wizard.selected_model.as_deref(), locale);
         let effort_label = if effort_options.is_empty() {
-            "跟随默认".to_string()
+            locale.t("commands.session.follow_default", &[])
         } else {
-            option_label(&effort_options, wizard.selected_effort.as_deref())
+            option_label(&effort_options, wizard.selected_effort.as_deref(), locale)
         };
-        let summary = format!(
-            "**摘要**\n- 群名：{group_name}\n- 项目：{project_label}\n- 工作目录：`{cwd_text}`\n- Agent：{}\n- 模型：{model_label}\n- 思考强度：{effort_label}",
-            wizard.selected_agent.display_name()
+        let summary = larkline_i18n::tr!(
+            locale,
+            "commands.session.new.summary",
+            group_name = group_name,
+            project_label = project_label,
+            cwd_text = cwd_text,
+            agent = wizard.selected_agent.display_name(),
+            model_label = model_label,
+            effort_label = effort_label
         );
         let confirm_action = WizardAction::Confirm {
             request_id: wizard.request_id.clone(),
@@ -212,7 +232,6 @@ impl CoreRuntime {
         }
         .encode();
         let cancel_token = self.callback_tokens().sign(&wizard.scope, &cancel_action);
-        let locale = self.localizer_for_scope(&wizard.scope).await;
         Ok(self
             .cards
             .new_session_step2_card(&NewSessionStep2CardInput {
@@ -237,8 +256,8 @@ impl CoreRuntime {
         &self,
         wizard: &PendingWizard,
         error: &str,
+        locale: larkline_i18n::Localizer,
     ) -> RenderedCard {
-        let locale = self.localizer_for_scope(&wizard.scope).await;
         let retry_action = WizardAction::Retry {
             request_id: wizard.request_id.clone(),
         }
@@ -274,22 +293,24 @@ impl CoreRuntime {
         &self,
         created: &NewSessionCreated,
         error: &str,
+        locale: larkline_i18n::Localizer,
     ) -> RenderedCard {
-        let locale = self.localizer_for_scope(&created.chat_id).await;
         let cwd_text = created.cwd.to_string_lossy().to_string();
+        let follow_default = locale.t("commands.session.follow_default", &[]);
+        let chat_id = if created.chat_id.trim().is_empty() {
+            locale.t("commands.session.new.unknown", &[])
+        } else {
+            created.chat_id.clone()
+        };
         let summary = NewSessionSummaryCardInput {
             locale,
             group_name: &created.group_name,
-            chat_id: if created.chat_id.trim().is_empty() {
-                "未知"
-            } else {
-                created.chat_id.as_str()
-            },
+            chat_id: &chat_id,
             project: &created.project_label,
             cwd: &cwd_text,
             agent: created.agent.display_name(),
-            model: created.model.as_deref().unwrap_or("跟随默认"),
-            effort: created.effort.as_deref().unwrap_or("跟随默认"),
+            model: created.model.as_deref().unwrap_or(&follow_default),
+            effort: created.effort.as_deref().unwrap_or(&follow_default),
         };
         self.cards.new_session_committed_error_card(&summary, error)
     }
@@ -297,9 +318,10 @@ impl CoreRuntime {
     pub(super) async fn render_wizard_created_card(
         &self,
         created: &NewSessionCreated,
+        locale: larkline_i18n::Localizer,
     ) -> RenderedCard {
-        let locale = self.localizer_for_scope(&created.chat_id).await;
         let cwd_text = created.cwd.to_string_lossy().to_string();
+        let follow_default = locale.t("commands.session.follow_default", &[]);
         let summary = NewSessionSummaryCardInput {
             locale,
             group_name: &created.group_name,
@@ -307,8 +329,8 @@ impl CoreRuntime {
             project: &created.project_label,
             cwd: &cwd_text,
             agent: created.agent.display_name(),
-            model: created.model.as_deref().unwrap_or("跟随默认"),
-            effort: created.effort.as_deref().unwrap_or("跟随默认"),
+            model: created.model.as_deref().unwrap_or(&follow_default),
+            effort: created.effort.as_deref().unwrap_or(&follow_default),
         };
         self.cards.new_session_created_card(&summary)
     }
@@ -356,8 +378,12 @@ impl CoreRuntime {
         wizard: &PendingWizard,
         card_context: Option<&CardActionContext>,
         error: &str,
+        locale: larkline_i18n::Localizer,
     ) {
-        if let Ok(card) = self.render_wizard_step1_card(wizard, Some(error)).await {
+        if let Ok(card) = self
+            .render_wizard_step1_card(wizard, Some(error), locale)
+            .await
+        {
             self.update_wizard_card(wizard, card_context, card).await;
         }
     }
@@ -367,8 +393,12 @@ impl CoreRuntime {
         wizard: &PendingWizard,
         card_context: Option<&CardActionContext>,
         error: &str,
+        locale: larkline_i18n::Localizer,
     ) {
-        if let Ok(card) = self.render_wizard_step2_card(wizard, Some(error)).await {
+        if let Ok(card) = self
+            .render_wizard_step2_card(wizard, Some(error), locale)
+            .await
+        {
             self.update_wizard_card(wizard, card_context, card).await;
         }
     }
@@ -378,15 +408,13 @@ impl CoreRuntime {
         wizard: &PendingWizard,
         card_context: Option<&CardActionContext>,
         error: String,
+        locale: larkline_i18n::Localizer,
     ) {
         let updated = self
             .new_session_broker()
             .mark_failed(&wizard.request_id, error.clone())
             .unwrap_or_else(|| wizard.clone());
-        let text = self
-            .localizer_for_scope(&updated.scope)
-            .await
-            .text(&format!("❌ 创建会话失败：{error}"));
+        let text = larkline_i18n::tr!(locale, "commands.session.new.failed_reply", error = error);
         if let Err(send_error) = reply::send_text(
             &*self.transport,
             &updated.scope,
@@ -401,21 +429,27 @@ impl CoreRuntime {
                 "cannot send new-session failure reply"
             );
         }
-        let card = self.render_wizard_error_card(&updated, &error).await;
+        let card = self
+            .render_wizard_error_card(&updated, &error, locale)
+            .await;
         self.update_wizard_card(&updated, card_context, card).await;
     }
 
     pub(super) async fn handle_wizard_next(
         &self,
-        request_id: &str,
-        operator: &str,
-        scope: &str,
-        snapshot: &PendingWizard,
+        context: &WizardActionContext<'_>,
         form_value: Option<&Value>,
-        card_context: Option<&CardActionContext>,
     ) -> Option<String> {
+        let WizardActionContext {
+            request_id,
+            operator,
+            scope,
+            snapshot,
+            card_context,
+            locale,
+        } = *context;
         if snapshot.step != WizardStep::Step1 {
-            return Some("操作已失效，请重新发起。".to_string());
+            return Some(locale.t("commands.session.new.action_invalid", &[]));
         }
         let form = form_value.and_then(Value::as_object);
         let group_input = form
@@ -437,10 +471,11 @@ impl CoreRuntime {
             .filter(|value| !value.is_empty())
             .map(str::to_string);
         let new_group_name = match group_input.as_deref() {
-            Some(name) => match validate_group_name(name) {
+            Some(name) => match validate_group_name(name, locale) {
                 Ok(name) => Some(name),
                 Err(error) => {
-                    self.show_step1_error(snapshot, card_context, &error).await;
+                    self.show_step1_error(snapshot, card_context, &error, locale)
+                        .await;
                     return Some(error);
                 }
             },
@@ -449,20 +484,22 @@ impl CoreRuntime {
         let resolved_project = match project_input.as_deref() {
             Some(project) => {
                 match self
-                    .resolve_project_input(project, save_project_input.as_deref())
+                    .resolve_project_input(locale, project, save_project_input.as_deref())
                     .await
                 {
                     Ok(project) => project,
                     Err(error) => {
-                        self.show_step1_error(snapshot, card_context, &error).await;
+                        self.show_step1_error(snapshot, card_context, &error, locale)
+                            .await;
                         return Some(error);
                     }
                 }
             }
-            None => match self.resolve_pending_project(snapshot).await {
+            None => match self.resolve_pending_project(locale, snapshot).await {
                 Ok(project) => project,
                 Err(error) => {
-                    self.show_step1_error(snapshot, card_context, &error).await;
+                    self.show_step1_error(snapshot, card_context, &error, locale)
+                        .await;
                     return Some(error);
                 }
             },
@@ -472,16 +509,22 @@ impl CoreRuntime {
             .capabilities(
                 snapshot.selected_agent,
                 Some(resolved_project.canonical.as_path()),
+                locale,
             )
             .await;
         if !caps.available {
             let error = validate_selection(&caps, None, None)
                 .err()
-                .map(|error| error.to_string())
+                .map(|error| error.localized(locale))
                 .unwrap_or_else(|| {
-                    format!("{} 当前不可用", snapshot.selected_agent.display_name())
+                    larkline_i18n::tr!(
+                        locale,
+                        "commands.session.new.agent_unavailable",
+                        agent = snapshot.selected_agent.display_name()
+                    )
                 });
-            self.show_step1_error(snapshot, card_context, &error).await;
+            self.show_step1_error(snapshot, card_context, &error, locale)
+                .await;
             return Some(error);
         }
         let model = snapshot
@@ -514,40 +557,50 @@ impl CoreRuntime {
             },
         ) {
             Ok(wizard) => wizard,
-            Err(rejection) => return Some(broker_rejection_message(rejection)),
+            Err(rejection) => return Some(broker_rejection_message(rejection, locale)),
         };
-        match self.render_wizard_step2_card(&updated, None).await {
+        match self.render_wizard_step2_card(&updated, None, locale).await {
             Ok(card) => self.update_wizard_card(&updated, card_context, card).await,
             Err(error) => {
-                self.show_step1_error(snapshot, card_context, &error).await;
+                self.show_step1_error(snapshot, card_context, &error, locale)
+                    .await;
                 return Some(error);
             }
         }
-        Some("请选择模型与思考强度。".to_string())
+        Some(locale.t("commands.session.new.select_model_effort", &[]))
     }
 
     pub(super) async fn handle_wizard_select_project(
         &self,
-        request_id: &str,
-        operator: &str,
-        scope: &str,
-        snapshot: &PendingWizard,
+        context: &WizardActionContext<'_>,
         value: &str,
-        card_context: Option<&CardActionContext>,
     ) -> Option<String> {
+        let WizardActionContext {
+            request_id,
+            operator,
+            scope,
+            snapshot,
+            card_context,
+            locale,
+        } = *context;
         if snapshot.step != WizardStep::Step1 {
-            return Some("操作已失效，请重新发起。".to_string());
+            return Some(locale.t("commands.session.new.action_invalid", &[]));
         }
-        let project = match self.resolve_project_input(value, None).await {
+        let project = match self.resolve_project_input(locale, value, None).await {
             Ok(project) => project,
             Err(error) => {
-                self.show_step1_error(snapshot, card_context, &error).await;
+                self.show_step1_error(snapshot, card_context, &error, locale)
+                    .await;
                 return Some(error);
             }
         };
         let caps = self
             .agent_registry()
-            .capabilities(snapshot.selected_agent, Some(project.canonical.as_path()))
+            .capabilities(
+                snapshot.selected_agent,
+                Some(project.canonical.as_path()),
+                locale,
+            )
             .await;
         let model = snapshot
             .selected_model
@@ -577,51 +630,64 @@ impl CoreRuntime {
             },
         ) {
             Ok(wizard) => wizard,
-            Err(rejection) => return Some(broker_rejection_message(rejection)),
+            Err(rejection) => return Some(broker_rejection_message(rejection, locale)),
         };
-        match self.render_wizard_step1_card(&updated, None).await {
+        match self.render_wizard_step1_card(&updated, None, locale).await {
             Ok(card) => self.update_wizard_card(&updated, card_context, card).await,
             Err(error) => return Some(error),
         }
-        Some(format!(
-            "已选择项目「{}」。",
-            updated.selected_project.as_deref().unwrap_or(value)
+        Some(larkline_i18n::tr!(
+            locale,
+            "commands.session.new.project_selected",
+            project = updated.selected_project.as_deref().unwrap_or(value)
         ))
     }
 
     pub(super) async fn handle_wizard_select_agent(
         &self,
-        request_id: &str,
-        operator: &str,
-        scope: &str,
-        snapshot: &PendingWizard,
+        context: &WizardActionContext<'_>,
         value: &str,
-        card_context: Option<&CardActionContext>,
     ) -> Option<String> {
+        let WizardActionContext {
+            request_id,
+            operator,
+            scope,
+            snapshot,
+            card_context,
+            locale,
+        } = *context;
         if snapshot.step != WizardStep::Step1 {
-            return Some("操作已失效，请重新发起。".to_string());
+            return Some(locale.t("commands.session.new.action_invalid", &[]));
         }
         let Some(kind) = AgentKind::ALL
             .into_iter()
             .find(|kind| agent_action_value(*kind) == value)
         else {
-            return Some("操作已失效，请重新发起。".to_string());
+            return Some(locale.t("commands.session.new.action_invalid", &[]));
         };
-        if let Err(error) = ensure_agent_enabled(&self.live_profile(), kind) {
-            self.show_step1_error(snapshot, card_context, &error).await;
+        if let Err(error) = ensure_agent_enabled(&self.live_profile(), kind, locale) {
+            self.show_step1_error(snapshot, card_context, &error, locale)
+                .await;
             return Some(error);
         }
         let cwd_path = snapshot.selected_cwd.as_deref().map(PathBuf::from);
         let caps = self
             .agent_registry()
-            .capabilities(kind, cwd_path.as_deref())
+            .capabilities(kind, cwd_path.as_deref(), locale)
             .await;
         if !caps.available {
             let error = validate_selection(&caps, None, None)
                 .err()
-                .map(|error| error.to_string())
-                .unwrap_or_else(|| format!("{} 当前不可用", kind.display_name()));
-            self.show_step1_error(snapshot, card_context, &error).await;
+                .map(|error| error.localized(locale))
+                .unwrap_or_else(|| {
+                    larkline_i18n::tr!(
+                        locale,
+                        "commands.session.new.agent_unavailable",
+                        agent = kind.display_name()
+                    )
+                });
+            self.show_step1_error(snapshot, card_context, &error, locale)
+                .await;
             return Some(error);
         }
         let model = snapshot
@@ -647,26 +713,34 @@ impl CoreRuntime {
             },
         ) {
             Ok(wizard) => wizard,
-            Err(rejection) => return Some(broker_rejection_message(rejection)),
+            Err(rejection) => return Some(broker_rejection_message(rejection, locale)),
         };
-        match self.render_wizard_step1_card(&updated, None).await {
+        match self.render_wizard_step1_card(&updated, None, locale).await {
             Ok(card) => self.update_wizard_card(&updated, card_context, card).await,
             Err(error) => return Some(error),
         }
-        Some(format!("已选择 {}。", kind.display_name()))
+        Some(larkline_i18n::tr!(
+            locale,
+            "commands.session.new.agent_selected",
+            agent = kind.display_name()
+        ))
     }
 
     pub(super) async fn handle_wizard_select_model(
         &self,
-        request_id: &str,
-        operator: &str,
-        scope: &str,
-        snapshot: &PendingWizard,
+        context: &WizardActionContext<'_>,
         value: &str,
-        card_context: Option<&CardActionContext>,
     ) -> Option<String> {
+        let WizardActionContext {
+            request_id,
+            operator,
+            scope,
+            snapshot,
+            card_context,
+            locale,
+        } = *context;
         if snapshot.step != WizardStep::Step2 {
-            return Some("操作已失效，请重新发起。".to_string());
+            return Some(locale.t("commands.session.new.action_invalid", &[]));
         }
         let selected = if value == DEFAULT_OPTION_ACTION_VALUE {
             None
@@ -676,26 +750,34 @@ impl CoreRuntime {
         let cwd_path = snapshot.selected_cwd.as_deref().map(PathBuf::from);
         let caps = self
             .agent_registry()
-            .capabilities(snapshot.selected_agent, cwd_path.as_deref())
+            .capabilities(snapshot.selected_agent, cwd_path.as_deref(), locale)
             .await;
         if !caps.available {
             let error = validate_selection(&caps, None, None)
                 .err()
-                .map(|error| error.to_string())
+                .map(|error| error.localized(locale))
                 .unwrap_or_else(|| {
-                    format!("{} 当前不可用", snapshot.selected_agent.display_name())
+                    larkline_i18n::tr!(
+                        locale,
+                        "commands.session.new.agent_unavailable",
+                        agent = snapshot.selected_agent.display_name()
+                    )
                 });
-            self.show_step2_error(snapshot, card_context, &error).await;
+            self.show_step2_error(snapshot, card_context, &error, locale)
+                .await;
             return Some(error);
         }
         if let Some(model) = selected.as_deref()
             && !caps.has_model(model)
         {
-            let error = format!(
-                "{} 不支持模型 `{model}`。",
-                snapshot.selected_agent.display_name()
+            let error = larkline_i18n::tr!(
+                locale,
+                "commands.session.new.model_unsupported",
+                agent = snapshot.selected_agent.display_name(),
+                model = model
             );
-            self.show_step2_error(snapshot, card_context, &error).await;
+            self.show_step2_error(snapshot, card_context, &error, locale)
+                .await;
             return Some(error);
         }
         let updated = match self.new_session_broker().update_editable(
@@ -711,26 +793,30 @@ impl CoreRuntime {
             },
         ) {
             Ok(wizard) => wizard,
-            Err(rejection) => return Some(broker_rejection_message(rejection)),
+            Err(rejection) => return Some(broker_rejection_message(rejection, locale)),
         };
-        match self.render_wizard_step2_card(&updated, None).await {
+        match self.render_wizard_step2_card(&updated, None, locale).await {
             Ok(card) => self.update_wizard_card(&updated, card_context, card).await,
             Err(error) => return Some(error),
         }
-        Some("已选择模型。".to_string())
+        Some(locale.t("commands.session.new.model_selected", &[]))
     }
 
     pub(super) async fn handle_wizard_select_effort(
         &self,
-        request_id: &str,
-        operator: &str,
-        scope: &str,
-        snapshot: &PendingWizard,
+        context: &WizardActionContext<'_>,
         value: &str,
-        card_context: Option<&CardActionContext>,
     ) -> Option<String> {
+        let WizardActionContext {
+            request_id,
+            operator,
+            scope,
+            snapshot,
+            card_context,
+            locale,
+        } = *context;
         if snapshot.step != WizardStep::Step2 {
-            return Some("操作已失效，请重新发起。".to_string());
+            return Some(locale.t("commands.session.new.action_invalid", &[]));
         }
         let selected = if value == DEFAULT_OPTION_ACTION_VALUE {
             None
@@ -740,26 +826,34 @@ impl CoreRuntime {
         let cwd_path = snapshot.selected_cwd.as_deref().map(PathBuf::from);
         let caps = self
             .agent_registry()
-            .capabilities(snapshot.selected_agent, cwd_path.as_deref())
+            .capabilities(snapshot.selected_agent, cwd_path.as_deref(), locale)
             .await;
         if !caps.available {
             let error = validate_selection(&caps, None, None)
                 .err()
-                .map(|error| error.to_string())
+                .map(|error| error.localized(locale))
                 .unwrap_or_else(|| {
-                    format!("{} 当前不可用", snapshot.selected_agent.display_name())
+                    larkline_i18n::tr!(
+                        locale,
+                        "commands.session.new.agent_unavailable",
+                        agent = snapshot.selected_agent.display_name()
+                    )
                 });
-            self.show_step2_error(snapshot, card_context, &error).await;
+            self.show_step2_error(snapshot, card_context, &error, locale)
+                .await;
             return Some(error);
         }
         if let Some(effort) = selected.as_deref()
             && !caps.has_effort(effort)
         {
-            let error = format!(
-                "{} 不支持思考强度 `{effort}`。",
-                snapshot.selected_agent.display_name()
+            let error = larkline_i18n::tr!(
+                locale,
+                "commands.session.new.effort_unsupported",
+                agent = snapshot.selected_agent.display_name(),
+                effort = effort
             );
-            self.show_step2_error(snapshot, card_context, &error).await;
+            self.show_step2_error(snapshot, card_context, &error, locale)
+                .await;
             return Some(error);
         }
         let updated = match self.new_session_broker().update_editable(
@@ -775,23 +869,27 @@ impl CoreRuntime {
             },
         ) {
             Ok(wizard) => wizard,
-            Err(rejection) => return Some(broker_rejection_message(rejection)),
+            Err(rejection) => return Some(broker_rejection_message(rejection, locale)),
         };
-        match self.render_wizard_step2_card(&updated, None).await {
+        match self.render_wizard_step2_card(&updated, None, locale).await {
             Ok(card) => self.update_wizard_card(&updated, card_context, card).await,
             Err(error) => return Some(error),
         }
-        Some("已选择思考强度。".to_string())
+        Some(locale.t("commands.session.new.effort_selected", &[]))
     }
 
     pub(super) async fn handle_wizard_back(
         &self,
-        request_id: &str,
-        operator: &str,
-        scope: &str,
-        snapshot: &PendingWizard,
-        card_context: Option<&CardActionContext>,
+        context: &WizardActionContext<'_>,
     ) -> Option<String> {
+        let WizardActionContext {
+            request_id,
+            operator,
+            scope,
+            snapshot,
+            card_context,
+            locale,
+        } = *context;
         let updated = match self.new_session_broker().update_editable(
             request_id,
             operator,
@@ -805,38 +903,42 @@ impl CoreRuntime {
             },
         ) {
             Ok(wizard) => wizard,
-            Err(rejection) => return Some(broker_rejection_message(rejection)),
+            Err(rejection) => return Some(broker_rejection_message(rejection, locale)),
         };
-        match self.render_wizard_step1_card(&updated, None).await {
+        match self.render_wizard_step1_card(&updated, None, locale).await {
             Ok(card) => self.update_wizard_card(&updated, card_context, card).await,
             Err(error) => return Some(error),
         }
-        Some("已返回上一步。".to_string())
+        Some(locale.t("commands.session.new.back_done", &[]))
     }
 
     pub(super) async fn handle_wizard_cancel(
         &self,
-        request_id: &str,
-        operator: &str,
-        scope: &str,
-        snapshot: &PendingWizard,
-        card_context: Option<&CardActionContext>,
+        context: &WizardActionContext<'_>,
     ) -> Option<String> {
+        let WizardActionContext {
+            request_id,
+            operator,
+            scope,
+            snapshot,
+            card_context,
+            locale,
+        } = *context;
         match self
             .new_session_broker()
             .cancel(request_id, operator, scope, &snapshot.chat_id)
         {
             Ok(removed) => {
-                let locale = self.localizer_for_scope(&removed.scope).await;
-                let card = self
-                    .cards
-                    .new_session_cancelled_card(locale, "未创建任何会话，也未写入设置。");
+                let detail = locale.t("commands.session.new.cancelled_detail", &[]);
+                let card = self.cards.new_session_cancelled_card(locale, &detail);
                 self.update_wizard_card(&removed, card_context, card).await;
-                Some("已取消创建会话。".to_string())
+                Some(locale.t("commands.session.new.cancelled", &[]))
             }
-            Err(BrokerRejection::Creating) => Some("正在创建会话，请稍候。".to_string()),
-            Err(BrokerRejection::Done) => Some("会话已创建，无法取消。".to_string()),
-            Err(rejection) => Some(broker_rejection_message(rejection)),
+            Err(BrokerRejection::Creating) => Some(locale.t("commands.session.new.creating", &[])),
+            Err(BrokerRejection::Done) => {
+                Some(locale.t("commands.session.new.created_cannot_cancel", &[]))
+            }
+            Err(rejection) => Some(broker_rejection_message(rejection, locale)),
         }
     }
 
@@ -847,6 +949,7 @@ impl CoreRuntime {
         scope: &str,
         snapshot: &PendingWizard,
         card_context: Option<&CardActionContext>,
+        locale: larkline_i18n::Localizer,
     ) -> Option<String> {
         let wizard = match self.new_session_broker().begin_create(
             request_id,
@@ -855,20 +958,30 @@ impl CoreRuntime {
             &snapshot.chat_id,
         ) {
             Ok(wizard) => wizard,
-            Err(rejection) => return Some(broker_rejection_message(rejection)),
+            Err(rejection) => return Some(broker_rejection_message(rejection, locale)),
         };
-        let resolved = match self.revalidate_wizard_selection(&wizard).await {
+        let resolved = match self.revalidate_wizard_selection(&wizard, locale).await {
             Ok(resolved) => resolved,
             Err(error) => {
-                self.fail_wizard(&wizard, card_context, error.clone()).await;
-                return Some(format!("创建会话失败：{error}"));
+                self.fail_wizard(&wizard, card_context, error.clone(), locale)
+                    .await;
+                return Some(larkline_i18n::tr!(
+                    locale,
+                    "commands.session.new.create_failed",
+                    error = error
+                ));
             }
         };
-        let provisioned = match self.provision_new_session_group(&resolved).await {
+        let provisioned = match self.provision_new_session_group(&resolved, locale).await {
             Ok(created) => created,
             Err(error) => {
-                self.fail_wizard(&wizard, card_context, error.clone()).await;
-                return Some(format!("创建会话失败：{error}"));
+                self.fail_wizard(&wizard, card_context, error.clone(), locale)
+                    .await;
+                return Some(larkline_i18n::tr!(
+                    locale,
+                    "commands.session.new.create_failed",
+                    error = error
+                ));
             }
         };
         // The group exists now: transition to the terminal committed state
@@ -889,7 +1002,7 @@ impl CoreRuntime {
             });
         let created = self.new_session_created_value(&resolved, &created_chat.chat_id);
         match self
-            .persist_new_session_stores(&resolved, &created.chat_id)
+            .persist_new_session_stores(&resolved, &created.chat_id, locale)
             .await
         {
             Ok(()) => {
@@ -903,9 +1016,9 @@ impl CoreRuntime {
                     });
                 self.send_new_session_success_effects(&resolved, &created)
                     .await;
-                let card = self.render_wizard_created_card(&created).await;
+                let card = self.render_wizard_created_card(&created, locale).await;
                 self.update_wizard_card(&updated, card_context, card).await;
-                Some("会话已创建。".to_string())
+                Some(locale.t("commands.session.new.created", &[]))
             }
             Err(error) => {
                 let updated = self
@@ -916,10 +1029,7 @@ impl CoreRuntime {
                         wizard.error = Some(error.clone());
                         wizard
                     });
-                let text = self
-                    .localizer_for_scope(&updated.scope)
-                    .await
-                    .text(&format!("⚠️ {error}"));
+                let text = error.clone();
                 if let Err(send_error) = reply::send_text(
                     &*self.transport,
                     &updated.scope,
@@ -935,7 +1045,7 @@ impl CoreRuntime {
                     );
                 }
                 let card = self
-                    .render_wizard_committed_error_card(&created, &error)
+                    .render_wizard_committed_error_card(&created, &error, locale)
                     .await;
                 self.update_wizard_card(&updated, card_context, card).await;
                 Some(error)

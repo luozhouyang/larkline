@@ -155,7 +155,10 @@ async fn account_shows_the_app_and_guides_credential_changes() {
     );
 
     let cancel = dispatch(&bridge, &message, "/account cancel").await;
-    assert_eq!(cancel.reply, ACCOUNT_CHANGE_GUIDANCE);
+    assert_eq!(
+        cancel.reply,
+        larkline_i18n::Localizer::zh().t(crate::commands::ACCOUNT_CHANGE_GUIDANCE_KEY, &[])
+    );
 
     let usage = dispatch(&bridge, &message, "/account nope").await;
     assert_eq!(usage.reply, "用法：`/account` 或 `/account change`");
@@ -170,7 +173,10 @@ async fn doc_returns_the_verbatim_typescript_reply_without_a_gate() {
     let message = message("group", "oc_1", "ou_visitor", "/doc anything");
 
     let outcome = dispatch(&bridge, &message, "/doc anything").await;
-    assert_eq!(outcome.reply, DOC_REPLY);
+    assert_eq!(
+        outcome.reply,
+        larkline_i18n::Localizer::zh().t(crate::commands::DOC_REPLY_KEY, &[])
+    );
     assert_eq!(
         outcome.reply,
         "云文档评论现在不需要绑定工作区；在支持的文档评论里 @bot 即可触发回复。"
@@ -313,7 +319,7 @@ async fn invite_mutates_access_lists_under_the_config_lock() {
     let message = with_mentions(group("/invite user @New"), &[("ou_new", "New", false)]);
     let added = dispatch(&bridge, &message, "/invite user @New").await;
     assert!(
-        added.reply.contains("✅ 已把 New 加入用户白名单。"),
+        added.reply.contains("已把 New 加入用户白名单。"),
         "{}",
         added.reply
     );
@@ -341,7 +347,7 @@ async fn invite_mutates_access_lists_under_the_config_lock() {
     let denied = dispatch(&bridge, &dm, "/invite group").await;
     assert_eq!(
         denied.reply,
-        "❌ `/invite group` 只能在群里发，在私聊里没有 chat_id 可以加。"
+        "`/invite group` 只能在群里发，在私聊里没有 chat_id 可以加。"
     );
 
     // Group add, persisted, idempotent.
@@ -376,7 +382,10 @@ async fn invite_mutates_access_lists_under_the_config_lock() {
     let none = dispatch(&bridge, &group("/invite user"), "/invite user").await;
     assert!(none.reply.contains("没检测到 @ 的用户"), "{}", none.reply);
     let usage = dispatch(&bridge, &group("/invite nope"), "/invite nope").await;
-    assert_eq!(usage.reply, INVITE_USAGE);
+    assert_eq!(
+        usage.reply,
+        larkline_i18n::Localizer::zh().t(crate::commands::INVITE_USAGE_KEY, &[])
+    );
 
     assert_admin_denied(root.path(), "/invite user @x").await;
 }
@@ -562,7 +571,7 @@ async fn remove_mutates_access_lists_under_the_config_lock() {
     let message = with_mentions(group("/remove user @Old"), &[("ou_old", "Old", false)]);
     let removed = dispatch(&bridge, &message, "/remove user @Old").await;
     assert!(
-        removed.reply.contains("✅ 已把 Old 移出用户白名单。"),
+        removed.reply.contains("已把 Old 移出用户白名单。"),
         "{}",
         removed.reply
     );
@@ -590,7 +599,7 @@ async fn remove_mutates_access_lists_under_the_config_lock() {
 
     let group_message = group("/remove group");
     let removed = dispatch(&bridge, &group_message, "/remove group").await;
-    assert_eq!(removed.reply, "✅ 已把当前群移出响应群名单。");
+    assert_eq!(removed.reply, "已把当前群移出响应群名单。");
     assert_eq!(
         persisted_access(root.path()).allowed_chats,
         vec!["oc_2".to_string()]
@@ -605,7 +614,10 @@ async fn remove_mutates_access_lists_under_the_config_lock() {
     let none = dispatch(&bridge, &group("/remove user"), "/remove user").await;
     assert!(none.reply.contains("请 @ 上要移除的人"), "{}", none.reply);
     let usage = dispatch(&bridge, &group("/remove nope"), "/remove nope").await;
-    assert_eq!(usage.reply, REMOVE_USAGE);
+    assert_eq!(
+        usage.reply,
+        larkline_i18n::Localizer::zh().t(crate::commands::REMOVE_USAGE_KEY, &[])
+    );
 
     assert_admin_denied(root.path(), "/remove user @x").await;
 }

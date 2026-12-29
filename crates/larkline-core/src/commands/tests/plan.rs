@@ -61,6 +61,7 @@ impl AgentDriver for PlanProbeDriver {
         Ok(AgentCapabilities::from_availability(
             AgentKind::Claude,
             &AgentAvailability::available(PathBuf::from("/bin/true")),
+            larkline_i18n::Localizer::default(),
         ))
     }
 
@@ -191,10 +192,15 @@ impl TestAgentAdapter for PlanProbeAdapter {
         AgentAvailability::available(PathBuf::from("/bin/true"))
     }
 
-    async fn capabilities(&self, _project: Option<&Path>) -> AgentCapabilities {
+    async fn capabilities(
+        &self,
+        _project: Option<&Path>,
+        locale: larkline_i18n::Localizer,
+    ) -> AgentCapabilities {
         AgentCapabilities::from_availability(
             AgentKind::Claude,
             &AgentAvailability::available(PathBuf::from("/bin/true")),
+            locale,
         )
     }
 

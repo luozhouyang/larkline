@@ -9,16 +9,24 @@ pub(crate) async fn handle_clear(
     message: &InboundMessage,
 ) -> CommandOutcome {
     let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     let was_running = bridge.interrupt_scope(&scope);
     match bridge.reset_scope_session(&scope).await {
         Ok(()) => CommandOutcome::applied(
-            if was_running {
-                "已中断当前任务并清空上下文，会话设置已保留。"
-            } else {
-                "已清空上下文，会话设置已保留。"
-            },
+            locale.t(
+                if was_running {
+                    "commands.session.clear.interrupted"
+                } else {
+                    "commands.session.clear.cleared"
+                },
+                &[],
+            ),
             CommandEffect::SessionReset { scope },
         ),
-        Err(err) => CommandOutcome::reply(format!("重置失败：{err}")),
+        Err(err) => CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.session.reset_failed",
+            err = err
+        )),
     }
 }

@@ -172,19 +172,33 @@ fn callback_value(
     value
 }
 
-fn task_card_markdown(group: &ChatTaskGroup, states: &[AgentTaskState]) -> String {
+fn task_card_markdown(
+    group: &ChatTaskGroup,
+    states: &[AgentTaskState],
+    locale: larkline_i18n::Localizer,
+) -> String {
     let mut lines = vec![
-        format!("**任务组** `{}` · {}", group.id, group.agent.display_name()),
-        format!("目标：{}", group.goal),
-        format!(
-            "cwd：`{}` · worktree: {}",
-            group.cwd.display(),
-            if group.worktree { "yes" } else { "no" }
+        larkline_i18n::tr!(
+            locale,
+            "commands.coding.task.card_group",
+            id = group.id,
+            agent = group.agent.display_name()
+        ),
+        larkline_i18n::tr!(locale, "commands.coding.task.card_goal", goal = group.goal),
+        larkline_i18n::tr!(
+            locale,
+            "commands.coding.task.card_cwd_worktree",
+            cwd = group.cwd.display(),
+            worktree = if group.worktree { "yes" } else { "no" }
         ),
         group.summary_status(states),
     ];
     if let Some(next) = group.superseded_by.as_deref() {
-        lines.push(format!("已重试为：`{next}`"));
+        lines.push(larkline_i18n::tr!(
+            locale,
+            "commands.coding.task.card_superseded",
+            next = next
+        ));
     }
     for state in states.iter().take(12) {
         lines.push(format_task_state(state));
@@ -200,12 +214,12 @@ fn render_task_card(
 ) -> larkline_kernel::domain::card::RenderedCard {
     let mut buttons = vec![
         PanelCardButton::new(
-            "取消任务",
+            locale.t("commands.coding.task.button_cancel", &[]),
             callback_value(bridge, &group.scope, "task_cancel", &group.id, None),
             "danger",
         ),
         PanelCardButton::new(
-            "重试",
+            locale.t("common.retry", &[]),
             callback_value(bridge, &group.scope, "task_retry", &group.id, None),
             "primary",
         ),
@@ -216,7 +230,7 @@ fn render_task_card(
         .take(4)
     {
         buttons.push(PanelCardButton::new(
-            format!("应用 {}", state.id),
+            larkline_i18n::tr!(locale, "commands.coding.task.button_apply", id = state.id),
             callback_value(
                 bridge,
                 &group.scope,
@@ -227,7 +241,7 @@ fn render_task_card(
             "primary",
         ));
         buttons.push(PanelCardButton::new(
-            format!("丢弃 {}", state.id),
+            larkline_i18n::tr!(locale, "commands.coding.task.button_revert", id = state.id),
             callback_value(
                 bridge,
                 &group.scope,
@@ -238,10 +252,10 @@ fn render_task_card(
             "default",
         ));
     }
-    let markdown = locale.text(&task_card_markdown(group, states));
+    let markdown = task_card_markdown(group, states, locale);
     bridge.cards.panel_card(&PanelCardInput {
         locale,
-        title: "任务进度",
+        title: &locale.t("commands.coding.task.card_title_progress", &[]),
         markdown: &markdown,
         buttons: &buttons,
     })
@@ -256,7 +270,7 @@ fn render_task_card_with(
 ) -> larkline_kernel::domain::card::RenderedCard {
     let mut buttons = vec![
         PanelCardButton::new(
-            "取消任务",
+            locale.t("commands.coding.task.button_cancel", &[]),
             serde_json::json!({
                 "__bridge_cb": true,
                 "action": "task_cancel",
@@ -267,7 +281,7 @@ fn render_task_card_with(
             "danger",
         ),
         PanelCardButton::new(
-            "重试",
+            locale.t("common.retry", &[]),
             serde_json::json!({
                 "__bridge_cb": true,
                 "action": "task_retry",
@@ -284,7 +298,7 @@ fn render_task_card_with(
         .take(4)
     {
         buttons.push(PanelCardButton::new(
-            format!("应用 {}", state.id),
+            larkline_i18n::tr!(locale, "commands.coding.task.button_apply", id = state.id),
             serde_json::json!({
                 "__bridge_cb": true,
                 "action": "task_apply",
@@ -296,7 +310,7 @@ fn render_task_card_with(
             "primary",
         ));
         buttons.push(PanelCardButton::new(
-            format!("丢弃 {}", state.id),
+            larkline_i18n::tr!(locale, "commands.coding.task.button_revert", id = state.id),
             serde_json::json!({
                 "__bridge_cb": true,
                 "action": "task_revert",
@@ -308,10 +322,10 @@ fn render_task_card_with(
             "default",
         ));
     }
-    let markdown = locale.text(&task_card_markdown(group, states));
+    let markdown = task_card_markdown(group, states, locale);
     cards.panel_card(&PanelCardInput {
         locale,
-        title: "任务进度",
+        title: &locale.t("commands.coding.task.card_title_progress", &[]),
         markdown: &markdown,
         buttons: &buttons,
     })
@@ -436,11 +450,9 @@ pub(crate) async fn handle_task(
     args: &str,
 ) -> CommandOutcome {
     let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     match parse_task_command(args) {
-        TaskCommand::Usage => CommandOutcome::reply(
-            "用法：`/task <目标>`（可加 `--worktree`、`--max-tasks N`、`--agent <provider>`、`--cwd <path>`）\n\
-             或 `/task list|show <id>|cancel <id>|retry <id>`",
-        ),
+        TaskCommand::Usage => CommandOutcome::reply(locale.t("commands.coding.task.usage", &[])),
         TaskCommand::List => {
             let groups: Vec<ChatTaskGroup> = bridge
                 .task_groups
@@ -451,9 +463,13 @@ pub(crate) async fn handle_task(
                 .cloned()
                 .collect();
             if groups.is_empty() {
-                return CommandOutcome::reply("当前没有后台任务。");
+                return CommandOutcome::reply(locale.t("commands.coding.task.no_tasks", &[]));
             }
-            let mut lines = vec![format!("📋 后台任务（{}）", groups.len())];
+            let mut lines = vec![larkline_i18n::tr!(
+                locale,
+                "commands.coding.task.list_heading",
+                count = groups.len()
+            )];
             for group in groups {
                 let states = task_states(bridge, &group).await;
                 lines.push(format!(
@@ -465,12 +481,10 @@ pub(crate) async fn handle_task(
                 ));
             }
             let reply = lines.join("\n");
-            let locale = bridge.localizer_for_scope(&scope).await;
-            let localized = locale.text(&reply);
             let card = bridge.cards.panel_card(&PanelCardInput {
                 locale,
-                title: "后台任务",
-                markdown: &localized,
+                title: &locale.t("commands.coding.task.card_title_list", &[]),
+                markdown: &reply,
                 buttons: &[],
             });
             CommandOutcome::reply(reply).with_card(card)
@@ -483,11 +497,15 @@ pub(crate) async fn handle_task(
                 .get(id.trim())
                 .cloned();
             let Some(group) = group else {
-                return CommandOutcome::reply(format!("任务组不存在：`{}`", id.trim()));
+                return CommandOutcome::reply(larkline_i18n::tr!(
+                    locale,
+                    "commands.coding.task.group_not_found",
+                    id = id.trim()
+                ));
             };
             let states = task_states(bridge, &group).await;
             let mut lines = vec![
-                format!("任务组 `{}`", group.id),
+                larkline_i18n::tr!(locale, "commands.coding.task.detail_group", id = group.id),
                 format!("agent: {}", group.agent.display_name()),
                 format!("goal: {}", group.goal),
                 format!("cwd: `{}`", group.cwd.display()),
@@ -498,12 +516,10 @@ pub(crate) async fn handle_task(
                 lines.push(format_task_state(&state));
             }
             let reply = lines.join("\n");
-            let locale = bridge.localizer_for_scope(&scope).await;
-            let localized = locale.text(&reply);
             let card = bridge.cards.panel_card(&PanelCardInput {
                 locale,
-                title: "任务详情",
-                markdown: &localized,
+                title: &locale.t("commands.coding.task.card_title_detail", &[]),
+                markdown: &reply,
                 buttons: &[],
             });
             CommandOutcome::reply(reply).with_card(card)
@@ -516,12 +532,18 @@ pub(crate) async fn handle_task(
                 .get(id.trim())
                 .cloned();
             let Some(group) = group else {
-                return CommandOutcome::reply(format!("任务组不存在：`{}`", id.trim()));
+                return CommandOutcome::reply(larkline_i18n::tr!(
+                    locale,
+                    "commands.coding.task.group_not_found",
+                    id = id.trim()
+                ));
             };
             let cancelled = cancel_group_tasks(bridge, &group).await;
-            CommandOutcome::reply(format!(
-                "已请求取消任务组 `{}`（{} 个子任务）。",
-                group.id, cancelled
+            CommandOutcome::reply(larkline_i18n::tr!(
+                locale,
+                "commands.coding.task.cancel_requested",
+                id = group.id,
+                count = cancelled
             ))
         }
         TaskCommand::Retry(id) => {
@@ -532,14 +554,24 @@ pub(crate) async fn handle_task(
                 .get(id.trim())
                 .cloned();
             let Some(group) = group else {
-                return CommandOutcome::reply(format!("任务组不存在：`{}`", id.trim()));
+                return CommandOutcome::reply(larkline_i18n::tr!(
+                    locale,
+                    "commands.coding.task.group_not_found",
+                    id = id.trim()
+                ));
             };
             match retry_task_group(bridge, &group).await {
-                Ok(created) => CommandOutcome::reply(format!(
-                    "已重新提交任务组 `{}` 为 `{}`。",
-                    group.id, created.id
+                Ok(created) => CommandOutcome::reply(larkline_i18n::tr!(
+                    locale,
+                    "commands.coding.task.retried",
+                    id = group.id,
+                    next = created.id
                 )),
-                Err(error) => CommandOutcome::reply(format!("重试任务失败：{error}")),
+                Err(error) => CommandOutcome::reply(larkline_i18n::tr!(
+                    locale,
+                    "commands.coding.task.retry_failed",
+                    error = error
+                )),
             }
         }
         TaskCommand::Run {
@@ -550,13 +582,19 @@ pub(crate) async fn handle_task(
             cwd,
         } => {
             if goal.trim().is_empty() {
-                return CommandOutcome::reply("任务目标不能为空。");
+                return CommandOutcome::reply(locale.t("commands.coding.task.goal_empty", &[]));
             }
             let effective = bridge.resolve_effective_settings(&scope, false).await;
             let agent_kind = match agent.as_deref() {
                 Some(raw) => match crate::commands::parse_provider_id(raw) {
                     Some(agent) => agent,
-                    None => return CommandOutcome::reply(format!("未知 agent：`{raw}`")),
+                    None => {
+                        return CommandOutcome::reply(larkline_i18n::tr!(
+                            locale,
+                            "commands.coding.task.unknown_agent",
+                            raw = raw
+                        ));
+                    }
                 },
                 None => effective.agent,
             };
@@ -565,7 +603,11 @@ pub(crate) async fn handle_task(
                 .map(PathBuf::from)
                 .unwrap_or_else(|| effective.cwd.clone());
             if !cwd.is_dir() {
-                return CommandOutcome::reply(format!("工作目录不存在：`{}`", cwd.display()));
+                return CommandOutcome::reply(larkline_i18n::tr!(
+                    locale,
+                    "commands.coding.task.cwd_missing",
+                    cwd = cwd.display()
+                ));
             }
             let request = TaskPlanRequest {
                 parent_session_id: SessionId::new(format!("chat:{scope}")),
@@ -575,11 +617,18 @@ pub(crate) async fn handle_task(
                 goal: goal.clone(),
                 worktree_isolated: worktree,
                 max_tasks,
+                display_locale: locale.locale(),
             };
             let planner = SequentialTaskPlanner { max_tasks };
             let specs = match planner.plan(&request) {
                 Ok(specs) => specs,
-                Err(error) => return CommandOutcome::reply(format!("任务规划失败：{error}")),
+                Err(error) => {
+                    return CommandOutcome::reply(larkline_i18n::tr!(
+                        locale,
+                        "commands.coding.task.plan_failed",
+                        error = error
+                    ));
+                }
             };
             let group_id = format!("task-{}", &uuid::Uuid::new_v4().to_string()[..8]);
             let group = ChatTaskGroup {
@@ -600,15 +649,19 @@ pub(crate) async fn handle_task(
                 superseded_by: None,
             };
             match spawn_task_group(bridge, group, specs).await {
-                Ok(group) => CommandOutcome::reply(format!(
-                    "已创建任务组 `{}`，共 {} 个子任务（agent={}，worktree={}）。\n用 `/task show {}` 查看进度。",
-                    group.id,
-                    group.task_ids.len(),
-                    agent_kind.display_name(),
-                    if worktree { "yes" } else { "no" },
-                    group.id
+                Ok(group) => CommandOutcome::reply(larkline_i18n::tr!(
+                    locale,
+                    "commands.coding.task.created",
+                    id = group.id,
+                    count = group.task_ids.len(),
+                    agent = agent_kind.display_name(),
+                    worktree = if worktree { "yes" } else { "no" }
                 )),
-                Err(error) => CommandOutcome::reply(format!("创建任务失败：{error}")),
+                Err(error) => CommandOutcome::reply(larkline_i18n::tr!(
+                    locale,
+                    "commands.coding.task.create_failed",
+                    error = error
+                )),
             }
         }
     }
@@ -633,8 +686,14 @@ async fn retry_task_group(
     bridge: &Arc<CoreRuntime>,
     group: &ChatTaskGroup,
 ) -> Result<ChatTaskGroup, String> {
+    let locale = bridge.localizer_for_scope(&group.scope).await;
     if let Some(next) = group.superseded_by.as_deref() {
-        return Err(format!("任务组 `{}` 已重试为 `{next}`", group.id));
+        return Err(larkline_i18n::tr!(
+            locale,
+            "commands.coding.task.group_already_retried",
+            id = group.id,
+            next = next
+        ));
     }
     cancel_group_tasks(bridge, group).await;
     let request = TaskPlanRequest {
@@ -645,6 +704,7 @@ async fn retry_task_group(
         goal: group.goal.clone(),
         worktree_isolated: group.worktree,
         max_tasks: group.max_tasks,
+        display_locale: locale.locale(),
     };
     let planner = SequentialTaskPlanner {
         max_tasks: group.max_tasks,
@@ -678,7 +738,6 @@ pub(crate) async fn handle_card_action(
     value: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<String> {
     let locale = bridge.localizer_for_scope(scope).await;
-    let l = |s: String| locale.text(&s);
     let group_id = value.get("group_id").and_then(serde_json::Value::as_str)?;
     let group = bridge
         .task_groups
@@ -687,22 +746,30 @@ pub(crate) async fn handle_card_action(
         .get(group_id)
         .cloned()?;
     if group.scope != scope {
-        return Some(l("任务组不属于当前会话。".to_string()));
+        return Some(locale.t("commands.coding.task.group_wrong_scope", &[]));
     }
     match action {
         "task_cancel" => {
             let cancelled = cancel_group_tasks(bridge, &group).await;
-            Some(l(format!(
-                "已取消任务组 `{}`（{} 个子任务）。",
-                group.id, cancelled
-            )))
+            Some(larkline_i18n::tr!(
+                locale,
+                "commands.coding.task.cancelled",
+                id = group.id,
+                count = cancelled
+            ))
         }
         "task_retry" => match retry_task_group(bridge, &group).await {
-            Ok(created) => Some(l(format!(
-                "已重新提交任务组 `{}` 为 `{}`。",
-                group.id, created.id
-            ))),
-            Err(error) => Some(l(format!("重试任务失败：{error}"))),
+            Ok(created) => Some(larkline_i18n::tr!(
+                locale,
+                "commands.coding.task.retried",
+                id = group.id,
+                next = created.id
+            )),
+            Err(error) => Some(larkline_i18n::tr!(
+                locale,
+                "commands.coding.task.retry_failed",
+                error = error
+            )),
         },
         "task_apply" => {
             let task_id = value
@@ -715,17 +782,22 @@ pub(crate) async fn handle_card_action(
             let group_clone = group.clone();
             let task_id_for_task = task_id.clone();
             tokio::spawn(async move {
-                let result = apply_task_result(&executor, &group_clone, &task_id_for_task).await;
+                let result =
+                    apply_task_result(&executor, &group_clone, &task_id_for_task, locale).await;
                 let _ = crate::presentation::reply::send_text(
                     &*transport,
                     &group_clone.scope,
                     &group_clone.chat_id,
                     group_clone.source_message_id.as_deref(),
-                    locale.text(&result),
+                    result,
                 )
                 .await;
             });
-            Some(l(format!("已提交应用任务 `{task_id}`。")))
+            Some(larkline_i18n::tr!(
+                locale,
+                "commands.coding.task.apply_submitted",
+                task_id = task_id
+            ))
         }
         "task_revert" => {
             let task_id = value
@@ -738,17 +810,22 @@ pub(crate) async fn handle_card_action(
             let group_clone = group.clone();
             let task_id_for_task = task_id.clone();
             tokio::spawn(async move {
-                let result = revert_task_result(&executor, &group_clone, &task_id_for_task).await;
+                let result =
+                    revert_task_result(&executor, &group_clone, &task_id_for_task, locale).await;
                 let _ = crate::presentation::reply::send_text(
                     &*transport,
                     &group_clone.scope,
                     &group_clone.chat_id,
                     group_clone.source_message_id.as_deref(),
-                    locale.text(&result),
+                    result,
                 )
                 .await;
             });
-            Some(l(format!("已提交丢弃任务 `{task_id}`。")))
+            Some(larkline_i18n::tr!(
+                locale,
+                "commands.coding.task.revert_submitted",
+                task_id = task_id
+            ))
         }
         _ => None,
     }
@@ -758,36 +835,63 @@ async fn apply_task_result(
     executor: &Arc<crate::execution::task::DriverTaskExecutor>,
     group: &ChatTaskGroup,
     task_id: &str,
+    locale: larkline_i18n::Localizer,
 ) -> String {
     let state = match executor
         .status(&larkline_contract::ports::task::TaskId(task_id.to_string()))
         .await
     {
         Ok(state) => state,
-        Err(error) => return format!("无法应用 `{task_id}`：{error}"),
+        Err(error) => {
+            return larkline_i18n::tr!(
+                locale,
+                "commands.coding.task.apply_unavailable",
+                task_id = task_id,
+                error = error
+            );
+        }
     };
     if state.status != AgentTaskStatus::Completed {
-        return format!(
-            "任务 `{task_id}` 尚未完成，当前状态：{}",
-            task_status_label(state.status)
+        return larkline_i18n::tr!(
+            locale,
+            "commands.coding.task.apply_not_completed",
+            task_id = task_id,
+            status = task_status_label(state.status)
         );
     }
     if !group.worktree {
-        return format!(
-            "任务 `{task_id}` 未使用 worktree，结果已在工作区 `{}`。",
-            group.cwd.display()
+        return larkline_i18n::tr!(
+            locale,
+            "commands.coding.task.apply_no_worktree",
+            task_id = task_id,
+            cwd = group.cwd.display()
         );
     }
     let branch = format!("larkline/{task_id}");
     match git_output(&group.cwd, &["merge", "--no-edit", branch.as_str()]).await {
         Ok(output) => {
             if output.is_empty() {
-                format!("已应用任务 `{task_id}`（分支 `{branch}`）。")
+                larkline_i18n::tr!(
+                    locale,
+                    "commands.coding.task.applied",
+                    task_id = task_id,
+                    branch = branch
+                )
             } else {
-                format!("已应用任务 `{task_id}`：\n{output}")
+                larkline_i18n::tr!(
+                    locale,
+                    "commands.coding.task.applied_output",
+                    task_id = task_id,
+                    output = output
+                )
             }
         }
-        Err(error) => format!("应用任务 `{task_id}` 失败：{error}"),
+        Err(error) => larkline_i18n::tr!(
+            locale,
+            "commands.coding.task.apply_failed",
+            task_id = task_id,
+            error = error
+        ),
     }
 }
 
@@ -795,16 +899,28 @@ async fn revert_task_result(
     executor: &Arc<crate::execution::task::DriverTaskExecutor>,
     group: &ChatTaskGroup,
     task_id: &str,
+    locale: larkline_i18n::Localizer,
 ) -> String {
     let state = match executor
         .status(&larkline_contract::ports::task::TaskId(task_id.to_string()))
         .await
     {
         Ok(state) => state,
-        Err(error) => return format!("无法丢弃 `{task_id}`：{error}"),
+        Err(error) => {
+            return larkline_i18n::tr!(
+                locale,
+                "commands.coding.task.revert_unavailable",
+                task_id = task_id,
+                error = error
+            );
+        }
     };
     if !group.worktree {
-        return format!("任务 `{task_id}` 未使用 worktree，不做自动删除。");
+        return larkline_i18n::tr!(
+            locale,
+            "commands.coding.task.revert_no_worktree",
+            task_id = task_id
+        );
     }
     let workspace = state.workspace.to_string_lossy().into_owned();
     let _ = git_output(
@@ -814,7 +930,16 @@ async fn revert_task_result(
     .await;
     let branch = format!("larkline/{task_id}");
     match git_output(&group.cwd, &["branch", "-D", branch.as_str()]).await {
-        Ok(_) => format!("已丢弃任务 `{task_id}`（移除 worktree 与分支 `{branch}`）。"),
-        Err(error) => format!("已移除 worktree，但删除分支失败：{error}"),
+        Ok(_) => larkline_i18n::tr!(
+            locale,
+            "commands.coding.task.reverted",
+            task_id = task_id,
+            branch = branch
+        ),
+        Err(error) => larkline_i18n::tr!(
+            locale,
+            "commands.coding.task.revert_branch_failed",
+            error = error
+        ),
     }
 }

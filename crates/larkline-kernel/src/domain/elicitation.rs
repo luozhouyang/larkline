@@ -11,6 +11,7 @@
 
 use std::collections::HashSet;
 
+use larkline_i18n::Localizer;
 use serde_json::{Map, Value};
 
 /// One selectable option in a string enum / oneOf field.
@@ -176,16 +177,22 @@ pub enum FieldErrorKind {
 pub struct FieldError {
     pub field: String,
     pub kind: FieldErrorKind,
-    pub message: String,
+    /// Semantic locale key for the validation message.
+    pub message_key: &'static str,
 }
 
 impl FieldError {
-    fn new(field: &str, kind: FieldErrorKind, message: &str) -> Self {
+    fn new(field: &str, kind: FieldErrorKind, message_key: &'static str) -> Self {
         Self {
             field: field.to_string(),
             kind,
-            message: message.to_string(),
+            message_key,
         }
+    }
+
+    /// Localized validation message for this field error.
+    pub fn message(&self, locale: Localizer) -> String {
+        locale.label(self.message_key)
     }
 }
 
@@ -579,7 +586,7 @@ pub fn validate_elicitation(
         return Err(vec![FieldError::new(
             "",
             FieldErrorKind::Type,
-            "提交内容必须是对象",
+            "kernel.elicitation.submission_not_object",
         )]);
     };
 
@@ -627,7 +634,7 @@ fn validate_field(
                         errors.push(FieldError::new(
                             &custom_def.key,
                             FieldErrorKind::MinLength,
-                            "自定义答案过短",
+                            "kernel.elicitation.custom_too_short",
                         ));
                     }
                     if let Some(max) = custom_def.max_length
@@ -636,7 +643,7 @@ fn validate_field(
                         errors.push(FieldError::new(
                             &custom_def.key,
                             FieldErrorKind::MaxLength,
-                            "自定义答案过长",
+                            "kernel.elicitation.custom_too_long",
                         ));
                     }
                     if errors.is_empty() {
@@ -650,7 +657,7 @@ fn validate_field(
                 return Err(vec![FieldError::new(
                     &custom_def.key,
                     FieldErrorKind::Type,
-                    "自定义答案必须是字符串",
+                    "kernel.elicitation.custom_must_be_string",
                 )]);
             }
         }
@@ -669,7 +676,7 @@ fn validate_field(
                     Err(vec![FieldError::new(
                         &field.key,
                         FieldErrorKind::Required,
-                        "此项为必填",
+                        "kernel.elicitation.required",
                     )])
                 } else {
                     Ok(None)
@@ -680,7 +687,7 @@ fn validate_field(
                     return Err(vec![FieldError::new(
                         &field.key,
                         FieldErrorKind::Required,
-                        "此项为必填",
+                        "kernel.elicitation.required",
                     )]);
                 }
                 let length = text.chars().count();
@@ -691,7 +698,7 @@ fn validate_field(
                     errors.push(FieldError::new(
                         &field.key,
                         FieldErrorKind::MinLength,
-                        "内容过短",
+                        "kernel.elicitation.too_short",
                     ));
                 }
                 if let Some(max) = max_length
@@ -700,7 +707,7 @@ fn validate_field(
                     errors.push(FieldError::new(
                         &field.key,
                         FieldErrorKind::MaxLength,
-                        "内容过长",
+                        "kernel.elicitation.too_long",
                     ));
                 }
                 if errors.is_empty() {
@@ -712,7 +719,7 @@ fn validate_field(
             Some(_) => Err(vec![FieldError::new(
                 &field.key,
                 FieldErrorKind::Type,
-                "必须是字符串",
+                "kernel.elicitation.must_be_string",
             )]),
         },
         FormFieldKind::Boolean => match base {
@@ -721,7 +728,7 @@ fn validate_field(
             Some(_) => Err(vec![FieldError::new(
                 &field.key,
                 FieldErrorKind::Type,
-                "必须是布尔值",
+                "kernel.elicitation.must_be_boolean",
             )]),
         },
         FormFieldKind::Integer {
@@ -737,7 +744,7 @@ fn validate_field(
                 return Err(vec![FieldError::new(
                     &field.key,
                     FieldErrorKind::Type,
-                    "必须是整数",
+                    "kernel.elicitation.must_be_integer",
                 )]);
             };
             check_number_bounds(
@@ -763,7 +770,7 @@ fn validate_field(
                 return Err(vec![FieldError::new(
                     &field.key,
                     FieldErrorKind::Type,
-                    "必须是数字",
+                    "kernel.elicitation.must_be_number",
                 )]);
             };
             check_number_bounds(
@@ -784,7 +791,7 @@ fn required_or_ok(field: &FormField) -> Result<Option<Value>, Vec<FieldError>> {
         Err(vec![FieldError::new(
             &field.key,
             FieldErrorKind::Required,
-            "此项为必填",
+            "kernel.elicitation.required",
         )])
     } else {
         Ok(None)
@@ -809,7 +816,7 @@ fn validate_select(
                 return Err(vec![FieldError::new(
                     &field.key,
                     FieldErrorKind::Type,
-                    "必须是字符串",
+                    "kernel.elicitation.must_be_string",
                 )]);
             }
         }
@@ -821,7 +828,7 @@ fn validate_select(
                 Err(vec![FieldError::new(
                     &field.key,
                     FieldErrorKind::Required,
-                    "此项为必填",
+                    "kernel.elicitation.required",
                 )])
             } else {
                 Ok(None)
@@ -834,14 +841,14 @@ fn validate_select(
                 Err(vec![FieldError::new(
                     &field.key,
                     FieldErrorKind::Enum,
-                    "不是有效选项",
+                    "kernel.elicitation.invalid_option",
                 )])
             }
         }
         Some(_) => Err(vec![FieldError::new(
             &field.key,
             FieldErrorKind::Type,
-            "必须是字符串",
+            "kernel.elicitation.must_be_string",
         )]),
     }
 }
@@ -860,7 +867,7 @@ fn check_number_bounds(
         return Err(vec![FieldError::new(
             field,
             FieldErrorKind::Minimum,
-            "小于允许的最小值",
+            "kernel.elicitation.below_minimum",
         )]);
     }
     if let Some(max) = maximum
@@ -869,7 +876,7 @@ fn check_number_bounds(
         return Err(vec![FieldError::new(
             field,
             FieldErrorKind::Maximum,
-            "大于允许的最大值",
+            "kernel.elicitation.above_maximum",
         )]);
     }
     if let Some(min) = exclusive_minimum
@@ -878,7 +885,7 @@ fn check_number_bounds(
         return Err(vec![FieldError::new(
             field,
             FieldErrorKind::Minimum,
-            "必须大于最小值",
+            "kernel.elicitation.must_exceed_minimum",
         )]);
     }
     if let Some(max) = exclusive_maximum
@@ -887,7 +894,7 @@ fn check_number_bounds(
         return Err(vec![FieldError::new(
             field,
             FieldErrorKind::Maximum,
-            "必须小于最大值",
+            "kernel.elicitation.must_be_below_maximum",
         )]);
     }
     Ok(())
@@ -1198,6 +1205,11 @@ mod tests {
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].field, "name");
         assert_eq!(missing[0].kind, FieldErrorKind::Required);
+        assert_eq!(missing[0].message(Localizer::zh()), "此项为必填");
+        assert_eq!(
+            missing[0].message(Localizer::en()),
+            "This field is required"
+        );
 
         let bad_choice =
             validate_elicitation(&form, &json!({ "name": "Ada", "choice": "c" })).unwrap_err();

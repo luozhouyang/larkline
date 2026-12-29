@@ -634,6 +634,8 @@ pub struct CommentAgentOutcome {
     pub answer: String,
     pub error: Option<String>,
     pub timed_out: bool,
+    /// The run timed out waiting for a global run slot.
+    pub slot_timed_out: bool,
 }
 
 /// Turn a comment run outcome into the reply body (stripMarkdown, error
@@ -644,14 +646,23 @@ pub fn comment_reply_text(
     locale: larkline_i18n::Localizer,
 ) -> String {
     if outcome.timed_out {
-        return locale.text("本次评论任务已超时，请重新 @ 我。");
+        return locale.label("comments.reply.timeout");
     }
-    let mut text = match outcome.error.as_deref() {
-        Some(error) => locale.text(&format!("⚠️ {agent_label} 报错：{error}")),
+    let slot_timeout = outcome
+        .slot_timed_out
+        .then(|| locale.t(larkline_core::chat::RUN_SLOT_TIMEOUT_REPLY_KEY, &[]));
+    let error = slot_timeout.as_deref().or(outcome.error.as_deref());
+    let mut text = match error {
+        Some(error) => larkline_i18n::tr!(
+            locale,
+            "comments.reply.error",
+            agent_label = agent_label,
+            error = error
+        ),
         None => strip_markdown(outcome.answer.trim()),
     };
     if text.trim().is_empty() {
-        text = locale.text("（无回复内容）");
+        text = locale.label("comments.reply.empty");
     }
     if text.chars().count() > REPLY_MAX_CHARS {
         let mut capped: String = text.chars().take(REPLY_MAX_CHARS - 1).collect();

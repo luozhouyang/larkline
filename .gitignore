@@ -1,3 +1,4 @@
+docs/
 # Rust build artifacts / local cargo home used by sandboxed sessions
 /target
 .cargo-home/

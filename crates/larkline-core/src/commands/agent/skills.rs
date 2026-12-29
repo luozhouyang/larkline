@@ -7,6 +7,7 @@ pub(crate) async fn handle_skills(
     message: &InboundMessage,
 ) -> CommandOutcome {
     let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     let effective = bridge.resolve_effective_settings(&scope, false).await;
     let home = home();
     let mut roots: Vec<PathBuf> = vec![
@@ -24,11 +25,12 @@ pub(crate) async fn handle_skills(
         ]);
     }
     let mut lines = vec![
-        format!(
-            "🧩 Skills（当前 agent: {}）",
-            effective.agent.display_name()
+        larkline_i18n::tr!(
+            locale,
+            "commands.agent.skills_header",
+            name = effective.agent.display_name()
         ),
-        "Larkline 只读扫描常见 skills 目录，不修改 provider 配置。".to_string(),
+        locale.t("commands.agent.skills_intro", &[]),
     ];
     let mut found = 0usize;
     for root in roots {
@@ -46,10 +48,15 @@ pub(crate) async fn handle_skills(
             })
             .filter(|_| !root.starts_with(&effective.cwd))
             .unwrap_or_else(|| root.display().to_string());
-        lines.push(format!("- `{label}`：{}", names.join(", ")));
+        lines.push(larkline_i18n::tr!(
+            locale,
+            "commands.agent.labeled_entries",
+            label = label,
+            entries = names.join(", ")
+        ));
     }
     if found == 0 {
-        lines.push("未发现 skills 目录（常见路径：`.claude/skills`、`.agents/skills`、`~/.claude/skills`）。".to_string());
+        lines.push(locale.t("commands.agent.skills_none", &[]));
     }
     CommandOutcome::reply(lines.join("\n"))
 }

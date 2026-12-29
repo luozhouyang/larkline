@@ -56,6 +56,7 @@ fn context(_kind: AgentKind, session: &str) -> DriverContext {
         session_id: SessionId::from(session),
         workspace_id: WorkspaceId::from("workspace"),
         cwd: std::env::temp_dir(),
+        display_locale: larkline_i18n::DisplayLocale::default(),
     }
 }
 
@@ -147,7 +148,9 @@ async fn runtime_constructs_all_five_providers_with_fake_drivers() {
         let available = runtime.availability(*kind).await;
         assert!(available.available, "{kind:?} should be available");
         assert!(available.binary.is_some());
-        let capabilities = runtime.capabilities(*kind, None).await;
+        let capabilities = runtime
+            .capabilities(*kind, None, larkline_i18n::Localizer::default())
+            .await;
         assert_eq!(capabilities.agent, *kind);
         assert!(capabilities.available);
 
@@ -269,7 +272,9 @@ async fn runtime_reports_disabled_providers_and_cached_session_config() {
     assert!(!runtime.is_enabled(AgentKind::Codex));
     let disabled = runtime.availability(AgentKind::Codex).await;
     assert!(!disabled.available);
-    let caps = runtime.capabilities(AgentKind::Codex, None).await;
+    let caps = runtime
+        .capabilities(AgentKind::Codex, None, larkline_i18n::Localizer::default())
+        .await;
     assert!(!caps.available);
     assert!(runtime.driver(AgentKind::Codex, None).await.is_err());
 
@@ -802,7 +807,10 @@ async fn runtime_exposes_cached_provider_snapshot_version_and_capabilities() {
         BTreeMap::from([(AgentKind::Claude, binary)]),
         Arc::new(DriverRegistry::new()),
     );
-    let mut capabilities = larkline_kernel::domain::static_capabilities(AgentKind::Claude);
+    let mut capabilities = larkline_kernel::domain::static_capabilities(
+        AgentKind::Claude,
+        larkline_i18n::Localizer::zh(),
+    );
     capabilities.usage = false;
     capabilities.plan_updates = false;
     raw_runtime.register_driver(
@@ -826,7 +834,11 @@ async fn runtime_exposes_cached_provider_snapshot_version_and_capabilities() {
     );
     assert!(
         runtime
-            .capabilities(AgentKind::Claude, Some(temp.path()))
+            .capabilities(
+                AgentKind::Claude,
+                Some(temp.path()),
+                larkline_i18n::Localizer::default()
+            )
             .await
             .usage,
         "static fallback applies before a runtime snapshot exists"
@@ -845,7 +857,11 @@ async fn runtime_exposes_cached_provider_snapshot_version_and_capabilities() {
         Some(larkline_kernel::domain::AgentTransport::NativeStdio)
     );
     let capabilities = runtime
-        .capabilities(AgentKind::Claude, Some(temp.path()))
+        .capabilities(
+            AgentKind::Claude,
+            Some(temp.path()),
+            larkline_i18n::Localizer::default(),
+        )
         .await;
     assert!(
         !capabilities.usage,

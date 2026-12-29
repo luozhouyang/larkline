@@ -1,0 +1,483 @@
+{
+  "_version": 2,
+  "lark.conversation.title": {
+    "zh": "Agent 会话 · {summary}",
+    "en": "Agent session · {summary}"
+  },
+  "lark.truncation.card": {
+    "zh": "\n\n…（内容过长，卡片已截断）",
+    "en": "\n\n… (content too long; truncated in card)"
+  },
+  "lark.truncation.section": {
+    "zh": "\n\n…（内容过长，已截断）",
+    "en": "\n\n… (content too long; truncated)"
+  },
+  "lark.section.plan": {
+    "zh": "**计划**",
+    "en": "**Plan**"
+  },
+  "lark.plan.empty": {
+    "zh": "（暂无步骤）",
+    "en": "(no steps)"
+  },
+  "lark.plan.step": {
+    "zh": "- {marker} {title}（{status}）",
+    "en": "- {marker} {title} ({status})"
+  },
+  "lark.section.diff": {
+    "zh": "**变更**",
+    "en": "**Changes**"
+  },
+  "lark.diff.empty": {
+    "zh": "（无文件变更）",
+    "en": "(no file changes)"
+  },
+  "lark.diff.file_changed": {
+    "zh": "- `{path}`（{old} → {new} 行）",
+    "en": "- `{path}` ({old} → {new} lines)"
+  },
+  "lark.diff.file_added": {
+    "zh": "- `{path}`（新增 {added} 行）",
+    "en": "- `{path}` (added {added} lines)"
+  },
+  "lark.section.interactions": {
+    "zh": "**交互**",
+    "en": "**Interactions**"
+  },
+  "lark.section.notices": {
+    "zh": "**提示**",
+    "en": "**Notices**"
+  },
+  "lark.section.error": {
+    "zh": "**错误**",
+    "en": "**Error**"
+  },
+  "lark.empty.waiting_model": {
+    "zh": "正在等待模型响应…",
+    "en": "Waiting for model response…"
+  },
+  "lark.empty.waiting_interaction": {
+    "zh": "等待用户处理交互…",
+    "en": "Waiting for user interaction…"
+  },
+  "lark.empty.completed_no_output": {
+    "zh": "（未返回内容）",
+    "en": "(no output)"
+  },
+  "lark.empty.failed_no_output": {
+    "zh": "运行失败，未返回内容",
+    "en": "Run failed, no output"
+  },
+  "lark.empty.cancelled_no_output": {
+    "zh": "已取消，未返回内容",
+    "en": "Cancelled, no output"
+  },
+  "lark.empty.idle": {
+    "zh": "（暂无内容）",
+    "en": "(no content)"
+  },
+  "lark.streaming.generating": {
+    "zh": "正在生成…",
+    "en": "Generating…"
+  },
+  "lark.terminal.failed": {
+    "zh": "运行失败",
+    "en": "Run failed"
+  },
+  "lark.role.user": {
+    "zh": "**用户**",
+    "en": "**User**"
+  },
+  "lark.role.system": {
+    "zh": "**系统**",
+    "en": "**System**"
+  },
+  "lark.role.tool": {
+    "zh": "**工具**",
+    "en": "**Tool**"
+  },
+  "lark.tool.execution_failed": {
+    "zh": "执行失败",
+    "en": "Execution failed"
+  },
+  "lark.usage.input": {
+    "zh": "输入 {tokens}",
+    "en": "input {tokens}"
+  },
+  "lark.usage.output": {
+    "zh": "输出 {tokens}",
+    "en": "output {tokens}"
+  },
+  "lark.usage.cached": {
+    "zh": "缓存 {tokens}",
+    "en": "cached {tokens}"
+  },
+  "lark.usage.reasoning": {
+    "zh": "推理 {tokens}",
+    "en": "reasoning {tokens}"
+  },
+  "lark.usage.cost": {
+    "zh": "费用 ${cost}",
+    "en": "cost ${cost}"
+  },
+  "lark.interaction.status.pending": {
+    "zh": "等待中",
+    "en": "Pending"
+  },
+  "lark.interaction.status.resolving": {
+    "zh": "处理中",
+    "en": "Resolving"
+  },
+  "lark.interaction.status.responded": {
+    "zh": "已响应",
+    "en": "Responded"
+  },
+  "lark.interaction.status.expired": {
+    "zh": "已过期",
+    "en": "Expired"
+  },
+  "lark.interaction.status.cancelled": {
+    "zh": "已取消",
+    "en": "Cancelled"
+  },
+  "lark.interaction.status.failed": {
+    "zh": "失败",
+    "en": "Failed"
+  },
+  "lark.interaction.permission_line": {
+    "zh": "- {status} **权限请求**: {title}",
+    "en": "- {status} **Permission request**: {title}"
+  },
+  "lark.interaction.question_line": {
+    "zh": "- {status} **用户提问**: {title}",
+    "en": "- {status} **User question**: {title}"
+  },
+  "lark.interaction.resource": {
+    "zh": "资源",
+    "en": "Resource"
+  },
+  "lark.interaction.command": {
+    "zh": "命令",
+    "en": "Command"
+  },
+  "lark.interaction.options": {
+    "zh": "选项",
+    "en": "Options"
+  },
+  "lark.content.image_alt": {
+    "zh": "[图片: {alt}]",
+    "en": "[image: {alt}]"
+  },
+  "lark.content.image": {
+    "zh": "[图片]",
+    "en": "[image]"
+  },
+  "lark.content.resource": {
+    "zh": "[资源] {uri}",
+    "en": "[resource] {uri}"
+  },
+  "lark.content.file": {
+    "zh": "[文件] {name}",
+    "en": "[file] {name}"
+  },
+  "cards.permission.title": {
+    "zh": "**需要授权：{title}**",
+    "en": "**Permission required: {title}**"
+  },
+  "cards.permission.tool_kind": {
+    "zh": "工具类型：{kind}",
+    "en": "Tool type: {kind}"
+  },
+  "cards.permission.truncated": {
+    "zh": "预览超过 {max} 字符，已截断显示。",
+    "en": "Preview exceeded {max} characters and was truncated."
+  },
+  "cards.permission.footer": {
+    "zh": "仅发起本次任务的人或管理员可以操作；{minutes} 分钟内未处理将自动拒绝。",
+    "en": "Only the task initiator or an administrator can act; {minutes} minutes without a decision will auto-deny."
+  },
+  "cards.permission.waiting": {
+    "zh": "等待授权：{title}",
+    "en": "Waiting for approval: {title}"
+  },
+  "cards.permission.resolved": {
+    "zh": "授权已处理",
+    "en": "Permission resolved"
+  },
+  "cards.question.submit": {
+    "zh": "提交回答",
+    "en": "Submit answer"
+  },
+  "cards.question.default_title": {
+    "zh": "需要你的选择或回答",
+    "en": "Your choice or answer is required"
+  },
+  "cards.question.answer_label": {
+    "zh": "问题 {index} 的回答",
+    "en": "Answer to question {index}"
+  },
+  "cards.question.question_label": {
+    "zh": "问题 {index}",
+    "en": "Question {index}"
+  },
+  "cards.question.other_label": {
+    "zh": "{header}（其他回答，可选）",
+    "en": "{header} (other answer, optional)"
+  },
+  "cards.question.placeholder_secret": {
+    "zh": "输入你的回答（保密）",
+    "en": "Enter your answer (private)"
+  },
+  "cards.question.placeholder": {
+    "zh": "输入你的回答",
+    "en": "Enter your answer"
+  },
+  "cards.question.placeholder_other": {
+    "zh": "也可以输入其他回答",
+    "en": "You can also enter another answer"
+  },
+  "cards.question.footer": {
+    "zh": "仅发起本次任务的用户可以操作；{minutes} 分钟内未回答将自动拒绝。选择选项后点「提交回答」生效；其他回答可填在输入框。",
+    "en": "Only the task initiator can act; {minutes} minutes without an answer will auto-deny. Select options and click Submit to apply; you can enter other answers in the input box."
+  },
+  "cards.question.waiting_answer": {
+    "zh": "等待你的回答",
+    "en": "Waiting for your answer"
+  },
+  "cards.question.waiting_choice": {
+    "zh": "等待你的选择",
+    "en": "Waiting for your choice"
+  },
+  "cards.field.project": {
+    "zh": "项目",
+    "en": "Project"
+  },
+  "cards.field.cwd": {
+    "zh": "工作目录",
+    "en": "Working directory"
+  },
+  "cards.new_session.step1_title": {
+    "zh": "新建会话 · 第 1 步：项目与 Agent",
+    "en": "New session · Step 1: Project & Agent"
+  },
+  "cards.new_session.current_selection": {
+    "zh": "当前选择：",
+    "en": "Current selection: "
+  },
+  "cards.new_session.no_project_selected": {
+    "zh": "尚未选择项目",
+    "en": "No project selected yet"
+  },
+  "cards.new_session.current_group_name": {
+    "zh": "；当前群名",
+    "en": "; current group name"
+  },
+  "cards.new_session.default_group_name": {
+    "zh": "；默认群名",
+    "en": "; default group name"
+  },
+  "cards.new_session.saved_projects": {
+    "zh": "**已保存项目**",
+    "en": "**Saved projects**"
+  },
+  "cards.new_session.group_name_label": {
+    "zh": "群名（可选）",
+    "en": "Group name (optional)"
+  },
+  "cards.new_session.project_label": {
+    "zh": "项目（已保存项目名或绝对路径，留空沿用当前选择）",
+    "en": "Project (saved name or absolute path; leave empty to keep the current selection)"
+  },
+  "cards.new_session.project_placeholder": {
+    "zh": "输入项目名或 /absolute/path（支持 ~/...）",
+    "en": "Enter a project name or /absolute/path (supports ~/...)"
+  },
+  "cards.new_session.project_name_label": {
+    "zh": "保存为项目名（可选，仅自定义路径）",
+    "en": "Save as project name (optional, custom paths only)"
+  },
+  "cards.new_session.project_name_placeholder": {
+    "zh": "留空则使用默认项目名规则",
+    "en": "Leave empty to use the default project naming rule"
+  },
+  "cards.new_session.next": {
+    "zh": "下一步 →",
+    "en": "Next →"
+  },
+  "cards.new_session.step1_footer": {
+    "zh": "仅发起本次会话创建的用户可以操作；项目路径需为可访问的绝对路径或 `~/子路径`。",
+    "en": "Only the session creator can act; project paths must be accessible absolute paths or `~/subpath`."
+  },
+  "cards.new_session.step1_summary": {
+    "zh": "新建会话 · 第 1 步",
+    "en": "New session · Step 1"
+  },
+  "cards.new_session.step2_title": {
+    "zh": "新建会话 · 第 2 步：模型与思考强度",
+    "en": "New session · Step 2: Model & effort"
+  },
+  "cards.new_session.models_heading": {
+    "zh": "**模型**",
+    "en": "**Model**"
+  },
+  "cards.new_session.efforts_heading": {
+    "zh": "**思考强度**",
+    "en": "**Effort**"
+  },
+  "cards.new_session.no_efforts": {
+    "zh": "该 Agent 暂无可选思考强度，使用默认。",
+    "en": "This agent has no selectable effort; using default."
+  },
+  "cards.new_session.confirm": {
+    "zh": "确认创建",
+    "en": "Create"
+  },
+  "cards.new_session.back": {
+    "zh": "上一步",
+    "en": "Previous"
+  },
+  "cards.new_session.step2_footer": {
+    "zh": "仅发起本次会话创建的用户可以操作；确认后将在飞书创建新群并写入会话设置。",
+    "en": "Only the session creator can act; confirming creates a new Feishu group and writes the session settings."
+  },
+  "cards.new_session.step2_summary": {
+    "zh": "新建会话 · 第 2 步",
+    "en": "New session · Step 2"
+  },
+  "cards.new_session.error_title": {
+    "zh": "创建会话失败",
+    "en": "Session creation failed"
+  },
+  "cards.new_session.error_footer": {
+    "zh": "未创建群聊，也未写入任何会话设置。可重试、返回修改或取消本次创建。",
+    "en": "No group was created and no session settings were written. Retry, go back to edit, or cancel."
+  },
+  "cards.new_session.retry": {
+    "zh": "重试",
+    "en": "Retry"
+  },
+  "cards.new_session.back_to_edit": {
+    "zh": "返回修改",
+    "en": "Back to edit"
+  },
+  "cards.new_session.error_summary": {
+    "zh": "创建会话失败",
+    "en": "Session creation failed"
+  },
+  "cards.new_session.summary.group_name": {
+    "zh": "- 群名：**{value}**",
+    "en": "- Group name: **{value}**"
+  },
+  "cards.new_session.summary.group_id": {
+    "zh": "- 群 ID：`{value}`",
+    "en": "- Group ID: `{value}`"
+  },
+  "cards.new_session.summary.project": {
+    "zh": "- 项目：{value}",
+    "en": "- Project: {value}"
+  },
+  "cards.new_session.summary.cwd": {
+    "zh": "- 工作目录：`{value}`",
+    "en": "- Working directory: `{value}`"
+  },
+  "cards.new_session.summary.agent": {
+    "zh": "- Agent：{value}",
+    "en": "- Agent: {value}"
+  },
+  "cards.new_session.summary.model": {
+    "zh": "- 模型：{value}",
+    "en": "- Model: {value}"
+  },
+  "cards.new_session.summary.effort": {
+    "zh": "- 思考强度：{value}",
+    "en": "- Effort: {value}"
+  },
+  "cards.new_session.created_title": {
+    "zh": "会话已创建",
+    "en": "Session created"
+  },
+  "cards.new_session.created_heading": {
+    "zh": "会话已创建：{group}",
+    "en": "Session created: {group}"
+  },
+  "cards.new_session.created_footer": {
+    "zh": "已写入会话的项目、Agent、模型与思考强度设置；请到新群继续对话。",
+    "en": "Project, Agent, model and effort settings were written; continue in the new group."
+  },
+  "cards.new_session.committed_error_title": {
+    "zh": "群聊已创建，会话设置保存失败",
+    "en": "Group created, but saving session settings failed"
+  },
+  "cards.new_session.committed_error_heading": {
+    "zh": "群聊已创建，但会话设置保存失败：{group}",
+    "en": "Group created, but session settings failed to save: {group}"
+  },
+  "cards.new_session.committed_error_footer": {
+    "zh": "群聊已创建，不可重试创建。请在群聊内使用 `/session` 手动配置，或修复存储权限后重新配置。",
+    "en": "The group was created and retry is disabled. Use `/session` inside the group to configure it manually, or fix storage permissions and configure again."
+  },
+  "cards.new_session.welcome_summary": {
+    "zh": "新会话已就绪：{group}",
+    "en": "New session ready: {group}"
+  },
+  "cards.new_session.welcome_heading": {
+    "zh": "欢迎使用新会话「{group}」",
+    "en": "Welcome to the new session \"{group}\""
+  },
+  "cards.new_session.welcome_intro": {
+    "zh": "直接在本群发送消息即可开始对话，已自动应用以下设置：",
+    "en": "Send a message in this group to start chatting; these settings are applied:"
+  },
+  "cards.new_session.welcome_footer": {
+    "zh": "常用命令：`/clear` 清空上下文 · `/session show` 查看当前设置 · `/help` 查看全部命令。",
+    "en": "Common commands: `/clear` clears context · `/session show` shows settings · `/help` lists all commands."
+  },
+  "cards.new_session.cancelled_title": {
+    "zh": "已取消创建会话",
+    "en": "Session creation cancelled"
+  },
+  "cards.new_session.cancelled_body": {
+    "zh": "已取消创建会话。",
+    "en": "Session creation cancelled."
+  },
+  "cards.help.summary": {
+    "zh": "命令帮助：{title}",
+    "en": "Command help: {title}"
+  },
+  "cards.error_card": {
+    "zh": "{message}",
+    "en": "{message}"
+  },
+  "lark.meeting.invalid_number": {
+    "zh": "会议号必须是 9 位数字：{meeting_no}",
+    "en": "Meeting number must be 9 digits: {meeting_no}"
+  },
+  "lark.meeting.missing_id": {
+    "zh": "入会成功但未返回 meeting.id",
+    "en": "Joined successfully but no meeting.id was returned"
+  },
+  "lark.chat.create_missing_chat_id": {
+    "zh": "创建群聊失败：飞书响应缺少 chat_id，请稍后重试；若持续失败请检查应用是否已开通 `im:chat` 权限。",
+    "en": "Failed to create group chat: Feishu response is missing chat_id. Try again later; if it keeps failing, verify the app has the `im:chat` permission."
+  },
+  "lark.chat.create_empty_name": {
+    "zh": "创建群聊失败：群名不能为空。",
+    "en": "Failed to create group chat: group name cannot be empty."
+  },
+  "lark.chat.create_missing_member": {
+    "zh": "创建群聊失败：缺少要邀请的成员 open_id。",
+    "en": "Failed to create group chat: no member open_id to invite."
+  },
+  "lark.chat.create_permission_denied": {
+    "zh": "创建群聊失败：应用缺少飞书 `im:chat` 权限，或发起人不在应用可用范围内。请在飞书开发者后台「权限管理」中开通 `im:chat` 权限并重新发布应用后重试。（{raw}）",
+    "en": "Failed to create group chat: the app is missing the Feishu `im:chat` permission or the requester is outside the app's availability scope. Enable `im:chat` in the Feishu developer console (Permissions) and republish the app, then retry. ({raw})"
+  },
+  "lark.chat.create_failed": {
+    "zh": "创建群聊失败：{raw}。请确认应用已开通飞书 `im:chat` 权限并重新发布应用，且发起人在应用可用范围内后重试。",
+    "en": "Failed to create group chat: {raw}. Verify the app has the Feishu `im:chat` permission, republish it, and confirm the requester is within the app's availability scope before retrying."
+  },
+  "cards.permission.header": {
+    "zh": "权限请求",
+    "en": "Permission request"
+  }
+}

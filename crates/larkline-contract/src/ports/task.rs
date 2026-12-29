@@ -6,6 +6,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use larkline_i18n::DisplayLocale;
+
 use larkline_kernel::domain::{AgentSessionRecordId, ProviderId, SessionId, TurnId};
 
 use crate::model::chat_task::ChatTaskGroup;
@@ -48,6 +50,7 @@ pub struct TaskPlanRequest {
     /// Run each task in its own Git worktree created by `WorktreeManager`.
     pub worktree_isolated: bool,
     pub max_tasks: usize,
+    pub display_locale: DisplayLocale,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +62,8 @@ pub struct AgentTaskSpec {
     pub workspace: PathBuf,
     #[serde(default)]
     pub worktree_isolated: bool,
+    #[serde(default)]
+    pub display_locale: DisplayLocale,
 }
 
 impl AgentTaskSpec {
@@ -70,6 +75,7 @@ impl AgentTaskSpec {
             prompt,
             workspace: request.workspace.clone(),
             worktree_isolated: request.worktree_isolated,
+            display_locale: request.display_locale,
         }
     }
 }

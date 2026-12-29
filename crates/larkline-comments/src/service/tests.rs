@@ -401,7 +401,7 @@ fn reply_text_handles_errors_and_empty_answers() {
     };
     assert_eq!(
         comment_reply_text(&error, "Claude Code", larkline_i18n::Localizer::zh()),
-        "⚠️ Claude Code 报错：boom"
+        "Claude Code 报错：boom"
     );
     assert_eq!(
         comment_reply_text(

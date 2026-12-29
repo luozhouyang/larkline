@@ -19,13 +19,18 @@ async fn resume_in_scope(
     bridge: &Arc<CoreRuntime>,
     scope: &str,
     raw_session_id: &str,
+    locale: larkline_i18n::Localizer,
 ) -> Result<(String, String), String> {
     let effective = bridge.resolve_effective_settings(scope, false).await;
     let agent = effective.agent;
-    let session_id = normalize_session_id(raw_session_id)?;
+    let session_id = normalize_session_id_localized(raw_session_id, locale)?;
     let cwd = effective.cwd.to_string_lossy().into_owned();
-    if let Err(err) = validate_cd_target(&cwd) {
-        return Err(format!("工作目录不可用：{err}"));
+    if let Err(err) = crate::chat::validate_cd_target_with_locale(&cwd, locale) {
+        return Err(larkline_i18n::tr!(
+            locale,
+            "commands.session.resume.cwd_unavailable",
+            err = err
+        ));
     }
     bridge.interrupt_scope(scope);
     bridge.bump_scope_generation(scope);
@@ -33,7 +38,9 @@ async fn resume_in_scope(
         .sessions
         .set_agent(scope, agent, &session_id, &cwd)
         .await
-        .map_err(|err| format!("保存会话失败：{err}"))?;
+        .map_err(|err| {
+            larkline_i18n::tr!(locale, "commands.session.resume.save_failed", err = err)
+        })?;
     Ok((session_id, cwd))
 }
 
@@ -43,9 +50,10 @@ pub(crate) async fn apply_resume(
     raw_session_id: &str,
 ) -> CommandOutcome {
     let scope = scope_key(message);
-    match resume_in_scope(bridge, &scope, raw_session_id).await {
+    let locale = bridge.localizer_for_scope(&scope).await;
+    match resume_in_scope(bridge, &scope, raw_session_id, locale).await {
         Ok((session_id, cwd)) => CommandOutcome::applied(
-            RESUME_APPLIED_REPLY,
+            locale.t(crate::commands::RESUME_APPLIED_KEY, &[]),
             CommandEffect::SessionResumed {
                 scope,
                 session_id,
@@ -204,15 +212,29 @@ fn resume_callback_value(
     value
 }
 
-fn resume_buttons(
-    bridge: &Arc<CoreRuntime>,
-    scope: &str,
+struct ResumeButtonsContext<'a> {
+    scope: &'a str,
     page: usize,
     limit: usize,
     has_next: bool,
-    session_ids: &[String],
-    query: Option<&str>,
+    session_ids: &'a [String],
+    query: Option<&'a str>,
+    locale: larkline_i18n::Localizer,
+}
+
+fn resume_buttons(
+    bridge: &Arc<CoreRuntime>,
+    context: ResumeButtonsContext<'_>,
 ) -> Vec<larkline_contract::presentation::cards::PanelCardButton> {
+    let ResumeButtonsContext {
+        scope,
+        page,
+        limit,
+        has_next,
+        session_ids,
+        query,
+        locale,
+    } = context;
     use larkline_contract::presentation::cards::PanelCardButton;
     let page_extra = |page: usize| {
         let mut value = serde_json::json!({ "page": page, "limit": limit });
@@ -224,23 +246,31 @@ fn resume_buttons(
     let mut buttons = Vec::new();
     if page > 1 {
         buttons.push(PanelCardButton::new(
-            "上一页",
+            locale.t("commands.session.resume.button_prev_page", &[]),
             resume_callback_value(bridge, scope, "resume_page", page_extra(page - 1)),
             "default",
         ));
     }
     if has_next {
         buttons.push(PanelCardButton::new(
-            "下一页",
+            locale.t("commands.session.resume.button_next_page", &[]),
             resume_callback_value(bridge, scope, "resume_page", page_extra(page + 1)),
             "default",
         ));
     }
     for session_id in session_ids.iter().take(limit) {
         let label = if session_id.chars().count() > 12 {
-            format!("恢复 {}…", session_id.chars().take(8).collect::<String>())
+            larkline_i18n::tr!(
+                locale,
+                "commands.session.resume.button_restore_short",
+                id = session_id.chars().take(8).collect::<String>()
+            )
         } else {
-            format!("恢复 {session_id}")
+            larkline_i18n::tr!(
+                locale,
+                "commands.session.resume.button_restore",
+                id = session_id
+            )
         };
         buttons.push(PanelCardButton::new(
             label,
@@ -262,23 +292,38 @@ fn render_resume_card(
     buttons: &[larkline_contract::presentation::cards::PanelCardButton],
     locale: larkline_i18n::Localizer,
 ) -> larkline_kernel::domain::card::RenderedCard {
-    let localized = locale.text(reply);
     bridge
         .cards
         .panel_card(&larkline_contract::presentation::cards::PanelCardInput {
             locale,
-            title: "历史会话",
-            markdown: &localized,
+            title: &locale.t("commands.session.resume.card_title", &[]),
+            markdown: reply,
             buttons,
         })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn build_resume_page_filtered(
     bridge: &Arc<CoreRuntime>,
     scope: &str,
     limit: usize,
     page: usize,
     query: Option<&str>,
+) -> (
+    String,
+    Vec<larkline_contract::presentation::cards::PanelCardButton>,
+) {
+    let locale = bridge.localizer_for_scope(scope).await;
+    build_resume_page_filtered_with_locale(bridge, scope, limit, page, query, locale).await
+}
+
+async fn build_resume_page_filtered_with_locale(
+    bridge: &Arc<CoreRuntime>,
+    scope: &str,
+    limit: usize,
+    page: usize,
+    query: Option<&str>,
+    locale: larkline_i18n::Localizer,
 ) -> (
     String,
     Vec<larkline_contract::presentation::cards::PanelCardButton>,
@@ -320,16 +365,28 @@ pub(crate) async fn build_resume_page_filtered(
         .and_then(|entry| entry.session_id);
     let current = match current {
         Some(id) => format!("`{}…`", id.chars().take(8).collect::<String>()),
-        None => "(无)".to_string(),
+        None => locale.t("commands.session.resume.none_current", &[]),
     };
     let mut lines = vec![
-        "📚 历史会话".to_string(),
-        format!("当前 agent：{}", agent.display_name()),
-        format!("当前 cwd：`{cwd}`"),
-        format!("当前 session：{current}"),
+        locale.t("commands.session.resume.heading", &[]),
+        larkline_i18n::tr!(
+            locale,
+            "commands.session.resume.current_agent",
+            agent = agent.display_name()
+        ),
+        larkline_i18n::tr!(locale, "commands.session.resume.current_cwd", cwd = cwd),
+        larkline_i18n::tr!(
+            locale,
+            "commands.session.resume.current_session",
+            current = current
+        ),
     ];
     if let Some(query) = query.filter(|query| !query.trim().is_empty()) {
-        lines.push(format!("搜索：`{}`", query.trim()));
+        lines.push(larkline_i18n::tr!(
+            locale,
+            "commands.session.resume.search",
+            query = query.trim()
+        ));
     }
     let mut entries: Vec<ResumeCatalogEntry> = merged
         .into_values()
@@ -347,16 +404,18 @@ pub(crate) async fn build_resume_page_filtered(
     let mut page_session_ids = Vec::new();
     if page_items.is_empty() {
         if page > 1 {
-            lines.push("没有更多会话。".to_string());
+            lines.push(locale.t("commands.session.resume.no_more", &[]));
         } else if local_total > 0 {
-            lines.push("本地已保存会话目录：没有匹配项。".to_string());
+            lines.push(locale.t("commands.session.resume.local_no_match", &[]));
         } else {
-            lines.push("没有找到该工作目录下的最近会话。".to_string());
+            lines.push(locale.t("commands.session.resume.no_recent", &[]));
         }
     } else {
-        lines.push(format!(
-            "最近 {} 个会话（第 {page} 页）：",
-            page_items.len()
+        lines.push(larkline_i18n::tr!(
+            locale,
+            "commands.session.resume.recent",
+            count = page_items.len(),
+            page = page
         ));
         for (index, session) in page_items.into_iter().enumerate() {
             let title = session
@@ -364,11 +423,11 @@ pub(crate) async fn build_resume_page_filtered(
                 .as_deref()
                 .map(sanitize_session_title)
                 .filter(|title| !title.is_empty())
-                .unwrap_or_else(|| "(无标题)".to_string());
+                .unwrap_or_else(|| locale.t("commands.session.resume.untitled", &[]));
             let updated = session
                 .updated_at
-                .map(format_session_time)
-                .unwrap_or_else(|| "时间未知".to_string());
+                .map(|millis| format_session_time(millis, locale))
+                .unwrap_or_else(|| locale.t("commands.session.resume.time_unknown", &[]));
             let mut line = format!(
                 "{}. `{}` — {title} · {updated} · [{}]",
                 index + 1,
@@ -383,31 +442,47 @@ pub(crate) async fn build_resume_page_filtered(
         }
     }
     if local_total > 0 {
-        lines.push(format!(
-            "本地已保存会话目录：{local_total} 个（已与历史列表合并去重）"
+        lines.push(larkline_i18n::tr!(
+            locale,
+            "commands.session.resume.local_summary",
+            local_total = local_total
         ));
     }
     if let Some(err) = history_error {
         if err.kind == Some(larkline_kernel::domain::error::AgentErrorKind::Unsupported) {
-            lines.push(format!("当前 provider 不支持原生历史列表：{err}"));
+            lines.push(larkline_i18n::tr!(
+                locale,
+                "commands.session.resume.history_unsupported",
+                err = err
+            ));
         } else {
-            lines.push(format!("无法列出历史会话：{err}"));
+            lines.push(larkline_i18n::tr!(
+                locale,
+                "commands.session.resume.history_failed",
+                err = err
+            ));
         }
     }
     let has_next = page.saturating_mul(limit) < total;
     let total_pages = if total == 0 { 1 } else { total.div_ceil(limit) };
     let buttons = resume_buttons(
         bridge,
-        scope,
-        page,
-        limit,
-        has_next,
-        &page_session_ids,
-        query,
+        ResumeButtonsContext {
+            scope,
+            page,
+            limit,
+            has_next,
+            session_ids: &page_session_ids,
+            query,
+            locale,
+        },
     );
-    lines.push(format!(
-        "第 {page}/{total_pages} 页；用 `/resume page {}` 翻页，或点击按钮恢复会话。",
-        page + 1
+    lines.push(larkline_i18n::tr!(
+        locale,
+        "commands.session.resume.page_footer",
+        page = page,
+        total_pages = total_pages,
+        next_page = page + 1
     ));
     (lines.join("\n"), buttons)
 }
@@ -440,7 +515,8 @@ async fn list_resume_filtered(
 ) -> CommandOutcome {
     let scope = scope_key(message);
     let locale = bridge.localizer_for_scope(&scope).await;
-    let (reply, buttons) = build_resume_page_filtered(bridge, &scope, limit, page, query).await;
+    let (reply, buttons) =
+        build_resume_page_filtered_with_locale(bridge, &scope, limit, page, query, locale).await;
     resume_list_outcome(bridge, reply, buttons, locale)
 }
 
@@ -451,6 +527,7 @@ pub(crate) async fn handle_resume_card_action(
     value: &serde_json::Map<String, serde_json::Value>,
     _card_context: Option<&larkline_contract::model::action::CardActionContext>,
 ) -> Option<String> {
+    let locale = bridge.localizer_for_scope(scope).await;
     match action {
         "resume_page" => {
             let page = value
@@ -458,14 +535,22 @@ pub(crate) async fn handle_resume_card_action(
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(1)
                 .max(1) as usize;
-            Some(format!("已加载第 {page} 页"))
+            Some(larkline_i18n::tr!(
+                locale,
+                "commands.session.resume.page_loaded",
+                page = page
+            ))
         }
         "resume_use" => {
             let session_id = value
                 .get("session_id")
                 .and_then(serde_json::Value::as_str)?;
-            match resume_in_scope(bridge, scope, session_id).await {
-                Ok((session_id, _cwd)) => Some(format!("已恢复会话 `{session_id}`")),
+            match resume_in_scope(bridge, scope, session_id, locale).await {
+                Ok((session_id, _cwd)) => Some(larkline_i18n::tr!(
+                    locale,
+                    "commands.session.resume.restored",
+                    session_id = session_id
+                )),
                 Err(error) => Some(error),
             }
         }
@@ -522,14 +607,16 @@ impl CoreRuntime {
                     .clamp(1, 20) as usize;
                 let query = value.get("query").and_then(serde_json::Value::as_str);
                 let (reply, buttons) =
-                    build_resume_page_filtered(self, scope, limit, page, query).await;
+                    build_resume_page_filtered_with_locale(self, scope, limit, page, query, locale)
+                        .await;
                 Some(render_resume_card(self, &reply, &buttons, locale))
             }
             "resume_use" => {
-                let session_id = normalize_session_id(
+                let session_id = normalize_session_id_localized(
                     value
                         .get("session_id")
                         .and_then(serde_json::Value::as_str)?,
+                    locale,
                 )
                 .ok()?;
                 let effective = self.resolve_effective_settings(scope, false).await;
@@ -548,9 +635,12 @@ impl CoreRuntime {
                 if bound.as_deref() != Some(session_id.as_str()) {
                     return None;
                 }
-                let reply = format!(
-                    "✅ 已恢复会话\n\n会话：`{session_id}`\nAgent：{}\n目录：`{cwd}`\n\n请继续发送下一条消息。",
-                    effective.agent.display_name()
+                let reply = larkline_i18n::tr!(
+                    locale,
+                    "commands.session.resume.restored_card",
+                    session_id = session_id,
+                    agent = effective.agent.display_name(),
+                    cwd = cwd
                 );
                 Some(render_resume_card(self, &reply, &[], locale))
             }
@@ -567,7 +657,7 @@ pub(crate) fn sanitize_session_title(title: &str) -> String {
     )
 }
 
-pub(crate) fn format_session_time(millis: i64) -> String {
+pub(crate) fn format_session_time(millis: i64, locale: larkline_i18n::Localizer) -> String {
     chrono::DateTime::from_timestamp_millis(millis)
         .map(|timestamp| {
             timestamp
@@ -575,7 +665,7 @@ pub(crate) fn format_session_time(millis: i64) -> String {
                 .format("%Y-%m-%d %H:%M")
                 .to_string()
         })
-        .unwrap_or_else(|| "时间未知".to_string())
+        .unwrap_or_else(|| locale.t("commands.session.resume.time_unknown", &[]))
 }
 
 // ---------------------------------------------------------------------------
@@ -641,15 +731,26 @@ pub fn parse_resume(args: &str) -> ResumeCommand {
     }
 }
 pub fn normalize_session_id(raw: &str) -> Result<String, String> {
+    normalize_session_id_localized(raw, larkline_i18n::Localizer::zh())
+}
+
+pub fn normalize_session_id_localized(
+    raw: &str,
+    locale: larkline_i18n::Localizer,
+) -> Result<String, String> {
     let id = raw.trim();
     if id.is_empty() {
-        return Err("用法：`/resume use <session-id>`".to_string());
+        return Err(locale.t("commands.session.resume.use_usage", &[]));
     }
     if id.chars().count() > 256
         || id.starts_with('-')
         || id.chars().any(|ch| ch.is_whitespace() || ch.is_control())
     {
-        return Err(format!("无效的 session id：`{id}`"));
+        return Err(larkline_i18n::tr!(
+            locale,
+            "commands.session.resume.invalid_id",
+            id = id
+        ));
     }
     Ok(id.to_string())
 }

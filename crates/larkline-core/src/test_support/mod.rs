@@ -1259,6 +1259,7 @@ impl ChatProvisioner for TestChatProvisioner {
         &self,
         _name: &str,
         _member_open_ids: &[String],
+        _locale: larkline_i18n::Localizer,
     ) -> Result<ChatInfo, ChatProvisionError> {
         Err(ChatProvisionError::Failed("offline test".to_string()))
     }
@@ -1300,7 +1301,11 @@ impl OwnerDirectory for FailingOwnerDirectory {
 pub trait TestAgentAdapter: Send + Sync {
     fn kind(&self) -> AgentKind;
     async fn availability(&self) -> AgentAvailability;
-    async fn capabilities(&self, project: Option<&Path>) -> AgentCapabilities;
+    async fn capabilities(
+        &self,
+        project: Option<&Path>,
+        locale: larkline_i18n::Localizer,
+    ) -> AgentCapabilities;
     async fn list_sessions(&self, cwd: &Path) -> Result<Vec<AgentSessionSummary>, AgentError>;
     fn runtime_snapshot(
         &self,
@@ -1393,12 +1398,17 @@ impl AgentRuntime for FakeAgentRuntime {
         }
     }
 
-    async fn capabilities(&self, kind: AgentKind, project: Option<&Path>) -> AgentCapabilities {
+    async fn capabilities(
+        &self,
+        kind: AgentKind,
+        project: Option<&Path>,
+        locale: larkline_i18n::Localizer,
+    ) -> AgentCapabilities {
         if let Some(adapter) = self.override_for(kind) {
-            return adapter.capabilities(project).await;
+            return adapter.capabilities(project, locale).await;
         }
         let availability = self.availability(kind).await;
-        AgentCapabilities::from_availability(kind, &availability)
+        AgentCapabilities::from_availability(kind, &availability, locale)
     }
 
     async fn runtime_snapshot(

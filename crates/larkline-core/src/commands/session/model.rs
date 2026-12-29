@@ -6,21 +6,30 @@ pub(crate) async fn handle_model(
     args: &str,
 ) -> CommandOutcome {
     let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     let trimmed = args.trim();
     if trimmed.is_empty() {
         let effective = bridge.resolve_effective_settings(&scope, false).await;
         let capabilities = bridge
             .agent_registry()
-            .capabilities(effective.agent, Some(effective.cwd.as_path()))
+            .capabilities(effective.agent, Some(effective.cwd.as_path()), locale)
             .await;
-        let options = larkline_kernel::domain::capabilities::format_options(&capabilities.models);
-        return CommandOutcome::reply(format!(
-            "🧠 当前模型: {}\n可选: {options}\n用 `/model <模型|default>` 修改。",
-            effective.model.as_deref().unwrap_or("跟随默认")
+        let options =
+            larkline_kernel::domain::capabilities::format_options(&capabilities.models, locale);
+        let current = effective
+            .model
+            .as_deref()
+            .map(str::to_string)
+            .unwrap_or_else(|| locale.t("commands.session.follow_default", &[]));
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.session.model.current",
+            model = current,
+            options = options
         ));
     }
     if !require_admin(bridge, message).await {
-        return CommandOutcome::reply(ADMIN_DENIED_REPLY);
+        return CommandOutcome::reply(locale.t(crate::commands::ADMIN_DENIED_KEY, &[]));
     }
-    handle_session_model(bridge, &scope, trimmed).await
+    handle_session_model(bridge, &scope, trimmed, locale).await
 }

@@ -23,7 +23,7 @@ pub(crate) async fn handle_diff(
         .unwrap_or_default();
     let diff = git_output(&cwd, &["diff"]).await.unwrap_or_default();
     let mut lines = vec![
-        format!("🔍 Diff review · `{branch}`"),
+        format!("Diff review · `{branch}`"),
         format!("cwd: `{}`", cwd.display()),
     ];
     if !status.is_empty() {
@@ -39,13 +39,13 @@ pub(crate) async fn handle_diff(
         lines.push(format!("```\n{cached}\n```"));
     }
     if diff.trim().is_empty() {
-        lines.push(locale.text("没有未暂存的 diff。"));
+        lines.push(locale.t("commands.coding.diff.no_unstaged", &[]));
     } else {
         let (shown, truncated) = truncate_output(&diff, DIFF_LIMIT);
         lines.push("diff:".to_string());
         lines.push(format!("```diff\n{shown}\n```"));
         if truncated {
-            lines.push(locale.text("（diff 较长，已截断；完整内容请在工作机运行 `git diff`。）"));
+            lines.push(locale.t("commands.coding.diff.truncated_note", &[]));
         }
     }
     if !diff.trim().is_empty() {

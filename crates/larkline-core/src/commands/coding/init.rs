@@ -6,6 +6,7 @@ pub(crate) async fn handle_init(
     args: &str,
 ) -> CommandOutcome {
     let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     let trimmed = args.trim();
     if trimmed.eq_ignore_ascii_case("cancel") {
         let removed = bridge
@@ -15,14 +16,14 @@ pub(crate) async fn handle_init(
             .remove(&scope)
             .is_some();
         return CommandOutcome::reply(if removed {
-            "已取消 `/init` 预览。"
+            locale.t("commands.coding.init.preview_cancelled", &[])
         } else {
-            "没有待确认的 `/init` 草稿。"
+            locale.t("commands.coding.init.no_draft", &[])
         });
     }
     if trimmed.eq_ignore_ascii_case("confirm") || trimmed.eq_ignore_ascii_case("apply") {
         if !can_admin(bridge, message).await {
-            return CommandOutcome::reply(ADMIN_DENIED_REPLY);
+            return CommandOutcome::reply(locale.t(crate::commands::ADMIN_DENIED_KEY, &[]));
         }
         let draft = bridge
             .init_drafts
@@ -30,13 +31,22 @@ pub(crate) async fn handle_init(
             .unwrap_or_else(|error| error.into_inner())
             .remove(&scope);
         let Some((path, content)) = draft else {
-            return CommandOutcome::reply("没有待确认的 `/init` 草稿；请先发送 `/init`。");
+            return CommandOutcome::reply(locale.t("commands.coding.init.no_draft_confirm", &[]));
         };
         if let Err(error) = tokio::fs::write(&path, content).await {
-            return CommandOutcome::reply(format!("写入 `{}` 失败：{error}", path.display()));
+            return CommandOutcome::reply(larkline_i18n::tr!(
+                locale,
+                "commands.coding.init.write_failed",
+                path = path.display(),
+                error = error
+            ));
         }
         return CommandOutcome::applied(
-            format!("✓ 已写入项目说明文件：`{}`", path.display()),
+            larkline_i18n::tr!(
+                locale,
+                "commands.coding.init.written",
+                path = path.display()
+            ),
             CommandEffect::ProjectInitialized {
                 scope,
                 path: path.display().to_string(),
@@ -53,9 +63,10 @@ pub(crate) async fn handle_init(
     let path = effective.cwd.join(filename);
     let force = trimmed.eq_ignore_ascii_case("--force") || trimmed.eq_ignore_ascii_case("force");
     if path.exists() && !force {
-        return CommandOutcome::reply(format!(
-            "`{}` 已存在；为避免覆盖，未生成草稿。\n如需重新生成，请发送 `/init --force`。",
-            path.display()
+        return CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.coding.init.exists",
+            path = path.display()
         ));
     }
     let mut lines = vec![
@@ -79,10 +90,11 @@ pub(crate) async fn handle_init(
         "- Run the relevant test/lint/build commands after changes.".to_string(),
     ]);
     let content = format!("{}\n", lines.join("\n"));
-    let preview = format!(
-        "📝 建议写入 `{}`\n\n```markdown\n{}\n```\n确认写入请发送 `/init confirm`；取消请发送 `/init cancel`。",
-        path.display(),
-        content.trim_end_matches('\n')
+    let preview = larkline_i18n::tr!(
+        locale,
+        "commands.coding.init.preview",
+        path = path.display(),
+        content = content.trim_end_matches('\n')
     );
     bridge
         .init_drafts

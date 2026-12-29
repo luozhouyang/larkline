@@ -64,6 +64,7 @@ impl larkline_contract::ports::agent_driver::AgentDriver for EchoDriver {
         Ok(AgentCapabilities::from_availability(
             AgentKind::Claude,
             &AgentAvailability::available(PathBuf::from("/bin/true")),
+            larkline_i18n::Localizer::default(),
         ))
     }
     async fn start_session(
@@ -207,10 +208,15 @@ impl TestAgentAdapter for EchoAdapter {
     async fn availability(&self) -> AgentAvailability {
         AgentAvailability::available(PathBuf::from("/bin/true"))
     }
-    async fn capabilities(&self, _project: Option<&Path>) -> AgentCapabilities {
+    async fn capabilities(
+        &self,
+        _project: Option<&Path>,
+        locale: larkline_i18n::Localizer,
+    ) -> AgentCapabilities {
         AgentCapabilities::from_availability(
             AgentKind::Claude,
             &AgentAvailability::available(PathBuf::from("/bin/true")),
+            locale,
         )
     }
     async fn list_sessions(
@@ -395,6 +401,7 @@ impl larkline_contract::ports::agent_driver::AgentDriver for InteractionDriver {
         Ok(AgentCapabilities::from_availability(
             AgentKind::Claude,
             &AgentAvailability::available(PathBuf::from("/bin/true")),
+            larkline_i18n::Localizer::default(),
         ))
     }
     async fn start_session(
@@ -552,10 +559,15 @@ impl TestAgentAdapter for InteractionAdapter {
     async fn availability(&self) -> AgentAvailability {
         AgentAvailability::available(PathBuf::from("/bin/true"))
     }
-    async fn capabilities(&self, _project: Option<&Path>) -> AgentCapabilities {
+    async fn capabilities(
+        &self,
+        _project: Option<&Path>,
+        locale: larkline_i18n::Localizer,
+    ) -> AgentCapabilities {
         AgentCapabilities::from_availability(
             AgentKind::Claude,
             &AgentAvailability::available(PathBuf::from("/bin/true")),
+            locale,
         )
     }
     async fn list_sessions(
@@ -1201,7 +1213,7 @@ fn card_metadata_note_includes_agent_elapsed_model_effort_and_output_tokens() {
     let note =
         CoreRuntime::card_metadata_note(&profile, &view, started, larkline_i18n::Localizer::zh());
     assert!(note.contains("Claude Code"), "{note}");
-    assert!(note.contains("✅ 已完成"), "{note}");
+    assert!(note.contains("已完成"), "{note}");
     assert!(note.contains("2.5s"), "{note}");
     assert!(
         note.contains("模型：opencode-go/deepseek-v4.1-flash"),

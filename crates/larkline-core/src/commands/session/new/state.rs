@@ -6,15 +6,15 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::chat::path::validate_cd_target;
 use crate::config::AgentKind;
 use larkline_contract::model::chat::CreatedChat;
+use larkline_i18n::Localizer;
 use larkline_kernel::domain::capabilities::AgentOption;
 
 /// Prefix of every wizard card callback action.
 pub const NEW_SESSION_ACTION_PREFIX: &str = "new_session:";
-/// Stable usage hint shown by the parser and command errors.
-pub const NEW_SESSION_USAGE: &str = "用法：/new [群名] [--project <项目名|路径>] [--agent <claude|codex|opencode>] [--model <模型>] [--effort <思考强度>]";
+/// Locale key for the usage hint shown by the parser and command errors.
+pub const NEW_SESSION_USAGE: &str = "commands.session.new.usage";
 /// Maximum group-name length accepted by the wizard/parser.
 pub const MAX_GROUP_NAME_CHARS: usize = 64;
 /// Selection action value meaning "follow the agent default".
@@ -53,8 +53,9 @@ pub struct NewSessionArgs {
 
 /// Parse `/new` arguments supporting quoted names/paths and
 /// `--project`/`--agent`/`--model`/`--effort`.
-pub fn parse_new_session_args(input: &str) -> Result<NewSessionArgs, String> {
-    let tokens = tokenize_new_session_args(input)?;
+pub fn parse_new_session_args(input: &str, locale: Localizer) -> Result<NewSessionArgs, String> {
+    let usage = locale.t(NEW_SESSION_USAGE, &[]);
+    let tokens = tokenize_new_session_args(input, locale)?;
     let mut args = NewSessionArgs::default();
     let mut index = 0;
     while index < tokens.len() {
@@ -65,9 +66,11 @@ pub fn parse_new_session_args(input: &str) -> Result<NewSessionArgs, String> {
                 None => (token.as_str(), None),
             };
             if !matches!(flag, "--project" | "--agent" | "--model" | "--effort") {
-                return Err(format!(
-                    "未知参数 `{flag}`。
-{NEW_SESSION_USAGE}"
+                return Err(larkline_i18n::tr!(
+                    locale,
+                    "commands.session.new.unknown_flag",
+                    flag = flag,
+                    usage = usage
                 ));
             }
             let value = if let Some(value) = inline_value {
@@ -75,55 +78,61 @@ pub fn parse_new_session_args(input: &str) -> Result<NewSessionArgs, String> {
             } else {
                 index += 1;
                 let Some(next) = tokens.get(index) else {
-                    return Err(format!(
-                        "参数 `{flag}` 缺少值。
-{NEW_SESSION_USAGE}"
+                    return Err(larkline_i18n::tr!(
+                        locale,
+                        "commands.session.new.missing_value",
+                        flag = flag,
+                        usage = usage
                     ));
                 };
                 if next.starts_with("--") {
-                    return Err(format!(
-                        "参数 `{flag}` 缺少值。
-{NEW_SESSION_USAGE}"
+                    return Err(larkline_i18n::tr!(
+                        locale,
+                        "commands.session.new.missing_value",
+                        flag = flag,
+                        usage = usage
                     ));
                 }
                 next.clone()
             };
             let value = value.trim().to_string();
             if value.is_empty() {
-                return Err(format!(
-                    "参数 `{flag}` 的值不能为空。
-{NEW_SESSION_USAGE}"
+                return Err(larkline_i18n::tr!(
+                    locale,
+                    "commands.session.new.empty_value",
+                    flag = flag,
+                    usage = usage
                 ));
             }
             match flag {
-                "--project" => set_flag_once(&mut args.project, value, flag)?,
+                "--project" => set_flag_once(&mut args.project, value, flag, locale, &usage)?,
                 "--agent" => {
                     if args.agent.is_some() {
-                        return Err(format!(
-                            "参数 `--agent` 不能重复指定。
-{NEW_SESSION_USAGE}"
+                        return Err(larkline_i18n::tr!(
+                            locale,
+                            "commands.session.new.duplicate_flag",
+                            flag = "--agent",
+                            usage = usage
                         ));
                     }
-                    let parsed = parse_agent_value(&value)?;
+                    let parsed = parse_agent_value(&value, locale, &usage)?;
                     args.agent = Some(parsed);
                 }
-                "--model" => set_flag_once(&mut args.model, value, flag)?,
-                "--effort" => set_flag_once(&mut args.effort, value, flag)?,
+                "--model" => set_flag_once(&mut args.model, value, flag, locale, &usage)?,
+                "--effort" => set_flag_once(&mut args.effort, value, flag, locale, &usage)?,
                 _ => unreachable!(),
             }
         } else {
             if args.name.is_some() {
-                return Err(format!(
-                    "只能指定一个会话名称（多余参数：`{token}`）。
-{NEW_SESSION_USAGE}"
+                return Err(larkline_i18n::tr!(
+                    locale,
+                    "commands.session.new.multiple_names",
+                    token = token,
+                    usage = usage
                 ));
             }
-            let name = validate_group_name(token).map_err(|error| {
-                format!(
-                    "{error}
-{NEW_SESSION_USAGE}"
-                )
-            })?;
+            let name =
+                validate_group_name(token, locale).map_err(|error| format!("{error}\n{usage}"))?;
             args.name = Some(name);
         }
         index += 1;
@@ -131,24 +140,34 @@ pub fn parse_new_session_args(input: &str) -> Result<NewSessionArgs, String> {
     Ok(args)
 }
 
-fn set_flag_once(slot: &mut Option<String>, value: String, flag: &str) -> Result<(), String> {
+fn set_flag_once(
+    slot: &mut Option<String>,
+    value: String,
+    flag: &str,
+    locale: Localizer,
+    usage: &str,
+) -> Result<(), String> {
     if slot.is_some() {
-        return Err(format!(
-            "参数 `{flag}` 不能重复指定。
-{NEW_SESSION_USAGE}"
+        return Err(larkline_i18n::tr!(
+            locale,
+            "commands.session.new.duplicate_flag",
+            flag = flag,
+            usage = usage
         ));
     }
     if value.chars().any(char::is_control) {
-        return Err(format!(
-            "参数 `{flag}` 的值包含控制字符。
-{NEW_SESSION_USAGE}"
+        return Err(larkline_i18n::tr!(
+            locale,
+            "commands.session.new.control_char_value",
+            flag = flag,
+            usage = usage
         ));
     }
     *slot = Some(value);
     Ok(())
 }
 
-fn tokenize_new_session_args(input: &str) -> Result<Vec<String>, String> {
+fn tokenize_new_session_args(input: &str, locale: Localizer) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_token = false;
@@ -179,9 +198,11 @@ fn tokenize_new_session_args(input: &str) -> Result<Vec<String>, String> {
         }
     }
     if let Some(active) = quote {
-        return Err(format!(
-            "参数中的引号（`{active}`）未闭合。
-{NEW_SESSION_USAGE}"
+        return Err(larkline_i18n::tr!(
+            locale,
+            "commands.session.new.unclosed_quote",
+            active = active,
+            usage = locale.t(NEW_SESSION_USAGE, &[])
         ));
     }
     if in_token {
@@ -190,16 +211,18 @@ fn tokenize_new_session_args(input: &str) -> Result<Vec<String>, String> {
     Ok(tokens)
 }
 
-fn parse_agent_value(raw: &str) -> Result<AgentKind, String> {
+fn parse_agent_value(raw: &str, locale: Localizer, usage: &str) -> Result<AgentKind, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "claude" | "claude-code" | "claude_code" => Ok(AgentKind::Claude),
         "codex" => Ok(AgentKind::Codex),
         "opencode" | "open-code" => Ok(AgentKind::Opencode),
         "pi" | "pi-coding-agent" => Ok(AgentKind::Pi),
         "omp" | "oh-my-pi" => Ok(AgentKind::Omp),
-        other => Err(format!(
-            "未知的 agent `{other}`；可选：claude、codex、opencode、pi、omp。
-{NEW_SESSION_USAGE}"
+        other => Err(larkline_i18n::tr!(
+            locale,
+            "commands.session.new.unknown_agent",
+            other = other,
+            usage = usage
         )),
     }
 }
@@ -214,29 +237,34 @@ pub fn agent_action_value(kind: AgentKind) -> &'static str {
     }
 }
 
-pub fn validate_group_name(input: &str) -> Result<String, String> {
+pub fn validate_group_name(input: &str, locale: Localizer) -> Result<String, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        return Err("群名不能为空。".to_string());
+        return Err(locale.t("commands.session.new.group_name_empty", &[]));
     }
     if trimmed.chars().count() > MAX_GROUP_NAME_CHARS {
-        return Err(format!("群名过长（最多 {MAX_GROUP_NAME_CHARS} 个字符）。"));
+        return Err(larkline_i18n::tr!(
+            locale,
+            "commands.session.new.group_name_too_long",
+            max = MAX_GROUP_NAME_CHARS
+        ));
     }
     if trimmed.chars().any(char::is_control) {
-        return Err("群名不能包含控制字符或换行。".to_string());
+        return Err(locale.t("commands.session.new.group_name_control", &[]));
     }
     Ok(trimmed.to_string())
 }
 
-pub fn default_group_name(project_label: &str, agent: AgentKind) -> String {
+pub fn default_group_name(project_label: &str, agent: AgentKind, locale: Localizer) -> String {
     let raw_base = Path::new(project_label)
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.trim().is_empty())
         .unwrap_or(project_label)
         .trim();
+    let default_name = locale.t("commands.session.new.default_group_name", &[]);
     let base = if raw_base.is_empty() {
-        "新会话"
+        default_name.as_str()
     } else {
         raw_base
     };
@@ -694,52 +722,56 @@ pub struct NewSessionCreated {
 }
 
 /// Validate a user-supplied project path, reusing the `/cd` path rules.
-pub fn validate_project_path(input: &str) -> Result<PathBuf, String> {
+pub fn validate_project_path(input: &str, locale: Localizer) -> Result<PathBuf, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        return Err("项目路径不能为空。".to_string());
+        return Err(locale.t("commands.session.new.project_path_empty", &[]));
     }
-    match validate_cd_target(trimmed) {
+    match crate::chat::validate_cd_target_with_locale(trimmed, locale) {
         Ok(path) => Ok(path),
         Err(error) => {
             if error.contains("/cd") {
-                Err(format!(
-                    "项目路径无效：请使用绝对路径或 `~/子路径`（`{trimmed}`）。"
+                Err(larkline_i18n::tr!(
+                    locale,
+                    "commands.session.new.project_path_invalid_usage",
+                    input = trimmed
                 ))
             } else {
-                Err(format!("项目路径无效：{error}"))
+                Err(larkline_i18n::tr!(
+                    locale,
+                    "commands.session.new.project_path_invalid",
+                    error = error
+                ))
             }
         }
     }
 }
 
-pub fn broker_rejection_message(rejection: BrokerRejection) -> String {
+pub fn broker_rejection_message(rejection: BrokerRejection, locale: Localizer) -> String {
     match rejection {
-        BrokerRejection::NotFound => "该向导已失效，请重新发送 /new 打开创建向导。".to_string(),
+        BrokerRejection::NotFound => locale.t("commands.session.new.wizard_expired", &[]),
         BrokerRejection::Mismatch | BrokerRejection::WrongStep => {
-            "操作已失效，请重新发起。".to_string()
+            locale.t("commands.session.new.action_invalid", &[])
         }
-        BrokerRejection::Creating => "正在创建会话，请稍候。".to_string(),
-        BrokerRejection::Done => "已创建，请勿重复操作。".to_string(),
+        BrokerRejection::Creating => locale.t("commands.session.new.creating", &[]),
+        BrokerRejection::Done => locale.t("commands.session.new.already_created", &[]),
     }
 }
 
-pub fn blocked_state_message(state: WizardState) -> Option<String> {
+pub fn blocked_state_message(state: WizardState, locale: Localizer) -> Option<String> {
     match state {
-        WizardState::Creating => Some("正在创建会话，请稍候。".to_string()),
-        WizardState::Done => Some("会话已创建，请勿重复操作。".to_string()),
-        WizardState::Committed => {
-            Some("群聊已创建，请勿重复创建或修改；会话设置保存失败，请检查错误信息。".to_string())
-        }
+        WizardState::Creating => Some(locale.t("commands.session.new.creating", &[])),
+        WizardState::Done => Some(locale.t("commands.session.new.session_created_no_repeat", &[])),
+        WizardState::Committed => Some(locale.t("commands.session.new.committed_blocked", &[])),
         WizardState::Pending | WizardState::Failed => None,
     }
 }
 
-pub fn option_label(options: &[AgentOption], selected: Option<&str>) -> String {
+pub fn option_label(options: &[AgentOption], selected: Option<&str>, locale: Localizer) -> String {
     options
         .iter()
         .find(|option| option.id.as_deref() == selected)
         .map(|option| option.label.clone())
         .or_else(|| selected.map(str::to_string))
-        .unwrap_or_else(|| "跟随默认".to_string())
+        .unwrap_or_else(|| locale.t("commands.session.follow_default", &[]))
 }

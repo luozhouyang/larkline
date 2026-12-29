@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::event_context::truncate_chars;
+use larkline_i18n::{DisplayLocale, Localizer};
 use larkline_kernel::domain::AgentError;
 use larkline_kernel::domain::agent_event::{AgentEvent, ToolInfo, ToolResult, UsageInfo};
 
@@ -140,17 +141,19 @@ pub enum AcpPromptTermination {
 }
 
 impl AcpPromptTermination {
-    pub fn from_stop_reason(reason: &str) -> Self {
+    pub fn from_stop_reason(reason: &str, locale: Localizer) -> Self {
         match reason {
             "end_turn" => Self::EndTurn,
             "cancelled" | "canceled" => Self::Cancelled,
-            "max_tokens" => Self::Failed("OpenCode 达到最大输出 token 限制（max_tokens）".into()),
-            "max_turn_requests" => {
-                Self::Failed("OpenCode 达到最大轮次限制（max_turn_requests）".into())
-            }
-            "refusal" => Self::Failed("OpenCode 拒绝了该请求（refusal）".into()),
-            "" => Self::Failed("OpenCode 未返回 stopReason".into()),
-            other => Self::Failed(format!("OpenCode 异常停止（{other}）")),
+            "max_tokens" => Self::Failed(locale.t("agent.acp.stop.max_tokens", &[])),
+            "max_turn_requests" => Self::Failed(locale.t("agent.acp.stop.max_turn_requests", &[])),
+            "refusal" => Self::Failed(locale.t("agent.acp.stop.refusal", &[])),
+            "" => Self::Failed(locale.t("agent.acp.stop.missing_reason", &[])),
+            other => Self::Failed(larkline_i18n::tr!(
+                locale,
+                "agent.acp.stop.unexpected",
+                other = other
+            )),
         }
     }
 
@@ -220,11 +223,21 @@ pub struct AcpTranslator {
     ignored_other_sessions: u32,
     malformed_updates: u32,
     child_updates_seen: u32,
+    localizer: Localizer,
 }
 
 impl AcpTranslator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_locale(mut self, display_locale: DisplayLocale) -> Self {
+        self.localizer = Localizer::new(display_locale);
+        self
+    }
+
+    pub fn localizer(&self) -> Localizer {
+        self.localizer
     }
 
     /// Bind the translator to one parent ACP session. Notifications from
@@ -442,7 +455,7 @@ impl AcpTranslator {
             None => String::new(),
         };
         self.terminal = true;
-        let termination = AcpPromptTermination::from_stop_reason(&stop_reason);
+        let termination = AcpPromptTermination::from_stop_reason(&stop_reason, self.localizer);
         events.push(termination.terminal_event());
         events
     }
@@ -454,7 +467,7 @@ impl AcpTranslator {
         }
         self.terminal = true;
         vec![AgentEvent::TurnFailed {
-            error: AgentError::new(format_acp_error(error)),
+            error: AgentError::new(format_acp_error(error, self.localizer)),
         }]
     }
 
@@ -1183,14 +1196,14 @@ fn clip_error_message(message: &str) -> String {
 }
 
 /// Build a terminal error event from an ACP JSON-RPC error object.
-pub fn acp_error_event(error: &Value) -> AgentEvent {
+pub fn acp_error_event(error: &Value, locale: Localizer) -> AgentEvent {
     AgentEvent::TurnFailed {
-        error: AgentError::new(format_acp_error(error)),
+        error: AgentError::new(format_acp_error(error, locale)),
     }
 }
 
 /// Format a JSON-RPC/ACP error into a readable, truncated message.
-pub fn format_acp_error(error: &Value) -> String {
+pub fn format_acp_error(error: &Value, locale: Localizer) -> String {
     let obj = error
         .get("error")
         .and_then(Value::as_object)
@@ -1243,9 +1256,7 @@ pub fn format_acp_error(error: &Value) -> String {
         || lower_data.contains("unauthorized")
         || code == Some(-32000);
     if auth_required {
-        return clip_error_message(
-            "OpenCode 需要鉴权：请在宿主机终端运行 `opencode auth login` 后重试",
-        );
+        return clip_error_message(&locale.t("agent.acp.error.auth_required", &[]));
     }
 
     let mut extras = Vec::new();
@@ -1261,30 +1272,41 @@ pub fn format_acp_error(error: &Value) -> String {
         } else {
             ((ms as u64).saturating_add(999)) / 1000
         };
-        extras.push(format!("请在约 {seconds} 秒后重试"));
+        extras.push(larkline_i18n::tr!(
+            locale,
+            "agent.acp.error.retry_after",
+            seconds = seconds
+        ));
     }
 
     let message = mask_emails(message.trim());
+    let request_failed = || locale.t("agent.acp.error.request_failed", &[]);
     let mut text = if extras.is_empty() {
         if !message.is_empty() {
             message
         } else if let Some(code) = code {
-            format!("OpenCode JSON-RPC 错误（code={code}）")
+            larkline_i18n::tr!(locale, "agent.acp.error.json_rpc", code = code)
         } else {
-            "OpenCode 请求失败".to_string()
+            request_failed()
         }
     } else {
         let base = if message.is_empty() {
-            "OpenCode 请求失败".to_string()
+            request_failed()
         } else {
             message
         };
-        format!("{base}（{}）", extras.join("，"))
+        let separator = locale.t("agent.acp.extras_separator", &[]);
+        larkline_i18n::tr!(
+            locale,
+            "agent.acp.error.with_extras",
+            base = base,
+            extras = extras.join(&separator)
+        )
     };
 
     // Keep error messages bounded even when the provider includes a huge body.
     if text.is_empty() {
-        text = "OpenCode 请求失败".to_string();
+        text = request_failed();
     }
     clip_error_message(&text)
 }
@@ -1498,10 +1520,10 @@ mod tests {
         ));
 
         assert_eq!(
-            AcpPromptTermination::from_stop_reason("cancelled").terminal_event(),
+            AcpPromptTermination::from_stop_reason("cancelled", Localizer::zh()).terminal_event(),
             AgentEvent::TurnCancelled
         );
-        let max_tokens = AcpPromptTermination::from_stop_reason("max_tokens");
+        let max_tokens = AcpPromptTermination::from_stop_reason("max_tokens", Localizer::zh());
         assert!(matches!(
             max_tokens.terminal_event(),
             AgentEvent::TurnFailed { error } if error.message.contains("max_tokens")

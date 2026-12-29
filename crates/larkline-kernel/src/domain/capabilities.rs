@@ -9,6 +9,7 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use larkline_i18n::Localizer;
 use serde::{Deserialize, Serialize};
 
 use crate::config::AgentKind;
@@ -46,6 +47,26 @@ pub struct AgentOption {
     pub id: Option<String>,
     pub label: String,
     pub is_default: bool,
+}
+
+/// Replace localized model/effort labels in a capability snapshot while
+/// preserving negotiated flags and any provider-specific options.
+pub fn localize_capabilities(
+    mut capabilities: AgentCapabilities,
+    locale: Localizer,
+) -> AgentCapabilities {
+    let localized = static_capabilities(capabilities.agent, locale);
+    relocalize_options(&mut capabilities.models, &localized.models);
+    relocalize_options(&mut capabilities.efforts, &localized.efforts);
+    capabilities
+}
+
+fn relocalize_options(target: &mut [AgentOption], localized: &[AgentOption]) {
+    for option in target {
+        if let Some(source) = localized.iter().find(|candidate| candidate.id == option.id) {
+            option.label.clone_from(&source.label);
+        }
+    }
 }
 
 /// Protocol/runtime capability support state.
@@ -118,13 +139,17 @@ impl AgentCapabilities {
     /// unavailable) so callers can explain why; unknown/dynamic agents such as
     /// OpenCode fall back to default-only options until their adapter reports
     /// cached config options.
-    pub fn from_availability(kind: AgentKind, availability: &AgentAvailability) -> Self {
+    pub fn from_availability(
+        kind: AgentKind,
+        availability: &AgentAvailability,
+        locale: Localizer,
+    ) -> Self {
         Self {
             agent: kind,
             available: availability.available,
             unavailable_reason: availability.reason.clone(),
-            models: static_models(kind),
-            efforts: static_efforts(kind),
+            models: static_models(kind, locale),
+            efforts: static_efforts(kind, locale),
             streaming: false,
             thinking: CapabilitySupport::Unknown,
             tool_updates: false,
@@ -163,13 +188,13 @@ impl AgentCapabilities {
 ///
 /// OpenCode has no static model/effort table; this returns its default-only
 /// placeholder until the ACP adapter supplies cached config options.
-pub fn static_capabilities(agent: AgentKind) -> AgentCapabilities {
+pub fn static_capabilities(agent: AgentKind, locale: Localizer) -> AgentCapabilities {
     AgentCapabilities {
         agent,
         available: true,
         unavailable_reason: None,
-        models: static_models(agent),
-        efforts: static_efforts(agent),
+        models: static_models(agent, locale),
+        efforts: static_efforts(agent, locale),
         streaming: true,
         thinking: if agent == AgentKind::Opencode {
             CapabilitySupport::Unknown
@@ -193,21 +218,22 @@ pub fn static_capabilities(agent: AgentKind) -> AgentCapabilities {
     }
 }
 
-pub fn default_option() -> AgentOption {
+pub fn default_option(locale: Localizer) -> AgentOption {
     AgentOption {
         id: None,
-        label: "跟随默认（不指定）".into(),
+        label: locale.label("kernel.capabilities.default_option"),
         is_default: true,
     }
 }
 
 /// Render model/effort options for `/status` and `/doctor` replies.
-pub fn format_options(options: &[AgentOption]) -> String {
+pub fn format_options(options: &[AgentOption], locale: Localizer) -> String {
+    let default_label = locale.label("kernel.capabilities.default_option");
     options
         .iter()
         .map(|option| match option.id.as_deref() {
             Some(id) => format!("`{id}`"),
-            None => option.label.clone(),
+            None => default_label.clone(),
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -222,68 +248,95 @@ pub fn option(id: &str, label: &str) -> AgentOption {
 }
 
 /// Claude Code models (pinned ids from the TypeScript picker).
-pub fn claude_models() -> Vec<AgentOption> {
+pub fn claude_models(locale: Localizer) -> Vec<AgentOption> {
     vec![
-        default_option(),
-        option("claude-opus-4-8", "Opus 4.8（最新）"),
-        option("claude-opus-4-7", "Opus 4.7"),
-        option("claude-sonnet-5", "Sonnet 5（最新）"),
-        option("claude-sonnet-4-6", "Sonnet 4.6"),
-        option("claude-haiku-4-5", "Haiku 4.5（最新）"),
-        option("opusplan", "Opus Plan（规划用 Opus，执行用 Sonnet）"),
+        default_option(locale),
+        option(
+            "claude-opus-4-8",
+            &locale.label("kernel.capabilities.claude.model.opus_4_8"),
+        ),
+        option(
+            "claude-opus-4-7",
+            &locale.label("kernel.capabilities.claude.model.opus_4_7"),
+        ),
+        option(
+            "claude-sonnet-5",
+            &locale.label("kernel.capabilities.claude.model.sonnet_5"),
+        ),
+        option(
+            "claude-sonnet-4-6",
+            &locale.label("kernel.capabilities.claude.model.sonnet_4_6"),
+        ),
+        option(
+            "claude-haiku-4-5",
+            &locale.label("kernel.capabilities.claude.model.haiku_4_5"),
+        ),
+        option(
+            "opusplan",
+            &locale.label("kernel.capabilities.claude.model.opus_plan"),
+        ),
     ]
 }
 
 /// Codex CLI models.
-pub fn codex_models() -> Vec<AgentOption> {
+pub fn codex_models(locale: Localizer) -> Vec<AgentOption> {
     vec![
-        default_option(),
-        option("gpt-5-codex", "GPT-5 Codex"),
-        option("gpt-5", "GPT-5"),
-        option("o3", "o3"),
+        default_option(locale),
+        option(
+            "gpt-5-codex",
+            &locale.label("kernel.capabilities.codex.model.gpt_5_codex"),
+        ),
+        option(
+            "gpt-5",
+            &locale.label("kernel.capabilities.codex.model.gpt_5"),
+        ),
+        option("o3", &locale.label("kernel.capabilities.codex.model.o3")),
     ]
 }
 
 /// Claude Code `--effort` levels accepted by the installed CLI.
-pub fn claude_efforts() -> Vec<AgentOption> {
+pub fn claude_efforts(locale: Localizer) -> Vec<AgentOption> {
     vec![
-        default_option(),
-        option("low", "Low"),
-        option("medium", "Medium"),
-        option("high", "High"),
-        option("xhigh", "XHigh"),
-        option("max", "Max"),
+        default_option(locale),
+        option("low", &locale.label("kernel.capabilities.effort.low")),
+        option("medium", &locale.label("kernel.capabilities.effort.medium")),
+        option("high", &locale.label("kernel.capabilities.effort.high")),
+        option("xhigh", &locale.label("kernel.capabilities.effort.xhigh")),
+        option("max", &locale.label("kernel.capabilities.effort.max")),
     ]
 }
 
 /// Codex `model_reasoning_effort` levels.
-pub fn codex_efforts() -> Vec<AgentOption> {
+pub fn codex_efforts(locale: Localizer) -> Vec<AgentOption> {
     vec![
-        default_option(),
-        option("minimal", "Minimal"),
-        option("low", "Low"),
-        option("medium", "Medium"),
-        option("high", "High"),
-        option("xhigh", "XHigh"),
+        default_option(locale),
+        option(
+            "minimal",
+            &locale.label("kernel.capabilities.effort.minimal"),
+        ),
+        option("low", &locale.label("kernel.capabilities.effort.low")),
+        option("medium", &locale.label("kernel.capabilities.effort.medium")),
+        option("high", &locale.label("kernel.capabilities.effort.high")),
+        option("xhigh", &locale.label("kernel.capabilities.effort.xhigh")),
     ]
 }
 
 /// Static model options for a built-in agent (default-only for OpenCode).
-pub fn static_models(kind: AgentKind) -> Vec<AgentOption> {
+pub fn static_models(kind: AgentKind, locale: Localizer) -> Vec<AgentOption> {
     match kind {
-        AgentKind::Claude => claude_models(),
-        AgentKind::Codex => codex_models(),
-        AgentKind::Opencode | AgentKind::Pi | AgentKind::Omp => vec![default_option()],
+        AgentKind::Claude => claude_models(locale),
+        AgentKind::Codex => codex_models(locale),
+        AgentKind::Opencode | AgentKind::Pi | AgentKind::Omp => vec![default_option(locale)],
     }
 }
 
 /// Static effort options for a built-in agent (default-only for dynamic ACP
 /// and native providers until they report options).
-pub fn static_efforts(kind: AgentKind) -> Vec<AgentOption> {
+pub fn static_efforts(kind: AgentKind, locale: Localizer) -> Vec<AgentOption> {
     match kind {
-        AgentKind::Claude => claude_efforts(),
-        AgentKind::Codex => codex_efforts(),
-        AgentKind::Opencode | AgentKind::Pi | AgentKind::Omp => vec![default_option()],
+        AgentKind::Claude => claude_efforts(locale),
+        AgentKind::Codex => codex_efforts(locale),
+        AgentKind::Opencode | AgentKind::Pi | AgentKind::Omp => vec![default_option(locale)],
     }
 }
 
@@ -330,23 +383,37 @@ pub enum SelectionError {
     },
 }
 
-impl fmt::Display for SelectionError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl SelectionError {
+    /// Localized user-facing message for this selection error.
+    pub fn localized(&self, locale: Localizer) -> String {
         match self {
             SelectionError::AgentUnavailable { agent, reason } => {
-                write!(f, "{} 当前不可用", agent.display_name())?;
-                if let Some(reason) = reason.as_deref().filter(|r| !r.trim().is_empty()) {
-                    write!(f, "：{reason}")?;
+                match reason.as_deref().filter(|r| !r.trim().is_empty()) {
+                    Some(reason) => locale.t(
+                        "kernel.selection.agent_unavailable_reason",
+                        &[("agent", agent.display_name()), ("reason", reason)],
+                    ),
+                    None => locale.t(
+                        "kernel.selection.agent_unavailable",
+                        &[("agent", agent.display_name())],
+                    ),
                 }
-                Ok(())
             }
-            SelectionError::UnknownModel { agent, model } => {
-                write!(f, "{} 不支持模型 `{model}`", agent.display_name())
-            }
-            SelectionError::UnknownEffort { agent, effort } => {
-                write!(f, "{} 不支持思考强度 `{effort}`", agent.display_name())
-            }
+            SelectionError::UnknownModel { agent, model } => locale.t(
+                "kernel.selection.unknown_model",
+                &[("agent", agent.display_name()), ("model", model)],
+            ),
+            SelectionError::UnknownEffort { agent, effort } => locale.t(
+                "kernel.selection.unknown_effort",
+                &[("agent", agent.display_name()), ("effort", effort)],
+            ),
         }
+    }
+}
+
+impl fmt::Display for SelectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.localized(Localizer::en()))
     }
 }
 
@@ -413,19 +480,22 @@ pub fn resolve_selection_with_fallback(
     capabilities: &AgentCapabilities,
     model: Option<&str>,
     effort: Option<&str>,
+    locale: Localizer,
 ) -> FallbackSelection {
     let mut notices = Vec::new();
     let model = resolve_option_fallback(
         capabilities,
         model,
-        "模型",
+        "kernel.selection.model_fallback",
+        locale,
         |caps, value| caps.has_model(value),
         &mut notices,
     );
     let effort = resolve_option_fallback(
         capabilities,
         effort,
-        "思考强度",
+        "kernel.selection.effort_fallback",
+        locale,
         |caps, value| caps.has_effort(value),
         &mut notices,
     );
@@ -442,7 +512,8 @@ pub fn resolve_selection_with_fallback(
 fn resolve_option_fallback(
     capabilities: &AgentCapabilities,
     raw: Option<&str>,
-    label: &str,
+    notice_key: &str,
+    locale: Localizer,
     is_valid: impl Fn(&AgentCapabilities, &str) -> bool,
     notices: &mut Vec<String>,
 ) -> Option<String> {
@@ -450,9 +521,12 @@ fn resolve_option_fallback(
     if is_valid(capabilities, &value) {
         Some(value)
     } else {
-        notices.push(format!(
-            "{label} `{value}` 对 {} 不可用，已回落默认。",
-            capabilities.agent.display_name()
+        notices.push(locale.t(
+            notice_key,
+            &[
+                ("value", value.as_str()),
+                ("agent", capabilities.agent.display_name()),
+            ],
         ));
         None
     }
@@ -464,11 +538,12 @@ mod tests {
 
     #[test]
     fn static_claude_and_codex_tables_include_defaults_and_known_values() {
+        let locale = Localizer::zh();
         for options in [
-            claude_models(),
-            codex_models(),
-            claude_efforts(),
-            codex_efforts(),
+            claude_models(locale),
+            codex_models(locale),
+            claude_efforts(locale),
+            codex_efforts(locale),
         ] {
             assert!(options[0].is_default);
             assert_eq!(options[0].id, None);
@@ -477,47 +552,58 @@ mod tests {
                 && option.id.as_deref().is_some_and(|id| !id.is_empty())));
         }
         assert!(
-            claude_models()
+            claude_models(locale)
                 .iter()
                 .any(|option| option.id.as_deref() == Some("claude-sonnet-5"))
         );
         assert!(
-            claude_models()
+            claude_models(locale)
                 .iter()
                 .any(|option| option.id.as_deref() == Some("opusplan"))
         );
         assert!(
-            codex_models()
+            codex_models(locale)
                 .iter()
                 .any(|option| option.id.as_deref() == Some("gpt-5-codex"))
         );
         assert!(
-            claude_efforts()
+            claude_efforts(locale)
                 .iter()
                 .any(|option| option.id.as_deref() == Some("max"))
         );
         assert!(
-            codex_efforts()
+            codex_efforts(locale)
                 .iter()
                 .any(|option| option.id.as_deref() == Some("minimal"))
         );
         assert!(
-            !codex_efforts()
+            !codex_efforts(locale)
                 .iter()
                 .any(|option| option.id.as_deref() == Some("max"))
         );
 
-        let opencode = static_capabilities(AgentKind::Opencode);
+        let opencode = static_capabilities(AgentKind::Opencode, locale);
         assert_eq!(opencode.models.len(), 1);
         assert!(opencode.models[0].is_default);
         assert_eq!(opencode.efforts.len(), 1);
         assert!(opencode.efforts[0].is_default);
+
+        assert_eq!(
+            claude_models(Localizer::zh())[0].label,
+            "跟随默认（不指定）"
+        );
+        assert_eq!(
+            claude_models(Localizer::en())[0].label,
+            "Follow default (unspecified)"
+        );
+        assert_eq!(claude_models(Localizer::en())[1].label, "Opus 4.8 (latest)");
     }
 
     #[test]
     fn capabilities_from_unavailable_availability_keep_static_options() {
         let availability = AgentAvailability::unavailable("binary missing");
-        let caps = AgentCapabilities::from_availability(AgentKind::Claude, &availability);
+        let caps =
+            AgentCapabilities::from_availability(AgentKind::Claude, &availability, Localizer::zh());
         assert_eq!(caps.agent, AgentKind::Claude);
         assert!(!caps.available);
         assert_eq!(caps.unavailable_reason.as_deref(), Some("binary missing"));
@@ -527,7 +613,7 @@ mod tests {
 
     #[test]
     fn validate_selection_accepts_default_and_known_values() {
-        let caps = static_capabilities(AgentKind::Claude);
+        let caps = static_capabilities(AgentKind::Claude, Localizer::zh());
         let default = validate_selection(&caps, None, None).unwrap();
         assert_eq!(default.agent, AgentKind::Claude);
         assert_eq!(default.model, None);
@@ -548,7 +634,7 @@ mod tests {
 
     #[test]
     fn validate_selection_rejects_unknown_model_and_effort() {
-        let caps = static_capabilities(AgentKind::Claude);
+        let caps = static_capabilities(AgentKind::Claude, Localizer::zh());
 
         let err = validate_selection(&caps, Some("no-such-model"), None).unwrap_err();
         assert!(matches!(
@@ -570,7 +656,8 @@ mod tests {
     #[test]
     fn validate_selection_rejects_unavailable_agent_with_reason() {
         let availability = AgentAvailability::unavailable("binary not found");
-        let mut caps = AgentCapabilities::from_availability(AgentKind::Codex, &availability);
+        let mut caps =
+            AgentCapabilities::from_availability(AgentKind::Codex, &availability, Localizer::zh());
         let err = validate_selection(&caps, None, None).unwrap_err();
         assert!(matches!(
             &err,
@@ -588,8 +675,10 @@ mod tests {
 
     #[test]
     fn fallback_selection_drops_unknown_values_with_notices() {
-        let caps = static_capabilities(AgentKind::Codex);
-        let result = resolve_selection_with_fallback(&caps, Some("gone"), Some("gone-effort"));
+        let locale = Localizer::zh();
+        let caps = static_capabilities(AgentKind::Codex, locale);
+        let result =
+            resolve_selection_with_fallback(&caps, Some("gone"), Some("gone-effort"), locale);
         assert_eq!(result.selection.agent, AgentKind::Codex);
         assert_eq!(result.selection.model, None);
         assert_eq!(result.selection.effort, None);
@@ -602,20 +691,21 @@ mod tests {
                 .any(|notice| notice.contains("gone-effort"))
         );
 
-        let result = resolve_selection_with_fallback(&caps, Some("gpt-5"), Some("high"));
+        let result = resolve_selection_with_fallback(&caps, Some("gpt-5"), Some("high"), locale);
         assert_eq!(result.selection.model.as_deref(), Some("gpt-5"));
         assert_eq!(result.selection.effort.as_deref(), Some("high"));
         assert!(result.notices.is_empty(), "{:?}", result.notices);
 
         // Defaults and unavailable agents do not produce notices.
-        let result = resolve_selection_with_fallback(&caps, Some("default"), None);
+        let result = resolve_selection_with_fallback(&caps, Some("default"), None, locale);
         assert_eq!(result.selection.model, None);
         assert!(result.notices.is_empty(), "{:?}", result.notices);
 
         let mut unavailable = caps.clone();
         unavailable.available = false;
         unavailable.unavailable_reason = Some("missing".into());
-        let result = resolve_selection_with_fallback(&unavailable, Some("gpt-5"), Some("high"));
+        let result =
+            resolve_selection_with_fallback(&unavailable, Some("gpt-5"), Some("high"), locale);
         assert_eq!(result.selection.model.as_deref(), Some("gpt-5"));
         assert_eq!(result.selection.effort.as_deref(), Some("high"));
         assert!(result.notices.is_empty(), "{:?}", result.notices);
@@ -628,5 +718,20 @@ mod tests {
         assert_eq!(normalize_selection_value("default"), None);
         assert_eq!(normalize_selection_value(" Default "), None);
         assert_eq!(normalize_selection_value(" high ").as_deref(), Some("high"));
+    }
+    #[test]
+    fn localize_capabilities_relabels_options_without_losing_negotiated_flags() {
+        let mut caps = static_capabilities(AgentKind::Claude, Localizer::zh());
+        caps.image_input = true;
+        caps.native_extensions = vec!["claude.custom".into()];
+        let relocalized = localize_capabilities(caps, Localizer::en());
+        assert!(relocalized.image_input);
+        assert_eq!(
+            relocalized.native_extensions,
+            vec!["claude.custom".to_string()]
+        );
+        let expected = static_capabilities(AgentKind::Claude, Localizer::en());
+        assert_eq!(relocalized.models[0].label, expected.models[0].label);
+        assert_eq!(relocalized.efforts[0].label, expected.efforts[0].label);
     }
 }

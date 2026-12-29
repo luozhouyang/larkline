@@ -8,12 +8,17 @@ pub(crate) async fn handle_pr(
     args: &str,
 ) -> CommandOutcome {
     let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     let effective = bridge.resolve_effective_settings(&scope, false).await;
     let cwd = effective.cwd;
     let branch = match git_output(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).await {
         Ok(branch) => branch,
         Err(error) => {
-            return CommandOutcome::reply(format!("当前目录不是可用的 Git 仓库：{error}"));
+            return CommandOutcome::reply(larkline_i18n::tr!(
+                locale,
+                "commands.coding.pr.not_git_repo",
+                error = error
+            ));
         }
     };
     let remote = git_output(&cwd, &["remote"]).await.unwrap_or_default();
@@ -24,20 +29,17 @@ pub(crate) async fn handle_pr(
                 "remotes: {}",
                 if remote.is_empty() { "(none)" } else { &remote }
             ),
-            "用法：`/pr create [title]`、`/pr view`、`/ci`".to_string(),
+            locale.t("commands.coding.pr.usage", &[]),
         ];
         if remote.trim().is_empty() {
-            lines.push("没有配置 git remote，无法创建或查看 PR。".to_string());
+            lines.push(locale.t("commands.coding.pr.no_remote_view", &[]));
         } else {
-            lines.push(
-                "可在工作机运行 `gh pr view` / `gh pr create`，或使用 `/pr create <title>`。"
-                    .to_string(),
-            );
+            lines.push(locale.t("commands.coding.pr.host_hint", &[]));
         }
         return CommandOutcome::reply(lines.join("\n"));
     }
     if remote.trim().is_empty() {
-        return CommandOutcome::reply("没有配置 git remote，无法执行 PR 操作。");
+        return CommandOutcome::reply(locale.t("commands.coding.pr.no_remote", &[]));
     }
     let gh_available = tokio::process::Command::new("gh")
         .arg("--version")
@@ -46,9 +48,7 @@ pub(crate) async fn handle_pr(
         .map(|out| out.status.success())
         .unwrap_or(false);
     if !gh_available {
-        return CommandOutcome::reply(
-            "未找到 GitHub CLI `gh`；请在工作机安装并登录 `gh auth login`。",
-        );
+        return CommandOutcome::reply(locale.t("commands.coding.pr.gh_missing", &[]));
     }
     let parts: Vec<&str> = args.split_whitespace().collect();
     let (program, command_args) = match parts.first().copied() {
@@ -76,7 +76,7 @@ pub(crate) async fn handle_pr(
                 "number,title,state,url".to_string(),
             ],
         ),
-        _ => return CommandOutcome::reply("用法：`/pr create [title]` 或 `/pr view`"),
+        _ => return CommandOutcome::reply(locale.t("commands.coding.pr.usage_sub", &[])),
     };
     match tokio::time::timeout(
         Duration::from_secs(60),
@@ -93,16 +93,23 @@ pub(crate) async fn handle_pr(
                 String::from_utf8_lossy(&output.stdout).trim(),
                 String::from_utf8_lossy(&output.stderr).trim()
             );
-            CommandOutcome::reply(format!(
-                "PR 结果：\n{}",
-                truncate_output(text.trim(), OUTPUT_LIMIT).0
+            CommandOutcome::reply(larkline_i18n::tr!(
+                locale,
+                "commands.coding.pr.result",
+                output = truncate_output(text.trim(), OUTPUT_LIMIT).0
             ))
         }
-        Ok(Ok(output)) => CommandOutcome::reply(format!(
-            "PR 命令失败：{}",
-            truncate_output(String::from_utf8_lossy(&output.stderr).trim(), OUTPUT_LIMIT).0
+        Ok(Ok(output)) => CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.coding.pr.command_failed",
+            output =
+                truncate_output(String::from_utf8_lossy(&output.stderr).trim(), OUTPUT_LIMIT).0
         )),
-        Ok(Err(error)) => CommandOutcome::reply(format!("PR 命令启动失败：{error}")),
-        Err(_) => CommandOutcome::reply("PR 命令超时。"),
+        Ok(Err(error)) => CommandOutcome::reply(larkline_i18n::tr!(
+            locale,
+            "commands.coding.pr.spawn_failed",
+            error = error
+        )),
+        Err(_) => CommandOutcome::reply(locale.t("commands.coding.pr.timeout", &[])),
     }
 }

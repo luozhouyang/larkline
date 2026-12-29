@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use larkline_core::{AgentKind, AgentTransport, ProfileConfig};
+use larkline_i18n::Localizer;
 use larkline_persistence::sqlite::SqliteStore;
 
 use crate::context::{AgentPreflight, AppContext, PreflightError};
@@ -248,11 +249,12 @@ fn collect_agent_checks(
     profile: &ProfileConfig,
     mut probe: impl FnMut(AgentKind) -> Result<AgentPreflight, PreflightError>,
 ) -> Vec<Check> {
+    let locale = Localizer::new(profile.display_locale());
     agent_check_order(profile)
         .into_iter()
         .map(|(kind, is_default)| {
             let transport = profile_transport(profile, kind);
-            agent_check(kind, is_default, transport, probe(kind))
+            agent_check(kind, is_default, transport, probe(kind), locale)
         })
         .collect()
 }
@@ -262,6 +264,7 @@ fn agent_check(
     is_default: bool,
     transport: TransportSpec,
     result: Result<AgentPreflight, PreflightError>,
+    locale: Localizer,
 ) -> Check {
     let name = format!("agent:{}", kind.binary_name());
     match result {
@@ -314,7 +317,7 @@ fn agent_check(
             } else {
                 detail.push_str(" · native transport supported");
             }
-            let capabilities = larkline_core::static_capabilities(kind);
+            let capabilities = larkline_core::static_capabilities(kind, locale);
             detail.push_str(&format!(
                 " · capabilities: {}",
                 capability_summary(&capabilities)
@@ -337,7 +340,7 @@ fn agent_check(
                 detail.push_str(&format!(" · invalid configured transport `{invalid}`"));
             }
             if kind == AgentKind::Opencode {
-                detail.push_str("；登录问题请在终端运行 `opencode auth login`");
+                detail.push_str("; for login issues, run `opencode auth login` in a terminal");
             }
             if is_default {
                 Check::fail(name, format!("default agent: {detail}"))

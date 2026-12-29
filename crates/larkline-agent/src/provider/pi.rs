@@ -216,7 +216,7 @@ impl AgentDriver for PiProvider {
 
 /// Capability snapshot for Pi RPC.
 pub fn capabilities() -> AgentCapabilities {
-    pi_capabilities()
+    pi_capabilities(larkline_i18n::Localizer::default())
 }
 
 #[cfg(test)]

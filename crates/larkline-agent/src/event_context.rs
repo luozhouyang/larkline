@@ -5,6 +5,7 @@
 //! events need the logical Larkline session, agent-session record, turn and
 //! provider ids, which are already known when a driver prepares a turn.
 
+use larkline_i18n::{DisplayLocale, Localizer};
 use larkline_kernel::domain::ids::{AgentSessionRecordId, ProviderId, SessionId, TurnId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,6 +14,7 @@ pub struct EventContext {
     pub agent_session_id: AgentSessionRecordId,
     pub turn_id: TurnId,
     pub provider_id: ProviderId,
+    pub display_locale: DisplayLocale,
 }
 
 impl Default for EventContext {
@@ -22,6 +24,7 @@ impl Default for EventContext {
             agent_session_id: AgentSessionRecordId::new(""),
             turn_id: TurnId::new(""),
             provider_id: ProviderId::new(""),
+            display_locale: DisplayLocale::default(),
         }
     }
 }
@@ -38,7 +41,17 @@ impl EventContext {
             agent_session_id: agent_session_id.into(),
             turn_id: turn_id.into(),
             provider_id: provider_id.into(),
+            display_locale: DisplayLocale::default(),
         }
+    }
+
+    pub fn with_locale(mut self, display_locale: DisplayLocale) -> Self {
+        self.display_locale = display_locale;
+        self
+    }
+
+    pub fn localizer(&self) -> Localizer {
+        Localizer::new(self.display_locale)
     }
 
     pub fn has_turn(&self) -> bool {

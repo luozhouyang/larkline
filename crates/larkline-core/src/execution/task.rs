@@ -366,6 +366,7 @@ async fn run_task(
         session_id: session_id.clone(),
         workspace_id: WorkspaceId::new(format!("workspace:{}", workspace.display())),
         cwd: workspace.clone(),
+        display_locale: spec.display_locale,
     };
     let session = driver
         .start_session(
@@ -562,6 +563,7 @@ mod tests {
             Ok(Caps::from_availability(
                 AgentKind::Claude,
                 &AgentAvailability::available(PathBuf::from("/bin/true")),
+                larkline_i18n::Localizer::default(),
             ))
         }
         async fn start_session(
@@ -662,10 +664,15 @@ mod tests {
         async fn availability(&self) -> AgentAvailability {
             AgentAvailability::available(PathBuf::from("/bin/true"))
         }
-        async fn capabilities(&self, _p: Option<&Path>) -> AgentCapabilities {
+        async fn capabilities(
+            &self,
+            _p: Option<&Path>,
+            locale: larkline_i18n::Localizer,
+        ) -> AgentCapabilities {
             Caps::from_availability(
                 AgentKind::Claude,
                 &AgentAvailability::available(PathBuf::from("/bin/true")),
+                locale,
             )
         }
         async fn list_sessions(&self, _c: &Path) -> Result<Vec<AgentSessionSummary>, AgentError> {
@@ -723,6 +730,7 @@ mod tests {
             goal: "- first\n- second\n- third".into(),
             worktree_isolated: true,
             max_tasks: 4,
+            display_locale: Default::default(),
         };
         let tasks = planner.plan(&req).unwrap();
         assert_eq!(tasks.len(), 2);
@@ -751,6 +759,7 @@ mod tests {
             goal: "- first\n- second".into(),
             worktree_isolated: true,
             max_tasks: 4,
+            display_locale: Default::default(),
         };
         let states = executor.execute(&request).await.unwrap();
         assert_eq!(states.len(), 2);

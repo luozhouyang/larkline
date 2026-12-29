@@ -1,6 +1,7 @@
 //! Lark VC bot adapter implementing the meeting `MeetingGateway` port.
 
 use async_trait::async_trait;
+use larkline_i18n::Localizer;
 use larkline_meeting::ports::{
     JoinedMeeting, MeetingEventsPage, MeetingGateway, MeetingGatewayError, MeetingGatewayResult,
 };
@@ -28,9 +29,13 @@ impl LarkMeetingGateway {
 
 #[async_trait]
 impl MeetingGateway for LarkMeetingGateway {
-    async fn join(&self, meeting_no: &str) -> MeetingGatewayResult<JoinedMeeting> {
+    async fn join(
+        &self,
+        meeting_no: &str,
+        locale: Localizer,
+    ) -> MeetingGatewayResult<JoinedMeeting> {
         let result = VcBotClient::new(&self.rest)
-            .join(meeting_no)
+            .join(meeting_no, locale)
             .await
             .map_err(map_error)?;
         Ok(JoinedMeeting {

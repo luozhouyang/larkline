@@ -3,7 +3,12 @@ use super::*;
 // /ps
 // ---------------------------------------------------------------------------
 
-pub(crate) fn handle_ps(bridge: &Arc<CoreRuntime>) -> CommandOutcome {
+pub(crate) async fn handle_ps(
+    bridge: &Arc<CoreRuntime>,
+    message: &InboundMessage,
+) -> CommandOutcome {
+    let scope = scope_key(message);
+    let locale = bridge.localizer_for_scope(&scope).await;
     let active = bridge.active_scope_list();
     let queued = bridge.queued_scope_list();
     let queue: BTreeMap<&str, usize> = queued
@@ -14,21 +19,28 @@ pub(crate) fn handle_ps(bridge: &Arc<CoreRuntime>) -> CommandOutcome {
     let profile = bridge.profile_name.clone();
 
     let mut lines = vec![
-        format!("🧭 Bridge 运行状态（profile: {profile}）"),
+        larkline_i18n::tr!(locale, "commands.ops.ps_header", profile = profile),
         String::new(),
-        format!("运行槽：{}/{} active", limiter.active(), limiter.cap()),
+        larkline_i18n::tr!(
+            locale,
+            "commands.ops.ps_run_slots",
+            active = limiter.active(),
+            cap = limiter.cap()
+        ),
         bridge.metrics.format_line(),
     ];
 
     if active.is_empty() && queued.is_empty() {
-        lines.push("当前没有正在运行或排队的任务。".to_string());
+        lines.push(locale.t("commands.ops.ps_idle", &[]));
     } else if !active.is_empty() {
         lines.push(String::new());
-        lines.push("活动运行：".to_string());
+        lines.push(locale.t("commands.ops.ps_active_header", &[]));
         for scope in &active {
-            lines.push(format!(
-                "- `{scope}`（排队 {} 条）",
-                queue.get(scope.as_str()).copied().unwrap_or(0)
+            lines.push(larkline_i18n::tr!(
+                locale,
+                "commands.ops.ps_active_item",
+                scope = scope,
+                count = queue.get(scope.as_str()).copied().unwrap_or(0)
             ));
         }
     }
@@ -39,17 +51,19 @@ pub(crate) fn handle_ps(bridge: &Arc<CoreRuntime>) -> CommandOutcome {
         .collect();
     if !idle.is_empty() {
         lines.push(String::new());
-        lines.push("排队中（尚未运行）：".to_string());
+        lines.push(locale.t("commands.ops.ps_queued_header", &[]));
         for (scope, count) in idle {
-            lines.push(format!("- `{scope}`：{count} 条"));
+            lines.push(larkline_i18n::tr!(
+                locale,
+                "commands.ops.ps_queued_item",
+                scope = scope,
+                count = count
+            ));
         }
     }
 
     lines.push(String::new());
-    lines.push("用 `/stop <scope>` 中断指定运行（需管理员）。".to_string());
-    lines.push(
-        "本构建不支持从聊天内关闭进程；请在工作机执行 `larkline ps` / `larkline kill <id|#>`。"
-            .to_string(),
-    );
+    lines.push(locale.t("commands.ops.ps_stop_hint", &[]));
+    lines.push(locale.t("commands.ops.ps_host_hint", &[]));
     CommandOutcome::reply(lines.join("\n"))
 }
