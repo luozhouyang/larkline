@@ -105,7 +105,7 @@ jobs:
 
   build-macos:
     needs: verify
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
