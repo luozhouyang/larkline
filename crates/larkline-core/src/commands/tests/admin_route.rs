@@ -124,6 +124,10 @@ fn parsers_match_the_typescript_shapes() {
     assert!(!preserves_pending("/clear", ""));
     assert!(!preserves_pending("/cd", "/tmp"));
     assert!(!preserves_pending("/ws", "use main"));
+    assert!(preserves_pending("/resume", ""));
+    assert!(preserves_pending("/resume", "page 2"));
+    assert!(preserves_pending("/resume", "search Alpha"));
+    assert!(preserves_pending("/resume", "use sess-1"));
 }
 
 #[tokio::test]

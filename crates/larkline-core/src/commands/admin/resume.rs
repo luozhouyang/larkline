@@ -146,13 +146,16 @@ impl ResumeCatalogEntry {
     }
 }
 
-async fn local_catalog_entries(bridge: &Arc<CoreRuntime>) -> Vec<ResumeCatalogEntry> {
+async fn local_catalog_entries(
+    bridge: &Arc<CoreRuntime>,
+    agent: AgentKind,
+    cwd: &str,
+) -> Vec<ResumeCatalogEntry> {
     let entries = bridge.sessions.entries().await.unwrap_or_default();
     entries
         .into_iter()
         .filter_map(|(scope, entry)| {
-            let session_id = entry.session_id?;
-            let cwd = entry.cwd.unwrap_or_default();
+            let session_id = entry.resume_for_agent(agent, cwd)?.to_string();
             Some(
                 ResumeCatalogEntry::new(
                     session_id,
@@ -161,7 +164,7 @@ async fn local_catalog_entries(bridge: &Arc<CoreRuntime>) -> Vec<ResumeCatalogEn
                     "local",
                 )
                 .with_scope(scope)
-                .with_cwd(cwd),
+                .with_cwd(cwd.to_string()),
             )
         })
         .collect()
@@ -283,7 +286,7 @@ pub(crate) async fn build_resume_page_filtered(
     let effective = bridge.resolve_effective_settings(scope, false).await;
     let agent = effective.agent;
     let cwd = effective.cwd.to_string_lossy().into_owned();
-    let local_entries = local_catalog_entries(bridge).await;
+    let local_entries = local_catalog_entries(bridge, agent, &cwd).await;
     let local_total = local_entries.len();
     let mut merged = std::collections::BTreeMap::<String, ResumeCatalogEntry>::new();
     merge_catalog_entries(&mut merged, local_entries);

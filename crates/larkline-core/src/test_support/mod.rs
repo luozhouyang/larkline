@@ -931,6 +931,7 @@ impl PendingRepository<InboundMessage> for TestPendingStore {
 pub struct TestPlatform {
     pub sent_text: StdMutex<Vec<(String, String)>>,
     pub sent_cards: StdMutex<Vec<String>>,
+    pub sent_card_values: StdMutex<Vec<serde_json::Value>>,
     pub updated_cards: StdMutex<Vec<String>>,
     pub reply_text: StdMutex<Vec<(String, String)>>,
 }
@@ -974,9 +975,13 @@ impl PlatformPort for TestPlatform {
     async fn send_card(
         &self,
         _chat_id: &str,
-        _card: &CoreRenderedCard,
+        card: &CoreRenderedCard,
     ) -> Result<MessageId, PlatformError> {
         self.sent_cards.lock().unwrap().push("om_card".to_string());
+        self.sent_card_values
+            .lock()
+            .unwrap()
+            .push(card.as_value().clone());
         Ok(MessageId("om_card".to_string()))
     }
 
@@ -1007,8 +1012,12 @@ impl PlatformPort for TestPlatform {
     async fn reply_card(
         &self,
         _parent: &MessageId,
-        _card: &CoreRenderedCard,
+        card: &CoreRenderedCard,
     ) -> Result<MessageId, PlatformError> {
+        self.sent_card_values
+            .lock()
+            .unwrap()
+            .push(card.as_value().clone());
         Ok(MessageId("om_reply_card".to_string()))
     }
 
@@ -1189,8 +1198,20 @@ impl CardRenderer for TestCards {
     ) -> CoreRenderedCard {
         empty_card()
     }
-    fn panel_card(&self, _input: &PanelCardInput<'_>) -> CoreRenderedCard {
-        empty_card()
+    fn panel_card(&self, input: &PanelCardInput<'_>) -> CoreRenderedCard {
+        CoreRenderedCard::from_value(json!({
+            "schema": "2.0",
+            "config": { "update_multi": true, "streaming_mode": false },
+            "body": {
+                "elements": [
+                    {
+                        "tag": "markdown",
+                        "content": format!("{}\n{}", input.title, input.markdown),
+                    }
+                ]
+            },
+        }))
+        .expect("valid test panel card")
     }
 }
 

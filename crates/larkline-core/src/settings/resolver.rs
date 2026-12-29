@@ -253,8 +253,6 @@ fn pick_option(
     agent: AgentKind,
     notices: &mut Vec<String>,
 ) -> Option<String> {
-    let mut rejected_scope = None;
-
     if let Some(raw) = scope_value {
         {
             let value = normalize_selection_value(raw)?;
@@ -274,30 +272,13 @@ fn pick_option(
                 "会话选择的{label} `{value}` 对 {} 不可用，已忽略。",
                 agent.display_name()
             ));
-            rejected_scope = Some(value);
         }
     }
 
+    // Operator-configured profile defaults may use provider-specific model
+    // aliases (for example local gateway/magpie aliases) that are not part of
+    // the built-in static capability table. Scope overrides selected through
+    // `/session model|effort` are still validated above.
     let raw = profile_value?;
-    let value = normalize_selection_value(raw)?;
-    if !validate {
-        return Some(value);
-    }
-    let caps = capabilities?;
-    let valid = if is_model {
-        caps.has_model(&value)
-    } else {
-        caps.has_effort(&value)
-    };
-    if valid {
-        Some(value)
-    } else {
-        if rejected_scope.as_deref() != Some(value.as_str()) {
-            notices.push(format!(
-                "默认{label} `{value}` 对 {} 不可用，已回落默认。",
-                agent.display_name()
-            ));
-        }
-        None
-    }
+    normalize_selection_value(raw)
 }

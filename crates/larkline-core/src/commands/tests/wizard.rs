@@ -135,15 +135,17 @@ async fn new_session_wizard_next_form_callback_advances_to_step2() {
             .is_some_and(|text| text.contains("模型与思考强度")),
         "unexpected status: {status:?}"
     );
-    let updated = bridge
-        .platform
-        .updated_cards
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    assert!(
-        updated.iter().any(|id| id == &opened.message_id),
-        "wizard card should be updated, got {updated:?}"
-    );
+    {
+        let updated = bridge
+            .platform
+            .updated_cards
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        assert!(
+            updated.iter().any(|id| id == &opened.message_id),
+            "wizard card should be updated, got {updated:?}"
+        );
+    }
     let wizard = bridge
         .core
         .new_session_broker()

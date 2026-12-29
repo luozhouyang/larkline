@@ -117,11 +117,23 @@ async fn resume_lists_local_session_catalog_for_saved_sessions() {
     let bridge = test_bridge(root.path(), admin_profile());
     let cwd = root.path().join("catalog-cwd");
     fs::create_dir_all(&cwd).unwrap();
+    let cwd_text = cwd.canonicalize().unwrap().to_string_lossy().to_string();
+    bridge
+        .workspace_store()
+        .lock()
+        .await
+        .set("oc_1", &cwd)
+        .unwrap();
     bridge
         .sessions
         .lock()
         .await
-        .set("oc_saved", "sess-catalog-1234", &cwd.to_string_lossy())
+        .set_agent(
+            "oc_saved",
+            AgentKind::Claude,
+            "sess-catalog-1234",
+            &cwd_text,
+        )
         .unwrap();
     let reply = dispatch(&bridge, &p2p("/resume 5"), "/resume 5").await;
     assert!(
@@ -336,7 +348,7 @@ async fn resume_catalog_merges_local_and_native_entries_with_search() {
         .sessions
         .lock()
         .await
-        .set("oc_saved", "ses_a", &cwd_text)
+        .set_agent("oc_saved", AgentKind::Opencode, "ses_a", &cwd_text)
         .unwrap();
     bridge
         .agent_registry()

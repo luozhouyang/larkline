@@ -179,6 +179,10 @@ pub fn preserves_pending(command: &str, args: &str) -> bool {
                 || trimmed.starts_with("cancel ")
                 || trimmed.starts_with("retry ")
         }
+        // `/resume` intentionally interrupts the live run via
+        // `interrupt_scope` without dropping queued messages; queued work
+        // should continue in the resumed session.
+        "/resume" => true,
         "/test" | "/build" | "/lint" => true,
         "/lang" | "/language" => true,
         "/model" | "/models" | "/effort" | "/context" | "/usage" => true,

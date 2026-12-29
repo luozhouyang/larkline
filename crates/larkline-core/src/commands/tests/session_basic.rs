@@ -337,6 +337,62 @@ async fn clear_and_reset_interrupt_clear_context_and_keep_settings() {
 }
 
 #[tokio::test]
+async fn resume_command_preserves_queued_messages_and_sends_card() {
+    let root = tempfile::tempdir().unwrap();
+    let bridge = test_bridge(root.path(), plain_profile());
+    let cwd = root.path().join("resume-pending");
+    fs::create_dir_all(&cwd).unwrap();
+    bridge
+        .workspace_store()
+        .lock()
+        .await
+        .set("oc_1", &cwd)
+        .unwrap();
+    bridge
+        .core
+        .queue_blocked_for_test(message("p2p", "oc_1", "ou_admin", "queued message"));
+
+    let mut list = p2p("/resume");
+    list.message_id = "om_resume_list".into();
+    bridge.core.handle_message(list).await;
+    assert!(
+        bridge
+            .core
+            .queued_scope_list()
+            .iter()
+            .any(|(scope, count)| scope == "oc_1" && *count == 1),
+        "read-only /resume must preserve the pending queue"
+    );
+    {
+        let cards = bridge
+            .platform
+            .sent_cards
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        assert_eq!(cards.len(), 1, "expected one resume card, got {cards:?}");
+    }
+
+    let mut use_session = p2p("/resume use sess-queued");
+    use_session.message_id = "om_resume_use".into();
+    bridge.core.handle_message(use_session).await;
+    let bound = bridge
+        .sessions
+        .lock()
+        .await
+        .resume_for_agent("oc_1", AgentKind::Claude, &cwd.to_string_lossy())
+        .map(str::to_string);
+    assert_eq!(bound.as_deref(), Some("sess-queued"));
+    assert!(
+        bridge
+            .core
+            .queued_scope_list()
+            .iter()
+            .any(|(scope, count)| scope == "oc_1" && *count == 1),
+        "/resume use must keep queued messages for the resumed session"
+    );
+}
+
+#[tokio::test]
 async fn resume_accepts_codex_threads_now() {
     let root = tempfile::tempdir().unwrap();
     let profile = ProfileConfig {

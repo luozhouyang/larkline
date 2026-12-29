@@ -654,28 +654,29 @@ impl AgentRuntime for DriverAgentRuntime {
     async fn list_sessions(
         &self,
         kind: AgentKind,
-        _cwd: &Path,
+        cwd: &Path,
     ) -> Result<Vec<AgentSessionSummary>, AgentError> {
         if !self.is_enabled(kind) {
             return Err(self.disabled_reason(kind));
         }
-        let Some(home) = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
-        else {
-            return Ok(Vec::new());
-        };
-        let sessions = match kind {
-            AgentKind::Claude => crate::native_history::list_claude_sessions(&home, _cwd),
-            AgentKind::Codex => crate::native_history::list_codex_sessions(&home, _cwd),
-            _ => {
-                return Err(AgentError::unsupported(format!(
-                    "{} does not support session listing",
-                    kind.display_name()
-                )));
+        let mut sessions = if kind == AgentKind::Opencode {
+            let selection = self.resolve_selection(kind)?;
+            crate::native_history::list_opencode_sessions(&selection.binary, cwd).await?
+        } else {
+            let Some(home) = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+            else {
+                return Ok(Vec::new());
+            };
+            match kind {
+                AgentKind::Claude => crate::native_history::list_claude_sessions(&home, cwd),
+                AgentKind::Codex => crate::native_history::list_codex_sessions(&home, cwd),
+                AgentKind::Pi => crate::native_history::list_pi_sessions(&home, cwd),
+                AgentKind::Omp => crate::native_history::list_omp_sessions(&home, cwd),
+                AgentKind::Opencode => unreachable!("handled above"),
             }
         };
-        let mut sessions = sessions;
         sessions.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
         Ok(sessions)
     }

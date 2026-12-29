@@ -547,12 +547,66 @@ async fn run_cancel(setup: &ProviderSetup) -> Result<(), String> {
     Ok(())
 }
 
+async fn wait_for_session_binding(
+    harness: &RuntimeHarness,
+    chat: &str,
+    kind: AgentKind,
+    cwd: &str,
+) -> Result<String, String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(session_id) = harness
+            .sessions
+            .lock()
+            .await
+            .resume_for_agent(chat, kind, cwd)
+            .map(str::to_string)
+        {
+            return Ok(session_id);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for session binding for kind={kind:?} cwd={cwd}"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn wait_for_card_containing(
+    platform: &TestPlatform,
+    needle: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let found = platform
+            .sent_card_values
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|value| serde_json::to_string(value).ok())
+            .any(|card| card.contains(needle));
+        if found {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for card containing `{needle}`; cards: {:?}",
+                platform.sent_card_values.lock().unwrap()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn run_resume(setup: &ProviderSetup) -> Result<(), String> {
     let durable = Arc::new(TestDurableStore::default());
-    let sessions = TestSessionHandle::new();
     let chat = format!("oc_real_{}_resume", setup.provider);
     let codeword = format!("RUNTIME-{}-RESUME-OK", setup.provider.to_ascii_uppercase());
-    let harness1 = setup.harness(Arc::clone(&durable), sessions.clone());
+    let cwd_text = setup.workspace.to_string_lossy().into_owned();
+
+    let harness1 = setup.harness(Arc::clone(&durable), TestSessionHandle::new());
     harness1
         .core
         .handle_message(inbound_message(
@@ -565,10 +619,64 @@ async fn run_resume(setup: &ProviderSetup) -> Result<(), String> {
         ))
         .await;
     let first = wait_for_reply(&harness1, &harness1.platform, "READY").await;
+    let native_id = wait_for_session_binding(&harness1, &chat, setup.kind, &cwd_text).await;
     harness1.core.shutdown_agents().await;
     first?;
+    let native_id = native_id?;
 
-    let harness2 = setup.harness(durable, sessions);
+    // Start a fresh bridge session store (simulating a new bridge/chat scope)
+    // and exercise the explicit `/resume` command plus native history listing.
+    let harness2 = setup.harness(durable, TestSessionHandle::new());
+    harness2
+        .core
+        .handle_message(inbound_message(
+            setup.provider,
+            &chat,
+            "resume-list",
+            "/resume".to_string(),
+        ))
+        .await;
+    wait_for_card_containing(&harness2.platform, &native_id, Duration::from_secs(10)).await?;
+
+    let listed = harness2
+        .core
+        .agent_registry()
+        .list_sessions(setup.kind, &setup.workspace)
+        .await
+        .map_err(|error| format!("/resume native history listing failed: {error}"))?;
+    if !listed.iter().any(|session| session.id == native_id) {
+        harness2.core.shutdown_agents().await;
+        return Err(format!(
+            "native history did not list `{native_id}` for cwd `{cwd_text}`; got {:?}",
+            listed
+                .iter()
+                .map(|session| (&session.id, &session.source))
+                .collect::<Vec<_>>()
+        ));
+    }
+
+    harness2
+        .core
+        .handle_message(inbound_message(
+            setup.provider,
+            &chat,
+            "resume-use",
+            format!("/resume use {native_id}"),
+        ))
+        .await;
+    let bound = harness2
+        .sessions
+        .lock()
+        .await
+        .resume_for_agent(&chat, setup.kind, &cwd_text)
+        .map(str::to_string);
+    if bound.as_deref() != Some(native_id.as_str()) {
+        harness2.core.shutdown_agents().await;
+        return Err(format!(
+            "/resume use did not bind `{native_id}` (bound: {bound:?})"
+        ));
+    }
+
     harness2
         .core
         .handle_message(inbound_message(
@@ -583,7 +691,7 @@ async fn run_resume(setup: &ProviderSetup) -> Result<(), String> {
     if let Err(error) = second {
         harness2.core.shutdown_agents().await;
         return Err(format!(
-            "session did not resume across bridge restart (expected `{codeword}`): {error}"
+            "explicit /resume did not restore context (expected `{codeword}`): {error}"
         ));
     }
     harness2.core.shutdown_agents().await;

@@ -1077,3 +1077,91 @@ async fn maintenance_cleanup_batch_guard_skip_status_metrics_and_doctor() {
         Some(CleanupSkipReason::StartupDisabled)
     );
 }
+
+#[tokio::test]
+async fn resume_catalog_filters_local_sessions_by_current_agent_and_cwd() {
+    let root = tempfile::tempdir().unwrap();
+    let bridge = test_bridge(root.path(), admin_profile());
+    let cwd = root.path().join("resume-filter");
+    fs::create_dir_all(&cwd).unwrap();
+    let cwd_text = cwd.canonicalize().unwrap().to_string_lossy().to_string();
+    let other_cwd = root.path().join("resume-other");
+    fs::create_dir_all(&other_cwd).unwrap();
+    let other_cwd_text = other_cwd
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    bridge
+        .scope_settings_store()
+        .lock()
+        .await
+        .set(
+            "oc_1",
+            ScopeSettings {
+                project_name: None,
+                cwd: Some(cwd_text.clone()),
+                agent_id: Some(AgentKind::Opencode),
+                model: None,
+                effort: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    {
+        let mut sessions = bridge.sessions.lock().await;
+        sessions
+            .set_agent("oc_1", AgentKind::Opencode, "ses-current", &cwd_text)
+            .unwrap();
+        // Keep a different provider binding for the same scope/cwd. It must
+        // not leak into OpenCode's current catalog.
+        sessions
+            .set_agent("oc_1", AgentKind::Claude, "ses-wrong-agent", &cwd_text)
+            .unwrap();
+        sessions
+            .set_agent(
+                "oc_2",
+                AgentKind::Opencode,
+                "ses-other-cwd",
+                &other_cwd_text,
+            )
+            .unwrap();
+        sessions
+            .set_agent(
+                "oc_3",
+                AgentKind::Opencode,
+                "ses-other-scope-same-cwd",
+                &cwd_text,
+            )
+            .unwrap();
+    }
+    bridge
+        .agent_registry()
+        .register(Arc::new(FakeOpenCodeAdapter {
+            sessions: Vec::new(),
+            list_error: None,
+            snapshot: fake_runtime_snapshot(false),
+        }));
+
+    let listed = dispatch(&bridge, &p2p("/resume 20"), "/resume 20").await;
+    assert!(
+        listed.reply.contains("ses-current"),
+        "current agent/cwd session must be listed: {}",
+        listed.reply
+    );
+    assert!(
+        listed.reply.contains("ses-other-scope-same-cwd"),
+        "same agent/cwd from another scope is still resumable: {}",
+        listed.reply
+    );
+    assert!(
+        !listed.reply.contains("ses-wrong-agent"),
+        "other agent must be filtered out: {}",
+        listed.reply
+    );
+    assert!(
+        !listed.reply.contains("ses-other-cwd"),
+        "other cwd must be filtered out: {}",
+        listed.reply
+    );
+}
