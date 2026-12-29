@@ -775,7 +775,7 @@ impl CoreRuntime {
 
     /// Display language configured as the profile default.
     pub fn profile_display_locale(&self) -> larkline_i18n::DisplayLocale {
-        lock(&self.live_profile).display_locale()
+        self.live_profile().display_locale()
     }
 
     /// Resolve the latest display language and source for one scope.
