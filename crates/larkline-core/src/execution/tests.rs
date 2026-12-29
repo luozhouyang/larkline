@@ -22,6 +22,7 @@ struct EchoDriver {
     sinks: Mutex<HashMap<SessionId, Arc<dyn AgentEventSink>>>,
     ended_sessions: std::sync::atomic::AtomicUsize,
     failure: Option<AgentError>,
+    resume_failure: Option<AgentError>,
 }
 
 impl EchoDriver {
@@ -30,12 +31,20 @@ impl EchoDriver {
             sinks: Mutex::new(HashMap::new()),
             ended_sessions: std::sync::atomic::AtomicUsize::new(0),
             failure: None,
+            resume_failure: None,
         }
     }
 
     fn crashing(failure: AgentError) -> Self {
         Self {
             failure: Some(failure),
+            ..Self::new()
+        }
+    }
+
+    fn with_resume_failure(resume_failure: AgentError) -> Self {
+        Self {
+            resume_failure: Some(resume_failure),
             ..Self::new()
         }
     }
@@ -87,6 +96,9 @@ impl larkline_contract::ports::agent_driver::AgentDriver for EchoDriver {
         &self,
         _request: larkline_contract::ports::agent_driver::ResumeSessionRequest,
     ) -> Result<AgentSessionHandle, AgentError> {
+        if let Some(error) = &self.resume_failure {
+            return Err(error.clone());
+        }
         Err(AgentError::unsupported(
             "resume not implemented by test driver",
         ))
@@ -868,6 +880,86 @@ async fn unified_run_persists_events_turn_outbox_and_native_session() {
         .expect("agent session persisted");
     assert_eq!(session.native_session_id.as_deref(), Some("native-test-1"));
     assert_eq!(driver.ended_sessions(), 1, "core run must end its session");
+}
+
+#[tokio::test]
+async fn stale_resume_failure_clears_binding_and_starts_new_session() {
+    let root = tempfile::tempdir().unwrap();
+    let mut profile = ProfileConfig::new(
+        ProviderId::new("claude"),
+        "cli_test_app",
+        larkline_kernel::config::SecretInput::Plain("secret".into()),
+        larkline_kernel::config::TenantBrand::Feishu,
+    );
+    profile.preferences = Some(Preferences {
+        message_reply: Some(larkline_kernel::config::MessageReplyMode::Text),
+        message_reply_migrated: Some(true),
+        ..Default::default()
+    });
+    let bridge = TestBridge::new(root.path(), profile);
+    let driver = Arc::new(EchoDriver::with_resume_failure(AgentError::protocol(
+        "ACP remote error -32603: Internal error",
+    )));
+    bridge
+        .agent_registry()
+        .register(Arc::new(EchoAdapter(driver.clone())));
+    let message: InboundMessage = serde_json::from_value(json!({
+        "message_id": "om_stale",
+        "chat_id": "oc_stale",
+        "chat_type": "p2p",
+        "sender_id": "ou_user",
+        "sender": { "open_id": "ou_user", "sender_type": "user" },
+        "text": "hi",
+    }))
+    .unwrap();
+    let cwd = bridge
+        .core
+        .ensure_run_cwd(
+            bridge
+                .core
+                .resolve_effective_settings("oc_stale", false)
+                .await
+                .cwd,
+        )
+        .await
+        .to_string_lossy()
+        .into_owned();
+    bridge
+        .sessions
+        .lock()
+        .await
+        .set_agent("oc_stale", ProviderId::new("claude"), "stale-session", &cwd)
+        .unwrap();
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let interrupt = Arc::new(crate::execution::state::RunInterrupt::default());
+    bridge
+        .core
+        .clone()
+        .run_batch(
+            vec![message],
+            interrupt,
+            bridge.core.scope_generation("oc_stale"),
+            1,
+            "ou_user".into(),
+            rx,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(bridge.durable.turn_statuses(), vec![TurnStatus::Completed]);
+    let deliveries = bridge.delivered_outbox();
+    assert_eq!(deliveries.len(), 1);
+    let text = deliveries[0].payload["text"].as_str().unwrap_or_default();
+    assert!(text.contains("hello unified"), "{text}");
+    assert!(text.contains("恢复旧会话失败"), "{text}");
+    assert_eq!(
+        bridge
+            .sessions
+            .lock()
+            .await
+            .resume_for_agent("oc_stale", ProviderId::new("claude"), &cwd),
+        Some("native-test-1")
+    );
 }
 
 #[tokio::test]

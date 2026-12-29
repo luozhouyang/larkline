@@ -272,6 +272,32 @@ impl SessionStore {
         }
     }
 
+    /// Forget one provider's resumable session binding without touching
+    /// another provider's stored native session.
+    pub fn clear_agent(&mut self, chat_id: &str, agent: ProviderId) -> Result<()> {
+        let Some(mut entry) = self.data.get(chat_id).cloned() else {
+            return Ok(());
+        };
+        let mut changed = entry.agent_sessions.remove(&agent).is_some();
+        if entry.agent_id.as_ref() == Some(&agent)
+            && (entry.session_id.is_some() || entry.cwd.is_some())
+        {
+            entry.session_id = None;
+            entry.cwd = None;
+            changed = true;
+        }
+        if !changed {
+            return Ok(());
+        }
+        entry.updated_at = now_ms();
+        if entry.has_state() {
+            self.data.insert(chat_id.to_string(), entry);
+        } else {
+            self.data.remove(chat_id);
+        }
+        self.save()
+    }
+
     /// Atomically write `sessions.json` with mode 0600.
     pub fn save(&self) -> Result<()> {
         let mut bytes =
@@ -437,6 +463,47 @@ mod tests {
         );
         assert_eq!(
             store.resume_for_agent("oc_1", ProviderId::new("opencode"), "/work"),
+            None
+        );
+    }
+
+    #[test]
+    fn clear_agent_only_drops_the_failed_providers_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        let mut store = SessionStore::load(&path).unwrap();
+        store
+            .set_agent("oc_1", ProviderId::new("claude"), "sess-c", "/work")
+            .unwrap();
+        store
+            .set_agent("oc_1", ProviderId::new("omp"), "sess-o", "/work")
+            .unwrap();
+        store.set_idle_timeout_minutes("oc_1", 15).unwrap();
+
+        store
+            .clear_agent("oc_1", ProviderId::new("claude"))
+            .unwrap();
+        let entry = store.raw("oc_1").unwrap();
+        assert_eq!(entry.agent_id, Some(ProviderId::new("omp")));
+        assert_eq!(entry.session_id.as_deref(), Some("sess-o"));
+        assert_eq!(entry.cwd.as_deref(), Some("/work"));
+        assert_eq!(entry.idle_timeout_minutes, Some(15));
+        assert_eq!(
+            store.resume_for_agent("oc_1", ProviderId::new("claude"), "/work"),
+            None
+        );
+        assert_eq!(
+            store.resume_for_agent("oc_1", ProviderId::new("omp"), "/work"),
+            Some("sess-o")
+        );
+
+        store.clear_agent("oc_1", ProviderId::new("omp")).unwrap();
+        let entry = store.raw("oc_1").unwrap();
+        assert_eq!(entry.agent_id, Some(ProviderId::new("omp")));
+        assert_eq!(entry.session_id, None);
+        assert_eq!(entry.idle_timeout_minutes, Some(15));
+        assert_eq!(
+            store.resume_for_agent("oc_1", ProviderId::new("omp"), "/work"),
             None
         );
     }

@@ -283,7 +283,7 @@ impl CoreRuntime {
                     larkline_contract::ports::agent_driver::ResumeSessionRequest {
                         context: context.clone(),
                         agent_session_id: durable_run.agent_session_id().clone(),
-                        native_session_id,
+                        native_session_id: native_session_id.clone(),
                         cwd: cwd.clone(),
                         model: effective.model.clone(),
                         effort: effective.effort.clone(),
@@ -294,13 +294,16 @@ impl CoreRuntime {
                 .await
             {
                 Ok(session) => session,
-                Err(error) if error.kind == Some(AgentErrorKind::Unsupported) => {
-                    view.push_notice(larkline_i18n::tr!(
-                        locale,
-                        "execution.notice.resume_unsupported",
-                        agent = agent.display_name()
-                    ));
-                    match descriptor
+                Err(resume_error) => {
+                    let unsupported = resume_error.kind == Some(AgentErrorKind::Unsupported);
+                    if unsupported {
+                        view.push_notice(larkline_i18n::tr!(
+                            locale,
+                            "execution.notice.resume_unsupported",
+                            agent = agent.display_name()
+                        ));
+                    }
+                    let session = match descriptor
                         .start_session(
                             larkline_contract::ports::agent_driver::StartSessionRequest {
                                 context: context.clone(),
@@ -343,35 +346,28 @@ impl CoreRuntime {
                                 .await;
                             return Err(error.into());
                         }
+                    };
+                    if !unsupported {
+                        tracing::warn!(
+                            scope = %scope,
+                            native_session_id = %native_session_id,
+                            error = %resume_error,
+                            "session resume failed; cleared stale binding and started a new session"
+                        );
+                        if let Err(error) = self.sessions.clear_agent(&scope, agent).await {
+                            tracing::warn!(
+                                scope = %scope,
+                                error = %error,
+                                "failed to clear stale session binding"
+                            );
+                        }
+                        view.push_notice(larkline_i18n::tr!(
+                            locale,
+                            "execution.notice.resume_failed",
+                            agent = agent.display_name()
+                        ));
                     }
-                }
-                Err(error) => {
-                    self.finish_failed_run(
-                        &mut durable_run,
-                        &mut view,
-                        error.clone(),
-                        agent,
-                        locale,
-                    )
-                    .await;
-                    let _ = self
-                        .finalize_conversation(FinalizeConversation {
-                            scope: &scope,
-                            chat_id: &chat_id,
-                            streaming: &mut streaming,
-                            message_id: message_id.as_deref(),
-                            source_message_id: Some(&last_message_id),
-                            view: &view,
-                            reply_mode,
-                            started,
-                            paused,
-                            agent,
-                            durable_run: Some(&mut durable_run),
-                            terminal_status: crate::durable::failure_turn_status(&error),
-                            terminal_error: Some(&error),
-                        })
-                        .await;
-                    return Err(error.into());
+                    session
                 }
             }
         } else {

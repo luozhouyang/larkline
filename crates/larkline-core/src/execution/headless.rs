@@ -64,8 +64,9 @@ impl CoreRuntime {
                 .await
             {
                 Ok(session) => session,
-                Err(error) if error.kind == Some(AgentErrorKind::Unsupported) => {
-                    driver
+                Err(resume_error) => {
+                    let unsupported = resume_error.kind == Some(AgentErrorKind::Unsupported);
+                    let session = driver
                         .start_session(
                             larkline_contract::ports::agent_driver::StartSessionRequest {
                                 context,
@@ -77,9 +78,27 @@ impl CoreRuntime {
                                 event_sink: Arc::clone(&sink),
                             },
                         )
-                        .await?
+                        .await?;
+                    if !unsupported {
+                        tracing::warn!(
+                            scope = %request.scope,
+                            error = %resume_error,
+                            "session resume failed; cleared stale binding and started a new session"
+                        );
+                        if let Err(error) = self
+                            .sessions
+                            .clear_agent(&request.scope, request.kind)
+                            .await
+                        {
+                            tracing::warn!(
+                                scope = %request.scope,
+                                error = %error,
+                                "failed to clear stale session binding"
+                            );
+                        }
+                    }
+                    session
                 }
-                Err(error) => return Err(error),
             }
         } else {
             driver

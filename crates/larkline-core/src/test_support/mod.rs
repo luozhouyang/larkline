@@ -271,6 +271,30 @@ impl TestSessionStore {
             }
         }
     }
+
+    pub fn clear_agent(&mut self, chat_id: &str, agent: ProviderId) -> Result<(), RepositoryError> {
+        let Some(mut entry) = self.data.get(chat_id).cloned() else {
+            return Ok(());
+        };
+        let mut changed = entry.agent_sessions.remove(&agent).is_some();
+        if entry.agent_id.as_ref() == Some(&agent)
+            && (entry.session_id.is_some() || entry.cwd.is_some())
+        {
+            entry.session_id = None;
+            entry.cwd = None;
+            changed = true;
+        }
+        if !changed {
+            return Ok(());
+        }
+        entry.updated_at = now_ms();
+        if entry.has_state() {
+            self.data.insert(chat_id.to_string(), entry);
+        } else {
+            self.data.remove(chat_id);
+        }
+        self.save()
+    }
 }
 
 #[derive(Clone)]
@@ -334,6 +358,10 @@ impl SessionRepository for TestSessionRepository {
 
     async fn clear(&self, scope: &str) -> Result<(), RepositoryError> {
         self.0.lock().await.clear(scope)
+    }
+
+    async fn clear_agent(&self, scope: &str, agent: ProviderId) -> Result<(), RepositoryError> {
+        self.0.lock().await.clear_agent(scope, agent)
     }
 
     async fn idle_timeout_minutes(&self, scope: &str) -> Result<Option<u64>, RepositoryError> {

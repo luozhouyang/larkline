@@ -204,6 +204,10 @@
     "zh": "{agent} 不支持恢复旧会话，已开始新会话",
     "en": "{agent} does not support resuming old sessions; a new session was started"
   },
+  "execution.notice.resume_failed": {
+    "zh": "{agent} 恢复旧会话失败，已开始新会话",
+    "en": "{agent} could not resume the previous session; a new session was started"
+  },
   "execution.notice.interrupted": {
     "zh": "已被中断",
     "en": "Interrupted"
