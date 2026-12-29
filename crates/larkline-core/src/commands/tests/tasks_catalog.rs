@@ -117,7 +117,8 @@ async fn resume_lists_local_session_catalog_for_saved_sessions() {
     let bridge = test_bridge(root.path(), admin_profile());
     let cwd = root.path().join("catalog-cwd");
     fs::create_dir_all(&cwd).unwrap();
-    let cwd_text = cwd.canonicalize().unwrap().to_string_lossy().to_string();
+    let cwd = cwd.canonicalize().unwrap();
+    let cwd_text = cwd.to_string_lossy().to_string();
     bridge
         .workspace_store()
         .lock()
