@@ -1,3 +1,5 @@
+mod card_click_auth;
+
 use super::*;
 use crate::test_support::{TestAgentAdapter, TestBridge};
 use larkline_contract::ports::agent_driver::{

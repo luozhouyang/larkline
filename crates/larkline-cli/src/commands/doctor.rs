@@ -1038,7 +1038,7 @@ fn failure_count(checks: &[Check], strict: bool) -> usize {
 }
 
 #[cfg(test)]
-mod strict_tests {
+mod strict {
     use super::*;
 
     #[test]

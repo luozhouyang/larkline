@@ -11,8 +11,6 @@ pub(super) mod lifecycle;
 pub(super) mod session_tools;
 
 #[cfg(test)]
-mod plan_tests;
-#[cfg(test)]
 mod tests;
 
 /// Dispatch expanded commands owned by this module.

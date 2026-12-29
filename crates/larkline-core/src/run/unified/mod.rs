@@ -1738,6 +1738,4 @@ fn answer_only_view(view: &ConversationView) -> ConversationView {
 }
 
 #[cfg(test)]
-mod card_click_auth_tests;
-#[cfg(test)]
 mod tests;

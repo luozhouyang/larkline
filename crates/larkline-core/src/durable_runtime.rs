@@ -719,7 +719,7 @@ pub enum EventPipelineError {
 }
 
 #[cfg(test)]
-mod diagnostics_tests {
+mod diagnostics {
     use super::*;
     use crate::test_support::TestDurableStore;
     use larkline_contract::model::durable::{OutboxEntry, OutboxStatus};

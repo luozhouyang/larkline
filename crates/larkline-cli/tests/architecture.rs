@@ -163,6 +163,46 @@ fn core_has_no_layer_facade_references() {
 }
 
 #[test]
+fn test_modules_follow_rust_layout() {
+    let root = crate_dir("..").join("crates");
+    let mut stack = vec![root];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                if path.file_name().and_then(|name| name.to_str()) == Some(".git") {
+                    continue;
+                }
+                stack.push(path);
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if name.ends_with("_tests.rs") {
+                panic!(
+                    "test modules should not use a `_tests.rs` suffix: {}",
+                    path.display()
+                );
+            }
+            if name == "mod.rs"
+                && path
+                    .parent()
+                    .and_then(|parent| parent.file_name())
+                    .and_then(|parent| parent.to_str())
+                    == Some("tests")
+            {
+                panic!(
+                    "test entrypoints should use `tests.rs`, not `tests/mod.rs`: {}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn core_keeps_adapter_dependencies_out() {
     let deps = dependencies("larkline-core");
     for banned in [

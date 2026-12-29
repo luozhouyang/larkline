@@ -262,5 +262,4 @@ pub(crate) async fn execute(
 }
 
 #[cfg(test)]
-#[path = "pi_ops_tests.rs"]
 mod tests;

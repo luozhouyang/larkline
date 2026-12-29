@@ -1322,7 +1322,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod english_tests {
+mod english {
     use super::*;
     use larkline_contract::model::view_model::{MessageStatus, MessageView};
     use larkline_kernel::domain::ids::{AgentSessionRecordId, SessionId};

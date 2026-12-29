@@ -1,3 +1,5 @@
+mod plan;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 

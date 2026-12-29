@@ -217,7 +217,7 @@ fn safe_json<T: Serialize + ?Sized>(value: &T) -> String {
 }
 
 #[cfg(test)]
-mod prompt_tests {
+mod agent_prompt {
     use super::*;
     use serde_json::json;
 
