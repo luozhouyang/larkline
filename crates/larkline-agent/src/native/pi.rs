@@ -294,6 +294,17 @@ pub struct PiNativeDriver {
     extension_path: Option<PathBuf>,
 }
 
+struct PiSessionRegistration {
+    context: DriverContext,
+    agent_session_id: AgentSessionRecordId,
+    cwd: PathBuf,
+    model: Option<String>,
+    effort: Option<String>,
+    event_sink: Arc<dyn AgentEventSink>,
+    native_session_id: Option<String>,
+    resumed: bool,
+}
+
 impl PiNativeDriver {
     pub fn new(config: PiNativeConfig) -> Self {
         let extension_path = if config.permission_gate {
@@ -357,18 +368,20 @@ impl PiNativeDriver {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn register_session(
         &self,
-        context: DriverContext,
-        agent_session_id: AgentSessionRecordId,
-        cwd: PathBuf,
-        model: Option<String>,
-        effort: Option<String>,
-        event_sink: Arc<dyn AgentEventSink>,
-        native_session_id: Option<String>,
-        resumed: bool,
+        registration: PiSessionRegistration,
     ) -> Result<AgentSessionHandle, larkline_kernel::domain::AgentError> {
+        let PiSessionRegistration {
+            context,
+            agent_session_id,
+            cwd,
+            model,
+            effort,
+            event_sink,
+            native_session_id,
+            resumed,
+        } = registration;
         let mut args = self
             .config
             .resolved_args(native_session_id.as_deref(), model.as_deref());
@@ -1459,16 +1472,16 @@ impl AgentDriver for PiNativeDriver {
         } else {
             request.cwd
         };
-        self.register_session(
-            request.context,
-            request.agent_session_id,
+        self.register_session(PiSessionRegistration {
+            context: request.context,
+            agent_session_id: request.agent_session_id,
             cwd,
-            request.model,
-            request.effort,
-            request.event_sink,
-            None,
-            false,
-        )
+            model: request.model,
+            effort: request.effort,
+            event_sink: request.event_sink,
+            native_session_id: None,
+            resumed: false,
+        })
         .await
     }
 
@@ -1493,16 +1506,16 @@ impl AgentDriver for PiNativeDriver {
         } else {
             request.cwd
         };
-        self.register_session(
-            request.context,
-            request.agent_session_id,
+        self.register_session(PiSessionRegistration {
+            context: request.context,
+            agent_session_id: request.agent_session_id,
             cwd,
-            request.model,
-            request.effort,
-            request.event_sink,
-            Some(request.native_session_id),
-            true,
-        )
+            model: request.model,
+            effort: request.effort,
+            event_sink: request.event_sink,
+            native_session_id: Some(request.native_session_id),
+            resumed: true,
+        })
         .await
     }
 

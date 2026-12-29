@@ -134,7 +134,6 @@ pub fn claude_capabilities(locale: larkline_i18n::Localizer) -> AgentCapabilitie
 
 /// Build Claude CLI arguments for a native run. Kept pure so argument
 /// construction can be verified without spawning a process.
-#[allow(clippy::too_many_arguments)]
 pub fn claude_native_args(
     permissions: RunPermissions,
     model: Option<&str>,

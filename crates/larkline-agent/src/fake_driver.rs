@@ -727,17 +727,19 @@ impl FakeAgentDriver {
         if !terminated && script.auto_start {
             match self
                 .send_next(
-                    session,
-                    turn_id,
+                    SendFrame {
+                        session,
+                        turn_id,
+                        tx: &tx,
+                        cancel,
+                        honor_cancel,
+                    },
                     AgentEvent::TurnStarted,
                     None,
-                    &tx,
-                    cancel,
-                    honor_cancel,
                 )
                 .await
             {
-                SendResult::Sent(envelope) => last_envelope = Some(envelope),
+                SendResult::Sent(envelope) => last_envelope = Some(*envelope),
                 SendResult::Cancelled => {
                     emit_terminal_without_cancel(
                         self,
@@ -787,11 +789,21 @@ impl FakeAgentDriver {
                     FakeStep::Emit(event) => {
                         let terminal = terminal_outcome(&event);
                         match self
-                            .send_next(session, turn_id, event, None, &tx, cancel, honor_cancel)
+                            .send_next(
+                                SendFrame {
+                                    session,
+                                    turn_id,
+                                    tx: &tx,
+                                    cancel,
+                                    honor_cancel,
+                                },
+                                event,
+                                None,
+                            )
                             .await
                         {
                             SendResult::Sent(envelope) => {
-                                last_envelope = Some(envelope);
+                                last_envelope = Some(*envelope);
                                 if let Some(outcome) = terminal {
                                     result = outcome;
                                     terminated = true;
@@ -820,13 +832,15 @@ impl FakeAgentDriver {
                         };
                         match self
                             .send_next_flow(
-                                session,
-                                turn_id,
+                                SendFrame {
+                                    session,
+                                    turn_id,
+                                    tx: &tx,
+                                    cancel,
+                                    honor_cancel,
+                                },
                                 AgentEvent::ToolStarted { tool: info },
                                 None,
-                                &tx,
-                                cancel,
-                                honor_cancel,
                             )
                             .await
                         {
@@ -852,16 +866,18 @@ impl FakeAgentDriver {
                         if !step_cancelled && !terminated {
                             match self
                                 .send_next_flow(
-                                    session,
-                                    turn_id,
+                                    SendFrame {
+                                        session,
+                                        turn_id,
+                                        tx: &tx,
+                                        cancel,
+                                        honor_cancel,
+                                    },
                                     AgentEvent::ToolOutput {
                                         tool_call_id: tool.tool_call_id.clone(),
                                         output: ContentBlock::text(tool.output.clone()),
                                     },
                                     None,
-                                    &tx,
-                                    cancel,
-                                    honor_cancel,
                                 )
                                 .await
                             {
@@ -881,8 +897,13 @@ impl FakeAgentDriver {
                         if !step_cancelled && !terminated {
                             match self
                                 .send_next_flow(
-                                    session,
-                                    turn_id,
+                                    SendFrame {
+                                        session,
+                                        turn_id,
+                                        tx: &tx,
+                                        cancel,
+                                        honor_cancel,
+                                    },
                                     AgentEvent::ToolCompleted {
                                         tool_call_id: tool.tool_call_id.clone(),
                                         result: ToolResult::text(
@@ -891,9 +912,6 @@ impl FakeAgentDriver {
                                         ),
                                     },
                                     None,
-                                    &tx,
-                                    cancel,
-                                    honor_cancel,
                                 )
                                 .await
                             {
@@ -930,13 +948,15 @@ impl FakeAgentDriver {
                         }
                         match self
                             .send_next_flow(
-                                session,
-                                turn_id,
+                                SendFrame {
+                                    session,
+                                    turn_id,
+                                    tx: &tx,
+                                    cancel,
+                                    honor_cancel,
+                                },
                                 AgentEvent::PermissionRequested { request },
                                 None,
-                                &tx,
-                                cancel,
-                                honor_cancel,
                             )
                             .await
                         {
@@ -985,13 +1005,15 @@ impl FakeAgentDriver {
                         }
                         match self
                             .send_next_flow(
-                                session,
-                                turn_id,
+                                SendFrame {
+                                    session,
+                                    turn_id,
+                                    tx: &tx,
+                                    cancel,
+                                    honor_cancel,
+                                },
                                 AgentEvent::QuestionRequested { request },
                                 None,
-                                &tx,
-                                cancel,
-                                honor_cancel,
                             )
                             .await
                         {
@@ -1027,17 +1049,19 @@ impl FakeAgentDriver {
                         payload,
                     } => match self
                         .send_next_flow(
-                            session,
-                            turn_id,
+                            SendFrame {
+                                session,
+                                turn_id,
+                                tx: &tx,
+                                cancel,
+                                honor_cancel,
+                            },
                             AgentEvent::Native,
                             Some(NativeEventPayload {
                                 protocol,
                                 event_type,
                                 payload,
                             }),
-                            &tx,
-                            cancel,
-                            honor_cancel,
                         )
                         .await
                     {
@@ -1105,15 +1129,17 @@ impl FakeAgentDriver {
                         let error = AgentError::with_kind(AgentErrorKind::ProcessExited, message);
                         let _ = self
                             .send_next_flow(
-                                session,
-                                turn_id,
+                                SendFrame {
+                                    session,
+                                    turn_id,
+                                    tx: &tx,
+                                    cancel,
+                                    honor_cancel: false,
+                                },
                                 AgentEvent::TurnFailed {
                                     error: error.clone(),
                                 },
                                 None,
-                                &tx,
-                                cancel,
-                                false,
                             )
                             .await;
                         result = Err(error);
@@ -1123,15 +1149,17 @@ impl FakeAgentDriver {
                         let error = AgentError::with_kind(AgentErrorKind::RequestTimeout, message);
                         let _ = self
                             .send_next_flow(
-                                session,
-                                turn_id,
+                                SendFrame {
+                                    session,
+                                    turn_id,
+                                    tx: &tx,
+                                    cancel,
+                                    honor_cancel: false,
+                                },
                                 AgentEvent::TurnFailed {
                                     error: error.clone(),
                                 },
                                 None,
-                                &tx,
-                                cancel,
-                                false,
                             )
                             .await;
                         result = Err(error);
@@ -1140,15 +1168,17 @@ impl FakeAgentDriver {
                     FakeStep::Fail(error) => {
                         let _ = self
                             .send_next_flow(
-                                session,
-                                turn_id,
+                                SendFrame {
+                                    session,
+                                    turn_id,
+                                    tx: &tx,
+                                    cancel,
+                                    honor_cancel: false,
+                                },
                                 AgentEvent::TurnFailed {
                                     error: error.clone(),
                                 },
                                 None,
-                                &tx,
-                                cancel,
-                                false,
                             )
                             .await;
                         result = Err(error);
@@ -1157,13 +1187,15 @@ impl FakeAgentDriver {
                     FakeStep::Complete => {
                         match self
                             .send_next_flow(
-                                session,
-                                turn_id,
+                                SendFrame {
+                                    session,
+                                    turn_id,
+                                    tx: &tx,
+                                    cancel,
+                                    honor_cancel,
+                                },
                                 AgentEvent::TurnCompleted,
                                 None,
-                                &tx,
-                                cancel,
-                                honor_cancel,
                             )
                             .await
                         {
@@ -1227,13 +1259,15 @@ impl FakeAgentDriver {
         if !terminated && script.auto_complete {
             match self
                 .send_next(
-                    session,
-                    turn_id,
+                    SendFrame {
+                        session,
+                        turn_id,
+                        tx: &tx,
+                        cancel,
+                        honor_cancel,
+                    },
                     AgentEvent::TurnCompleted,
                     None,
-                    &tx,
-                    cancel,
-                    honor_cancel,
                 )
                 .await
             {
@@ -1266,37 +1300,31 @@ impl FakeAgentDriver {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn send_next(
         &self,
-        session: &AgentSessionHandle,
-        turn_id: &TurnId,
+        frame: SendFrame<'_>,
         event: AgentEvent,
         native: Option<NativeEventPayload>,
-        tx: &mpsc::Sender<AgentEventEnvelope>,
-        cancel: &mut watch::Receiver<bool>,
-        honor_cancel: bool,
     ) -> SendResult {
-        match self
-            .send_next_flow(session, turn_id, event, native, tx, cancel, honor_cancel)
-            .await
-        {
-            Ok(envelope) => SendResult::Sent(envelope),
+        match self.send_next_flow(frame, event, native).await {
+            Ok(envelope) => SendResult::Sent(Box::new(envelope)),
             Err(flow) => flow,
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn send_next_flow(
         &self,
-        session: &AgentSessionHandle,
-        turn_id: &TurnId,
+        frame: SendFrame<'_>,
         event: AgentEvent,
         native: Option<NativeEventPayload>,
-        tx: &mpsc::Sender<AgentEventEnvelope>,
-        cancel: &mut watch::Receiver<bool>,
-        honor_cancel: bool,
     ) -> Result<AgentEventEnvelope, SendResult> {
+        let SendFrame {
+            session,
+            turn_id,
+            tx,
+            cancel,
+            honor_cancel,
+        } = frame;
         let envelope = self
             .make_next_envelope(session, Some(turn_id.clone()), event, native)
             .map_err(SendResult::Failed)?;
@@ -1334,9 +1362,16 @@ impl FakeAgentDriver {
     }
 }
 
-#[allow(clippy::large_enum_variant)]
+struct SendFrame<'a> {
+    session: &'a AgentSessionHandle,
+    turn_id: &'a TurnId,
+    tx: &'a mpsc::Sender<AgentEventEnvelope>,
+    cancel: &'a mut watch::Receiver<bool>,
+    honor_cancel: bool,
+}
+
 enum SendResult {
-    Sent(AgentEventEnvelope),
+    Sent(Box<AgentEventEnvelope>),
     Cancelled,
     Closed,
     Failed(AgentError),

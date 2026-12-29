@@ -1396,17 +1396,17 @@ impl AgentDriver for OmpNativeDriver {
         let cleanup_turn_id = turn_id.clone();
         let task_turn_id = turn_id.clone();
         tokio::spawn(async move {
-            run_omp_turn(
+            run_omp_turn(OmpTurnRun {
                 process,
                 snapshot,
-                task_turn_id,
-                rendered.text,
-                rendered.images,
-                command_rx,
+                turn_id: task_turn_id,
+                prompt: rendered.text,
+                images: rendered.images,
+                commands: command_rx,
                 state,
                 session_id,
                 cleanup_turn_id,
-            )
+            })
             .await;
         });
         Ok(TurnHandle {
@@ -1607,18 +1607,30 @@ struct OmpTurnSnapshot {
     first_session_event: Option<UnifiedEvent>,
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_omp_turn(
-    mut process: SpawnedProcess,
+struct OmpTurnRun {
+    process: SpawnedProcess,
     snapshot: OmpTurnSnapshot,
     turn_id: TurnId,
     prompt: String,
     images: Vec<String>,
-    mut commands: mpsc::Receiver<OmpTurnCommand>,
+    commands: mpsc::Receiver<OmpTurnCommand>,
     state: Arc<StdMutex<OmpDriverState>>,
     session_id: SessionId,
     cleanup_turn_id: TurnId,
-) {
+}
+
+async fn run_omp_turn(run: OmpTurnRun) {
+    let OmpTurnRun {
+        mut process,
+        snapshot,
+        turn_id,
+        prompt,
+        images,
+        mut commands,
+        state,
+        session_id,
+        cleanup_turn_id,
+    } = run;
     let _ = (
         &snapshot.context,
         &snapshot.cwd,
