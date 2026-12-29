@@ -391,7 +391,12 @@ fn tool_calls_render_fenced_code_blocks() {
                 .is_some_and(|title| title.starts_with("工具调用"))
         })
         .expect("tools panel");
-    let body = tools["elements"][0]["content"].as_str().unwrap();
+    let tool_elements = tools["elements"].as_array().unwrap();
+    assert_eq!(tool_elements.len(), 2);
+    let body = tool_elements[0]["content"].as_str().unwrap();
+    assert_eq!(tool_elements[0]["icon"]["tag"], "standard_icon");
+    assert_eq!(tool_elements[0]["icon"]["token"], "check_outlined");
+    assert_eq!(tool_elements[0]["icon"]["color"], "green");
     assert!(
         body.contains("**bash** · Run tests · <font color='green'>完成</font>"),
         "{body}"
@@ -401,14 +406,75 @@ fn tool_calls_render_fenced_code_blocks() {
         body.contains("```plain_text\nline one\nline two\n```"),
         "{body}"
     );
+    let read = tool_elements[1]["content"].as_str().unwrap();
+    assert_eq!(tool_elements[1]["icon"]["token"], "loading_outlined");
+    assert_eq!(tool_elements[1]["icon"]["color"], "blue");
     assert!(
-        body.contains("**read** · <font color='blue'>运行中</font>"),
-        "{body}"
+        read.contains("**read** · <font color='blue'>运行中</font>"),
+        "{read}"
     );
     assert!(
-        body.contains("```json\n{\n  \"path\": \"src/lib.rs\",\n  \"offset\": 10\n}\n```"),
-        "{body}"
+        read.contains("```json\n{\n  \"path\": \"src/lib.rs\",\n  \"offset\": 10\n}\n```"),
+        "{read}"
     );
+}
+
+#[test]
+fn plan_steps_use_feishu_status_icons() {
+    let mut view = base_view();
+    view.plan = Some(AgentPlan {
+        steps: vec![
+            PlanStep {
+                title: "done step".into(),
+                status: "completed".into(),
+            },
+            PlanStep {
+                title: "active step".into(),
+                status: "running".into(),
+            },
+            PlanStep {
+                title: "cancelled step".into(),
+                status: "cancelled".into(),
+            },
+            PlanStep {
+                title: "failed step".into(),
+                status: "failed".into(),
+            },
+            PlanStep {
+                title: "pending step".into(),
+                status: "pending".into(),
+            },
+        ],
+    });
+    let card = render_conversation_card(&view, &CardRenderOptions::default());
+    let elements = card.as_value()["body"]["elements"].as_array().unwrap();
+    let step = |title: &str| {
+        elements
+            .iter()
+            .find(|element| {
+                element["content"]
+                    .as_str()
+                    .is_some_and(|content| content.starts_with(title))
+            })
+            .unwrap_or_else(|| panic!("missing plan step {title}"))
+    };
+    for (title, token, color) in [
+        ("done step", "check_outlined", "green"),
+        ("active step", "loading_outlined", "blue"),
+        ("cancelled step", "reduce_outlined", "grey"),
+        ("failed step", "close_outlined", "red"),
+        ("pending step", "ellipse_outlined", "grey"),
+    ] {
+        let element = step(title);
+        assert_eq!(element["icon"]["tag"], "standard_icon", "{element}");
+        assert_eq!(element["icon"]["token"], token, "{element}");
+        assert_eq!(element["icon"]["color"], color, "{element}");
+    }
+    let text = serde_json::to_string(card.as_value()).unwrap();
+    for glyph in ['✓', '✗', '○'] {
+        assert!(!text.contains(glyph), "{glyph}: {text}");
+    }
+    assert!(!text.contains("…"), "{text}");
 }
 
 #[test]

@@ -171,11 +171,11 @@ pub fn execute(ctx: &AppContext, strict: bool, json: bool) -> anyhow::Result<()>
         println!("larkline doctor\n");
         for check in &checks {
             let mark = match check.status {
-                Status::Ok => "✓",
-                Status::Warn => "!",
-                Status::Fail => "✗",
+                Status::Ok => "ok",
+                Status::Warn => "warn",
+                Status::Fail => "fail",
             };
-            println!("  {mark} {:<15} {}", check.name, check.detail);
+            println!("  {mark:<4} {:<15} {}", check.name, check.detail);
         }
         println!(
             "\n{} check(s): {} ok, {} warning, {} failure",

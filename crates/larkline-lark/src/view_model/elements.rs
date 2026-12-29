@@ -11,6 +11,16 @@ pub(super) fn markdown(content: impl Into<String>) -> Value {
     json!({ "tag": "markdown", "content": content.into() })
 }
 
+pub(super) fn markdown_with_icon(
+    content: impl Into<String>,
+    icon_token: &str,
+    icon_color: &str,
+) -> Value {
+    let mut element = markdown(content);
+    element["icon"] = crate::icons::standard_icon(icon_token, icon_color);
+    element
+}
+
 pub(super) fn collapsible_panel(
     title: impl Into<String>,
     icon_token: &str,

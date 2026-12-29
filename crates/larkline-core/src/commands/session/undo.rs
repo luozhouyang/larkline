@@ -59,7 +59,7 @@ pub(crate) async fn handle_native_rollback(
             )
             .await;
         return match outcome {
-            Ok(outcome) => CommandOutcome::reply(format!("✓ {}", outcome.message)),
+            Ok(outcome) => CommandOutcome::reply(outcome.message),
             Err(error)
                 if error.kind == Some(larkline_kernel::domain::AgentErrorKind::Unsupported) =>
             {
@@ -84,7 +84,7 @@ pub(crate) async fn handle_native_rollback(
             )
             .await
         {
-            Ok(outcome) => return CommandOutcome::reply(format!("✓ {}", outcome.message)),
+            Ok(outcome) => return CommandOutcome::reply(outcome.message),
             Err(error)
                 if error.kind == Some(larkline_kernel::domain::AgentErrorKind::Unsupported)
                     || error.message.to_ascii_lowercase().contains("unsupported") => {}

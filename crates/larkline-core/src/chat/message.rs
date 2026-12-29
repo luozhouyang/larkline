@@ -70,6 +70,7 @@ impl CoreRuntime {
                         title: &title,
                         body: &localized_reply,
                         locale,
+                        icon_token: crate::commands::command_card_icon_token(command),
                     };
                     Some(self.cards.command_card(&input))
                 }

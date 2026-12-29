@@ -21,8 +21,8 @@
     "en": "(no steps)"
   },
   "lark.plan.step": {
-    "zh": "- {marker} {title}（{status}）",
-    "en": "- {marker} {title} ({status})"
+    "zh": "{title}（{status}）",
+    "en": "{title} ({status})"
   },
   "lark.section.diff": {
     "zh": "**变更**",

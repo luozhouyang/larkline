@@ -77,19 +77,18 @@ pub fn render_conversation_text(view: &ConversationView, options: &TextRenderOpt
             locale.t("presentation.text.tool_calls", &[])
         )];
         for tool in &view.tools {
-            let marker = match tool.status {
-                ToolViewStatus::Running => "…",
-                ToolViewStatus::Completed => "✓",
-                ToolViewStatus::Error => "✗",
+            let status = match tool.status {
+                ToolViewStatus::Running => locale.t("card.tool.running", &[]),
+                ToolViewStatus::Completed => locale.t("card.tool.completed", &[]),
+                ToolViewStatus::Error => locale.t("card.tool.failed", &[]),
             };
             let input = summarize_tool_input(tool);
             if input.is_empty() {
-                lines.push(format!("- {marker} **{}**", tool.display_name()));
+                lines.push(format!("- **{}** · {status}", tool.display_name()));
             } else {
                 lines.push(format!(
-                    "- {marker} **{}** — {}",
-                    tool.display_name(),
-                    input
+                    "- **{}** — {input} · {status}",
+                    tool.display_name()
                 ));
             }
         }
@@ -199,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn text_process_sections_precede_answer_and_use_icons() {
+    fn text_process_sections_precede_answer_and_use_status_labels() {
         let mut view = ConversationView::new(SessionId::new("s"), AgentSessionRecordId::new("a"));
         view.messages.push(MessageView {
             id: "m1".into(),
@@ -238,6 +237,11 @@ mod tests {
         assert!(thinking < tools && tools < answer, "{rendered}");
         assert!(
             rendered.contains("**Run tests** — cargo test --all"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("完成"), "{rendered}");
+        assert!(
+            !rendered.contains('✓') && !rendered.contains('✗'),
             "{rendered}"
         );
     }

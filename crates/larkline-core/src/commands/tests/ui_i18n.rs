@@ -49,6 +49,22 @@ async fn help_command_sends_a_grouped_card_instead_of_a_text_wall() {
     }
 }
 
+#[test]
+fn command_card_icon_mapping_uses_official_feishu_tokens() {
+    assert_eq!(
+        crate::commands::command_card_icon_token("/undo"),
+        "undo_outlined"
+    );
+    assert_eq!(
+        crate::commands::command_card_icon_token("/status"),
+        "command_outlined"
+    );
+    assert_eq!(
+        crate::commands::command_card_icon_token("/unknown"),
+        "command_outlined"
+    );
+}
+
 #[tokio::test]
 async fn ordinary_command_replies_are_delivered_as_cards() {
     let root = tempfile::tempdir().unwrap();

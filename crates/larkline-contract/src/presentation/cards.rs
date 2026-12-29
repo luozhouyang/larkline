@@ -127,6 +127,9 @@ pub struct CommandCardInput<'a> {
     pub body: &'a str,
     /// Display language for static card labels.
     pub locale: Localizer,
+    /// Feishu standard-icon token for the card header. Empty falls back to
+    /// `command_outlined` in the card renderer.
+    pub icon_token: &'a str,
 }
 
 /// Structured data for the `/help` command card.

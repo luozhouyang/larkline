@@ -5,16 +5,17 @@ use larkline_i18n::Localizer;
 use larkline_kernel::domain::ContentBlock;
 use serde_json::Value;
 
-use super::elements::{single_line, truncate_chars};
+use super::elements::{markdown, single_line, truncate_chars};
 use super::sections::content_block_text;
 use super::{COMPACT_INPUT_CHARS, COMPACT_OUTPUT_CHARS, MAX_INPUT_CHARS, MAX_OUTPUT_CHARS};
 
-pub(super) fn render_tool(tool: &ToolView, compact: bool, locale: Localizer) -> String {
-    let (status, color) = match tool.status {
-        ToolViewStatus::Running => (locale.t("card.tool.running", &[]), "blue"),
-        ToolViewStatus::Completed => (locale.t("card.tool.completed", &[]), "green"),
-        ToolViewStatus::Error => (locale.t("card.tool.failed", &[]), "red"),
+pub(super) fn render_tool(tool: &ToolView, compact: bool, locale: Localizer) -> Value {
+    let (status_key, icon_token, color) = match tool.status {
+        ToolViewStatus::Running => ("card.tool.running", "loading_outlined", "blue"),
+        ToolViewStatus::Completed => ("card.tool.completed", "check_outlined", "green"),
+        ToolViewStatus::Error => ("card.tool.failed", "close_outlined", "red"),
     };
+    let status = locale.t(status_key, &[]);
     let name = single_line(&tool.name, 80);
     let mut out = format!("**{name}**");
     if let Some(title) = tool
@@ -50,7 +51,9 @@ pub(super) fn render_tool(tool: &ToolView, compact: bool, locale: Localizer) -> 
             locale.t("lark.tool.execution_failed", &[])
         ));
     }
-    out
+    let mut element = markdown(out);
+    element["icon"] = crate::icons::standard_icon(icon_token, color);
+    element
 }
 
 fn tool_input_code(

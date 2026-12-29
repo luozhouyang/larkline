@@ -24,8 +24,8 @@ use larkline_kernel::domain::text::mask_emails;
 use serde_json::{Value, json};
 
 use self::elements::{
-    empty_state_text, json_len, markdown, notation, stop_button, streaming_state_text,
-    terminal_state_text, trim_answer_text,
+    empty_state_text, json_len, markdown, markdown_with_icon, notation, stop_button,
+    streaming_state_text, terminal_state_text, trim_answer_text,
 };
 use self::sections::{render_interaction, render_usage};
 use self::timeline::push_timeline_elements;
@@ -261,27 +261,29 @@ fn build_elements(
     }
 
     if let Some(plan) = &view.plan {
-        let mut lines = vec![locale.t("lark.section.plan", &[])];
+        elements.push(markdown(locale.t("lark.section.plan", &[])));
         if plan.steps.is_empty() {
-            lines.push(locale.t("lark.plan.empty", &[]));
+            elements.push(markdown(locale.t("lark.plan.empty", &[])));
         }
         for step in &plan.steps {
-            let marker = match step.status.as_str() {
-                "completed" | "done" => "<font color='green'>✓</font>",
-                "in_progress" | "running" => "<font color='blue'>…</font>",
-                "cancelled" | "canceled" => "<font color='grey'>-</font>",
-                "failed" | "error" => "<font color='red'>✗</font>",
-                _ => "<font color='grey'>○</font>",
+            let (icon_token, icon_color) = match step.status.as_str() {
+                "completed" | "done" => ("check_outlined", "green"),
+                "in_progress" | "running" => ("loading_outlined", "blue"),
+                "cancelled" | "canceled" => ("reduce_outlined", "grey"),
+                "failed" | "error" => ("close_outlined", "red"),
+                _ => ("ellipse_outlined", "grey"),
             };
-            lines.push(larkline_i18n::tr!(
-                locale,
-                "lark.plan.step",
-                marker = marker,
-                title = step.title,
-                status = step.status
+            elements.push(markdown_with_icon(
+                larkline_i18n::tr!(
+                    locale,
+                    "lark.plan.step",
+                    title = step.title,
+                    status = step.status
+                ),
+                icon_token,
+                icon_color,
             ));
         }
-        elements.push(markdown(lines.join("\n")));
     }
 
     if let Some(diff) = &view.diff {

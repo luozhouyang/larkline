@@ -47,9 +47,9 @@ fn flush_timeline_block(
         }
         TimelineRenderBlock::Tools(tools) => {
             let compact = policy.tools_mode == ToolsMode::Compact;
-            let mut lines = Vec::with_capacity(tools.len());
+            let mut tool_elements = Vec::with_capacity(tools.len());
             for tool in &tools {
-                lines.push(render_tool(tool, compact, locale));
+                tool_elements.push(render_tool(tool, compact, locale));
             }
             let count = tools.len().to_string();
             elements.push(collapsible_panel(
@@ -57,7 +57,7 @@ fn flush_timeline_block(
                 "code_outlined",
                 "blue",
                 expanded,
-                vec![markdown(lines.join("\n\n"))],
+                tool_elements,
             ));
         }
         TimelineRenderBlock::Text(answers) => {

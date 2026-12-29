@@ -677,8 +677,8 @@
     "en": "Fork session"
   },
   "commands.card_title.undo": {
-    "zh": "↩️ 撤销",
-    "en": "↩️ Undo"
+    "zh": "撤销",
+    "en": "Undo"
   },
   "commands.card_title.agents": {
     "zh": "Agent 概览",

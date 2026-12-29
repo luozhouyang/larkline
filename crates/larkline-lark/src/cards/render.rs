@@ -1030,7 +1030,13 @@ pub fn command_card(input: &CommandCardInput<'_>) -> Value {
     if truncated {
         elements.push(notation(input.locale.t("card.truncated", &[])));
     }
-    let header = crate::icons::header(title.clone(), "command_outlined", "blue", "wathet");
+    let icon_token = input.icon_token.trim();
+    let icon_token = if icon_token.is_empty() {
+        "command_outlined"
+    } else {
+        icon_token
+    };
+    let header = crate::icons::header(title.clone(), icon_token, "blue", "wathet");
     card_with_header(title, header, elements)
 }
 

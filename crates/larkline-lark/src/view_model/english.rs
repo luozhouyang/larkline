@@ -72,7 +72,7 @@ fn english_conversation_card_preserves_producer_localized_notices() {
         AgentSessionRecordId::new("agent-notice"),
     );
     view.status = ConversationStatus::Completed;
-    view.push_notice("⏹ Interrupted");
+    view.push_notice("Interrupted");
     view.push_notice("Codex: rate limited (will retry automatically)");
     let options = CardRenderOptions {
         locale: larkline_i18n::Localizer::en(),
@@ -80,7 +80,7 @@ fn english_conversation_card_preserves_producer_localized_notices() {
     };
     let card = render_conversation_card(&view, &options);
     let text = serde_json::to_string(card.as_value()).unwrap();
-    assert!(text.contains("⏹ Interrupted"), "{text}");
+    assert!(text.contains("Interrupted"), "{text}");
     assert!(
         text.contains("Codex: rate limited (will retry automatically)"),
         "{text}"

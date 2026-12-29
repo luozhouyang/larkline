@@ -408,7 +408,7 @@ mod tests {
         let card = larkline_kernel::domain::RenderedCard::from_value(serde_json::json!({
             "schema": "2.0",
             "config": { "update_multi": true },
-            "body": { "elements": [{ "tag": "markdown", "content": "✅ Codex" }] },
+            "body": { "elements": [{ "tag": "markdown", "content": "Codex" }] },
         }))
         .expect("valid card");
         let response = card_action_response(Some("已选择 Codex。".to_string()), Some(card));
@@ -417,7 +417,7 @@ mod tests {
         assert_eq!(value["card"]["type"], "raw");
         assert_eq!(
             value["card"]["data"]["body"]["elements"][0]["content"],
-            "✅ Codex"
+            "Codex"
         );
     }
 

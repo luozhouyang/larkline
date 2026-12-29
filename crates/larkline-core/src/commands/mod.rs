@@ -392,6 +392,17 @@ pub async fn handle(
     Some(outcome)
 }
 
+/// Feishu standard-icon token for a slash command result card.
+///
+/// Tokens come from the official Feishu icon library and are rendered through
+/// the card header's `icon` field, never as emoji inside localized text.
+pub(crate) fn command_card_icon_token(command: &str) -> &'static str {
+    match command {
+        "/undo" => "undo_outlined",
+        _ => "command_outlined",
+    }
+}
+
 /// Locale key for the card title of a slash command result card. This is
 /// only used for the card preview/summary; command output remains in the
 /// body.

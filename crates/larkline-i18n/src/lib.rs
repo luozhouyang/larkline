@@ -247,6 +247,15 @@ mod tests {
                     .get("en")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or_else(|| panic!("missing en for {key}"));
+                for (lang, text) in [("zh", zh), ("en", en)] {
+                    if let Some(ch) = forbidden_locale_symbol(text) {
+                        panic!(
+                            "emoji/symbol U+{:04X} in locale {key} ({lang}): {text}; \
+                             use a CardKit standard_icon component instead",
+                            ch as u32
+                        );
+                    }
+                }
                 let placeholders = |text: &str| -> std::collections::BTreeSet<String> {
                     let mut names = std::collections::BTreeSet::new();
                     let bytes = text.as_bytes();
@@ -285,6 +294,36 @@ mod tests {
 
     fn is_han(c: char) -> bool {
         ('\u{4e00}'..='\u{9fff}').contains(&c)
+    }
+
+    fn forbidden_locale_symbol(text: &str) -> Option<char> {
+        text.chars().find(|&ch| match ch {
+            // Directional arrows are plain typography used inside sentences.
+            '←' | '→' => false,
+            _ => {
+                let cp = ch as u32;
+                matches!(
+                    cp,
+                    0x2190..=0x21FF
+                        | 0x2300..=0x23FF
+                        | 0x25A0..=0x25FF
+                        | 0x2600..=0x27BF
+                        | 0x2B00..=0x2BFF
+                        | 0x1F000..=0x1FAFF
+                        | 0xFE0F
+                        | 0x200D
+                        | 0x20E3
+                )
+            }
+        })
+    }
+
+    #[test]
+    fn locale_emoji_guard_allows_directional_arrows() {
+        assert_eq!(forbidden_locale_symbol("← 当前 →"), None);
+        assert!(forbidden_locale_symbol("↩️ Undo").is_some());
+        assert!(forbidden_locale_symbol("✅ done").is_some());
+        assert!(forbidden_locale_symbol("✓ done").is_some());
     }
 
     #[test]

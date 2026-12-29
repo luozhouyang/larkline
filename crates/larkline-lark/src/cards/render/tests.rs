@@ -429,7 +429,7 @@ fn step1_card_marks_the_selected_agent_from_input() {
         error: None,
     });
     let text = serde_json::to_string(&card).unwrap();
-    assert!(!text.contains("✅"), "{text}");
+    assert!(!text.contains('\u{2705}'), "{text}");
     let codex = elements(&card)
         .iter()
         .find(|element| element["tag"] == "button" && element["text"]["content"] == "Codex")
@@ -699,6 +699,7 @@ fn command_card_formats_command_header_and_bullet_lists() {
         command: "/status",
         title: "当前状态",
         body: "profile: test\nagent: Claude Code\ncwd: /work\n当前没有正在运行的任务。",
+        icon_token: "command_outlined",
     });
     let els = elements(&card);
     assert_eq!(els[0]["tag"], "markdown");
@@ -719,12 +720,32 @@ fn command_card_formats_command_header_and_bullet_lists() {
         command: "/stop",
         title: "停止任务",
         body: "已停止当前任务。",
+        icon_token: "command_outlined",
     });
     assert_eq!(
         elements(&short)[1]["content"],
         "已停止当前任务。",
         "single-line replies should stay concise"
     );
+}
+
+#[test]
+fn undo_command_card_uses_standard_icon_without_emoji_title() {
+    let title = larkline_i18n::Localizer::zh().t("commands.card_title.undo", &[]);
+    let card = command_card(&CommandCardInput {
+        locale: larkline_i18n::Localizer::zh(),
+        command: "/undo",
+        title: &title,
+        body: "已撤销最近操作。",
+        icon_token: "undo_outlined",
+    });
+    assert_eq!(card["config"]["summary"]["content"], "撤销");
+    assert_eq!(card["header"]["title"]["content"], "撤销");
+    assert_eq!(card["header"]["icon"]["tag"], "standard_icon");
+    assert_eq!(card["header"]["icon"]["token"], "undo_outlined");
+    let text = serde_json::to_string(&card).unwrap();
+    assert!(!text.contains("↩"), "{text}");
+    assert!(!text.contains("️"), "{text}");
 }
 
 #[test]
