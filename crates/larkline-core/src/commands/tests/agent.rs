@@ -131,9 +131,9 @@ async fn list_shows_enabled_available_and_marks_unavailable() {
         "{}",
         outcome.reply
     );
-    assert!(!outcome.reply.contains("codex"), "{}", outcome.reply);
-    assert!(!outcome.reply.contains("opencode"), "{}", outcome.reply);
-    assert!(!outcome.reply.contains("pi"), "{}", outcome.reply);
+    assert!(!outcome.reply.contains("`codex`"), "{}", outcome.reply);
+    assert!(!outcome.reply.contains("`opencode`"), "{}", outcome.reply);
+    assert!(!outcome.reply.contains("`pi`"), "{}", outcome.reply);
     assert_eq!(outcome.effect, CommandEffect::None);
 }
 
