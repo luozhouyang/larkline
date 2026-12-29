@@ -14,7 +14,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use async_trait::async_trait;
 
 use crate::runtime_manager::{AgentRuntimeManager, RuntimeLimits};
-use larkline_core::ports::agent::{AgentRuntime, AgentRuntimeSnapshot, AgentSessionSummary};
+use larkline_core::ports::agent::{
+    AgentRuntime, AgentRuntimeSnapshot, AgentSessionSummary, SessionOperation,
+    SessionOperationOutcome,
+};
 use larkline_core::ports::agent_driver::{
     AgentDriver, AgentEventSink, AgentSessionHandle, ConfigSnapshot, DriverContext,
     ResumeSessionRequest, SendMessageRequest, SetConfigRequest, StartSessionRequest, TurnHandle,
@@ -623,6 +626,29 @@ impl AgentRuntime for DriverAgentRuntime {
             current_effort,
             config_options,
         }
+    }
+
+    async fn session_operation(
+        &self,
+        kind: AgentKind,
+        cwd: &Path,
+        native_session_id: Option<&str>,
+        model: Option<&str>,
+        operation: SessionOperation,
+    ) -> Result<SessionOperationOutcome, AgentError> {
+        if kind != AgentKind::Pi {
+            return Err(AgentError::unsupported(format!(
+                "{} does not expose a bridge-native session operation protocol",
+                kind.display_name()
+            )));
+        }
+        let selection = self.resolve_selection(AgentKind::Pi)?;
+        let mut config =
+            crate::native::pi::PiNativeConfig::default().with_binary(selection.binary.clone());
+        if !selection.launch_args.is_empty() {
+            config = config.with_args(selection.launch_args.clone());
+        }
+        crate::native::pi_ops::execute(&config, cwd, native_session_id, model, operation).await
     }
 
     async fn list_sessions(

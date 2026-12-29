@@ -33,6 +33,39 @@ pub struct AgentRuntimeSnapshot {
     pub config_options: Vec<ConfigOption>,
 }
 
+/// Provider-native session operations exposed through the runtime port.
+///
+/// Implementations must return [`AgentError::unsupported`] when the provider
+/// protocol cannot perform the operation. The bridge never simulates these
+/// operations by sending slash text as a normal prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionOperation {
+    Compact { instructions: Option<String> },
+    Fork,
+    ExportHtml,
+    GetStats,
+    Undo,
+}
+
+/// Result of one provider-native session operation.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SessionOperationOutcome {
+    /// Human-readable summary returned by the provider or adapter.
+    pub message: String,
+    /// Provider-native session id created by the operation (for example fork).
+    pub native_session_id: Option<String>,
+    /// Current context tokens reported by the provider, when available.
+    pub context_used: Option<u64>,
+    /// Context window size reported by the provider, when available.
+    pub context_size: Option<u64>,
+    /// Session usage totals reported by the provider, when available.
+    pub usage: Option<UsageInfo>,
+    /// Output file path produced by export operations.
+    pub path: Option<String>,
+    /// Provider-specific structured details for diagnostics.
+    pub metadata: serde_json::Value,
+}
+
 /// Request for one non-interactive (headless) agent turn used by comment and
 /// meeting flows.
 #[derive(Debug, Clone)]
@@ -76,6 +109,24 @@ pub trait AgentRuntime: Send + Sync {
         project: Option<&Path>,
         session_id: Option<&str>,
     ) -> AgentRuntimeSnapshot;
+
+    /// Perform a provider-native session operation when the adapter supports
+    /// it. The default is an explicit unsupported error so callers can show
+    /// honest guidance instead of pretending the operation succeeded.
+    async fn session_operation(
+        &self,
+        kind: AgentKind,
+        _cwd: &Path,
+        _native_session_id: Option<&str>,
+        _model: Option<&str>,
+        operation: SessionOperation,
+    ) -> Result<SessionOperationOutcome, AgentError> {
+        Err(AgentError::unsupported(format!(
+            "{} does not support {:?} through the bridge runtime",
+            kind.display_name(),
+            operation
+        )))
+    }
 
     /// Age in seconds of the cached provider snapshot when available.
     fn snapshot_cache_age_secs(&self, kind: AgentKind) -> Option<i64> {

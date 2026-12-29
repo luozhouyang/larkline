@@ -18,7 +18,7 @@ pub mod workspace;
 
 pub use agent::{
     AgentRuntime, AgentRuntimeSnapshot, AgentSessionSummary, HeadlessAgentOutcome,
-    HeadlessAgentRequest,
+    HeadlessAgentRequest, SessionOperation, SessionOperationOutcome,
 };
 pub use agent_driver::{
     AgentDriver, AgentEventSink, AgentSessionHandle, ConfigSnapshot, DriverContext,

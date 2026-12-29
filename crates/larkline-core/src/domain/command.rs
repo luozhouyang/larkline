@@ -40,6 +40,22 @@ pub fn is_owned_command(command: &str) -> bool {
             | "/pr"
             | "/ci"
             | "/lang"
+            | "/model"
+            | "/effort"
+            | "/context"
+            | "/usage"
+            | "/compact"
+            | "/review"
+            | "/init"
+            | "/permissions"
+            | "/mcp"
+            | "/skills"
+            | "/memory"
+            | "/export"
+            | "/plan"
+            | "/fork"
+            | "/undo"
+            | "/agents"
     )
 }
 
@@ -64,6 +80,7 @@ pub fn canonical_command(command: &str) -> &str {
     match command {
         "/work" => "/ws",
         "/language" => "/lang",
+        "/models" => "/model",
         other => other,
     }
 }
@@ -164,6 +181,10 @@ pub fn preserves_pending(command: &str, args: &str) -> bool {
         }
         "/test" | "/build" | "/lint" => true,
         "/lang" | "/language" => true,
+        "/model" | "/models" | "/effort" | "/context" | "/usage" => true,
+        "/permissions" | "/mcp" | "/skills" | "/memory" | "/export" | "/agents" => true,
+        "/compact" => true,
+        "/plan" if args.trim().is_empty() || args.trim().eq_ignore_ascii_case("show") => true,
         _ => false,
     }
 }

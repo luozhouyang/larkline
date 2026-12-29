@@ -168,6 +168,59 @@ impl CoreRuntime {
             retention_status: StdMutex::new(
                 crate::application::retention::RetentionStatus::default(),
             ),
+            scope_usage: StdMutex::new(HashMap::new()),
+            plan_modes: StdMutex::new(HashSet::new()),
+            init_drafts: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    /// Remember the last provider-reported usage for a chat scope.
+    pub(crate) fn record_scope_usage(
+        &self,
+        scope: &str,
+        usage: &larkline_kernel::domain::UsageInfo,
+    ) {
+        if usage.input_tokens.is_none()
+            && usage.output_tokens.is_none()
+            && usage.cached_input_tokens.is_none()
+            && usage.reasoning_output_tokens.is_none()
+            && usage.cost_usd.is_none()
+        {
+            return;
+        }
+        self.scope_usage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(scope.to_string(), usage.clone());
+    }
+
+    /// Latest usage snapshot for `/usage` and `/context`.
+    pub(crate) fn scope_usage(&self, scope: &str) -> Option<larkline_kernel::domain::UsageInfo> {
+        self.scope_usage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(scope)
+            .cloned()
+    }
+
+    /// Whether the scope's runs are currently read-only planning runs.
+    pub(crate) fn plan_mode_enabled(&self, scope: &str) -> bool {
+        self.plan_modes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(scope)
+    }
+
+    /// Set or clear read-only planning mode for a scope.
+    pub(crate) fn set_plan_mode(&self, scope: &str, enabled: bool) -> bool {
+        let mut modes = self
+            .plan_modes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if enabled {
+            modes.insert(scope.to_string())
+        } else {
+            modes.remove(scope)
         }
     }
 
@@ -1526,6 +1579,14 @@ impl CoreRuntime {
     /// Clear the scope's session and invalidate any in-flight run's save.
     pub(crate) async fn reset_scope_session(&self, scope: &str) -> Result<(), String> {
         self.bump_scope_generation(scope);
+        self.scope_usage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(scope);
+        self.init_drafts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(scope);
         self.sessions
             .clear(scope)
             .await

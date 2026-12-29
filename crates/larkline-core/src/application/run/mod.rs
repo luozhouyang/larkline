@@ -319,6 +319,12 @@ pub struct CoreRuntime {
     pub(crate) connection_control: StdMutex<Option<Arc<dyn ConnectionControl>>>,
     /// Last event-retention pruning outcome for `/doctor`.
     pub(crate) retention_status: StdMutex<crate::application::retention::RetentionStatus>,
+    /// Last reported provider token usage for each chat scope.
+    pub(crate) scope_usage: StdMutex<HashMap<String, larkline_kernel::domain::UsageInfo>>,
+    /// Scopes whose next runs are restricted to read-only planning mode.
+    pub(crate) plan_modes: StdMutex<HashSet<String>>,
+    /// Pending `/init` previews keyed by scope: `(path, content)`.
+    pub(crate) init_drafts: StdMutex<HashMap<String, (PathBuf, String)>>,
 }
 
 /// One live agent run, keyed by its run scope.

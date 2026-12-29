@@ -121,7 +121,11 @@ impl PiNativeConfig {
         pi_capabilities()
     }
 
-    fn resolved_args(&self, native_session_id: Option<&str>, model: Option<&str>) -> Vec<String> {
+    pub(crate) fn resolved_args(
+        &self,
+        native_session_id: Option<&str>,
+        model: Option<&str>,
+    ) -> Vec<String> {
         let mut args = vec!["--mode".to_string(), "rpc".to_string()];
         if let Some(model) = model.map(str::trim).filter(|value| !value.is_empty()) {
             if let Some((provider, model_id)) = model.split_once('/') {
@@ -168,6 +172,9 @@ pub fn pi_capabilities() -> AgentCapabilities {
         "pi.jsonl".into(),
         "pi.session_resume".into(),
         "pi.extension_ui".into(),
+        "pi.compact".into(),
+        "pi.fork".into(),
+        "pi.export_html".into(),
     ];
     caps
 }

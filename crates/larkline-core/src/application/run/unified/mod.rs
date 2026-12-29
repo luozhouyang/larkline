@@ -60,7 +60,13 @@ impl CoreRuntime {
             .flatten();
 
         let attachments = self.resolve_attachments(&batch, &profile).await;
-        let prompt = self.build_batch_prompt(&batch, &attachments);
+        let plan_mode = self.plan_mode_enabled(&scope);
+        let mut prompt = self.build_batch_prompt(&batch, &attachments);
+        if plan_mode {
+            prompt = format!(
+                "[Plan mode is enabled: analyze the request and produce a concrete implementation plan. Do not modify files or run mutating commands.]\n\n{prompt}"
+            );
+        }
         let reply_mode = profile.message_reply();
         let idle_minutes = self.run_idle_timeout_minutes(&scope).await;
         let images = accepted_image_paths(&attachments);
@@ -216,7 +222,16 @@ impl CoreRuntime {
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<AgentEventEnvelope>();
         let sink: Arc<dyn crate::ports::agent_driver::AgentEventSink> =
             Arc::new(ChannelEventSink { tx: event_tx });
-        let run_permissions = RunPermissions::from_profile(&profile);
+        let mut run_permissions = RunPermissions::from_profile(&profile);
+        if plan_mode {
+            run_permissions = RunPermissions {
+                default_access: larkline_kernel::domain::permission::AccessMode::ReadOnly,
+                max_access: larkline_kernel::domain::permission::AccessMode::ReadOnly,
+                claude_permission_mode: Some(
+                    larkline_kernel::domain::permission::ClaudePermissionMode::Plan,
+                ),
+            };
+        }
         let session: AgentSessionHandle = if let Some(native_session_id) = resume.clone() {
             match descriptor
                 .resume_session(crate::ports::agent_driver::ResumeSessionRequest {
@@ -1413,6 +1428,16 @@ impl CoreRuntime {
         terminal_status: TurnStatus,
         terminal_error: Option<&AgentError>,
     ) -> bool {
+        self.record_scope_usage(
+            scope,
+            &UsageInfo {
+                input_tokens: view.usage.input_tokens,
+                output_tokens: view.usage.output_tokens,
+                cached_input_tokens: view.usage.cached_input_tokens,
+                reasoning_output_tokens: view.usage.reasoning_output_tokens,
+                cost_usd: view.usage.cost_usd,
+            },
+        );
         let mut profile = self.live_profile();
         profile.agent_kind = agent;
         let source_id = source_message_id.unwrap_or_default();

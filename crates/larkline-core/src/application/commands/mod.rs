@@ -46,6 +46,7 @@
 //! `comment:<hash>` scope, exactly like the TS handler.
 
 pub(crate) mod dev;
+mod extensions;
 pub(crate) mod help;
 
 use std::collections::BTreeMap;
@@ -236,6 +237,12 @@ pub enum CommandEffect {
         scope: String,
         locale: larkline_i18n::DisplayLocale,
     },
+    /// `/plan` toggled read-only planning mode for one scope.
+    PlanModeChanged { scope: String, enabled: bool },
+    /// `/fork` switched one scope to a provider-native forked session.
+    SessionForked { scope: String, session_id: String },
+    /// `/init confirm` wrote a project instruction file.
+    ProjectInitialized { scope: String, path: String },
 }
 
 /// Dispatch one command owned by this module.
@@ -269,6 +276,10 @@ pub async fn handle(
     }
 
     if let Some(outcome) = dev::handle(bridge, message, canonical, args).await {
+        return Some(outcome);
+    }
+
+    if let Some(outcome) = extensions::handle(bridge, message, canonical, args).await {
         return Some(outcome);
     }
 
@@ -329,6 +340,22 @@ pub(crate) fn command_card_title(command: &str) -> &'static str {
         "/stop" => "⏹️ 停止任务",
         "/meeting" => "📝 会议",
         "/lang" | "/language" => "🌐 展示语言",
+        "/model" | "/models" => "🧠 模型",
+        "/effort" => "⚙️ 思考强度",
+        "/context" => "📐 当前上下文",
+        "/usage" => "📊 用量",
+        "/compact" => "🗜️ 上下文压缩",
+        "/review" => "🔎 代码审查",
+        "/init" => "📝 项目初始化",
+        "/permissions" => "🔐 运行权限",
+        "/mcp" => "🔌 MCP",
+        "/skills" => "🧩 Skills",
+        "/memory" => "🧠 Memory / 规则",
+        "/export" => "📤 会话导出",
+        "/plan" => "🧭 Plan mode",
+        "/fork" => "🌿 Fork 会话",
+        "/undo" => "↩️ 撤销",
+        "/agents" => "🤖 Agent 概览",
         _ => "✨ 命令结果",
     }
 }

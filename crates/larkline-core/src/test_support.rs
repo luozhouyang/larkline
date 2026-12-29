@@ -1277,6 +1277,19 @@ pub trait TestAgentAdapter: Send + Sync {
         project: Option<&Path>,
         session_id: Option<&str>,
     ) -> AgentRuntimeSnapshot;
+    async fn session_operation(
+        &self,
+        _cwd: &Path,
+        _native_session_id: Option<&str>,
+        _model: Option<&str>,
+        operation: crate::ports::agent::SessionOperation,
+    ) -> Result<crate::ports::agent::SessionOperationOutcome, AgentError> {
+        Err(AgentError::unsupported(format!(
+            "{} test adapter does not support {:?}",
+            self.kind().display_name(),
+            operation
+        )))
+    }
     fn driver(&self) -> Option<Arc<dyn AgentDriver>> {
         None
     }
@@ -1368,6 +1381,25 @@ impl AgentRuntime for FakeAgentRuntime {
             return adapter.runtime_snapshot(project, session_id);
         }
         AgentRuntimeSnapshot::default()
+    }
+
+    async fn session_operation(
+        &self,
+        kind: AgentKind,
+        cwd: &Path,
+        native_session_id: Option<&str>,
+        model: Option<&str>,
+        operation: crate::ports::agent::SessionOperation,
+    ) -> Result<crate::ports::agent::SessionOperationOutcome, AgentError> {
+        if let Some(adapter) = self.override_for(kind) {
+            return adapter
+                .session_operation(cwd, native_session_id, model, operation)
+                .await;
+        }
+        Err(AgentError::unsupported(format!(
+            "{} test adapter is not registered",
+            kind.display_name()
+        )))
     }
 
     async fn list_sessions(
