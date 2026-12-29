@@ -5,6 +5,8 @@
 //! v1 schema types (`protocol`), translates `session/update` notifications
 //! (`translate`), and parses/validates elicitation form schemas (`schema`).
 
+pub mod list;
+pub mod probe;
 pub mod protocol;
 pub mod schema;
 pub mod translate;

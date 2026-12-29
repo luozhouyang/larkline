@@ -2,7 +2,6 @@ use super::*;
 
 use larkline_contract::model::ChatTaskGroup;
 use larkline_contract::ports::task::{AgentTaskState, AgentTaskStatus, ChatTaskRepository, TaskId};
-use larkline_kernel::config::AgentKind;
 use larkline_kernel::domain::ProviderId;
 
 fn task_group() -> ChatTaskGroup {
@@ -12,7 +11,7 @@ fn task_group() -> ChatTaskGroup {
         chat_id: "oc_chat".to_string(),
         source_message_id: Some("om_1".to_string()),
         goal: "fix the login bug".to_string(),
-        agent: AgentKind::Claude,
+        agent: ProviderId::new("claude"),
         provider_id: ProviderId::new("claude"),
         cwd: std::path::PathBuf::from("/work/repo"),
         worktree: true,

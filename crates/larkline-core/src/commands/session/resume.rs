@@ -156,7 +156,7 @@ impl ResumeCatalogEntry {
 
 async fn local_catalog_entries(
     bridge: &Arc<CoreRuntime>,
-    agent: AgentKind,
+    agent: ProviderId,
     cwd: &str,
 ) -> Vec<ResumeCatalogEntry> {
     let entries = bridge.sessions.entries().await.unwrap_or_default();

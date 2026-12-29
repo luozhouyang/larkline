@@ -1,16 +1,16 @@
 {
   "_version": 2,
   "commands.agent.usage": {
-    "zh": "用法：`/agent [list|show|use <provider>|capabilities]`\n可用 Provider：claude、codex、opencode、pi、omp",
-    "en": "Usage: `/agent [list|show|use <provider>|capabilities]`\nAvailable providers: claude, codex, opencode, pi, omp"
+    "zh": "用法：`/agent [list|show|use <provider>|capabilities]`\n可用 Provider：{available}",
+    "en": "Usage: `/agent [list|show|use <provider>|capabilities]`\nAvailable providers: {available}"
   },
   "commands.agent.unknown_provider": {
-    "zh": "未知 Provider：`{raw}`。可选：claude、codex、opencode、pi、omp。\n{usage}",
-    "en": "Unknown provider: `{raw}`. Available: claude, codex, opencode, pi, omp.\n{usage}"
+    "zh": "未知 Provider：`{raw}`。可选：{available}。\n{usage}",
+    "en": "Unknown provider: `{raw}`. Available: {available}.\n{usage}"
   },
   "commands.agent.provider_line": {
-    "zh": "- {binary} — {name}{marker} · transport={transport} ({source})",
-    "en": "- {binary} — {name}{marker} · transport={transport} ({source})"
+    "zh": "- `{id}` — {name}{marker} · transport={transport} ({source})",
+    "en": "- `{id}` — {name}{marker} · transport={transport} ({source})"
   },
   "commands.agent.default_marker": {
     "zh": "（默认）",
@@ -37,8 +37,8 @@
     "en": "Also {count} enabled providers are currently unavailable; use `/doctor` for details."
   },
   "commands.agent.list_default_provider": {
-    "zh": "默认 Provider：{name} (`{binary}`)",
-    "en": "Default provider: {name} (`{binary}`)"
+    "zh": "默认 Provider：{name} (`{id}`)",
+    "en": "Default provider: {name} (`{id}`)"
   },
   "commands.agent.show_header": {
     "zh": "当前 Provider",
@@ -121,8 +121,8 @@
     "en": "Use `/agents show <provider>` for details; `/task` provides Larkline-side multi-agent orchestration."
   },
   "commands.agent.unknown_agent": {
-    "zh": "未知 agent：`{raw}`。可用：claude、codex、opencode、pi、omp",
-    "en": "Unknown agent: `{raw}`. Available: claude, codex, opencode, pi, omp"
+    "zh": "未知 agent：`{raw}`。可用：{available}",
+    "en": "Unknown agent: `{raw}`. Available: {available}"
   },
   "commands.agent.agents_usage": {
     "zh": "用法：`/agents [list]` 或 `/agents show <provider>`",
@@ -467,5 +467,9 @@
   "commands.ops.not_probed": {
     "zh": "未探测",
     "en": "Not probed"
+  },
+  "commands.agent.source_custom": {
+    "zh": "custom",
+    "en": "custom"
   }
 }

@@ -6,7 +6,7 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::config::AgentKind;
+use crate::config::ProviderId;
 use larkline_contract::model::chat::CreatedChat;
 use larkline_i18n::Localizer;
 use larkline_kernel::domain::capabilities::AgentOption;
@@ -46,7 +46,7 @@ pub fn is_new_session_action(action: &str) -> bool {
 pub struct NewSessionArgs {
     pub name: Option<String>,
     pub project: Option<String>,
-    pub agent: Option<AgentKind>,
+    pub agent: Option<ProviderId>,
     pub model: Option<String>,
     pub effort: Option<String>,
 }
@@ -54,6 +54,17 @@ pub struct NewSessionArgs {
 /// Parse `/new` arguments supporting quoted names/paths and
 /// `--project`/`--agent`/`--model`/`--effort`.
 pub fn parse_new_session_args(input: &str, locale: Localizer) -> Result<NewSessionArgs, String> {
+    let available = builtin_providers_text();
+    parse_new_session_args_with(input, locale, &parse_builtin_agent_value, &available)
+}
+
+/// Parse `/new` arguments with a caller-supplied provider resolver.
+pub fn parse_new_session_args_with(
+    input: &str,
+    locale: Localizer,
+    resolve_agent: &dyn Fn(&str) -> Option<ProviderId>,
+    available: &str,
+) -> Result<NewSessionArgs, String> {
     let usage = locale.t(NEW_SESSION_USAGE, &[]);
     let tokens = tokenize_new_session_args(input, locale)?;
     let mut args = NewSessionArgs::default();
@@ -115,7 +126,16 @@ pub fn parse_new_session_args(input: &str, locale: Localizer) -> Result<NewSessi
                             usage = usage
                         ));
                     }
-                    let parsed = parse_agent_value(&value, locale, &usage)?;
+                    let parsed = resolve_agent(&value).ok_or_else(|| {
+                        let lower = value.trim().to_ascii_lowercase();
+                        larkline_i18n::tr!(
+                            locale,
+                            "commands.session.new.unknown_agent",
+                            other = lower,
+                            available = available,
+                            usage = usage
+                        )
+                    })?;
                     args.agent = Some(parsed);
                 }
                 "--model" => set_flag_once(&mut args.model, value, flag, locale, &usage)?,
@@ -211,30 +231,21 @@ fn tokenize_new_session_args(input: &str, locale: Localizer) -> Result<Vec<Strin
     Ok(tokens)
 }
 
-fn parse_agent_value(raw: &str, locale: Localizer, usage: &str) -> Result<AgentKind, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "claude" | "claude-code" | "claude_code" => Ok(AgentKind::Claude),
-        "codex" => Ok(AgentKind::Codex),
-        "opencode" | "open-code" => Ok(AgentKind::Opencode),
-        "pi" | "pi-coding-agent" => Ok(AgentKind::Pi),
-        "omp" | "oh-my-pi" => Ok(AgentKind::Omp),
-        other => Err(larkline_i18n::tr!(
-            locale,
-            "commands.session.new.unknown_agent",
-            other = other,
-            usage = usage
-        )),
-    }
+pub fn builtin_providers_text() -> String {
+    larkline_kernel::provider_catalog::builtin_ids()
+        .iter()
+        .map(|id| id.as_str().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
-pub fn agent_action_value(kind: AgentKind) -> &'static str {
-    match kind {
-        AgentKind::Claude => "claude",
-        AgentKind::Codex => "codex",
-        AgentKind::Opencode => "opencode",
-        AgentKind::Pi => "pi",
-        AgentKind::Omp => "omp",
-    }
+fn parse_builtin_agent_value(raw: &str) -> Option<ProviderId> {
+    ProviderId::parse_canonical(raw)
+        .filter(|id| larkline_kernel::provider_catalog::ProviderCatalog::builtin().contains_key(id))
+}
+
+pub fn agent_action_value(kind: ProviderId) -> String {
+    kind.as_str().to_string()
 }
 
 pub fn validate_group_name(input: &str, locale: Localizer) -> Result<String, String> {
@@ -255,7 +266,7 @@ pub fn validate_group_name(input: &str, locale: Localizer) -> Result<String, Str
     Ok(trimmed.to_string())
 }
 
-pub fn default_group_name(project_label: &str, agent: AgentKind, locale: Localizer) -> String {
+pub fn default_group_name(project_label: &str, agent: ProviderId, locale: Localizer) -> String {
     let raw_base = Path::new(project_label)
         .file_name()
         .and_then(|name| name.to_str())
@@ -415,7 +426,7 @@ pub struct PendingWizard {
     pub selected_cwd: Option<String>,
     /// Optional name to save a custom path as in ProjectStore.
     pub save_project_name: Option<String>,
-    pub selected_agent: AgentKind,
+    pub selected_agent: ProviderId,
     pub selected_model: Option<String>,
     pub selected_effort: Option<String>,
     /// Custom group name; `None` derives the default from project/agent.
@@ -675,7 +686,7 @@ pub struct NewSessionRequest {
     /// Saved project name or absolute/`~` path.
     pub project: Option<String>,
     pub save_project_name: Option<String>,
-    pub agent: Option<AgentKind>,
+    pub agent: Option<ProviderId>,
     pub model: Option<String>,
     pub effort: Option<String>,
 }
@@ -716,7 +727,7 @@ pub struct NewSessionCreated {
     pub project_name: Option<String>,
     pub project_label: String,
     pub cwd: PathBuf,
-    pub agent: AgentKind,
+    pub agent: ProviderId,
     pub model: Option<String>,
     pub effort: Option<String>,
 }

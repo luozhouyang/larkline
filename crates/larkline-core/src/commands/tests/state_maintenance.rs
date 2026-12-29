@@ -11,9 +11,9 @@ async fn doctor_reports_effective_agent_project_and_registry_availability() {
     let canonical_text = canonical.to_string_lossy().to_string();
     let mut profile = admin_profile();
     profile.agents = Some(crate::config::AgentsConfig {
-        enabled: Some(vec![AgentKind::Claude, AgentKind::Codex]),
+        enabled: Some(vec![ProviderId::new("claude"), ProviderId::new("codex")]),
         binaries: Some(BTreeMap::from([(
-            AgentKind::Codex,
+            ProviderId::new("codex"),
             codex_binary.to_string_lossy().to_string(),
         )])),
         ..Default::default()
@@ -34,7 +34,7 @@ async fn doctor_reports_effective_agent_project_and_registry_availability() {
             ScopeSettings {
                 project_name: Some("demo".into()),
                 cwd: None,
-                agent_id: Some(AgentKind::Codex),
+                agent_id: Some(ProviderId::new("codex")),
                 ..Default::default()
             },
         )
@@ -160,9 +160,9 @@ async fn session_agent_write_failure_preserves_old_state_and_live_run() {
     fake_executable(&codex_binary);
     let mut profile = admin_profile();
     profile.agents = Some(crate::config::AgentsConfig {
-        enabled: Some(vec![AgentKind::Claude, AgentKind::Codex]),
+        enabled: Some(vec![ProviderId::new("claude"), ProviderId::new("codex")]),
         binaries: Some(BTreeMap::from([(
-            AgentKind::Codex,
+            ProviderId::new("codex"),
             codex_binary.to_string_lossy().to_string(),
         )])),
         ..Default::default()
@@ -174,7 +174,7 @@ async fn session_agent_write_failure_preserves_old_state_and_live_run() {
     let initial = ScopeSettings {
         project_name: None,
         cwd: Some(cwd_text.clone()),
-        agent_id: Some(AgentKind::Claude),
+        agent_id: Some(ProviderId::new("claude")),
         model: Some("claude-sonnet-5".into()),
         effort: Some("high".into()),
         ..Default::default()
@@ -189,7 +189,7 @@ async fn session_agent_write_failure_preserves_old_state_and_live_run() {
         .sessions
         .lock()
         .await
-        .set_agent("oc_1", AgentKind::Claude, "sess-old", &cwd_text)
+        .set_agent("oc_1", ProviderId::new("claude"), "sess-old", &cwd_text)
         .unwrap();
     let generation = bridge.scope_generation("oc_1");
     let live = bridge.spawn_tracked("oc_1", std::future::pending::<()>());
@@ -244,7 +244,7 @@ async fn location_commands_roll_back_settings_when_workspace_save_fails() {
         let initial = ScopeSettings {
             project_name: Some("old-project".into()),
             cwd: Some(old_text.clone()),
-            agent_id: Some(AgentKind::Claude),
+            agent_id: Some(ProviderId::new("claude")),
             model: Some("claude-sonnet-5".into()),
             effort: Some("high".into()),
             ..Default::default()
@@ -265,7 +265,7 @@ async fn location_commands_roll_back_settings_when_workspace_save_fails() {
             .sessions
             .lock()
             .await
-            .set_agent("oc_1", AgentKind::Claude, "sess-old", &old_text)
+            .set_agent("oc_1", ProviderId::new("claude"), "sess-old", &old_text)
             .unwrap();
         if kind == "ws_use" {
             bridge
@@ -624,7 +624,7 @@ async fn resume_list_and_use_work_for_opencode_history() {
             ScopeSettings {
                 project_name: None,
                 cwd: Some(cwd_text.clone()),
-                agent_id: Some(AgentKind::Opencode),
+                agent_id: Some(ProviderId::new("opencode")),
                 model: None,
                 effort: None,
                 ..Default::default()
@@ -739,11 +739,11 @@ async fn resume_list_and_use_work_for_opencode_history() {
         larkline_i18n::Localizer::zh().t(crate::commands::RESUME_APPLIED_KEY, &[])
     );
     assert_eq!(
-        bridge
-            .sessions
-            .lock()
-            .await
-            .resume_for_agent("oc_1", AgentKind::Opencode, &cwd_text),
+        bridge.sessions.lock().await.resume_for_agent(
+            "oc_1",
+            ProviderId::new("opencode"),
+            &cwd_text
+        ),
         Some("ses_c")
     );
 
@@ -762,11 +762,11 @@ async fn resume_list_and_use_work_for_opencode_history() {
             .is_some_and(|text| text.contains("ses_a"))
     );
     assert_eq!(
-        bridge
-            .sessions
-            .lock()
-            .await
-            .resume_for_agent("oc_1", AgentKind::Opencode, &cwd_text),
+        bridge.sessions.lock().await.resume_for_agent(
+            "oc_1",
+            ProviderId::new("opencode"),
+            &cwd_text
+        ),
         Some("ses_a")
     );
     let use_button = page_buttons
@@ -812,7 +812,7 @@ async fn resume_list_for_opencode_surfaces_adapter_errors() {
             ScopeSettings {
                 project_name: None,
                 cwd: Some(cwd_text),
-                agent_id: Some(AgentKind::Opencode),
+                agent_id: Some(ProviderId::new("opencode")),
                 model: None,
                 effort: None,
                 ..Default::default()
@@ -851,7 +851,7 @@ async fn session_show_model_validation_and_doctor_expose_dynamic_options_and_run
             ScopeSettings {
                 project_name: None,
                 cwd: Some(cwd_text.clone()),
-                agent_id: Some(AgentKind::Opencode),
+                agent_id: Some(ProviderId::new("opencode")),
                 model: Some("p/m2".into()),
                 effort: Some("high".into()),
                 ..Default::default()
@@ -862,7 +862,12 @@ async fn session_show_model_validation_and_doctor_expose_dynamic_options_and_run
         .sessions
         .lock()
         .await
-        .set_agent("oc_1", AgentKind::Opencode, "sess-123456789", &cwd_text)
+        .set_agent(
+            "oc_1",
+            ProviderId::new("opencode"),
+            "sess-123456789",
+            &cwd_text,
+        )
         .unwrap();
     bridge
         .agent_registry()
@@ -1104,7 +1109,7 @@ async fn resume_catalog_filters_local_sessions_by_current_agent_and_cwd() {
             ScopeSettings {
                 project_name: None,
                 cwd: Some(cwd_text.clone()),
-                agent_id: Some(AgentKind::Opencode),
+                agent_id: Some(ProviderId::new("opencode")),
                 model: None,
                 effort: None,
                 ..Default::default()
@@ -1114,17 +1119,27 @@ async fn resume_catalog_filters_local_sessions_by_current_agent_and_cwd() {
     {
         let mut sessions = bridge.sessions.lock().await;
         sessions
-            .set_agent("oc_1", AgentKind::Opencode, "ses-current", &cwd_text)
+            .set_agent(
+                "oc_1",
+                ProviderId::new("opencode"),
+                "ses-current",
+                &cwd_text,
+            )
             .unwrap();
         // Keep a different provider binding for the same scope/cwd. It must
         // not leak into OpenCode's current catalog.
         sessions
-            .set_agent("oc_1", AgentKind::Claude, "ses-wrong-agent", &cwd_text)
+            .set_agent(
+                "oc_1",
+                ProviderId::new("claude"),
+                "ses-wrong-agent",
+                &cwd_text,
+            )
             .unwrap();
         sessions
             .set_agent(
                 "oc_2",
-                AgentKind::Opencode,
+                ProviderId::new("opencode"),
                 "ses-other-cwd",
                 &other_cwd_text,
             )
@@ -1132,7 +1147,7 @@ async fn resume_catalog_filters_local_sessions_by_current_agent_and_cwd() {
         sessions
             .set_agent(
                 "oc_3",
-                AgentKind::Opencode,
+                ProviderId::new("opencode"),
                 "ses-other-scope-same-cwd",
                 &cwd_text,
             )

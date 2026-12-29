@@ -43,7 +43,7 @@ pub(super) struct FinalizeConversation<'a> {
     pub reply_mode: MessageReplyMode,
     pub started: Instant,
     pub paused: bool,
-    pub agent: AgentKind,
+    pub agent: ProviderId,
     pub durable_run: Option<&'a mut DurableRun>,
     pub terminal_status: TurnStatus,
     pub terminal_error: Option<&'a AgentError>,

@@ -20,7 +20,6 @@ use larkline_contract::ports::agent_driver::{
     AgentDriver, AgentEventSink, AgentSessionHandle, ConfigSnapshot, DriverContext,
     ResumeSessionRequest, SendMessageRequest, SetConfigRequest, StartSessionRequest, TurnHandle,
 };
-use larkline_kernel::config::AgentKind;
 use larkline_kernel::domain::agent_event::{
     AgentEvent, AgentEventEnvelope, ConfigOption, ContentBlock, NativeEventPayload, ToolInfo,
     ToolResult,
@@ -51,7 +50,7 @@ pub struct FakeAgentConfig {
 
 impl Default for FakeAgentConfig {
     fn default() -> Self {
-        let kind = AgentKind::Claude;
+        let kind = ProviderId::new("claude");
         Self {
             provider_id: ProviderId::from("fake"),
             display_name: "Fake Agent".into(),
@@ -407,9 +406,9 @@ impl FakeAgentDriver {
         Self::from_config(FakeAgentConfig::default())
     }
 
-    pub fn with_kind(kind: AgentKind) -> Self {
+    pub fn with_kind(kind: ProviderId) -> Self {
         Self::from_config(FakeAgentConfig {
-            provider_id: ProviderId::from_agent_kind(kind),
+            provider_id: kind,
             display_name: format!("Fake {}", kind.display_name()),
             transport: kind.default_transport(),
             capabilities: larkline_kernel::domain::static_capabilities(
@@ -619,7 +618,7 @@ impl FakeAgentDriver {
             session_id: session.session_id.clone(),
             agent_session_id: session.agent_session_id.clone(),
             turn_id,
-            provider_id: self.config.provider_id.clone(),
+            provider_id: self.config.provider_id,
             sequence,
             occurred_at: Utc::now(),
             event,
@@ -1493,7 +1492,7 @@ async fn emit_terminal_without_cancel(
 impl AgentDriver for FakeAgentDriver {
     async fn describe(&self) -> Result<ProviderDescriptor, AgentError> {
         Ok(ProviderDescriptor {
-            id: self.config.provider_id.clone(),
+            id: self.config.provider_id,
             display_name: self.config.display_name.clone(),
             version: self.config.version.clone(),
             transport: self.config.transport,
@@ -1552,7 +1551,7 @@ impl AgentDriver for FakeAgentDriver {
             let handle = AgentSessionHandle {
                 session_id: request.context.session_id.clone(),
                 agent_session_id: request.agent_session_id.clone(),
-                provider_id: self.config.provider_id.clone(),
+                provider_id: self.config.provider_id,
                 transport: self.config.transport,
                 native_session_id: Some(native_session_id.clone()),
             };
@@ -1621,7 +1620,7 @@ impl AgentDriver for FakeAgentDriver {
             let handle = AgentSessionHandle {
                 session_id: request.context.session_id.clone(),
                 agent_session_id: request.agent_session_id.clone(),
-                provider_id: self.config.provider_id.clone(),
+                provider_id: self.config.provider_id,
                 transport: self.config.transport,
                 native_session_id: Some(request.native_session_id.clone()),
             };
@@ -2223,7 +2222,7 @@ mod tests {
 
     #[tokio::test]
     async fn descriptor_and_capabilities() {
-        let driver = FakeAgentDriver::with_kind(AgentKind::Codex)
+        let driver = FakeAgentDriver::with_kind(ProviderId::new("codex"))
             .with_version(Some("9.9.9".into()))
             .with_binary("/opt/fake-codex");
         let descriptor = driver.describe().await.unwrap();
@@ -2233,7 +2232,7 @@ mod tests {
         assert_eq!(descriptor.binary, PathBuf::from("/opt/fake-codex"));
 
         let capabilities = driver.capabilities(&context("s")).await.unwrap();
-        assert_eq!(capabilities.agent, AgentKind::Codex);
+        assert_eq!(capabilities.agent, ProviderId::new("codex"));
         assert!(capabilities.available);
         assert!(capabilities.streaming);
         assert!(capabilities.permission_requests);

@@ -72,10 +72,12 @@ pub const AGENT_ENV_ALLOWLIST: &[&str] = &[
     "OPENAI_MODEL",
     "AZURE_OPENAI_API_KEY",
     "AZURE_OPENAI_ENDPOINT",
+    // Standard proxy configuration (all agents).
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
 ];
-
-/// Provider-specific environment prefixes that are safe to inherit.
-pub const AGENT_ENV_PREFIX_ALLOWLIST: &[&str] = &["OPENCODE_"];
 
 /// Variables that must never be passed to an agent, even explicitly.
 pub const FORBIDDEN_AGENT_ENV: &[&str] =
@@ -99,9 +101,6 @@ pub fn is_allowed_inherited_agent_env(name: &str) -> bool {
         return false;
     }
     AGENT_ENV_ALLOWLIST.contains(&upper.as_str())
-        || AGENT_ENV_PREFIX_ALLOWLIST
-            .iter()
-            .any(|prefix| upper.starts_with(prefix))
 }
 
 /// Whether a caller-provided environment variable must be filtered out.
@@ -649,7 +648,8 @@ mod tests {
         assert!(is_forbidden_agent_env("larkline_callback_secret"));
         assert!(!is_forbidden_agent_env("LARKLINE_HOME"));
         assert!(is_allowed_inherited_agent_env("PATH"));
-        assert!(is_allowed_inherited_agent_env("OPENCODE_CONFIG"));
+        assert!(!is_allowed_inherited_agent_env("OPENCODE_CONFIG"));
+        assert!(is_allowed_inherited_agent_env("HTTPS_PROXY"));
         assert!(!is_allowed_inherited_agent_env("LARKLINE_CALLBACK_SECRET"));
         assert!(!is_allowed_inherited_agent_env("AWS_SECRET_ACCESS_KEY"));
     }

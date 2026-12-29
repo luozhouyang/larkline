@@ -45,7 +45,10 @@ pub(super) async fn handle_session(
         SessionCommand::Effort(value) => {
             handle_session_effort(bridge, &scope, &value, locale).await
         }
-        SessionCommand::Usage => CommandOutcome::reply(locale.t(SESSION_USAGE, &[])),
+        SessionCommand::Usage => {
+            let profile = bridge.live_profile();
+            CommandOutcome::reply(session_usage_text(&profile, locale))
+        }
     }
 }
 
@@ -105,7 +108,7 @@ pub(crate) fn usage_line(
 pub(crate) async fn latest_session_id(
     bridge: &Arc<CoreRuntime>,
     scope: &str,
-    agent: crate::config::AgentKind,
+    agent: crate::config::ProviderId,
     cwd: &str,
 ) -> Option<String> {
     bridge
@@ -120,7 +123,7 @@ pub(crate) async fn latest_session_id(
 pub(crate) async fn provider_stats(
     bridge: &Arc<CoreRuntime>,
     scope: &str,
-    agent: crate::config::AgentKind,
+    agent: crate::config::ProviderId,
     cwd: &std::path::Path,
     model: Option<&str>,
 ) -> Option<larkline_contract::ports::agent::SessionOperationOutcome> {
@@ -200,7 +203,7 @@ pub(super) async fn handle_session_show(
         format!(
             "agent: {} (`{}`)",
             effective.agent.display_name(),
-            effective.agent.binary_name()
+            effective.agent
         ),
         format!(
             "model: {}",
@@ -266,7 +269,8 @@ pub(super) async fn handle_session_project(
 ) -> CommandOutcome {
     let input = input.trim();
     if input.is_empty() {
-        return CommandOutcome::reply(locale.t(SESSION_USAGE, &[]));
+        let profile = bridge.live_profile();
+        return CommandOutcome::reply(session_usage_text(&profile, locale));
     }
     let saved = bridge.projects_store().get(input).await.ok().flatten();
     let (canonical, project_name) = match saved {
@@ -337,19 +341,22 @@ pub(super) async fn handle_session_agent(
     raw: &str,
     locale: larkline_i18n::Localizer,
 ) -> CommandOutcome {
-    let Some(kind) = parse_session_agent(raw) else {
+    let profile = bridge.live_profile();
+    let Some(kind) = crate::commands::resolve_provider_for_profile(&profile, raw) else {
+        let available = crate::commands::available_providers_text(&profile);
         return CommandOutcome::reply(larkline_i18n::tr!(
             locale,
             "commands.session.agent.unknown",
             raw = raw,
-            usage = locale.t(SESSION_USAGE, &[])
+            available = available,
+            usage = session_usage_text(&profile, locale)
         ));
     };
     if !bridge.agent_registry().is_enabled(kind) {
         return CommandOutcome::reply(larkline_i18n::tr!(
             locale,
             "commands.session.agent.not_enabled",
-            agent = kind.display_name()
+            agent = crate::commands::provider_display_name(&profile, kind)
         ));
     }
     let availability = bridge.agent_registry().availability(kind).await;
@@ -403,7 +410,7 @@ pub(super) async fn handle_session_agent(
             locale,
             "commands.session.agent.default_model_unavailable",
             model = default_model,
-            agent = kind.display_name()
+            agent = crate::commands::provider_display_name(&profile, kind)
         ));
     }
     if stored.effort.is_none()
@@ -414,7 +421,7 @@ pub(super) async fn handle_session_agent(
             locale,
             "commands.session.agent.default_effort_unavailable",
             effort = default_effort,
-            agent = kind.display_name()
+            agent = crate::commands::provider_display_name(&profile, kind)
         ));
     }
     // Persist the new selection before any destructive step: a settings write
@@ -465,14 +472,20 @@ pub(super) async fn handle_session_agent(
     )
 }
 
-pub(super) async fn best_effort_apply_opencode(
+pub(super) async fn best_effort_apply_provider_config(
     bridge: &Arc<CoreRuntime>,
     scope: &str,
     settings: &larkline_contract::model::settings::EffectiveSessionSettings,
     model: Option<&str>,
     effort: Option<&str>,
 ) {
-    if settings.agent != AgentKind::Opencode {
+    let profile = bridge.live_profile();
+    let catalog = larkline_kernel::provider_catalog::ProviderCatalog::effective(&profile);
+    let dynamic = catalog.get(&settings.agent).is_some_and(|definition| {
+        definition.capability_baseline.validation
+            == larkline_kernel::provider_catalog::OptionValidation::Dynamic
+    });
+    if !dynamic {
         return;
     }
     let cwd_text = settings.cwd.to_string_lossy();
@@ -497,7 +510,7 @@ pub(super) async fn best_effort_apply_opencode(
     {
         tracing::warn!(
             error = %error,
-            "best-effort OpenCode apply_session_config failed; saved for next run"
+            "best-effort provider apply_session_config failed; saved for next run"
         );
     }
 }
@@ -538,7 +551,7 @@ pub(super) async fn handle_session_model(
         .ok()
         .flatten()
         .unwrap_or_default();
-    best_effort_apply_opencode(
+    best_effort_apply_provider_config(
         bridge,
         scope,
         &effective,
@@ -593,7 +606,7 @@ pub(super) async fn handle_session_effort(
         .ok()
         .flatten()
         .unwrap_or_default();
-    best_effort_apply_opencode(
+    best_effort_apply_provider_config(
         bridge,
         scope,
         &effective,
@@ -618,6 +631,14 @@ pub(super) async fn handle_session_effort(
 
 /// Locale key for the `/session` usage text.
 pub const SESSION_USAGE: &str = "commands.session.usage";
+
+fn session_usage_text(
+    profile: &crate::config::ProfileConfig,
+    locale: larkline_i18n::Localizer,
+) -> String {
+    let available = crate::commands::available_providers_text(profile);
+    locale.t(SESSION_USAGE, &[("available", available.as_str())])
+}
 /// Parsed `/session` subcommand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionCommand {

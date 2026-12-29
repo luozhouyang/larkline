@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use larkline_i18n::DisplayLocale;
-use larkline_kernel::config::AgentKind;
+use larkline_kernel::config::ProviderId;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -13,7 +13,7 @@ pub struct ScopeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_id: Option<AgentKind>,
+    pub agent_id: Option<ProviderId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

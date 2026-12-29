@@ -4,8 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       providers:
-        description: "Comma-separated providers: claude,codex,opencode,pi,omp"
-        default: "claude,codex,opencode,pi,omp"
+        description: "Comma-separated providers: claude,codex,opencode,pi,omp,antigravity,copilot,qwen,cursor,kimi,kiro,goose"
+        default: "claude,codex,opencode,pi,omp,antigravity,copilot,qwen,cursor,kimi,kiro,goose"
         required: true
       scenario:
         description: "smoke | multi | resume | tools | permission | cancel | all"
@@ -29,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        provider: [claude, codex, opencode, pi, omp]
+        provider: [claude, codex, opencode, pi, omp, antigravity, copilot, qwen, cursor, kimi, kiro, goose]
     env:
       LARKLINE_REAL_TESTS: "1"
       LARKLINE_REAL_PROVIDER: ${{ matrix.provider }}
@@ -45,6 +45,20 @@ jobs:
       LARKLINE_REAL_OPENCODE_MODEL: ${{ vars.LARKLINE_REAL_OPENCODE_MODEL }}
       LARKLINE_REAL_PI_MODEL: ${{ vars.LARKLINE_REAL_PI_MODEL }}
       LARKLINE_REAL_OMP_MODEL: ${{ vars.LARKLINE_REAL_OMP_MODEL }}
+      LARKLINE_REAL_ANTIGRAVITY_BIN: ${{ vars.LARKLINE_REAL_ANTIGRAVITY_BIN }}
+      LARKLINE_REAL_ANTIGRAVITY_MODEL: ${{ vars.LARKLINE_REAL_ANTIGRAVITY_MODEL }}
+      LARKLINE_REAL_COPILOT_BIN: ${{ vars.LARKLINE_REAL_COPILOT_BIN }}
+      LARKLINE_REAL_COPILOT_MODEL: ${{ vars.LARKLINE_REAL_COPILOT_MODEL }}
+      LARKLINE_REAL_QWEN_BIN: ${{ vars.LARKLINE_REAL_QWEN_BIN }}
+      LARKLINE_REAL_QWEN_MODEL: ${{ vars.LARKLINE_REAL_QWEN_MODEL }}
+      LARKLINE_REAL_CURSOR_BIN: ${{ vars.LARKLINE_REAL_CURSOR_BIN }}
+      LARKLINE_REAL_CURSOR_MODEL: ${{ vars.LARKLINE_REAL_CURSOR_MODEL }}
+      LARKLINE_REAL_KIMI_BIN: ${{ vars.LARKLINE_REAL_KIMI_BIN }}
+      LARKLINE_REAL_KIMI_MODEL: ${{ vars.LARKLINE_REAL_KIMI_MODEL }}
+      LARKLINE_REAL_KIRO_BIN: ${{ vars.LARKLINE_REAL_KIRO_BIN }}
+      LARKLINE_REAL_KIRO_MODEL: ${{ vars.LARKLINE_REAL_KIRO_MODEL }}
+      LARKLINE_REAL_GOOSE_BIN: ${{ vars.LARKLINE_REAL_GOOSE_BIN }}
+      LARKLINE_REAL_GOOSE_MODEL: ${{ vars.LARKLINE_REAL_GOOSE_MODEL }}
       # The runner is expected to have pre-authenticated agent CLIs.
       # If you instead provide provider credentials through protected
       # repository/environment secrets, add the required provider API key
@@ -78,6 +92,13 @@ jobs:
               opencode) command -v "${!bin_var:-opencode}" >/dev/null 2>&1 && "${!bin_var:-opencode}" --version || true ;;
               pi) command -v "${!bin_var:-pi}" >/dev/null 2>&1 && "${!bin_var:-pi}" --version || true ;;
               omp) command -v "${!bin_var:-omp}" >/dev/null 2>&1 && "${!bin_var:-omp}" --version || true ;;
+              antigravity) command -v "${!bin_var:-agy}" >/dev/null 2>&1 && "${!bin_var:-agy}" --version || true ;;
+              copilot) command -v "${!bin_var:-copilot}" >/dev/null 2>&1 && "${!bin_var:-copilot}" --version || true ;;
+              qwen) command -v "${!bin_var:-qwen}" >/dev/null 2>&1 && "${!bin_var:-qwen}" --version || true ;;
+              cursor) command -v "${!bin_var:-cursor-agent}" >/dev/null 2>&1 && "${!bin_var:-cursor-agent}" --version || true ;;
+              kimi) command -v "${!bin_var:-kimi}" >/dev/null 2>&1 && "${!bin_var:-kimi}" --version || true ;;
+              kiro) command -v "${!bin_var:-kiro-cli}" >/dev/null 2>&1 && "${!bin_var:-kiro-cli}" --version || true ;;
+              goose) command -v "${!bin_var:-goose}" >/dev/null 2>&1 && "${!bin_var:-goose}" --version || true ;;
             esac
           } | tee real-agent-meta.txt
 

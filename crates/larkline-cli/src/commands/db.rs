@@ -22,8 +22,20 @@ pub async fn execute(cli: &Cli, command: &DbCommand) -> anyhow::Result<()> {
             let ctx = AppContext::load(cli)?;
             let store = SqliteStore::open(&ctx.paths.runtime_db_file)
                 .with_context(|| format!("open {}", ctx.paths.runtime_db_file.display()))?;
-            let report = import_legacy_state(&store, &ctx.root_dir, ctx.profile_name(), *dry_run)
-                .context("legacy state import")?;
+            let default_agent = ctx
+                .profile()
+                .map(|profile| profile.default_agent())
+                .unwrap_or_else(|| {
+                    larkline_core::ProviderId::new(larkline_core::ProviderId::CLAUDE)
+                });
+            let report = import_legacy_state(
+                &store,
+                &ctx.root_dir,
+                ctx.profile_name(),
+                *dry_run,
+                default_agent,
+            )
+            .context("legacy state import")?;
             if report.dry_run {
                 println!(
                     "dry-run: profile={} profiles={} workspaces={} conversations={} sessions={} agent_sessions={} issues={}",

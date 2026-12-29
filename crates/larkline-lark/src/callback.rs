@@ -701,12 +701,12 @@ fn base64url_decode(value: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use larkline_kernel::config::AgentKind;
+    use larkline_kernel::config::ProviderId;
     use serde_json::json;
 
     fn profile() -> ProfileConfig {
         ProfileConfig {
-            agent_kind: AgentKind::Claude,
+            agent_kind: ProviderId::new("claude"),
             ..ProfileConfig::default()
         }
     }

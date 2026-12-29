@@ -21,7 +21,7 @@ pub use larkline_contract::model::scope_session::SessionEntry;
 
 use crate::atomic::write_atomic;
 use crate::error::{CoreError, Result};
-use larkline_kernel::config::AgentKind;
+use larkline_kernel::config::ProviderId;
 
 #[derive(Debug, Clone, Default)]
 pub struct SessionStore {
@@ -88,7 +88,7 @@ impl SessionStore {
     ///
     /// Entries whose `agent_id` is `None` (legacy data) do not match until
     /// [`Self::fill_legacy_agent`] / [`Self::migrate_legacy_agent`] has run.
-    pub fn resume_for_agent(&self, chat_id: &str, agent: AgentKind, cwd: &str) -> Option<&str> {
+    pub fn resume_for_agent(&self, chat_id: &str, agent: ProviderId, cwd: &str) -> Option<&str> {
         self.data
             .get(chat_id)
             .and_then(|entry| entry.resume_for_agent(agent, cwd))
@@ -129,7 +129,7 @@ impl SessionStore {
     pub fn set_agent(
         &mut self,
         chat_id: &str,
-        agent: AgentKind,
+        agent: ProviderId,
         session_id: &str,
         cwd: &str,
     ) -> Result<()> {
@@ -166,7 +166,7 @@ impl SessionStore {
     /// Returns the number of entries updated. Does not write to disk; call
     /// [`Self::save`] afterwards or use [`Self::migrate_legacy_agent`].
     /// Idempotent: a second call returns 0.
-    pub fn fill_legacy_agent(&mut self, fallback_agent: AgentKind) -> usize {
+    pub fn fill_legacy_agent(&mut self, fallback_agent: ProviderId) -> usize {
         let mut filled = 0;
         for entry in self.data.values_mut() {
             if entry.agent_id.is_none() {
@@ -180,7 +180,7 @@ impl SessionStore {
     /// Fill legacy `agent_id` entries and persist when anything changed.
     ///
     /// Returns the number of entries updated. Idempotent.
-    pub fn migrate_legacy_agent(&mut self, fallback_agent: AgentKind) -> Result<usize> {
+    pub fn migrate_legacy_agent(&mut self, fallback_agent: ProviderId) -> Result<usize> {
         let filled = self.fill_legacy_agent(fallback_agent);
         if filled > 0 {
             self.save()?;
@@ -349,7 +349,7 @@ mod tests {
         // Legacy lookup still works; agent-scoped lookup waits for migration.
         assert_eq!(store.resume_for("oc_old", "/work"), Some("sess-old"));
         assert_eq!(
-            store.resume_for_agent("oc_old", AgentKind::Claude, "/work"),
+            store.resume_for_agent("oc_old", ProviderId::new("claude"), "/work"),
             None
         );
     }
@@ -360,36 +360,36 @@ mod tests {
         let path = dir.path().join("sessions.json");
         let mut store = SessionStore::load(&path).unwrap();
         store
-            .set_agent("oc_1", AgentKind::Claude, "sess-c", "/work")
+            .set_agent("oc_1", ProviderId::new("claude"), "sess-c", "/work")
             .unwrap();
         store
-            .set_agent("oc_1", AgentKind::Opencode, "sess-o", "/work")
+            .set_agent("oc_1", ProviderId::new("opencode"), "sess-o", "/work")
             .unwrap();
         store.set_idle_timeout_minutes("oc_1", 15).unwrap();
 
         assert_eq!(
-            store.resume_for_agent("oc_1", AgentKind::Opencode, "/work"),
+            store.resume_for_agent("oc_1", ProviderId::new("opencode"), "/work"),
             Some("sess-o")
         );
         assert_eq!(
-            store.resume_for_agent("oc_1", AgentKind::Claude, "/work"),
+            store.resume_for_agent("oc_1", ProviderId::new("claude"), "/work"),
             Some("sess-c")
         );
         assert_eq!(
-            store.resume_for_agent("oc_1", AgentKind::Opencode, "/other"),
+            store.resume_for_agent("oc_1", ProviderId::new("opencode"), "/other"),
             None
         );
         assert_eq!(
-            store.resume_for_agent("missing", AgentKind::Opencode, "/work"),
+            store.resume_for_agent("missing", ProviderId::new("opencode"), "/work"),
             None
         );
 
         let reloaded = SessionStore::load(&path).unwrap();
         let entry = reloaded.raw("oc_1").unwrap();
-        assert_eq!(entry.agent_id, Some(AgentKind::Opencode));
+        assert_eq!(entry.agent_id, Some(ProviderId::new("opencode")));
         assert_eq!(entry.idle_timeout_minutes, Some(15));
         assert_eq!(
-            reloaded.resume_for_agent("oc_1", AgentKind::Opencode, "/work"),
+            reloaded.resume_for_agent("oc_1", ProviderId::new("opencode"), "/work"),
             Some("sess-o")
         );
         let raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -402,28 +402,28 @@ mod tests {
         let path = dir.path().join("sessions.json");
         let mut store = SessionStore::load(&path).unwrap();
         store
-            .set_agent("oc_1", AgentKind::Claude, "sess-c", "/work")
+            .set_agent("oc_1", ProviderId::new("claude"), "sess-c", "/work")
             .unwrap();
         store
-            .set_agent("oc_1", AgentKind::Opencode, "sess-o", "/work")
+            .set_agent("oc_1", ProviderId::new("opencode"), "sess-o", "/work")
             .unwrap();
 
         assert_eq!(
-            store.resume_for_agent("oc_1", AgentKind::Claude, "/work"),
+            store.resume_for_agent("oc_1", ProviderId::new("claude"), "/work"),
             Some("sess-c")
         );
         assert_eq!(
-            store.resume_for_agent("oc_1", AgentKind::Opencode, "/work"),
+            store.resume_for_agent("oc_1", ProviderId::new("opencode"), "/work"),
             Some("sess-o")
         );
 
         let reloaded = SessionStore::load(&path).unwrap();
         assert_eq!(
-            reloaded.resume_for_agent("oc_1", AgentKind::Claude, "/work"),
+            reloaded.resume_for_agent("oc_1", ProviderId::new("claude"), "/work"),
             Some("sess-c")
         );
         assert_eq!(
-            reloaded.resume_for_agent("oc_1", AgentKind::Opencode, "/work"),
+            reloaded.resume_for_agent("oc_1", ProviderId::new("opencode"), "/work"),
             Some("sess-o")
         );
 
@@ -432,11 +432,11 @@ mod tests {
         let mut store = reloaded;
         store.clear("oc_1").unwrap();
         assert_eq!(
-            store.resume_for_agent("oc_1", AgentKind::Claude, "/work"),
+            store.resume_for_agent("oc_1", ProviderId::new("claude"), "/work"),
             Some("sess-c")
         );
         assert_eq!(
-            store.resume_for_agent("oc_1", AgentKind::Opencode, "/work"),
+            store.resume_for_agent("oc_1", ProviderId::new("opencode"), "/work"),
             None
         );
     }
@@ -451,23 +451,23 @@ mod tests {
         store.set("oc_1", "sess-1", "/work").unwrap();
         assert_eq!(store.raw("oc_1").unwrap().agent_id, None);
         assert_eq!(
-            store.resume_for_agent("oc_1", AgentKind::Claude, "/work"),
+            store.resume_for_agent("oc_1", ProviderId::new("claude"), "/work"),
             None
         );
 
         // Once `set_agent` has written an agentId, the legacy `resume_for`
         // wrapper still matches by cwd only (agents are ignored).
         store
-            .set_agent("oc_1", AgentKind::Opencode, "sess-2", "/work")
+            .set_agent("oc_1", ProviderId::new("opencode"), "sess-2", "/work")
             .unwrap();
         assert_eq!(store.resume_for("oc_1", "/work"), Some("sess-2"));
         assert_eq!(store.resume_for("oc_1", "/other"), None);
         assert_eq!(
-            store.resume_for_agent("oc_1", AgentKind::Opencode, "/work"),
+            store.resume_for_agent("oc_1", ProviderId::new("opencode"), "/work"),
             Some("sess-2")
         );
         assert_eq!(
-            store.resume_for_agent("oc_1", AgentKind::Claude, "/work"),
+            store.resume_for_agent("oc_1", ProviderId::new("claude"), "/work"),
             None
         );
     }
@@ -487,10 +487,16 @@ mod tests {
 
         // In-memory fill reports only legacy entries and does not write.
         let mut store = SessionStore::load(&path).unwrap();
-        assert_eq!(store.fill_legacy_agent(AgentKind::Claude), 1);
-        assert_eq!(store.raw("a").unwrap().agent_id, Some(AgentKind::Claude));
-        assert_eq!(store.raw("b").unwrap().agent_id, Some(AgentKind::Codex));
-        assert_eq!(store.fill_legacy_agent(AgentKind::Claude), 0);
+        assert_eq!(store.fill_legacy_agent(ProviderId::new("claude")), 1);
+        assert_eq!(
+            store.raw("a").unwrap().agent_id,
+            Some(ProviderId::new("claude"))
+        );
+        assert_eq!(
+            store.raw("b").unwrap().agent_id,
+            Some(ProviderId::new("codex"))
+        );
+        assert_eq!(store.fill_legacy_agent(ProviderId::new("claude")), 0);
         let before_reload = SessionStore::load(&path).unwrap();
         assert_eq!(before_reload.raw("a").unwrap().agent_id, None);
 
@@ -501,12 +507,25 @@ mod tests {
         )
         .unwrap();
         let mut store = SessionStore::load(&path).unwrap();
-        assert_eq!(store.migrate_legacy_agent(AgentKind::Claude).unwrap(), 1);
-        assert_eq!(store.migrate_legacy_agent(AgentKind::Claude).unwrap(), 0);
-        let reloaded = SessionStore::load(&path).unwrap();
-        assert_eq!(reloaded.raw("a").unwrap().agent_id, Some(AgentKind::Claude));
         assert_eq!(
-            reloaded.resume_for_agent("a", AgentKind::Claude, "/a"),
+            store
+                .migrate_legacy_agent(ProviderId::new("claude"))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .migrate_legacy_agent(ProviderId::new("claude"))
+                .unwrap(),
+            0
+        );
+        let reloaded = SessionStore::load(&path).unwrap();
+        assert_eq!(
+            reloaded.raw("a").unwrap().agent_id,
+            Some(ProviderId::new("claude"))
+        );
+        assert_eq!(
+            reloaded.resume_for_agent("a", ProviderId::new("claude"), "/a"),
             Some("sess-a")
         );
     }
@@ -517,37 +536,37 @@ mod tests {
         let path = dir.path().join("sessions.json");
         let mut store = SessionStore::load(&path).unwrap();
         store
-            .set_agent("oc_1", AgentKind::Codex, "sess-1", "/work")
+            .set_agent("oc_1", ProviderId::new("codex"), "sess-1", "/work")
             .unwrap();
         store.set_idle_timeout_minutes("oc_1", 5).unwrap();
         store.clear("oc_1").unwrap();
         let entry = store.raw("oc_1").unwrap();
         assert_eq!(entry.session_id, None);
         assert_eq!(entry.cwd, None);
-        assert_eq!(entry.agent_id, Some(AgentKind::Codex));
+        assert_eq!(entry.agent_id, Some(ProviderId::new("codex")));
         assert_eq!(entry.idle_timeout_minutes, Some(5));
         assert_eq!(
-            store.resume_for_agent("oc_1", AgentKind::Codex, "/work"),
+            store.resume_for_agent("oc_1", ProviderId::new("codex"), "/work"),
             None
         );
 
         let reloaded = SessionStore::load(&path).unwrap();
         let entry = reloaded.raw("oc_1").unwrap();
-        assert_eq!(entry.agent_id, Some(AgentKind::Codex));
+        assert_eq!(entry.agent_id, Some(ProviderId::new("codex")));
         assert_eq!(entry.idle_timeout_minutes, Some(5));
 
         // Even without a timeout, clearing keeps the agent binding.
         store
-            .set_agent("oc_2", AgentKind::Opencode, "sess-2", "/work")
+            .set_agent("oc_2", ProviderId::new("opencode"), "sess-2", "/work")
             .unwrap();
         store.clear("oc_2").unwrap();
         let entry = store.raw("oc_2").unwrap();
         assert_eq!(entry.session_id, None);
-        assert_eq!(entry.agent_id, Some(AgentKind::Opencode));
+        assert_eq!(entry.agent_id, Some(ProviderId::new("opencode")));
         let reloaded = SessionStore::load(&path).unwrap();
         assert_eq!(
             reloaded.raw("oc_2").unwrap().agent_id,
-            Some(AgentKind::Opencode)
+            Some(ProviderId::new("opencode"))
         );
     }
 
@@ -606,10 +625,10 @@ mod tests {
         let path = dir.path().join("sessions.json");
         let mut store = SessionStore::load(&path).unwrap();
         store
-            .set_agent("oc_1", AgentKind::Claude, "sess-1", "/work")
+            .set_agent("oc_1", ProviderId::new("claude"), "sess-1", "/work")
             .unwrap();
         store
-            .set_agent("oc_2", AgentKind::Opencode, "sess-2", "/other")
+            .set_agent("oc_2", ProviderId::new("opencode"), "sess-2", "/other")
             .unwrap();
         store.clear("oc_1").unwrap();
 

@@ -15,7 +15,6 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use larkline_contract::ports::agent_driver::DriverContext;
-use larkline_kernel::config::AgentKind;
 use larkline_kernel::domain::agent_event::AgentEvent;
 use larkline_kernel::domain::error::AgentErrorKind;
 use larkline_kernel::domain::interaction::{PermissionDecision, QuestionAnswer, QuestionResponse};
@@ -149,10 +148,10 @@ impl CodexNativeConfig {
         let transport = self
             .mode
             .map(CodexNativeMode::transport)
-            .unwrap_or_else(|| AgentKind::Codex.default_transport());
+            .unwrap_or_else(|| ProviderId::new("codex").default_transport());
         ProviderDescriptor {
             id: ProviderId::new(CODEX_PROVIDER_ID),
-            display_name: AgentKind::Codex.display_name().into(),
+            display_name: ProviderId::new("codex").display_name(),
             version: None,
             transport,
             binary: self.binary.clone(),
@@ -166,7 +165,7 @@ impl CodexNativeConfig {
 
 /// Static capability snapshot for Codex with native protocol metadata.
 pub fn codex_capabilities(locale: larkline_i18n::Localizer) -> AgentCapabilities {
-    let mut caps = larkline_kernel::domain::static_capabilities(AgentKind::Codex, locale);
+    let mut caps = larkline_kernel::domain::static_capabilities(ProviderId::new("codex"), locale);
     caps.native_extensions = vec![
         "codex.exec_json".into(),
         "codex.app_server".into(),
@@ -224,8 +223,8 @@ pub type CodexNativeDriver = NativeLineDriver<CodexNativeConfig>;
 
 #[async_trait]
 impl NativeProvider for CodexNativeConfig {
-    fn kind(&self) -> AgentKind {
-        AgentKind::Codex
+    fn kind(&self) -> ProviderId {
+        ProviderId::new("codex")
     }
 
     fn descriptor(&self) -> ProviderDescriptor {
@@ -285,10 +284,10 @@ impl CodexNativeConfig {
             session_id: plan.session_id.clone(),
             agent_session_id: plan.agent_session_id.clone(),
             turn_id: plan.turn_id.clone(),
-            provider_id: plan.provider_id.clone(),
+            provider_id: plan.provider_id,
             display_locale: plan.context.display_locale,
         };
-        let translator = NativeTranslator::new(AgentKind::Codex)?;
+        let translator = NativeTranslator::new(ProviderId::new("codex"))?;
         Ok(Box::new(LineRun::new(process, translator, None, context)))
     }
 
@@ -401,7 +400,7 @@ impl CodexNativeConfig {
             session_id: plan.session_id.clone(),
             agent_session_id: plan.agent_session_id.clone(),
             turn_id: plan.turn_id.clone(),
-            provider_id: plan.provider_id.clone(),
+            provider_id: plan.provider_id,
             display_locale: plan.context.display_locale,
         };
         let mut translator = CodexAppServerTranslator::new().with_context(context);
@@ -814,7 +813,7 @@ mod tests {
     #[test]
     fn codex_capabilities_keep_static_tables_and_extensions() {
         let caps = codex_capabilities(larkline_i18n::Localizer::default());
-        assert_eq!(caps.agent, AgentKind::Codex);
+        assert_eq!(caps.agent, ProviderId::new("codex"));
         assert!(caps.has_model("gpt-5-codex"));
         assert!(caps.has_effort("minimal"));
         assert!(caps.permission_requests);

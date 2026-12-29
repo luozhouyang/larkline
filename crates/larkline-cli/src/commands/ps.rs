@@ -33,14 +33,8 @@ pub fn list(cli: &Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn agent_label(kind: larkline_core::AgentKind) -> &'static str {
-    match kind {
-        larkline_core::AgentKind::Claude => "claude",
-        larkline_core::AgentKind::Codex => "codex",
-        larkline_core::AgentKind::Opencode => "opencode",
-        larkline_core::AgentKind::Pi => "pi",
-        larkline_core::AgentKind::Omp => "omp",
-    }
+pub(crate) fn agent_label(kind: larkline_core::ProviderId) -> String {
+    kind.as_str().to_string()
 }
 
 pub fn kill(cli: &Cli, target: &str) -> anyhow::Result<()> {
@@ -59,8 +53,17 @@ mod tests {
 
     #[test]
     fn agent_labels_include_opencode() {
-        assert_eq!(agent_label(larkline_core::AgentKind::Claude), "claude");
-        assert_eq!(agent_label(larkline_core::AgentKind::Codex), "codex");
-        assert_eq!(agent_label(larkline_core::AgentKind::Opencode), "opencode");
+        assert_eq!(
+            agent_label(larkline_core::ProviderId::new("claude")),
+            "claude"
+        );
+        assert_eq!(
+            agent_label(larkline_core::ProviderId::new("codex")),
+            "codex"
+        );
+        assert_eq!(
+            agent_label(larkline_core::ProviderId::new("opencode")),
+            "opencode"
+        );
     }
 }

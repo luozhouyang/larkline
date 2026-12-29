@@ -126,7 +126,10 @@ pub(crate) async fn handle_export(
                     )),
                 }
             }
-            Err(error) => unsupported_export(locale, effective.agent.display_name(), error),
+            Err(error) => {
+                let agent_name = effective.agent.display_name();
+                unsupported_export(locale, &agent_name, error)
+            }
         };
     }
 

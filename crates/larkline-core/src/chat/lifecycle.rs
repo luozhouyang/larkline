@@ -559,7 +559,7 @@ impl CoreRuntime {
     pub async fn resume_scope_session_for_host(
         &self,
         scope: &str,
-        agent: AgentKind,
+        agent: ProviderId,
         cwd: &str,
     ) -> Option<String> {
         self.sessions
@@ -573,7 +573,7 @@ impl CoreRuntime {
     pub async fn save_scope_session_for_host(
         &self,
         scope: &str,
-        agent: AgentKind,
+        agent: ProviderId,
         session_key: &str,
         cwd: &str,
     ) {

@@ -2,7 +2,6 @@
 
 use std::path::PathBuf;
 
-use larkline_kernel::config::AgentKind;
 use larkline_kernel::domain::AgentCapabilities;
 use larkline_kernel::domain::ProviderId;
 use larkline_kernel::domain::runtime::{AgentTransport, ProviderDescriptor};
@@ -20,7 +19,6 @@ pub const DEFAULT_BINARY: &str = "codex";
 pub struct CodexProviderMetadata {
     pub provider_id: ProviderId,
     pub display_name: String,
-    pub agent_kind: AgentKind,
     pub transport: AgentTransport,
     pub default_binary: String,
     pub default_args: Vec<String>,
@@ -31,8 +29,7 @@ pub fn provider_metadata() -> CodexProviderMetadata {
     CodexProviderMetadata {
         provider_id: ProviderId::new(PROVIDER_ID),
         display_name: DISPLAY_NAME_STR.to_string(),
-        agent_kind: AgentKind::Codex,
-        transport: AgentKind::Codex.default_transport(),
+        transport: ProviderId::new("codex").default_transport(),
         default_binary: DEFAULT_BINARY.to_string(),
         default_args: vec!["exec".into(), "--json".into()],
         capability_source: "static_tables+native_exec_json+app_server",
@@ -69,7 +66,7 @@ impl Default for CodexLaunchSpec {
     fn default() -> Self {
         Self {
             provider_id: ProviderId::new(PROVIDER_ID),
-            display_name: AgentKind::Codex.display_name().into(),
+            display_name: ProviderId::new("codex").display_name(),
             binary: PathBuf::from("codex"),
             args: Vec::new(),
             approvals: true,
@@ -83,7 +80,7 @@ impl CodexLaunchSpec {
     pub fn from_config(config: &CodexNativeConfig) -> Self {
         Self {
             provider_id: ProviderId::new(PROVIDER_ID),
-            display_name: AgentKind::Codex.display_name().into(),
+            display_name: ProviderId::new("codex").display_name(),
             binary: config.binary.clone(),
             args: config.extra_args.clone(),
             approvals: config.approvals,
@@ -124,7 +121,7 @@ impl CodexLaunchSpec {
 
     pub fn descriptor(&self) -> ProviderDescriptor {
         ProviderDescriptor {
-            id: self.provider_id.clone(),
+            id: self.provider_id,
             display_name: self.display_name.clone(),
             version: None,
             transport: self.transport,

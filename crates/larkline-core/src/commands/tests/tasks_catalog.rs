@@ -130,7 +130,7 @@ async fn resume_lists_local_session_catalog_for_saved_sessions() {
         .await
         .set_agent(
             "oc_saved",
-            AgentKind::Claude,
+            ProviderId::new("claude"),
             "sess-catalog-1234",
             &cwd_text,
         )
@@ -168,7 +168,7 @@ async fn persisted_task_group_is_loaded_and_interrupted_states_marked_failed() {
         chat_id: "oc_1".to_string(),
         source_message_id: Some("om_source".to_string()),
         goal: "restore task".to_string(),
-        agent: AgentKind::Claude,
+        agent: ProviderId::new("claude"),
         provider_id: ProviderId::new("claude"),
         cwd: cwd.clone(),
         worktree: false,
@@ -250,7 +250,7 @@ async fn resume_search_page_buttons_preserve_query_and_limit() {
             "oc_1",
             ScopeSettings {
                 cwd: Some(cwd_text),
-                agent_id: Some(AgentKind::Opencode),
+                agent_id: Some(ProviderId::new("opencode")),
                 ..Default::default()
             },
         )
@@ -337,7 +337,7 @@ async fn resume_catalog_merges_local_and_native_entries_with_search() {
             ScopeSettings {
                 project_name: None,
                 cwd: Some(cwd_text.clone()),
-                agent_id: Some(AgentKind::Opencode),
+                agent_id: Some(ProviderId::new("opencode")),
                 model: None,
                 effort: None,
                 ..Default::default()
@@ -348,7 +348,7 @@ async fn resume_catalog_merges_local_and_native_entries_with_search() {
         .sessions
         .lock()
         .await
-        .set_agent("oc_saved", AgentKind::Opencode, "ses_a", &cwd_text)
+        .set_agent("oc_saved", ProviderId::new("opencode"), "ses_a", &cwd_text)
         .unwrap();
     bridge
         .agent_registry()
@@ -425,7 +425,7 @@ async fn task_retry_creates_new_persisted_group_and_rejects_stale_retry() {
         chat_id: "oc_1".to_string(),
         source_message_id: Some("om_source".to_string()),
         goal: "restore task".to_string(),
-        agent: AgentKind::Claude,
+        agent: ProviderId::new("claude"),
         provider_id: ProviderId::new("claude"),
         cwd: cwd.clone(),
         worktree: false,
@@ -527,7 +527,7 @@ async fn task_groups_are_isolated_by_profile_and_cancel_persists_terminal_state(
         chat_id: "oc_1".to_string(),
         source_message_id: Some("om_source".to_string()),
         goal: "persisted task".to_string(),
-        agent: AgentKind::Claude,
+        agent: ProviderId::new("claude"),
         provider_id: ProviderId::new("claude"),
         cwd: cwd.clone(),
         worktree: false,

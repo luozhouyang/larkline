@@ -20,7 +20,6 @@ use larkline_contract::ports::agent_driver::{
     AgentDriver, AgentEventSink, AgentSessionHandle, ConfigSnapshot, DriverContext,
     ResumeSessionRequest, SendMessageRequest, SetConfigRequest, StartSessionRequest, TurnHandle,
 };
-use larkline_kernel::config::AgentKind;
 use larkline_kernel::domain::agent_event::{AgentEvent, AgentEventEnvelope, ConfigOption};
 use larkline_kernel::domain::{
     AgentAvailability, AgentCapabilities, AgentError, AgentErrorKind, ConversationScopeId,
@@ -380,8 +379,8 @@ impl ManagedAgentRuntime {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn live_driver_count(&self, kind: AgentKind) -> usize {
-        let provider_id = ProviderId::from_agent_kind(kind);
+    fn live_driver_count(&self, kind: ProviderId) -> usize {
+        let provider_id = kind;
         self.manager
             .runtime_infos()
             .into_iter()
@@ -391,15 +390,12 @@ impl ManagedAgentRuntime {
 
     fn diagnostic_context(
         key: &RuntimeKey,
-        kind: AgentKind,
+        kind: ProviderId,
         project: Option<&Path>,
     ) -> DriverContext {
         DriverContext {
             profile_id: key.profile_id.clone(),
-            conversation_id: ConversationScopeId::new(format!(
-                "diagnostic:{}",
-                ProviderId::from_agent_kind(kind)
-            )),
+            conversation_id: ConversationScopeId::new(format!("diagnostic:{}", kind)),
             session_id: SessionId::new("diagnostic-snapshot"),
             workspace_id: key.workspace_id.clone(),
             cwd: project.map(Path::to_path_buf).unwrap_or_default(),
@@ -411,7 +407,7 @@ impl ManagedAgentRuntime {
         &self,
         runtime_id: &RuntimeId,
         key: &RuntimeKey,
-        kind: AgentKind,
+        kind: ProviderId,
         project: Option<&Path>,
     ) {
         if self.manager.provider_snapshot(runtime_id).is_some() {
@@ -425,7 +421,7 @@ impl ManagedAgentRuntime {
         {
             tracing::warn!(
                 runtime = %runtime_id,
-                provider = %ProviderId::from_agent_kind(kind),
+                provider = %kind,
                 error = %error,
                 "provider snapshot refresh failed"
             );
@@ -453,7 +449,7 @@ impl ManagedAgentRuntime {
 
 #[async_trait]
 impl AgentRuntime for ManagedAgentRuntime {
-    fn is_enabled(&self, kind: AgentKind) -> bool {
+    fn is_enabled(&self, kind: ProviderId) -> bool {
         self.inner.is_enabled(kind)
     }
 
@@ -463,42 +459,42 @@ impl AgentRuntime for ManagedAgentRuntime {
 
     fn driver_runtime_key(
         &self,
-        kind: AgentKind,
+        kind: ProviderId,
         project: Option<&Path>,
     ) -> Result<RuntimeKey, AgentError> {
         self.inner.driver_runtime_key(kind, project)
     }
 
-    async fn availability(&self, kind: AgentKind) -> AgentAvailability {
+    async fn availability(&self, kind: ProviderId) -> AgentAvailability {
         self.inner.availability(kind).await
     }
 
     async fn capabilities(
         &self,
-        kind: AgentKind,
-        _project: Option<&Path>,
+        kind: ProviderId,
+        project: Option<&Path>,
         locale: larkline_i18n::Localizer,
     ) -> AgentCapabilities {
-        let availability = self.availability(kind).await;
-        if !availability.available {
-            return AgentCapabilities::from_availability(kind, &availability, locale);
+        if let Some(capabilities) = self.manager.provider_capabilities_for(&kind) {
+            return larkline_kernel::domain::capabilities::localize_capabilities(
+                capabilities,
+                locale,
+            );
         }
-        self.manager
-            .provider_capabilities_for(&ProviderId::from_agent_kind(kind))
-            .map(|capabilities| {
-                larkline_kernel::domain::capabilities::localize_capabilities(capabilities, locale)
-            })
-            .unwrap_or_else(|| larkline_kernel::domain::static_capabilities(kind, locale))
+        self.inner.capabilities(kind, project, locale).await
     }
 
-    fn snapshot_cache_age_secs(&self, kind: AgentKind) -> Option<i64> {
-        self.manager
-            .latest_snapshot_age_secs(&ProviderId::from_agent_kind(kind))
+    fn has_negotiated_capabilities(&self, kind: ProviderId) -> bool {
+        self.manager.provider_capabilities_for(&kind).is_some()
+    }
+
+    fn snapshot_cache_age_secs(&self, kind: ProviderId) -> Option<i64> {
+        self.manager.latest_snapshot_age_secs(&kind)
     }
 
     async fn runtime_snapshot(
         &self,
-        kind: AgentKind,
+        kind: ProviderId,
         project: Option<&Path>,
         session_id: Option<&str>,
     ) -> AgentRuntimeSnapshot {
@@ -508,7 +504,7 @@ impl AgentRuntime for ManagedAgentRuntime {
         let mut snapshot = self.inner.runtime_snapshot(kind, project, session_id).await;
         snapshot.version = self
             .manager
-            .latest_provider_snapshot(&ProviderId::from_agent_kind(kind))
+            .latest_provider_snapshot(&kind)
             .and_then(|provider| provider.descriptor.version);
         snapshot.runtime_started = (self.live_driver_count(kind) > 0).then_some(true);
         let cached =
@@ -541,7 +537,7 @@ impl AgentRuntime for ManagedAgentRuntime {
 
     async fn session_operation(
         &self,
-        kind: AgentKind,
+        kind: ProviderId,
         cwd: &Path,
         native_session_id: Option<&str>,
         model: Option<&str>,
@@ -554,7 +550,7 @@ impl AgentRuntime for ManagedAgentRuntime {
 
     async fn list_sessions(
         &self,
-        kind: AgentKind,
+        kind: ProviderId,
         cwd: &Path,
     ) -> Result<Vec<AgentSessionSummary>, AgentError> {
         self.inner.list_sessions(kind, cwd).await
@@ -562,7 +558,7 @@ impl AgentRuntime for ManagedAgentRuntime {
 
     async fn apply_session_config(
         &self,
-        kind: AgentKind,
+        kind: ProviderId,
         session_id: &str,
         cwd: &Path,
         model: Option<&str>,
@@ -585,7 +581,7 @@ impl AgentRuntime for ManagedAgentRuntime {
 
     async fn driver(
         &self,
-        kind: AgentKind,
+        kind: ProviderId,
         project: Option<&Path>,
     ) -> Result<Arc<dyn AgentDriver>, AgentError> {
         let key = self.inner.driver_runtime_key(kind, project)?;

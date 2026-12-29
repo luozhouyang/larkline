@@ -4,64 +4,69 @@ use std::path::{Path, PathBuf};
 
 use crate::detect::resolve_executable;
 use crate::driver::{
-    DriverBuildRequest, ProviderSelection, provider_config, select_provider_transport,
+    DriverBuildRequest, ProviderSelection, binary_command_for, provider_config,
+    select_provider_transport_for,
 };
-use larkline_kernel::config::AgentKind;
 use larkline_kernel::domain::{AgentError, ProviderId, WorkspaceId};
 
 use super::DriverAgentRuntime;
 
 impl DriverAgentRuntime {
     /// Resolve the configured executable without spawning it.
-    pub(super) fn resolve_binary(&self, kind: AgentKind) -> Result<PathBuf, AgentError> {
-        let profile_binary = self
-            .profile
-            .agents
-            .as_ref()
-            .and_then(|agents| agents.binaries.as_ref())
-            .and_then(|binaries| binaries.get(&kind));
-        let command = if let Some(path) = self.binary_overrides.get(&kind) {
+    pub(super) fn resolve_binary(&self, provider: ProviderId) -> Result<PathBuf, AgentError> {
+        let command = if let Some(path) = self.binary_overrides.get(&provider) {
             path.to_string_lossy().into_owned()
-        } else if let Some(configured) = profile_binary {
-            configured.clone()
         } else {
-            kind.binary_name().to_string()
+            let definition = self.catalog.get(&provider);
+            binary_command_for(&self.profile, provider, definition, &|name| {
+                std::env::var(name).ok()
+            })
         };
         resolve_executable(&command)
             .map(|resolved| resolved.path)
             .map_err(|error| {
                 AgentError::provider_unavailable(format!(
                     "{} binary `{command}` unavailable: {error}",
-                    kind.display_name()
+                    self.display_name(provider)
                 ))
             })
     }
 
     pub(super) fn resolve_selection(
         &self,
-        kind: AgentKind,
+        provider: ProviderId,
     ) -> Result<ProviderSelection, AgentError> {
-        let config = provider_config(&self.profile, kind).cloned();
-        let transport = select_provider_transport(&self.profile, kind)?;
-        let binary = self.resolve_binary(kind)?;
+        let definition = self.catalog.get(&provider).cloned().ok_or_else(|| {
+            AgentError::provider_unavailable(format!("unknown provider `{provider}`"))
+        })?;
+        let config = provider_config(&self.profile, provider).cloned();
+        let transport = select_provider_transport_for(&self.profile, provider, &definition)?;
+        let binary = self.resolve_binary(provider)?;
+        let launch_args = config
+            .as_ref()
+            .and_then(|config| config.args.clone())
+            .unwrap_or_else(|| {
+                if transport == larkline_kernel::domain::AgentTransport::AcpStdio {
+                    definition.default_args.clone()
+                } else {
+                    Vec::new()
+                }
+            });
         Ok(ProviderSelection {
-            provider_id: ProviderId::from_agent_kind(kind),
-            agent_kind: kind,
+            provider_id: provider,
+            definition,
             transport,
             binary,
-            launch_args: config
-                .as_ref()
-                .and_then(|config| config.args.clone())
-                .unwrap_or_default(),
-            enabled: self.is_enabled(kind),
+            launch_args,
+            enabled: self.is_enabled(provider),
             provider_config: config,
         })
     }
 
-    pub(super) fn disabled_reason(&self, kind: AgentKind) -> AgentError {
+    pub(super) fn disabled_reason(&self, provider: ProviderId) -> AgentError {
         AgentError::provider_unavailable(format!(
             "provider `{}` is disabled in the active profile",
-            kind.display_name()
+            self.display_name(provider)
         ))
     }
 
@@ -74,15 +79,15 @@ impl DriverAgentRuntime {
 
     pub(super) fn build_driver_request(
         &self,
-        kind: AgentKind,
+        provider: ProviderId,
         project: Option<&Path>,
     ) -> Result<DriverBuildRequest, AgentError> {
-        if !self.is_enabled(kind) {
-            return Err(self.disabled_reason(kind));
+        if !self.is_enabled(provider) {
+            return Err(self.disabled_reason(provider));
         }
-        let selection = self.resolve_selection(kind)?;
+        let selection = self.resolve_selection(provider)?;
         if !selection.enabled {
-            return Err(self.disabled_reason(kind));
+            return Err(self.disabled_reason(provider));
         }
         Ok(DriverBuildRequest::from_selection(
             selection,

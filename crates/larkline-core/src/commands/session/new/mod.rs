@@ -30,7 +30,7 @@ use larkline_kernel::domain::message::InboundMessage;
 
 use larkline_contract::model::ScopeSettings;
 use larkline_contract::model::project::{is_valid_project_name, validate_project_name};
-use larkline_kernel::config::AgentKind;
+use larkline_kernel::config::ProviderId;
 
 use serde_json::Value;
 
@@ -56,113 +56,8 @@ pub use state::{
     now_millis, validate_group_name,
 };
 
-/// One raw argument token span plus its unquoted value.
-struct RawArgToken {
-    start: usize,
-    end: usize,
-    value: String,
-}
-
-fn scan_raw_arg_tokens(input: &str) -> Vec<RawArgToken> {
-    let mut tokens = Vec::new();
-    let mut quote: Option<char> = None;
-    let mut start: Option<usize> = None;
-    let mut token_end = 0usize;
-    let mut value = String::new();
-    for (index, ch) in input.char_indices() {
-        match quote {
-            Some(active) => {
-                if ch == active {
-                    quote = None;
-                } else {
-                    value.push(ch);
-                }
-                token_end = index + ch.len_utf8();
-            }
-            None => {
-                if ch == '"' || ch == '\'' {
-                    if start.is_none() {
-                        start = Some(index);
-                    }
-                    quote = Some(ch);
-                    token_end = index + ch.len_utf8();
-                } else if ch.is_whitespace() {
-                    if let Some(token_start) = start.take() {
-                        tokens.push(RawArgToken {
-                            start: token_start,
-                            end: token_end,
-                            value: std::mem::take(&mut value),
-                        });
-                    }
-                    token_end = index + ch.len_utf8();
-                } else {
-                    if start.is_none() {
-                        start = Some(index);
-                    }
-                    value.push(ch);
-                    token_end = index + ch.len_utf8();
-                }
-            }
-        }
-    }
-    if let Some(token_start) = start {
-        tokens.push(RawArgToken {
-            start: token_start,
-            end: token_end,
-            value,
-        });
-    }
-    tokens
-}
-
-/// Rewrite `--agent pi` / `--agent omp` (which the pure domain parser does
-/// not know yet) to a placeholder parsed provider, returning the real kind.
-fn rewrite_new_provider_agent_args(input: &str) -> (String, Option<AgentKind>) {
-    let tokens = scan_raw_arg_tokens(input);
-    let mut replacements: Vec<(usize, usize, &'static str)> = Vec::new();
-    let mut chosen = None;
-    let mut index = 0;
-    while index < tokens.len() {
-        let token = &tokens[index];
-        if token.value == "--agent" {
-            if let Some(next) = tokens.get(index + 1)
-                && let Some(kind @ (AgentKind::Pi | AgentKind::Omp)) =
-                    crate::commands::parse_provider_id(&next.value)
-            {
-                chosen = Some(kind);
-                replacements.push((next.start, next.end, "claude"));
-            }
-            index += 2;
-            continue;
-        }
-        if let Some(raw) = token.value.strip_prefix("--agent=")
-            && let Some(kind @ (AgentKind::Pi | AgentKind::Omp)) =
-                crate::commands::parse_provider_id(raw)
-        {
-            chosen = Some(kind);
-            replacements.push((token.start, token.end, "--agent=claude"));
-        }
-        index += 1;
-    }
-    if replacements.is_empty() {
-        return (input.to_string(), None);
-    }
-    let mut rewritten = String::with_capacity(input.len());
-    let mut cursor = 0;
-    for (start, end, replacement) in replacements {
-        if start < cursor {
-            continue;
-        }
-        rewritten.push_str(&input[cursor..start]);
-        rewritten.push_str(replacement);
-        cursor = end;
-    }
-    rewritten.push_str(&input[cursor..]);
-    (rewritten, chosen)
-}
-
-/// Parse `/new` arguments, accepting every stable provider id (`claude`,
-/// `codex`, `opencode`, `pi`, `omp`) plus the legacy aliases.
+/// Parse `/new` arguments, accepting every built-in provider id plus the
+/// legacy aliases.
 pub fn parse_new_session_args(input: &str) -> Result<NewSessionArgs, String> {
     parse_new_session_args_localized(input, larkline_i18n::Localizer::zh())
 }
@@ -172,14 +67,23 @@ pub fn parse_new_session_args_localized(
     input: &str,
     locale: larkline_i18n::Localizer,
 ) -> Result<NewSessionArgs, String> {
-    let (rewritten, provider) = rewrite_new_provider_agent_args(input);
-    let mut args = state::parse_new_session_args(&rewritten, locale)?;
-    if let Some(kind) = provider
-        && args.agent == Some(AgentKind::Claude)
-    {
-        args.agent = Some(kind);
-    }
-    Ok(args)
+    state::parse_new_session_args(input, locale)
+}
+
+/// Parse `/new` arguments allowing any provider defined in `profile`
+/// (including custom ACP providers).
+pub fn parse_new_session_args_for_profile(
+    input: &str,
+    profile: &crate::config::ProfileConfig,
+    locale: larkline_i18n::Localizer,
+) -> Result<NewSessionArgs, String> {
+    let available = crate::commands::available_providers_text(profile);
+    state::parse_new_session_args_with(
+        input,
+        locale,
+        &|raw| crate::commands::resolve_provider_for_profile(profile, raw),
+        &available,
+    )
 }
 
 pub use state::{
@@ -190,7 +94,7 @@ pub use state::{
 /// Clear rejection for a provider that the active profile has not enabled.
 fn ensure_agent_enabled(
     profile: &crate::config::ProfileConfig,
-    agent: AgentKind,
+    agent: ProviderId,
     locale: larkline_i18n::Localizer,
 ) -> Result<(), String> {
     if profile.enabled_agents().contains(&agent) {
@@ -200,7 +104,7 @@ fn ensure_agent_enabled(
             locale,
             "commands.session.new.agent_not_enabled",
             name = agent.display_name(),
-            binary = agent.binary_name()
+            binary = agent
         ))
     }
 }
@@ -229,7 +133,7 @@ impl PersistedPart {
 struct EffectiveDefaults {
     project_name: Option<String>,
     cwd: PathBuf,
-    agent: AgentKind,
+    agent: ProviderId,
     model: Option<String>,
     effort: Option<String>,
 }
@@ -257,7 +161,7 @@ struct ResolvedNewSession {
     source_message_id: Option<String>,
     group_name: String,
     project: ResolvedProject,
-    agent: AgentKind,
+    agent: ProviderId,
     model: Option<String>,
     effort: Option<String>,
 }
@@ -1325,13 +1229,14 @@ impl CoreRuntime {
         let follow_default = locale.t("commands.session.follow_default", &[]);
         let model_label = created.model.as_deref().unwrap_or(&follow_default);
         let effort_label = created.effort.as_deref().unwrap_or(&follow_default);
+        let agent_label = created.agent.display_name();
         let summary = NewSessionSummaryCardInput {
             locale,
             group_name: &created.group_name,
             chat_id: &created.chat_id,
             project: &created.project_label,
             cwd: &cwd_text,
-            agent: created.agent.display_name(),
+            agent: &agent_label,
             model: model_label,
             effort: effort_label,
         };

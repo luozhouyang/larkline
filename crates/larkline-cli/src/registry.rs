@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{SecondsFormat, Utc};
-use larkline_core::{AgentKind, TenantBrand};
+use larkline_core::{ProviderId, TenantBrand};
 use larkline_persistence::lock::FileLock;
 use serde::Serialize;
 
@@ -53,7 +53,7 @@ pub struct RegisterOptions {
     pub app_id: String,
     pub tenant: TenantBrand,
     pub profile_name: String,
-    pub agent_kind: AgentKind,
+    pub agent_kind: ProviderId,
     pub config_path: PathBuf,
     pub version: String,
 }
@@ -290,7 +290,7 @@ mod tests {
             app_id: "cli_a1b2c3d4".to_string(),
             tenant: TenantBrand::Feishu,
             profile_name: "claude".to_string(),
-            agent_kind: AgentKind::Claude,
+            agent_kind: ProviderId::new("claude"),
             config_path: "/home/u/.larkline/config.json".to_string(),
             started_at: "2026-01-01T00:00:00.000Z".to_string(),
             version: "0.1.0".to_string(),
@@ -303,7 +303,7 @@ mod tests {
             app_id: "cli_test".to_string(),
             tenant: TenantBrand::Lark,
             profile_name: "claude".to_string(),
-            agent_kind: AgentKind::Codex,
+            agent_kind: ProviderId::new("codex"),
             config_path: PathBuf::from("/home/u/.larkline/config.json"),
             version: "9.9.9".to_string(),
         }
@@ -437,7 +437,7 @@ mod tests {
         assert_eq!(saved.app_id, "cli_test");
         assert_eq!(saved.tenant, TenantBrand::Lark);
         assert_eq!(saved.profile_name, "claude");
-        assert_eq!(saved.agent_kind, AgentKind::Codex);
+        assert_eq!(saved.agent_kind, ProviderId::new("codex"));
         assert_eq!(saved.config_path, "/home/u/.larkline/config.json");
         assert_eq!(saved.version, "9.9.9");
         assert_eq!(saved.bot_name, None);
@@ -464,12 +464,12 @@ mod tests {
     fn register_persists_opencode_agent_kind_for_ps_compatibility() {
         let dir = tempfile::tempdir().unwrap();
         let mut opts = options();
-        opts.agent_kind = AgentKind::Opencode;
+        opts.agent_kind = ProviderId::new("opencode");
         let registration = Registration::register(dir.path(), opts).unwrap();
         let registry_file = ps::registry_file_in(dir.path());
         let entries = ps::read_registry_at(&registry_file);
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].agent_kind, AgentKind::Opencode);
+        assert_eq!(entries[0].agent_kind, ProviderId::new("opencode"));
         let text = fs::read_to_string(&registry_file).unwrap();
         assert!(text.contains("\"agentKind\": \"opencode\""), "{text}");
         registration.unregister().unwrap();

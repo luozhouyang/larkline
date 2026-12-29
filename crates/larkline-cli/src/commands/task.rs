@@ -11,7 +11,7 @@ use larkline_contract::ports::workspace::WorktreeManager;
 use larkline_core::agent_runtime::AgentRuntimeManager;
 use larkline_core::agent_runtime::ManagedAgentRuntime;
 use larkline_core::execution::task::{DriverTaskExecutor, PlanExecutor, SequentialTaskPlanner};
-use larkline_kernel::domain::ids::{ProfileId, ProviderId, SessionId};
+use larkline_kernel::domain::ids::{ProfileId, SessionId};
 
 use crate::cli::{Cli, TaskArgs};
 use crate::context::AppContext;
@@ -19,12 +19,10 @@ use crate::runtime::worktree::GitWorktreeManager;
 
 pub async fn execute(cli: &Cli, args: &TaskArgs) -> anyhow::Result<()> {
     let ctx = AppContext::load(cli)?;
-    let profile = ctx.require_profile()?.clone();
+    let mut profile = ctx.require_profile()?.clone();
     let display_locale = profile.display_locale();
-    let agent = args
-        .agent
-        .map(Into::into)
-        .unwrap_or_else(|| profile.default_agent());
+    let agent =
+        crate::commands::run::apply_run_agent_override(&mut profile, args.agent.as_deref())?;
     let workspace = args
         .cwd
         .clone()
@@ -55,7 +53,7 @@ pub async fn execute(cli: &Cli, args: &TaskArgs) -> anyhow::Result<()> {
     let request = TaskPlanRequest {
         parent_session_id: SessionId::new(format!("cli:{}", ctx.profile_name())),
         parent_turn_id: None,
-        provider_id: ProviderId::from_agent_kind(agent),
+        provider_id: agent,
         workspace,
         goal: args.prompt.clone(),
         worktree_isolated: args.worktree,

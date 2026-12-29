@@ -12,7 +12,6 @@ use larkline_contract::ports::agent_driver::{
     AgentDriver, AgentSessionHandle, ConfigSnapshot, DriverContext, ResumeSessionRequest,
     SendMessageRequest, SetConfigRequest, StartSessionRequest, TurnHandle,
 };
-use larkline_kernel::config::AgentKind;
 use larkline_kernel::domain::{
     AgentCapabilities, AgentError, AgentTransport, ProviderDescriptor, ProviderId,
 };
@@ -33,7 +32,6 @@ pub const DEFAULT_ARGS: &[&str] = &["--mode", "rpc"];
 pub struct PiProviderMetadata {
     pub provider_id: ProviderId,
     pub display_name: String,
-    pub agent_kind: AgentKind,
     pub transport: AgentTransport,
     pub default_binary: String,
     pub default_args: Vec<String>,
@@ -45,7 +43,6 @@ pub fn provider_metadata() -> PiProviderMetadata {
     PiProviderMetadata {
         provider_id: ProviderId::new(PROVIDER_ID),
         display_name: DISPLAY_NAME_STR.to_string(),
-        agent_kind: AgentKind::Pi,
         transport: AgentTransport::NativeJsonRpc,
         default_binary: DEFAULT_BINARY.to_string(),
         default_args: DEFAULT_ARGS.iter().map(|arg| (*arg).to_string()).collect(),
@@ -229,7 +226,7 @@ mod tests {
         assert_eq!(metadata.provider_id.as_str(), "pi");
         assert_eq!(metadata.provider_id, ProviderId::new("pi"));
         assert_ne!(metadata.provider_id, ProviderId::new(ProviderId::OMP));
-        assert_eq!(metadata.agent_kind, AgentKind::Pi);
+        assert_eq!(metadata.provider_id, ProviderId::new("pi"));
         assert_eq!(metadata.transport, AgentTransport::NativeJsonRpc);
         assert_eq!(metadata.default_binary, "pi");
         assert_eq!(metadata.default_args, vec!["--mode", "rpc"]);

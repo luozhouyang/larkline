@@ -227,7 +227,7 @@ impl ClaudeStreamTranslator {
                 session_id: context.session_id.clone(),
                 agent_session_id: context.agent_session_id.clone(),
                 turn_id: context.turn_id.clone(),
-                provider_id: context.provider_id.clone(),
+                provider_id: context.provider_id,
                 title: tool_name,
                 questions,
                 expires_at: None,
@@ -291,7 +291,7 @@ impl ClaudeStreamTranslator {
             session_id: context.session_id.clone(),
             agent_session_id: context.agent_session_id.clone(),
             turn_id: context.turn_id.clone(),
-            provider_id: context.provider_id.clone(),
+            provider_id: context.provider_id,
             kind: if command.is_some() {
                 PermissionKind::Command
             } else {

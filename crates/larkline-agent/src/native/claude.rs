@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 
 use larkline_contract::ports::agent_driver::DriverContext;
-use larkline_kernel::config::AgentKind;
 use larkline_kernel::domain::AgentCapabilities;
 use larkline_kernel::domain::error::AgentErrorKind;
 use larkline_kernel::domain::permission::{ClaudePermissionMode, RunPermissions};
@@ -100,7 +99,7 @@ impl ClaudeNativeConfig {
     pub fn descriptor(&self) -> ProviderDescriptor {
         ProviderDescriptor {
             id: ProviderId::new(CLAUDE_PROVIDER_ID),
-            display_name: AgentKind::Claude.display_name().into(),
+            display_name: ProviderId::new("claude").display_name(),
             version: None,
             transport: self.transport,
             binary: self.binary.clone(),
@@ -118,8 +117,10 @@ impl ClaudeNativeConfig {
 /// Claude capability table; native-only protocol details are exposed through
 /// `native_extensions` instead of altering top-level semantics.
 pub fn claude_capabilities(locale: larkline_i18n::Localizer) -> AgentCapabilities {
-    let mut caps =
-        larkline_kernel::domain::capabilities::static_capabilities(AgentKind::Claude, locale);
+    let mut caps = larkline_kernel::domain::capabilities::static_capabilities(
+        ProviderId::new("claude"),
+        locale,
+    );
     caps.native_extensions = vec![
         "claude.stream_json".into(),
         "claude.partial_messages".into(),
@@ -161,8 +162,8 @@ pub type ClaudeNativeDriver = NativeLineDriver<ClaudeNativeConfig>;
 
 #[async_trait]
 impl NativeProvider for ClaudeNativeConfig {
-    fn kind(&self) -> AgentKind {
-        AgentKind::Claude
+    fn kind(&self) -> ProviderId {
+        ProviderId::new("claude")
     }
 
     fn descriptor(&self) -> ProviderDescriptor {
@@ -219,10 +220,10 @@ impl NativeProvider for ClaudeNativeConfig {
             session_id: plan.session_id.clone(),
             agent_session_id: plan.agent_session_id.clone(),
             turn_id: plan.turn_id.clone(),
-            provider_id: plan.provider_id.clone(),
+            provider_id: plan.provider_id,
             display_locale: plan.context.display_locale,
         };
-        let translator = NativeTranslator::new(AgentKind::Claude)?;
+        let translator = NativeTranslator::new(ProviderId::new("claude"))?;
         Ok(Box::new(LineRun::new(
             process,
             translator,
@@ -328,7 +329,7 @@ mod tests {
         assert_eq!(descriptor.binary, PathBuf::from("/opt/claude"));
 
         let caps = config.capabilities_snapshot();
-        assert_eq!(caps.agent, AgentKind::Claude);
+        assert_eq!(caps.agent, ProviderId::new("claude"));
         assert!(caps.has_model("claude-sonnet-5"));
         assert!(caps.has_effort("max"));
         assert!(caps.permission_requests);
@@ -362,6 +363,6 @@ mod tests {
                 .iter()
                 .any(|o| o.id.as_deref() == Some("xhigh"))
         );
-        assert_eq!(caps.agent, AgentKind::Claude);
+        assert_eq!(caps.agent, ProviderId::new("claude"));
     }
 }

@@ -18,13 +18,12 @@ use larkline_contract::ports::agent_driver::{
 };
 use larkline_core::agent_runtime::ManagedAgentRuntime;
 use larkline_core::agent_runtime::{AgentRuntimeManager, RuntimeLimits};
-use larkline_kernel::config::{AgentKind, AgentsConfig, ProfileConfig, ProviderConfig};
+use larkline_kernel::config::{AgentsConfig, ProfileConfig, ProviderConfig, ProviderId};
 use larkline_kernel::domain::agent_event::{AgentEvent, AgentEventEnvelope, ContentBlock};
 use larkline_kernel::domain::interaction::{PermissionDecision, QuestionAnswer, QuestionResponse};
 use larkline_kernel::domain::permission::{AccessMode, RunPermissions};
 use larkline_kernel::domain::{
-    AgentSessionRecordId, ConversationScopeId, ProfileId, ProviderId, SessionId, TurnId,
-    WorkspaceId,
+    AgentSessionRecordId, ConversationScopeId, ProfileId, SessionId, TurnId, WorkspaceId,
 };
 
 fn dummy_binary(dir: &Path, name: &str) -> PathBuf {
@@ -49,7 +48,7 @@ fn script_binary(dir: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
-fn context(_kind: AgentKind, session: &str) -> DriverContext {
+fn context(_kind: ProviderId, session: &str) -> DriverContext {
     DriverContext {
         profile_id: ProfileId::from("profile"),
         conversation_id: ConversationScopeId::from("conversation"),
@@ -61,7 +60,7 @@ fn context(_kind: AgentKind, session: &str) -> DriverContext {
 }
 
 fn start_request(
-    kind: AgentKind,
+    kind: ProviderId,
     session: &str,
     sink: Arc<RecordingEventSink>,
 ) -> StartSessionRequest {
@@ -119,7 +118,7 @@ async fn wait_for_event(
 async fn runtime_constructs_all_five_providers_with_fake_drivers() {
     let temp = tempfile::tempdir().unwrap();
     let mut overrides = BTreeMap::new();
-    for kind in AgentKind::ALL {
+    for kind in larkline_kernel::provider_catalog::default_enabled_ids() {
         overrides.insert(
             kind,
             dummy_binary(temp.path(), &format!("fake-{}", kind.binary_name())),
@@ -127,7 +126,7 @@ async fn runtime_constructs_all_five_providers_with_fake_drivers() {
     }
     let profile = ProfileConfig {
         agents: Some(AgentsConfig {
-            enabled: Some(AgentKind::ALL.to_vec()),
+            enabled: Some(larkline_kernel::provider_catalog::default_enabled_ids()),
             ..AgentsConfig::default()
         }),
         ..ProfileConfig::default()
@@ -135,7 +134,7 @@ async fn runtime_constructs_all_five_providers_with_fake_drivers() {
     let raw_runtime = DriverAgentRuntime::new(profile, overrides, Arc::new(DriverRegistry::new()));
 
     let mut fakes = Vec::new();
-    for kind in AgentKind::ALL {
+    for kind in larkline_kernel::provider_catalog::default_enabled_ids() {
         let fake = FakeAgentDriver::with_kind(kind);
         raw_runtime.register_driver(kind, Arc::new(fake.clone()));
         fakes.push((kind, fake));
@@ -159,7 +158,7 @@ async fn runtime_constructs_all_five_providers_with_fake_drivers() {
             .await
             .expect("driver should build");
         let descriptor = driver.describe().await.unwrap();
-        assert_eq!(descriptor.id, ProviderId::from_agent_kind(*kind));
+        assert_eq!(descriptor.id, kind.clone());
         drivers.push(driver);
 
         let snapshot = runtime
@@ -184,7 +183,7 @@ async fn runtime_honors_profile_transport_args_and_binary_override() {
     let mut profile = ProfileConfig::default();
     let mut providers = BTreeMap::new();
     providers.insert(
-        AgentKind::Codex,
+        ProviderId::new("codex"),
         ProviderConfig {
             transport: Some("native_json_rpc".into()),
             mode: Some("app_server".into()),
@@ -193,9 +192,9 @@ async fn runtime_honors_profile_transport_args_and_binary_override() {
         },
     );
     profile.agents = Some(AgentsConfig {
-        enabled: Some(vec![AgentKind::Codex]),
+        enabled: Some(vec![ProviderId::new("codex")]),
         binaries: Some(BTreeMap::from([(
-            AgentKind::Codex,
+            ProviderId::new("codex"),
             profile_binary.to_string_lossy().into_owned(),
         )])),
         providers: Some(providers),
@@ -212,18 +211,18 @@ async fn runtime_honors_profile_transport_args_and_binary_override() {
             let transport = request.transport;
             *captured_for_factory.lock().unwrap() = Some(request);
             Ok(Arc::new(
-                FakeAgentDriver::with_kind(AgentKind::Codex).with_transport(transport),
+                FakeAgentDriver::with_kind(ProviderId::new("codex")).with_transport(transport),
             ))
         },
     )));
     let runtime = DriverAgentRuntime::new(
         profile,
-        BTreeMap::from([(AgentKind::Codex, override_path.clone())]),
+        BTreeMap::from([(ProviderId::new("codex"), override_path.clone())]),
         Arc::new(registry),
     );
 
     let driver = runtime
-        .driver(AgentKind::Codex, Some(temp.path()))
+        .driver(ProviderId::new("codex"), Some(temp.path()))
         .await
         .expect("driver built through factory");
     let descriptor = driver.describe().await.unwrap();
@@ -258,29 +257,38 @@ async fn runtime_reports_disabled_providers_and_cached_session_config() {
     let claude_bin = dummy_binary(temp.path(), "claude");
     let profile = ProfileConfig {
         agents: Some(AgentsConfig {
-            enabled: Some(vec![AgentKind::Claude]),
+            enabled: Some(vec![ProviderId::new("claude")]),
             ..AgentsConfig::default()
         }),
         ..ProfileConfig::default()
     };
     let runtime = managed(DriverAgentRuntime::with_default_registry(
         profile,
-        BTreeMap::from([(AgentKind::Claude, claude_bin)]),
+        BTreeMap::from([(ProviderId::new("claude"), claude_bin)]),
     ));
 
-    assert!(runtime.is_enabled(AgentKind::Claude));
-    assert!(!runtime.is_enabled(AgentKind::Codex));
-    let disabled = runtime.availability(AgentKind::Codex).await;
+    assert!(runtime.is_enabled(ProviderId::new("claude")));
+    assert!(!runtime.is_enabled(ProviderId::new("codex")));
+    let disabled = runtime.availability(ProviderId::new("codex")).await;
     assert!(!disabled.available);
     let caps = runtime
-        .capabilities(AgentKind::Codex, None, larkline_i18n::Localizer::default())
+        .capabilities(
+            ProviderId::new("codex"),
+            None,
+            larkline_i18n::Localizer::default(),
+        )
         .await;
     assert!(!caps.available);
-    assert!(runtime.driver(AgentKind::Codex, None).await.is_err());
+    assert!(
+        runtime
+            .driver(ProviderId::new("codex"), None)
+            .await
+            .is_err()
+    );
 
     runtime
         .apply_session_config(
-            AgentKind::Claude,
+            ProviderId::new("claude"),
             "sess-1",
             temp.path(),
             Some("claude-sonnet-5"),
@@ -289,7 +297,7 @@ async fn runtime_reports_disabled_providers_and_cached_session_config() {
         .await
         .unwrap();
     let snapshot = runtime
-        .runtime_snapshot(AgentKind::Claude, Some(temp.path()), Some("sess-1"))
+        .runtime_snapshot(ProviderId::new("claude"), Some(temp.path()), Some("sess-1"))
         .await;
     assert_eq!(snapshot.current_model.as_deref(), Some("claude-sonnet-5"));
     assert_eq!(snapshot.current_effort.as_deref(), Some("high"));
@@ -301,7 +309,7 @@ async fn runtime_reports_disabled_providers_and_cached_session_config() {
     assert!(snapshot.runtime_started.is_none());
 
     let sessions = runtime
-        .list_sessions(AgentKind::Claude, temp.path())
+        .list_sessions(ProviderId::new("claude"), temp.path())
         .await
         .expect("Claude history listing is supported");
     assert!(sessions.iter().all(|session| !session.id.is_empty()));
@@ -324,8 +332,8 @@ printf '%s\n' '{"type":"result","session_id":"sess-native-1","usage":{"input_tok
     let binary = script_binary(temp.path(), "fake-claude", script);
     let driver = NativeLineDriver::new(ClaudeNativeConfig::default().with_binary(binary));
     let sink = Arc::new(RecordingEventSink::default());
-    let ctx = context(AgentKind::Claude, "session-1");
-    let mut request = start_request(AgentKind::Claude, "session-1", sink.clone());
+    let ctx = context(ProviderId::new("claude"), "session-1");
+    let mut request = start_request(ProviderId::new("claude"), "session-1", sink.clone());
     request.context = ctx;
     request.permissions = RunPermissions {
         default_access: AccessMode::Workspace,
@@ -434,7 +442,11 @@ printf '%s\n' '{"id":1,"result":{"ok":true}}'
     let driver = OmpNativeDriver::new(OmpNativeConfig::default().with_binary(binary));
     let sink = Arc::new(RecordingEventSink::default());
     let handle = driver
-        .start_session(start_request(AgentKind::Omp, "omp-session", sink.clone()))
+        .start_session(start_request(
+            ProviderId::new("omp"),
+            "omp-session",
+            sink.clone(),
+        ))
         .await
         .unwrap();
     driver
@@ -464,7 +476,7 @@ async fn runtime_reuses_drivers_by_runtime_key_and_tracks_manager_health() {
     let binary = dummy_binary(temp.path(), "claude-reuse");
     let profile = ProfileConfig {
         agents: Some(AgentsConfig {
-            enabled: Some(vec![AgentKind::Claude]),
+            enabled: Some(vec![ProviderId::new("claude")]),
             ..AgentsConfig::default()
         }),
         ..ProfileConfig::default()
@@ -480,7 +492,7 @@ async fn runtime_reuses_drivers_by_runtime_key_and_tracks_manager_health() {
             let created = Arc::clone(&created);
             move |_request: DriverBuildRequest| {
                 calls.fetch_add(1, Ordering::SeqCst);
-                let fake = Arc::new(FakeAgentDriver::with_kind(AgentKind::Claude));
+                let fake = Arc::new(FakeAgentDriver::with_kind(ProviderId::new("claude")));
                 created.lock().unwrap().push(Arc::clone(&fake));
                 Ok(fake as Arc<dyn AgentDriver>)
             }
@@ -489,18 +501,18 @@ async fn runtime_reuses_drivers_by_runtime_key_and_tracks_manager_health() {
     let runtime = managed(
         DriverAgentRuntime::new(
             profile,
-            BTreeMap::from([(AgentKind::Claude, binary)]),
+            BTreeMap::from([(ProviderId::new("claude"), binary)]),
             Arc::new(registry),
         )
         .with_profile_id("profile-a"),
     );
 
     let first = runtime
-        .driver(AgentKind::Claude, Some(temp.path()))
+        .driver(ProviderId::new("claude"), Some(temp.path()))
         .await
         .unwrap();
     let second = runtime
-        .driver(AgentKind::Claude, Some(temp.path()))
+        .driver(ProviderId::new("claude"), Some(temp.path()))
         .await
         .unwrap();
     assert!(
@@ -525,7 +537,7 @@ async fn runtime_reuses_drivers_by_runtime_key_and_tracks_manager_health() {
     assert!(infos[0].runtime_id.as_str().starts_with("runtime-"));
 
     let isolated = runtime
-        .driver(AgentKind::Claude, Some(&other_workspace))
+        .driver(ProviderId::new("claude"), Some(&other_workspace))
         .await
         .unwrap();
     assert!(
@@ -560,7 +572,7 @@ async fn runtime_reuses_drivers_by_runtime_key_and_tracks_manager_health() {
     );
     assert!(
         runtime
-            .driver(AgentKind::Claude, Some(temp.path()))
+            .driver(ProviderId::new("claude"), Some(temp.path()))
             .await
             .is_err(),
         "closed runtime manager must reject new drivers"
@@ -575,27 +587,30 @@ async fn runtime_manager_enforces_session_turn_limits_with_lifecycle_release() {
     let binary = dummy_binary(temp.path(), "claude-limits");
     let profile = ProfileConfig {
         agents: Some(AgentsConfig {
-            enabled: Some(vec![AgentKind::Claude]),
+            enabled: Some(vec![ProviderId::new("claude")]),
             ..AgentsConfig::default()
         }),
         ..ProfileConfig::default()
     };
     let raw_runtime = DriverAgentRuntime::new(
         profile,
-        BTreeMap::from([(AgentKind::Claude, binary)]),
+        BTreeMap::from([(ProviderId::new("claude"), binary)]),
         Arc::new(DriverRegistry::new()),
     );
-    let fake = Arc::new(FakeAgentDriver::with_kind(AgentKind::Claude));
-    raw_runtime.register_driver(AgentKind::Claude, fake.clone() as Arc<dyn AgentDriver>);
+    let fake = Arc::new(FakeAgentDriver::with_kind(ProviderId::new("claude")));
+    raw_runtime.register_driver(
+        ProviderId::new("claude"),
+        fake.clone() as Arc<dyn AgentDriver>,
+    );
     let runtime = managed_with_limits(raw_runtime, RuntimeLimits::new(1, 1));
 
     let driver = runtime
-        .driver(AgentKind::Claude, Some(temp.path()))
+        .driver(ProviderId::new("claude"), Some(temp.path()))
         .await
         .unwrap();
     let runtime_id = runtime.runtime_manager().runtime_ids()[0].clone();
     let sink = Arc::new(RecordingEventSink::default());
-    let request = start_request(AgentKind::Claude, "same-session", Arc::clone(&sink));
+    let request = start_request(ProviderId::new("claude"), "same-session", Arc::clone(&sink));
 
     let session = driver.start_session(request.clone()).await.unwrap();
     assert_eq!(
@@ -604,7 +619,7 @@ async fn runtime_manager_enforces_session_turn_limits_with_lifecycle_release() {
     );
     let second = driver
         .start_session(start_request(
-            AgentKind::Claude,
+            ProviderId::new("claude"),
             "second-session",
             Arc::clone(&sink),
         ))
@@ -639,7 +654,7 @@ async fn runtime_manager_enforces_session_turn_limits_with_lifecycle_release() {
 
     let other = driver
         .start_session(start_request(
-            AgentKind::Claude,
+            ProviderId::new("claude"),
             "other-session",
             Arc::clone(&sink),
         ))
@@ -664,7 +679,7 @@ async fn runtime_manager_enforces_session_turn_limits_with_lifecycle_release() {
     let sink2 = Arc::new(RecordingEventSink::default());
     let session = driver
         .start_session(start_request(
-            AgentKind::Claude,
+            ProviderId::new("claude"),
             "same-session",
             Arc::clone(&sink2),
         ))
@@ -708,30 +723,33 @@ async fn process_exit_notification_marks_runtime_dead_and_rebuilds_next_driver()
     let binary = dummy_binary(temp.path(), "claude-crash");
     let profile = ProfileConfig {
         agents: Some(AgentsConfig {
-            enabled: Some(vec![AgentKind::Claude]),
+            enabled: Some(vec![ProviderId::new("claude")]),
             ..AgentsConfig::default()
         }),
         ..ProfileConfig::default()
     };
     let raw_runtime = DriverAgentRuntime::new(
         profile,
-        BTreeMap::from([(AgentKind::Claude, binary)]),
+        BTreeMap::from([(ProviderId::new("claude"), binary)]),
         Arc::new(DriverRegistry::new()),
     );
-    let fake = Arc::new(FakeAgentDriver::with_kind(AgentKind::Claude));
-    raw_runtime.register_driver(AgentKind::Claude, fake.clone() as Arc<dyn AgentDriver>);
+    let fake = Arc::new(FakeAgentDriver::with_kind(ProviderId::new("claude")));
+    raw_runtime.register_driver(
+        ProviderId::new("claude"),
+        fake.clone() as Arc<dyn AgentDriver>,
+    );
     let runtime = managed_with_limits(raw_runtime, RuntimeLimits::new(4, 4));
     let mut notifications = runtime.runtime_manager().subscribe();
 
     let driver = runtime
-        .driver(AgentKind::Claude, Some(temp.path()))
+        .driver(ProviderId::new("claude"), Some(temp.path()))
         .await
         .unwrap();
     let first_runtime = runtime.runtime_manager().runtime_ids()[0].clone();
     let sink = Arc::new(RecordingEventSink::default());
     let session = driver
         .start_session(start_request(
-            AgentKind::Claude,
+            ProviderId::new("claude"),
             "session-crash",
             Arc::clone(&sink),
         ))
@@ -772,7 +790,7 @@ async fn process_exit_notification_marks_runtime_dead_and_rebuilds_next_driver()
     assert!(!health[0].process_alive);
 
     let replacement = runtime
-        .driver(AgentKind::Claude, Some(temp.path()))
+        .driver(ProviderId::new("claude"), Some(temp.path()))
         .await
         .unwrap();
     assert!(!Arc::ptr_eq(&driver, &replacement));
@@ -797,24 +815,24 @@ async fn runtime_exposes_cached_provider_snapshot_version_and_capabilities() {
     let binary = dummy_binary(temp.path(), "claude-snapshot");
     let profile = ProfileConfig {
         agents: Some(AgentsConfig {
-            enabled: Some(vec![AgentKind::Claude]),
+            enabled: Some(vec![ProviderId::new("claude")]),
             ..AgentsConfig::default()
         }),
         ..ProfileConfig::default()
     };
     let raw_runtime = DriverAgentRuntime::new(
         profile,
-        BTreeMap::from([(AgentKind::Claude, binary)]),
+        BTreeMap::from([(ProviderId::new("claude"), binary)]),
         Arc::new(DriverRegistry::new()),
     );
     let mut capabilities = larkline_kernel::domain::static_capabilities(
-        AgentKind::Claude,
+        ProviderId::new("claude"),
         larkline_i18n::Localizer::zh(),
     );
     capabilities.usage = false;
     capabilities.plan_updates = false;
     raw_runtime.register_driver(
-        AgentKind::Claude,
+        ProviderId::new("claude"),
         Arc::new(FakeAgentDriver::from_config(FakeAgentConfig {
             provider_id: ProviderId::from(ProviderId::CLAUDE),
             version: Some("7.8.9".into()),
@@ -826,7 +844,7 @@ async fn runtime_exposes_cached_provider_snapshot_version_and_capabilities() {
 
     assert!(
         runtime
-            .runtime_snapshot(AgentKind::Claude, Some(temp.path()), None)
+            .runtime_snapshot(ProviderId::new("claude"), Some(temp.path()), None)
             .await
             .version
             .is_none(),
@@ -835,7 +853,7 @@ async fn runtime_exposes_cached_provider_snapshot_version_and_capabilities() {
     assert!(
         runtime
             .capabilities(
-                AgentKind::Claude,
+                ProviderId::new("claude"),
                 Some(temp.path()),
                 larkline_i18n::Localizer::default()
             )
@@ -845,11 +863,11 @@ async fn runtime_exposes_cached_provider_snapshot_version_and_capabilities() {
     );
 
     let _driver = runtime
-        .driver(AgentKind::Claude, Some(temp.path()))
+        .driver(ProviderId::new("claude"), Some(temp.path()))
         .await
         .unwrap();
     let snapshot = runtime
-        .runtime_snapshot(AgentKind::Claude, Some(temp.path()), None)
+        .runtime_snapshot(ProviderId::new("claude"), Some(temp.path()), None)
         .await;
     assert_eq!(snapshot.version.as_deref(), Some("7.8.9"));
     assert_eq!(
@@ -858,7 +876,7 @@ async fn runtime_exposes_cached_provider_snapshot_version_and_capabilities() {
     );
     let capabilities = runtime
         .capabilities(
-            AgentKind::Claude,
+            ProviderId::new("claude"),
             Some(temp.path()),
             larkline_i18n::Localizer::default(),
         )

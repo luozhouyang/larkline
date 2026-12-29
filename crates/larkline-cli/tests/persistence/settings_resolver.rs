@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use larkline_contract::model::scope_settings::ScopeSettings;
 use larkline_core::settings::SettingsSources;
 use larkline_i18n::Localizer;
-use larkline_kernel::config::{AgentKind, ProfileConfig};
 use larkline_kernel::config::{AgentsConfig, Preferences, SessionDefaults};
+use larkline_kernel::config::{ProfileConfig, ProviderId};
 use larkline_kernel::domain::capabilities::static_capabilities;
 use larkline_persistence::{
     ProjectStore, ScopeSettingsStore, SessionStore, WorkspaceStore, migrate_legacy_state,
@@ -67,13 +67,13 @@ fn base_profile() -> ProfileConfig {
 }
 
 fn profile_with_defaults(
-    agent: AgentKind,
+    agent: ProviderId,
     project: Option<&str>,
     model: Option<&str>,
     effort: Option<&str>,
 ) -> ProfileConfig {
     ProfileConfig {
-        agent_kind: AgentKind::Claude,
+        agent_kind: ProviderId::new("claude"),
         defaults: Some(SessionDefaults {
             agent: Some(agent),
             project: project.map(str::to_string),
@@ -87,7 +87,8 @@ fn profile_with_defaults(
 #[test]
 fn scope_override_wins_over_profile_defaults_and_legacy_workspace() {
     let mut stores = Stores::new();
-    let mut profile = profile_with_defaults(AgentKind::Codex, None, Some("gpt-5"), Some("low"));
+    let mut profile =
+        profile_with_defaults(ProviderId::new("codex"), None, Some("gpt-5"), Some("low"));
     // Legacy fallback should lose to both scope overrides and defaults.
     profile.preferences = Some(Preferences {
         model: Some("gpt-5-codex".into()),
@@ -109,7 +110,7 @@ fn scope_override_wins_over_profile_defaults_and_legacy_workspace() {
             ScopeSettings {
                 project_name: Some("app".into()),
                 cwd: Some(scope_cwd.clone()),
-                agent_id: Some(AgentKind::Claude),
+                agent_id: Some(ProviderId::new("claude")),
                 model: Some("claude-sonnet-5".into()),
                 effort: Some("max".into()),
                 ..Default::default()
@@ -121,9 +122,12 @@ fn scope_override_wins_over_profile_defaults_and_legacy_workspace() {
     let settings = stores.sources(&profile, &default_ws).resolve(
         "oc_1",
         false,
-        Some(&static_capabilities(AgentKind::Claude, Localizer::zh())),
+        Some(&static_capabilities(
+            ProviderId::new("claude"),
+            Localizer::zh(),
+        )),
     );
-    assert_eq!(settings.agent, AgentKind::Claude);
+    assert_eq!(settings.agent, ProviderId::new("claude"));
     assert_eq!(settings.model.as_deref(), Some("claude-sonnet-5"));
     assert_eq!(settings.effort.as_deref(), Some("max"));
     assert_eq!(settings.cwd, PathBuf::from(&scope_cwd));
@@ -139,9 +143,13 @@ fn profile_defaults_apply_and_legacy_agent_model_fill_gaps() {
     stores.workspaces.set("oc_legacy", &legacy_ws).unwrap();
 
     // New defaults take precedence over legacy preferences.model.
-    let mut profile =
-        profile_with_defaults(AgentKind::Codex, None, Some("gpt-5-codex"), Some("high"));
-    profile.agent_kind = AgentKind::Claude;
+    let mut profile = profile_with_defaults(
+        ProviderId::new("codex"),
+        None,
+        Some("gpt-5-codex"),
+        Some("high"),
+    );
+    profile.agent_kind = ProviderId::new("claude");
     profile.preferences = Some(Preferences {
         model: Some("gpt-5".into()),
         ..Default::default()
@@ -150,16 +158,19 @@ fn profile_defaults_apply_and_legacy_agent_model_fill_gaps() {
     let settings = stores.sources(&profile, &default_ws).resolve(
         "oc_legacy",
         false,
-        Some(&static_capabilities(AgentKind::Codex, Localizer::zh())),
+        Some(&static_capabilities(
+            ProviderId::new("codex"),
+            Localizer::zh(),
+        )),
     );
-    assert_eq!(settings.agent, AgentKind::Codex);
+    assert_eq!(settings.agent, ProviderId::new("codex"));
     assert_eq!(settings.model.as_deref(), Some("gpt-5-codex"));
     assert_eq!(settings.effort.as_deref(), Some("high"));
     assert_eq!(settings.cwd, PathBuf::from(&legacy_ws));
 
     // Legacy profile with no defaults: agent_kind and preferences.model.
     let legacy = ProfileConfig {
-        agent_kind: AgentKind::Codex,
+        agent_kind: ProviderId::new("codex"),
         preferences: Some(Preferences {
             model: Some("gpt-5".into()),
             ..Default::default()
@@ -169,9 +180,12 @@ fn profile_defaults_apply_and_legacy_agent_model_fill_gaps() {
     let settings = stores.sources(&legacy, &default_ws).resolve(
         "oc_legacy",
         false,
-        Some(&static_capabilities(AgentKind::Codex, Localizer::zh())),
+        Some(&static_capabilities(
+            ProviderId::new("codex"),
+            Localizer::zh(),
+        )),
     );
-    assert_eq!(settings.agent, AgentKind::Codex);
+    assert_eq!(settings.agent, ProviderId::new("codex"));
     assert_eq!(settings.model.as_deref(), Some("gpt-5"));
     assert_eq!(settings.effort, None);
     assert_eq!(settings.cwd, PathBuf::from(&legacy_ws));
@@ -180,9 +194,9 @@ fn profile_defaults_apply_and_legacy_agent_model_fill_gaps() {
 #[test]
 fn disabled_scope_agent_falls_back_to_profile_default_with_notice() {
     let mut stores = Stores::new();
-    let mut profile = profile_with_defaults(AgentKind::Claude, None, None, None);
+    let mut profile = profile_with_defaults(ProviderId::new("claude"), None, None, None);
     profile.agents = Some(AgentsConfig {
-        enabled: Some(vec![AgentKind::Claude]),
+        enabled: Some(vec![ProviderId::new("claude")]),
         binaries: None,
         ..Default::default()
     });
@@ -191,7 +205,7 @@ fn disabled_scope_agent_falls_back_to_profile_default_with_notice() {
         .set(
             "oc_1",
             ScopeSettings {
-                agent_id: Some(AgentKind::Codex),
+                agent_id: Some(ProviderId::new("codex")),
                 ..Default::default()
             },
         )
@@ -200,9 +214,12 @@ fn disabled_scope_agent_falls_back_to_profile_default_with_notice() {
     let settings = stores.sources(&profile, &default_ws).resolve(
         "oc_1",
         false,
-        Some(&static_capabilities(AgentKind::Claude, Localizer::zh())),
+        Some(&static_capabilities(
+            ProviderId::new("claude"),
+            Localizer::zh(),
+        )),
     );
-    assert_eq!(settings.agent, AgentKind::Claude);
+    assert_eq!(settings.agent, ProviderId::new("claude"));
     assert!(
         settings
             .notices
@@ -276,7 +293,7 @@ fn default_project_is_used_and_bad_cwd_falls_back_with_notice() {
         .projects
         .upsert("app", &project_path, &project_real, 1)
         .unwrap();
-    let mut profile = profile_with_defaults(AgentKind::Claude, Some("app"), None, None);
+    let mut profile = profile_with_defaults(ProviderId::new("claude"), Some("app"), None, None);
     profile.extra.insert(
         "workspaces".into(),
         serde_json::json!({ "default": profile_ws }),
@@ -395,7 +412,7 @@ fn headless_ignores_interactive_scope_and_uses_robot_defaults() {
             ScopeSettings {
                 project_name: Some("interactive".into()),
                 cwd: Some(interactive_cwd),
-                agent_id: Some(AgentKind::Claude),
+                agent_id: Some(ProviderId::new("claude")),
                 model: Some("claude-sonnet-5".into()),
                 effort: Some("max".into()),
                 ..Default::default()
@@ -413,7 +430,8 @@ fn headless_ignores_interactive_scope_and_uses_robot_defaults() {
         )
         .unwrap();
 
-    let mut profile = profile_with_defaults(AgentKind::Codex, None, Some("gpt-5"), Some("high"));
+    let mut profile =
+        profile_with_defaults(ProviderId::new("codex"), None, Some("gpt-5"), Some("high"));
     profile.preferences = Some(Preferences {
         model: Some("gpt-5-codex".into()),
         ..Default::default()
@@ -424,10 +442,13 @@ fn headless_ignores_interactive_scope_and_uses_robot_defaults() {
     let settings = sources.resolve(
         "comment:abc",
         true,
-        Some(&static_capabilities(AgentKind::Codex, Localizer::zh())),
+        Some(&static_capabilities(
+            ProviderId::new("codex"),
+            Localizer::zh(),
+        )),
     );
     assert!(settings.headless);
-    assert_eq!(settings.agent, AgentKind::Codex);
+    assert_eq!(settings.agent, ProviderId::new("codex"));
     assert_eq!(settings.model.as_deref(), Some("gpt-5"));
     assert_eq!(settings.effort.as_deref(), Some("high"));
     assert_eq!(settings.cwd, PathBuf::from(&doc_workspace));
@@ -437,7 +458,7 @@ fn headless_ignores_interactive_scope_and_uses_robot_defaults() {
     // Headless scope with no legacy workspace uses the profile default
     // project/workspace, still ignoring any interactive scope setting.
     let settings = sources.resolve("meeting:m1", true, None);
-    assert_eq!(settings.agent, AgentKind::Codex);
+    assert_eq!(settings.agent, ProviderId::new("codex"));
     assert_eq!(settings.cwd, default_ws);
     assert_eq!(settings.project_name, None);
 }
@@ -450,7 +471,7 @@ fn invalid_model_and_effort_fall_back_with_notices() {
         .set(
             "oc_1",
             ScopeSettings {
-                agent_id: Some(AgentKind::Claude),
+                agent_id: Some(ProviderId::new("claude")),
                 model: Some("gone-model".into()),
                 effort: Some("gone-effort".into()),
                 ..Default::default()
@@ -465,7 +486,7 @@ fn invalid_model_and_effort_fall_back_with_notices() {
     // Without explicit capabilities Claude/Codex still validate against
     // their static tables.
     let settings = sources.resolve("oc_1", false, None);
-    assert_eq!(settings.agent, AgentKind::Claude);
+    assert_eq!(settings.agent, ProviderId::new("claude"));
     assert_eq!(settings.model, None);
     assert_eq!(settings.effort, None);
     assert_eq!(settings.notices.len(), 2, "{:?}", settings.notices);
@@ -484,7 +505,7 @@ fn invalid_model_and_effort_fall_back_with_notices() {
 
     // Invalid scope value falls back to a valid profile default.
     let profile = profile_with_defaults(
-        AgentKind::Claude,
+        ProviderId::new("claude"),
         None,
         Some("claude-sonnet-5"),
         Some("high"),
@@ -492,7 +513,10 @@ fn invalid_model_and_effort_fall_back_with_notices() {
     let settings = stores.sources(&profile, &default_ws).resolve(
         "oc_1",
         false,
-        Some(&static_capabilities(AgentKind::Claude, Localizer::zh())),
+        Some(&static_capabilities(
+            ProviderId::new("claude"),
+            Localizer::zh(),
+        )),
     );
     assert_eq!(settings.model.as_deref(), Some("claude-sonnet-5"));
     assert_eq!(settings.effort.as_deref(), Some("high"));
@@ -512,7 +536,7 @@ fn explicit_default_bypasses_profile_default_and_opencode_values_pass_through() 
         .set(
             "oc_default",
             ScopeSettings {
-                agent_id: Some(AgentKind::Claude),
+                agent_id: Some(ProviderId::new("claude")),
                 model: Some("DEFAULT".into()),
                 effort: Some(" default ".into()),
                 ..Default::default()
@@ -520,7 +544,7 @@ fn explicit_default_bypasses_profile_default_and_opencode_values_pass_through() 
         )
         .unwrap();
     let profile = profile_with_defaults(
-        AgentKind::Claude,
+        ProviderId::new("claude"),
         None,
         Some("claude-sonnet-5"),
         Some("high"),
@@ -541,7 +565,7 @@ fn explicit_default_bypasses_profile_default_and_opencode_values_pass_through() 
         .set(
             "oc_opencode",
             ScopeSettings {
-                agent_id: Some(AgentKind::Opencode),
+                agent_id: Some(ProviderId::new("opencode")),
                 model: Some("anthropic/claude-sonnet-5".into()),
                 effort: Some("high".into()),
                 ..Default::default()
@@ -551,7 +575,7 @@ fn explicit_default_bypasses_profile_default_and_opencode_values_pass_through() 
     let settings = stores
         .sources(&profile, &default_ws)
         .resolve("oc_opencode", false, None);
-    assert_eq!(settings.agent, AgentKind::Opencode);
+    assert_eq!(settings.agent, ProviderId::new("opencode"));
     assert_eq!(settings.model.as_deref(), Some("anthropic/claude-sonnet-5"));
     assert_eq!(settings.effort.as_deref(), Some("high"));
     assert!(settings.notices.is_empty(), "{:?}", settings.notices);
@@ -573,7 +597,7 @@ fn migrate_legacy_state_migrates_and_is_idempotent() {
             "oc_2",
             ScopeSettings {
                 cwd: Some("/new/chat2".into()),
-                agent_id: Some(AgentKind::Codex),
+                agent_id: Some(ProviderId::new("codex")),
                 model: Some("gpt-5".into()),
                 ..Default::default()
             },
@@ -585,10 +609,10 @@ fn migrate_legacy_state_migrates_and_is_idempotent() {
         .unwrap();
     stores
         .sessions
-        .set_agent("oc_3", AgentKind::Codex, "sess-3", "/work")
+        .set_agent("oc_3", ProviderId::new("codex"), "sess-3", "/work")
         .unwrap();
 
-    let profile = profile_with_defaults(AgentKind::Opencode, None, None, None);
+    let profile = profile_with_defaults(ProviderId::new("opencode"), None, None, None);
     let report = migrate_legacy_state(
         &profile,
         &stores.workspaces,
@@ -613,16 +637,16 @@ fn migrate_legacy_state_migrates_and_is_idempotent() {
     assert_eq!(oc_1.cwd.as_deref(), Some("/legacy/chat1"));
     let oc_2 = stores.scopes.get("oc_2").expect("existing scope");
     assert_eq!(oc_2.cwd.as_deref(), Some("/new/chat2"));
-    assert_eq!(oc_2.agent_id, Some(AgentKind::Codex));
+    assert_eq!(oc_2.agent_id, Some(ProviderId::new("codex")));
     assert_eq!(oc_2.model.as_deref(), Some("gpt-5"));
 
     assert_eq!(
         stores.sessions.raw("oc_1").unwrap().agent_id,
-        Some(AgentKind::Opencode)
+        Some(ProviderId::new("opencode"))
     );
     assert_eq!(
         stores.sessions.raw("oc_3").unwrap().agent_id,
-        Some(AgentKind::Codex)
+        Some(ProviderId::new("codex"))
     );
 
     // Simulate the caller's save after a changed report.
@@ -650,7 +674,7 @@ fn migrate_legacy_state_migrates_and_is_idempotent() {
     let reloaded_sessions = SessionStore::load(stores.sessions.path()).unwrap();
     assert_eq!(
         reloaded_sessions.raw("oc_1").unwrap().agent_id,
-        Some(AgentKind::Opencode)
+        Some(ProviderId::new("opencode"))
     );
 }
 
@@ -720,7 +744,7 @@ fn migration_preserves_existing_scope_fields_when_filling_missing_cwd() {
         .set(
             "oc_1",
             ScopeSettings {
-                agent_id: Some(AgentKind::Claude),
+                agent_id: Some(ProviderId::new("claude")),
                 model: Some("claude-sonnet-5".into()),
                 effort: Some("high".into()),
                 created_by: Some("ou_admin".into()),
@@ -740,7 +764,7 @@ fn migration_preserves_existing_scope_fields_when_filling_missing_cwd() {
     assert_eq!(report.scopes_updated, vec!["oc_1"]);
     let settings = stores.scopes.get("oc_1").unwrap();
     assert_eq!(settings.cwd.as_deref(), Some("/legacy/chat1"));
-    assert_eq!(settings.agent_id, Some(AgentKind::Claude));
+    assert_eq!(settings.agent_id, Some(ProviderId::new("claude")));
     assert_eq!(settings.model.as_deref(), Some("claude-sonnet-5"));
     assert_eq!(settings.effort.as_deref(), Some("high"));
     assert_eq!(settings.created_by.as_deref(), Some("ou_admin"));

@@ -44,18 +44,77 @@ pub(super) async fn handle_agent(
         AgentCommand::Show => handle_agent_show(bridge, &scope, locale).await,
         AgentCommand::Use(raw) => handle_agent_use(bridge, &scope, &raw, locale).await,
         AgentCommand::Capabilities => handle_agent_capabilities(bridge, &scope, locale).await,
-        AgentCommand::Usage => CommandOutcome::reply(locale.t(AGENT_USAGE_KEY, &[])),
+        AgentCommand::Usage => {
+            let profile = bridge.live_profile();
+            CommandOutcome::reply(agent_usage_text(&profile, locale))
+        }
+    }
+}
+
+/// Display name for a provider using the active profile's catalog (custom
+/// providers fall back to their configured `displayName`).
+pub fn provider_display_name(profile: &ProfileConfig, kind: ProviderId) -> String {
+    larkline_kernel::provider_catalog::ProviderCatalog::effective(profile)
+        .get(&kind)
+        .map(|definition| definition.display_name.clone())
+        .unwrap_or_else(|| kind.display_name())
+}
+
+/// Comma-separated provider ids available in `profile` (or built-in ids when
+/// nothing is enabled).
+pub fn available_providers_text(profile: &ProfileConfig) -> String {
+    let enabled = profile.enabled_agents();
+    let ids = if enabled.is_empty() {
+        larkline_kernel::provider_catalog::builtin_ids()
+    } else {
+        enabled
+    };
+    ids.iter()
+        .map(|id| id.as_str().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Localized `/agent` usage text listing `profile`'s usable providers.
+pub fn agent_usage_text(profile: &ProfileConfig, locale: Localizer) -> String {
+    let available = available_providers_text(profile);
+    locale.t(AGENT_USAGE_KEY, &[("available", available.as_str())])
+}
+
+fn capability_source_label(
+    bridge: &Arc<CoreRuntime>,
+    profile: &ProfileConfig,
+    provider: ProviderId,
+) -> &'static str {
+    if bridge
+        .agent_registry()
+        .has_negotiated_capabilities(provider)
+    {
+        return "negotiated";
+    }
+    let negotiated_baseline =
+        larkline_kernel::provider_catalog::ProviderCatalog::effective(profile)
+            .get(&provider)
+            .is_some_and(|definition| definition.capability_baseline.negotiated);
+    if negotiated_baseline {
+        "baseline"
+    } else {
+        "static"
     }
 }
 
 fn provider_line(
     locale: Localizer,
-    kind: AgentKind,
+    kind: ProviderId,
     profile: &ProfileConfig,
-    default: AgentKind,
+    default: ProviderId,
 ) -> String {
     let transport = agent_transport(profile, kind);
-    let source = if agent_transport_is_configured(profile, kind) {
+    let catalog = larkline_kernel::provider_catalog::ProviderCatalog::effective(profile);
+    let origin = catalog.get(&kind).map(|definition| definition.origin);
+    let source = if origin == Some(larkline_kernel::provider_catalog::ProviderOrigin::Custom) {
+        locale.t("commands.agent.source_custom", &[])
+    } else if agent_transport_is_configured(profile, kind) {
         locale.t("commands.agent.source_configured", &[])
     } else {
         locale.t("commands.agent.source_default", &[])
@@ -68,8 +127,8 @@ fn provider_line(
     larkline_i18n::tr!(
         locale,
         "commands.agent.provider_line",
-        binary = kind.binary_name(),
-        name = kind.display_name(),
+        id = kind.as_str(),
+        name = provider_display_name(profile, kind),
         marker = marker,
         transport = transport.as_str(),
         source = source
@@ -117,8 +176,8 @@ async fn handle_agent_list(bridge: &Arc<CoreRuntime>, locale: Localizer) -> Comm
     lines.push(larkline_i18n::tr!(
         locale,
         "commands.agent.list_default_provider",
-        name = default.display_name(),
-        binary = default.binary_name()
+        name = provider_display_name(&profile, default),
+        id = default.as_str()
     ));
     CommandOutcome::reply(lines.join("\n"))
 }
@@ -136,6 +195,7 @@ async fn handle_agent_show(
         .capabilities(effective.agent, Some(effective.cwd.as_path()), locale)
         .await;
     let transport = agent_transport(&profile, effective.agent);
+    let capability_source = capability_source_label(bridge, &profile, effective.agent);
     let transport_source = if agent_transport_is_configured(&profile, effective.agent) {
         "configured"
     } else {
@@ -156,7 +216,7 @@ async fn handle_agent_show(
     let enabled = profile
         .enabled_agents()
         .iter()
-        .map(|kind| kind.binary_name())
+        .map(|kind| kind.as_str())
         .collect::<Vec<_>>()
         .join(", ");
     let binary = availability
@@ -177,15 +237,16 @@ async fn handle_agent_show(
         locale.t("commands.agent.show_header", &[]),
         format!(
             "provider: {} (`{}`)",
-            effective.agent.display_name(),
-            effective.agent.binary_name()
+            provider_display_name(&profile, effective.agent),
+            effective.agent
         ),
         format!(
             "default: {} (`{}`)",
-            profile.default_agent().display_name(),
-            profile.default_agent().binary_name()
+            provider_display_name(&profile, profile.default_agent()),
+            profile.default_agent()
         ),
         format!("transport: {} ({transport_source})", transport.as_str()),
+        format!("capabilities source: {capability_source}"),
         format!("enabled: {enabled}"),
         format!("available: {available_text}"),
         format!("binary: {binary}"),
@@ -226,14 +287,16 @@ async fn handle_agent_capabilities(
         .capabilities(effective.agent, Some(effective.cwd.as_path()), locale)
         .await;
     let transport = agent_transport(&profile, effective.agent);
+    let capability_source = capability_source_label(bridge, &profile, effective.agent);
     let mut lines = vec![
         larkline_i18n::tr!(
             locale,
             "commands.agent.capabilities_header",
-            name = effective.agent.display_name(),
-            binary = effective.agent.binary_name()
+            name = provider_display_name(&profile, effective.agent),
+            binary = effective.agent
         ),
         format!("transport: {}", transport.as_str()),
+        format!("capabilities source: {capability_source}"),
         format!(
             "available: {}",
             if capabilities.available { "yes" } else { "no" }
@@ -258,22 +321,24 @@ async fn handle_agent_use(
     locale: Localizer,
 ) -> CommandOutcome {
     let raw = raw.trim();
-    let Some(kind) = parse_provider_id(raw) else {
-        let usage = locale.t(AGENT_USAGE_KEY, &[]);
+    let profile = bridge.live_profile();
+    let Some(kind) = resolve_provider_for_profile(&profile, raw) else {
+        let usage = agent_usage_text(&profile, locale);
+        let available = available_providers_text(&profile);
         return CommandOutcome::reply(larkline_i18n::tr!(
             locale,
             "commands.agent.unknown_provider",
             raw = raw,
+            available = available,
             usage = usage
         ));
     };
-    let profile = bridge.live_profile();
     if !profile.enabled_agents().contains(&kind) {
         return CommandOutcome::reply(larkline_i18n::tr!(
             locale,
             "commands.agent.not_enabled_in_profile",
-            name = kind.display_name(),
-            binary = kind.binary_name()
+            name = provider_display_name(&profile, kind),
+            binary = kind
         ));
     }
     let registry = bridge.agent_registry();
@@ -281,8 +346,8 @@ async fn handle_agent_use(
         return CommandOutcome::reply(larkline_i18n::tr!(
             locale,
             "commands.agent.not_enabled",
-            name = kind.display_name(),
-            binary = kind.binary_name()
+            name = provider_display_name(&profile, kind),
+            binary = kind
         ));
     }
     let availability = registry.availability(kind).await;
@@ -294,7 +359,7 @@ async fn handle_agent_use(
         return CommandOutcome::reply(larkline_i18n::tr!(
             locale,
             "commands.agent.currently_unavailable",
-            name = kind.display_name(),
+            name = provider_display_name(&profile, kind),
             reason = reason
         ));
     }
@@ -311,7 +376,7 @@ async fn handle_agent_use(
         return CommandOutcome::reply(larkline_i18n::tr!(
             locale,
             "commands.agent.currently_unavailable",
-            name = kind.display_name(),
+            name = provider_display_name(&profile, kind),
             reason = reason
         ));
     }
@@ -337,7 +402,7 @@ async fn handle_agent_use(
             locale,
             "commands.agent.default_model_unavailable",
             model = default_model,
-            name = kind.display_name()
+            name = provider_display_name(&profile, kind)
         ));
     }
     if stored.effort.is_none()
@@ -348,7 +413,7 @@ async fn handle_agent_use(
             locale,
             "commands.agent.default_effort_unavailable",
             effort = default_effort,
-            name = kind.display_name()
+            name = provider_display_name(&profile, kind)
         ));
     }
     if let Err(err) = update_scope_settings(bridge, scope, |settings| {
@@ -379,7 +444,7 @@ async fn handle_agent_use(
         locale,
         "commands.agent.switched",
         name = kind.display_name(),
-        binary = kind.binary_name(),
+        binary = kind,
         transport = transport.as_str()
     );
     if interrupted {
@@ -511,39 +576,46 @@ pub fn parse_agent(args: &str) -> AgentCommand {
     }
 }
 
-/// Parse a stable provider id/alias accepted by `/agent`, `/session agent`
+/// Parse a built-in provider id/alias accepted by `/agent`, `/session agent`
 /// and `/new --agent`.
-pub fn parse_provider_id(raw: &str) -> Option<AgentKind> {
-    let normalized = raw.trim().to_ascii_lowercase();
-    if matches!(
-        normalized.as_str(),
-        "claude-code" | "claude code" | "claude_code"
-    ) {
-        return Some(AgentKind::Claude);
-    }
-    AgentKind::from_provider_id(&normalized)
+pub fn parse_provider_id(raw: &str) -> Option<ProviderId> {
+    ProviderId::parse_canonical(raw)
+        .filter(|id| larkline_kernel::provider_catalog::ProviderCatalog::builtin().contains_key(id))
+}
+
+/// Resolve a provider id/alias against the active profile, accepting custom
+/// ACP providers defined under `agents.providers`.
+pub fn resolve_provider_for_profile(profile: &ProfileConfig, raw: &str) -> Option<ProviderId> {
+    let id = ProviderId::parse_canonical(raw)?;
+    larkline_kernel::provider_catalog::ProviderCatalog::effective(profile)
+        .get(&id)
+        .map(|_| id)
 }
 
 /// Parse an agent id/name accepted by `/session agent`.
-pub fn parse_session_agent(raw: &str) -> Option<AgentKind> {
+pub fn parse_session_agent(raw: &str) -> Option<ProviderId> {
     parse_provider_id(raw)
 }
 
 /// Effective transport for `kind`: explicit `agents.providers.<id>.transport`
 /// when present and valid, otherwise the provider default (Pi defaults to ACP,
 /// OMP and the legacy Claude/Codex providers stay native).
-pub fn agent_transport(profile: &ProfileConfig, kind: AgentKind) -> AgentTransport {
+pub fn agent_transport(profile: &ProfileConfig, kind: ProviderId) -> AgentTransport {
+    let catalog = larkline_kernel::provider_catalog::ProviderCatalog::effective(profile);
+    let Some(definition) = catalog.get(&kind) else {
+        return kind.default_transport();
+    };
     profile
         .agents
         .as_ref()
         .and_then(|agents| agents.providers.as_ref())
         .and_then(|providers| providers.get(&kind))
         .and_then(|provider| provider.transport())
-        .unwrap_or_else(|| kind.default_transport())
+        .unwrap_or(definition.transport)
 }
 
 /// Whether the transport came from an explicit `agents.providers` entry.
-pub fn agent_transport_is_configured(profile: &ProfileConfig, kind: AgentKind) -> bool {
+pub fn agent_transport_is_configured(profile: &ProfileConfig, kind: ProviderId) -> bool {
     profile
         .agents
         .as_ref()
@@ -553,12 +625,6 @@ pub fn agent_transport_is_configured(profile: &ProfileConfig, kind: AgentKind) -
         .is_some()
 }
 
-pub fn agent_kind_label(kind: AgentKind) -> &'static str {
-    match kind {
-        AgentKind::Claude => "claude",
-        AgentKind::Codex => "codex",
-        AgentKind::Opencode => "opencode",
-        AgentKind::Pi => "pi",
-        AgentKind::Omp => "omp",
-    }
+pub fn agent_kind_label(kind: ProviderId) -> String {
+    kind.as_str().to_string()
 }

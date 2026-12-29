@@ -19,11 +19,11 @@ pub use agent_event::{
     ToolResult, UsageInfo,
 };
 pub use capabilities::{
-    AgentAvailability, AgentCapabilities, AgentOption, AgentSelectionValidation, CapabilitySupport,
-    FallbackSelection, SelectionError, ValidatedSelection, claude_efforts, claude_models,
-    codex_efforts, codex_models, default_option, format_options, normalize_selection_value,
-    resolve_selection_with_fallback, static_capabilities, static_efforts, static_models,
-    validate_selection,
+    AgentAvailability, AgentCapabilities, AgentOption, AgentSelectionValidation,
+    CapabilityOverrides, CapabilitySupport, FallbackSelection, SelectionError, ValidatedSelection,
+    claude_efforts, claude_models, codex_efforts, codex_models, default_option, efforts_for_table,
+    format_options, models_for_table, normalize_selection_value, resolve_selection_with_fallback,
+    static_capabilities, static_efforts, static_models, validate_selection,
 };
 pub use card::{CardValidationError, RenderedCard};
 pub use elicitation::{

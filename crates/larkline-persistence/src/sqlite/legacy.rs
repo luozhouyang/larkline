@@ -22,9 +22,9 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 use larkline_contract::model::settings::profile_default_workspace;
-use larkline_kernel::config::{AgentKind, ProfileConfig};
+use larkline_kernel::config::{ProfileConfig, ProviderId};
 use larkline_kernel::domain::ids::{
-    AgentSessionRecordId, ConversationScopeId, ProfileId, ProviderId, SessionId, WorkspaceId,
+    AgentSessionRecordId, ConversationScopeId, ProfileId, SessionId, WorkspaceId,
 };
 use larkline_kernel::domain::{
     AgentSession, AgentSessionStatus, Conversation, Resumability, Session, SessionStatus, Workspace,
@@ -85,7 +85,11 @@ pub struct LegacyImportReport {
 }
 
 /// Build the migration plan from legacy files without writing anything.
-pub fn plan_legacy_import(root_dir: impl AsRef<Path>, profile: &str) -> Result<LegacyImportPlan> {
+pub fn plan_legacy_import(
+    root_dir: impl AsRef<Path>,
+    profile: &str,
+    fallback_default_agent: ProviderId,
+) -> Result<LegacyImportPlan> {
     let paths = AppPaths::resolve(root_dir.as_ref().to_path_buf(), profile)?;
     let profile = paths.profile.clone();
     let now = Utc::now();
@@ -108,7 +112,7 @@ pub fn plan_legacy_import(root_dir: impl AsRef<Path>, profile: &str) -> Result<L
     let default_agent = profile_config
         .as_ref()
         .map(ProfileConfig::default_agent)
-        .unwrap_or(AgentKind::Claude);
+        .unwrap_or(fallback_default_agent);
 
     if let Some(config) = &profile_config {
         let mut value = serde_json::to_value(config)
@@ -228,14 +232,14 @@ pub fn plan_legacy_import(root_dir: impl AsRef<Path>, profile: &str) -> Result<L
         });
 
         let agent = entry.agent_id.unwrap_or(default_agent);
-        let provider_id = ProviderId::from_agent_kind(agent);
+        let provider_id = agent;
         let updated_at = timestamp_from_ms(entry.updated_at, now);
         let session_id = SessionId::new(format!("legacy-session:{profile}:{scope}"));
         plan.sessions.push(Session {
             id: session_id.clone(),
             conversation_id,
             workspace_id,
-            active_provider: provider_id.clone(),
+            active_provider: provider_id,
             status: SessionStatus::Idle,
             created_at: updated_at,
             updated_at,
@@ -357,8 +361,9 @@ pub fn import_legacy_state(
     root_dir: impl AsRef<Path>,
     profile: &str,
     dry_run: bool,
+    fallback_default_agent: ProviderId,
 ) -> Result<LegacyImportReport> {
-    let plan = plan_legacy_import(root_dir.as_ref(), profile)?;
+    let plan = plan_legacy_import(root_dir.as_ref(), profile, fallback_default_agent)?;
     let validation = validate_legacy_import(&plan);
     let mut report = LegacyImportReport {
         dry_run,

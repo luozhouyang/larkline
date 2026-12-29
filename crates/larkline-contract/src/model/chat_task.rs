@@ -2,8 +2,7 @@
 
 use std::path::PathBuf;
 
-use larkline_kernel::config::AgentKind;
-use larkline_kernel::domain::ids::ProviderId;
+use larkline_kernel::config::ProviderId;
 use serde::{Deserialize, Serialize};
 
 use crate::ports::task::{AgentTaskState, AgentTaskStatus, TaskId};
@@ -16,7 +15,7 @@ pub struct ChatTaskGroup {
     pub chat_id: String,
     pub source_message_id: Option<String>,
     pub goal: String,
-    pub agent: AgentKind,
+    pub agent: ProviderId,
     pub provider_id: ProviderId,
     pub cwd: PathBuf,
     pub worktree: bool,

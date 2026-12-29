@@ -283,7 +283,7 @@ impl CoreRuntime {
     /// Run one explicit, bounded, durable-free echo turn for `/doctor echo`.
     pub async fn probe_agent_echo(
         &self,
-        kind: AgentKind,
+        kind: ProviderId,
         cwd: &std::path::Path,
         profile: &ProfileConfig,
     ) -> Result<String, larkline_kernel::domain::AgentError> {

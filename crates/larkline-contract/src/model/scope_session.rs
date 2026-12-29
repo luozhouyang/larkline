@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use larkline_kernel::config::AgentKind;
+use larkline_kernel::config::ProviderId;
 use serde::{Deserialize, Serialize};
 
 /// Stored native session binding for one provider, independent from the
@@ -23,14 +23,14 @@ pub struct SessionEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_id: Option<AgentKind>,
+    pub agent_id: Option<ProviderId>,
     pub updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_minutes: Option<u64>,
     /// Per-provider native session bindings. Provider switching must not
     /// overwrite another provider's native session id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub agent_sessions: BTreeMap<AgentKind, AgentSessionSlot>,
+    pub agent_sessions: BTreeMap<ProviderId, AgentSessionSlot>,
 }
 
 impl SessionEntry {
@@ -47,7 +47,7 @@ impl SessionEntry {
 
     pub fn record_agent_session(
         &mut self,
-        agent: AgentKind,
+        agent: ProviderId,
         session_id: impl Into<String>,
         cwd: impl Into<String>,
         updated_at: u64,
@@ -62,7 +62,7 @@ impl SessionEntry {
         );
     }
 
-    pub fn resume_for_agent(&self, agent: AgentKind, cwd: &str) -> Option<&str> {
+    pub fn resume_for_agent(&self, agent: ProviderId, cwd: &str) -> Option<&str> {
         if let Some(slot) = self.agent_sessions.get(&agent)
             && slot.cwd == cwd
         {
@@ -81,7 +81,7 @@ pub struct ScopeSession {
     pub session_id: Option<String>,
     pub cwd: Option<String>,
     pub project_name: Option<String>,
-    pub agent: Option<AgentKind>,
+    pub agent: Option<ProviderId>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub idle_timeout_minutes: Option<u64>,

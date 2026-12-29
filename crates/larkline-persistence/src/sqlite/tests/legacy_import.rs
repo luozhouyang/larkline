@@ -73,7 +73,12 @@ async fn legacy_import_dry_run_validates_then_imports_without_touching_files() {
     let before_config = fs::read(&config_path).unwrap();
 
     // Plan and validation work independently of the database.
-    let plan = plan_legacy_import(root, "bot").unwrap();
+    let plan = plan_legacy_import(
+        root,
+        "bot",
+        larkline_kernel::config::ProviderId::new("claude"),
+    )
+    .unwrap();
     assert_eq!(plan.profile_id, "bot");
     assert_eq!(plan.sessions.len(), 1);
     assert_eq!(plan.conversations.len(), 1);
@@ -86,7 +91,14 @@ async fn legacy_import_dry_run_validates_then_imports_without_touching_files() {
 
     // Dry run leaves the SQLite database untouched.
     let store = SqliteStore::open_in_memory().unwrap();
-    let dry = import_legacy_state(&store, root, "bot", true).unwrap();
+    let dry = import_legacy_state(
+        &store,
+        root,
+        "bot",
+        true,
+        larkline_kernel::config::ProviderId::new("claude"),
+    )
+    .unwrap();
     assert!(dry.dry_run);
     assert_eq!(dry.profiles_planned, 1);
     assert_eq!(dry.profiles_imported, 0);
@@ -107,7 +119,14 @@ async fn legacy_import_dry_run_validates_then_imports_without_touching_files() {
     );
 
     // Real import writes normalized rows transactionally.
-    let report = import_legacy_state(&store, root, "bot", false).unwrap();
+    let report = import_legacy_state(
+        &store,
+        root,
+        "bot",
+        false,
+        larkline_kernel::config::ProviderId::new("claude"),
+    )
+    .unwrap();
     assert!(!report.dry_run);
     assert_eq!(report.profiles_imported, 1);
     assert_eq!(report.sessions_imported, 1);
@@ -291,7 +310,12 @@ async fn legacy_import_skips_unresolved_paths_and_resolves_symlinks() {
     // Empty sessions file is valid legacy state.
     fs::write(profile_dir.join("sessions.json"), "{}").unwrap();
 
-    let plan = plan_legacy_import(root, "bot").unwrap();
+    let plan = plan_legacy_import(
+        root,
+        "bot",
+        larkline_kernel::config::ProviderId::new("claude"),
+    )
+    .unwrap();
     assert!(
         plan.warnings
             .iter()

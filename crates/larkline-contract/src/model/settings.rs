@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use larkline_kernel::config::{AgentKind, ProfileConfig};
+use larkline_kernel::config::{ProfileConfig, ProviderId};
 
 use crate::model::project::ProjectEntry;
 use crate::model::scope_settings::ScopeSettings;
@@ -15,7 +15,7 @@ pub struct EffectiveSessionSettings {
     /// Effective working directory.
     pub cwd: PathBuf,
     /// Effective agent kind.
-    pub agent: AgentKind,
+    pub agent: ProviderId,
     /// Selected model id; `None` follows the agent default.
     pub model: Option<String>,
     /// Selected effort id; `None` follows the agent default.

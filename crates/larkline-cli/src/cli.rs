@@ -86,8 +86,8 @@ pub struct TaskArgs {
     #[arg(long)]
     pub prompt: String,
     /// Provider override (defaults to the profile default).
-    #[arg(long, value_enum)]
-    pub agent: Option<AgentArg>,
+    #[arg(long)]
+    pub agent: Option<String>,
     /// Workspace directory (defaults to the profile default workspace).
     #[arg(long)]
     pub cwd: Option<PathBuf>,
@@ -272,8 +272,8 @@ pub struct RunArgs {
     pub cwd: Option<PathBuf>,
 
     /// One-shot default agent override (defaults to the profile's configured agent).
-    #[arg(long, value_enum)]
-    pub agent: Option<AgentArg>,
+    #[arg(long)]
+    pub agent: Option<String>,
 
     /// Validate and print what would run, without connecting.
     #[arg(long)]
@@ -312,8 +312,8 @@ pub struct OnboardArgs {
     #[arg(long)]
     pub name: Option<String>,
 
-    #[arg(long, value_enum, default_value_t = AgentArg::Claude)]
-    pub agent: AgentArg,
+    #[arg(long, default_value = "claude")]
+    pub agent: String,
 
     #[arg(long, value_enum, default_value_t = TenantArg::Feishu)]
     pub tenant: TenantArg,
@@ -327,8 +327,8 @@ pub struct OnboardArgs {
 pub struct CreateArgs {
     pub name: String,
 
-    #[arg(long, value_enum, default_value_t = AgentArg::Claude)]
-    pub agent: AgentArg,
+    #[arg(long, default_value = "claude")]
+    pub agent: String,
 
     /// Feishu/Lark app id, e.g. cli_a1b2c3d4.
     #[arg(long)]
@@ -344,27 +344,6 @@ pub struct CreateArgs {
     /// Create the profile without making it active.
     #[arg(long)]
     pub no_use: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum AgentArg {
-    Claude,
-    Codex,
-    Opencode,
-    Pi,
-    Omp,
-}
-
-impl From<AgentArg> for larkline_core::AgentKind {
-    fn from(value: AgentArg) -> Self {
-        match value {
-            AgentArg::Claude => larkline_core::AgentKind::Claude,
-            AgentArg::Codex => larkline_core::AgentKind::Codex,
-            AgentArg::Opencode => larkline_core::AgentKind::Opencode,
-            AgentArg::Pi => larkline_core::AgentKind::Pi,
-            AgentArg::Omp => larkline_core::AgentKind::Omp,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -421,27 +400,20 @@ mod tests {
     use clap::Parser;
 
     #[test]
-    fn agent_arg_maps_all_kinds() {
+    fn builtin_agent_args_resolve_aliases_and_reject_unknown() {
         assert_eq!(
-            larkline_core::AgentKind::from(AgentArg::Claude),
-            larkline_core::AgentKind::Claude
+            crate::context::resolve_builtin_provider("claude-code").unwrap(),
+            larkline_core::ProviderId::new("claude")
         );
         assert_eq!(
-            larkline_core::AgentKind::from(AgentArg::Codex),
-            larkline_core::AgentKind::Codex
+            crate::context::resolve_builtin_provider("opencode").unwrap(),
+            larkline_core::ProviderId::new("opencode")
         );
         assert_eq!(
-            larkline_core::AgentKind::from(AgentArg::Opencode),
-            larkline_core::AgentKind::Opencode
+            crate::context::resolve_builtin_provider("qwen-code").unwrap(),
+            larkline_core::ProviderId::new("qwen")
         );
-        assert_eq!(
-            larkline_core::AgentKind::from(AgentArg::Pi),
-            larkline_core::AgentKind::Pi
-        );
-        assert_eq!(
-            larkline_core::AgentKind::from(AgentArg::Omp),
-            larkline_core::AgentKind::Omp
-        );
+        assert!(crate::context::resolve_builtin_provider("unknown").is_err());
     }
 
     #[test]
@@ -460,7 +432,7 @@ mod tests {
             panic!("expected run command");
         };
         assert!(args.dry_run);
-        assert_eq!(args.agent, Some(AgentArg::Opencode));
+        assert_eq!(args.agent.as_deref(), Some("opencode"));
         assert_eq!(args.cwd.as_deref(), Some(std::path::Path::new("/tmp/work")));
     }
 
@@ -494,10 +466,10 @@ mod tests {
         let ProfileCommand::Create(args) = profile_args.command else {
             panic!("expected profile create");
         };
-        assert_eq!(args.agent, AgentArg::Opencode);
+        assert_eq!(args.agent, "opencode");
         assert_eq!(
-            larkline_core::AgentKind::from(args.agent),
-            larkline_core::AgentKind::Opencode
+            crate::context::resolve_builtin_provider(&args.agent).unwrap(),
+            larkline_core::ProviderId::new("opencode")
         );
     }
 
@@ -510,7 +482,7 @@ mod tests {
         let Commands::Onboard(args) = cli.command else {
             panic!("expected onboard command");
         };
-        assert_eq!(args.agent, AgentArg::Opencode);
+        assert_eq!(args.agent, "opencode");
     }
 
     #[test]
@@ -529,8 +501,13 @@ mod tests {
     }
 
     #[test]
-    fn unknown_agent_is_rejected() {
-        assert!(Cli::try_parse_from(["larkline", "run", "--agent", "unknown"]).is_err());
+    fn unknown_agent_is_rejected_by_resolution() {
+        let cli = Cli::try_parse_from(["larkline", "run", "--agent", "unknown"]).unwrap();
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        assert_eq!(args.agent.as_deref(), Some("unknown"));
+        assert!(crate::context::resolve_builtin_provider("unknown").is_err());
     }
 
     #[test]

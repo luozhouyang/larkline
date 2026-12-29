@@ -29,7 +29,7 @@ impl AgentDriver for StubDriver {
         _context: &DriverContext,
     ) -> Result<AgentCapabilities, AgentError> {
         Ok(larkline_kernel::domain::static_capabilities(
-            larkline_kernel::config::AgentKind::Claude,
+            larkline_kernel::config::ProviderId::new("claude"),
             larkline_i18n::Localizer::default(),
         ))
     }

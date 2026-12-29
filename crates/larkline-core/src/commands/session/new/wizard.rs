@@ -48,7 +48,7 @@ impl CoreRuntime {
         let profile = self.live_profile();
         let mut kinds = profile.enabled_agents();
         if kinds.is_empty() {
-            kinds = AgentKind::ALL.to_vec();
+            kinds = larkline_kernel::provider_catalog::default_enabled_ids();
         }
         if !kinds.contains(&wizard.selected_agent) {
             kinds.insert(0, wizard.selected_agent);
@@ -77,9 +77,10 @@ impl CoreRuntime {
                 request_id: wizard.request_id.clone(),
                 value: agent_action_value(kind).to_string(),
             };
+            let display_name = crate::commands::provider_display_name(&profile, kind);
             agent_buttons.push(self.wizard_button(
                 wizard,
-                kind.display_name(),
+                &display_name,
                 action,
                 kind == wizard.selected_agent,
                 !available,
@@ -297,6 +298,7 @@ impl CoreRuntime {
     ) -> RenderedCard {
         let cwd_text = created.cwd.to_string_lossy().to_string();
         let follow_default = locale.t("commands.session.follow_default", &[]);
+        let created_agent = created.agent.display_name();
         let chat_id = if created.chat_id.trim().is_empty() {
             locale.t("commands.session.new.unknown", &[])
         } else {
@@ -308,7 +310,7 @@ impl CoreRuntime {
             chat_id: &chat_id,
             project: &created.project_label,
             cwd: &cwd_text,
-            agent: created.agent.display_name(),
+            agent: &created_agent,
             model: created.model.as_deref().unwrap_or(&follow_default),
             effort: created.effort.as_deref().unwrap_or(&follow_default),
         };
@@ -322,13 +324,14 @@ impl CoreRuntime {
     ) -> RenderedCard {
         let cwd_text = created.cwd.to_string_lossy().to_string();
         let follow_default = locale.t("commands.session.follow_default", &[]);
+        let created_agent = created.agent.display_name();
         let summary = NewSessionSummaryCardInput {
             locale,
             group_name: &created.group_name,
             chat_id: &created.chat_id,
             project: &created.project_label,
             cwd: &cwd_text,
-            agent: created.agent.display_name(),
+            agent: &created_agent,
             model: created.model.as_deref().unwrap_or(&follow_default),
             effort: created.effort.as_deref().unwrap_or(&follow_default),
         };
@@ -659,13 +662,11 @@ impl CoreRuntime {
         if snapshot.step != WizardStep::Step1 {
             return Some(locale.t("commands.session.new.action_invalid", &[]));
         }
-        let Some(kind) = AgentKind::ALL
-            .into_iter()
-            .find(|kind| agent_action_value(*kind) == value)
-        else {
+        let profile = self.live_profile();
+        let Some(kind) = crate::commands::resolve_provider_for_profile(&profile, value) else {
             return Some(locale.t("commands.session.new.action_invalid", &[]));
         };
-        if let Err(error) = ensure_agent_enabled(&self.live_profile(), kind, locale) {
+        if let Err(error) = ensure_agent_enabled(&profile, kind, locale) {
             self.show_step1_error(snapshot, card_context, &error, locale)
                 .await;
             return Some(error);

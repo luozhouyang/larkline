@@ -357,8 +357,8 @@
     "en": "{agent} is unavailable: {reason}"
   },
   "commands.session.agent.unknown": {
-    "zh": "未知 agent：`{raw}`。可选：claude、codex、opencode。\n{usage}",
-    "en": "Unknown agent: `{raw}`. Available: claude, codex, opencode.\n{usage}"
+    "zh": "未知 agent：`{raw}`。可选：{available}。\n{usage}",
+    "en": "Unknown agent: `{raw}`. Available: {available}.\n{usage}"
   },
   "commands.session.clear.cleared": {
     "zh": "已清空上下文，会话设置已保留。",
@@ -777,16 +777,16 @@
     "en": "Unknown"
   },
   "commands.session.new.unknown_agent": {
-    "zh": "未知的 agent `{other}`；可选：claude、codex、opencode、pi、omp。\n{usage}",
-    "en": "Unknown agent `{other}`; available: claude, codex, opencode, pi, omp.\n{usage}"
+    "zh": "未知的 agent `{other}`；可选：{available}。\n{usage}",
+    "en": "Unknown agent `{other}`; available: {available}.\n{usage}"
   },
   "commands.session.new.unknown_flag": {
     "zh": "未知参数 `{flag}`。\n{usage}",
     "en": "Unknown option `{flag}`.\n{usage}"
   },
   "commands.session.new.usage": {
-    "zh": "用法：/new [群名] [--project <项目名|路径>] [--agent <claude|codex|opencode>] [--model <模型>] [--effort <思考强度>]",
-    "en": "Usage: /new [name] [--project <project-name|path>] [--agent <claude|codex|opencode>] [--model <model>] [--effort <effort>]"
+    "zh": "用法：/new [群名] [--project <项目名|路径>] [--agent <provider>] [--model <模型>] [--effort <思考强度>]",
+    "en": "Usage: /new [name] [--project <project-name|path>] [--agent <provider>] [--model <model>] [--effort <effort>]"
   },
   "commands.session.new.wizard_expired": {
     "zh": "该向导已失效，请重新发送 /new 打开创建向导。",
@@ -1053,8 +1053,8 @@
     "en": "{agent}'s current transport has no verifiable file undo protocol; no rollback was performed to avoid accidental deletion or modification.\nCheck changes with `/diff` first, then handle them with `git diff` / `git restore`."
   },
   "commands.session.usage": {
-    "zh": "用法：`/session [show|project <名称|路径>|agent <claude|codex|opencode|pi|omp>|model <模型|default>|effort <思考强度|default>]`",
-    "en": "Usage: `/session [show|project <name|path>|agent <claude|codex|opencode|pi|omp>|model <model|default>|effort <effort|default>]`"
+    "zh": "用法：`/session [show|project <名称|路径>|agent <provider>|model <模型|default>|effort <思考强度|default>]`\n可用 Provider：{available}",
+    "en": "Usage: `/session [show|project <name|path>|agent <provider>|model <model|default>|effort <effort|default>]`\nAvailable providers: {available}"
   },
   "commands.session.usage.latest": {
     "zh": "最近一次运行用量\n{usage}\n总 token: {total}",

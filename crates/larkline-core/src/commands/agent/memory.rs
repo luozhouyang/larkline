@@ -7,6 +7,9 @@ pub(crate) async fn handle_memory(
     let scope = scope_key(message);
     let locale = bridge.localizer_for_scope(&scope).await;
     let effective = bridge.resolve_effective_settings(&scope, false).await;
+    if !inspect_supported_provider(effective.agent) {
+        return CommandOutcome::reply(format!("unsupported for provider {}", effective.agent));
+    }
     let home = home();
     let mut project_files = vec![
         effective.cwd.join("AGENTS.md"),

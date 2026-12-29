@@ -19,7 +19,7 @@ use larkline_contract::ports::agent_driver::{
 };
 use larkline_core::agent_runtime::AgentRuntimeManager;
 use larkline_core::agent_runtime::ManagedAgentRuntime;
-use larkline_kernel::config::{AgentKind, AgentsConfig, ProfileConfig, ProviderConfig};
+use larkline_kernel::config::{AgentsConfig, ProfileConfig, ProviderConfig, ProviderId};
 use larkline_kernel::domain::agent_event::{AgentEvent, ContentBlock};
 use larkline_kernel::domain::interaction::{PermissionDecision, QuestionAnswer, QuestionResponse};
 use larkline_kernel::domain::permission::{AccessMode, RunPermissions};
@@ -36,8 +36,8 @@ fn script_binary(dir: &Path, name: &str, body: &str) -> PathBuf {
 }
 
 fn profile_for(
-    enabled: &[AgentKind],
-    providers: Option<BTreeMap<AgentKind, ProviderConfig>>,
+    enabled: &[ProviderId],
+    providers: Option<BTreeMap<ProviderId, ProviderConfig>>,
 ) -> ProfileConfig {
     ProfileConfig {
         agents: Some(AgentsConfig {
@@ -51,9 +51,9 @@ fn profile_for(
 
 fn native_omp_profile() -> ProfileConfig {
     profile_for(
-        &[AgentKind::Omp],
+        &[ProviderId::new("omp")],
         Some(BTreeMap::from([(
-            AgentKind::Omp,
+            ProviderId::new("omp"),
             ProviderConfig {
                 transport: Some("native_stdio".into()),
                 ..ProviderConfig::default()
@@ -83,7 +83,7 @@ fn permissions_workspace() -> RunPermissions {
 
 fn runtime_with(
     profile: ProfileConfig,
-    binaries: impl IntoIterator<Item = (AgentKind, PathBuf)>,
+    binaries: impl IntoIterator<Item = (ProviderId, PathBuf)>,
 ) -> ManagedAgentRuntime {
     ManagedAgentRuntime::new(
         Arc::new(DriverAgentRuntime::with_default_registry(
@@ -162,11 +162,11 @@ fi
     .replace("__MARKER__", &marker.to_string_lossy());
     let binary = script_binary(temp.path(), "fake-claude", &script);
     let runtime = runtime_with(
-        profile_for(&[AgentKind::Claude], None),
-        [(AgentKind::Claude, binary)],
+        profile_for(&[ProviderId::new("claude")], None),
+        [(ProviderId::new("claude"), binary)],
     );
     let driver = runtime
-        .driver(AgentKind::Claude, Some(temp.path()))
+        .driver(ProviderId::new("claude"), Some(temp.path()))
         .await
         .expect("claude driver");
     let runtime_id = runtime.runtime_manager().runtime_ids()[0].clone();
@@ -285,11 +285,11 @@ async fn claude_process_contract_reports_nonzero_exit_without_terminal_event() {
         "#!/bin/sh\nIFS= read -r _\nprintf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"crash\"}'\nexit 9\n",
     );
     let runtime = runtime_with(
-        profile_for(&[AgentKind::Claude], None),
-        [(AgentKind::Claude, crash)],
+        profile_for(&[ProviderId::new("claude")], None),
+        [(ProviderId::new("claude"), crash)],
     );
     let driver = runtime
-        .driver(AgentKind::Claude, Some(temp.path()))
+        .driver(ProviderId::new("claude"), Some(temp.path()))
         .await
         .unwrap();
     let sink = Arc::new(RecordingEventSink::default());
@@ -346,11 +346,11 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":3,"output_tokens
     .replace("__ARGS__", &args_log.to_string_lossy());
     let binary = script_binary(temp.path(), "fake-codex-exec", &script);
     let runtime = runtime_with(
-        profile_for(&[AgentKind::Codex], None),
-        [(AgentKind::Codex, binary)],
+        profile_for(&[ProviderId::new("codex")], None),
+        [(ProviderId::new("codex"), binary)],
     );
     let driver = runtime
-        .driver(AgentKind::Codex, Some(temp.path()))
+        .driver(ProviderId::new("codex"), Some(temp.path()))
         .await
         .expect("codex driver");
     let sink = Arc::new(RecordingEventSink::default());
@@ -403,11 +403,11 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":3,"output_tokens
         "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"crash-thread\"}'\nexit 7\n",
     );
     let crash_runtime = runtime_with(
-        profile_for(&[AgentKind::Codex], None),
-        [(AgentKind::Codex, crash)],
+        profile_for(&[ProviderId::new("codex")], None),
+        [(ProviderId::new("codex"), crash)],
     );
     let crash_driver = crash_runtime
-        .driver(AgentKind::Codex, Some(temp.path()))
+        .driver(ProviderId::new("codex"), Some(temp.path()))
         .await
         .unwrap();
     let crash_sink = Arc::new(RecordingEventSink::default());
@@ -489,7 +489,7 @@ done
     let binary = script_binary(temp.path(), "fake-codex-app-server", &script);
     let mut providers = BTreeMap::new();
     providers.insert(
-        AgentKind::Codex,
+        ProviderId::new("codex"),
         ProviderConfig {
             transport: Some("native_json_rpc".into()),
             mode: Some("app_server".into()),
@@ -497,11 +497,11 @@ done
         },
     );
     let runtime = runtime_with(
-        profile_for(&[AgentKind::Codex], Some(providers)),
-        [(AgentKind::Codex, binary.clone())],
+        profile_for(&[ProviderId::new("codex")], Some(providers)),
+        [(ProviderId::new("codex"), binary.clone())],
     );
     let driver = runtime
-        .driver(AgentKind::Codex, Some(temp.path()))
+        .driver(ProviderId::new("codex"), Some(temp.path()))
         .await
         .expect("codex app-server driver");
     let descriptor = driver.describe().await.unwrap();
@@ -626,7 +626,7 @@ done
 
 #[tokio::test]
 async fn acp_process_contract_roundtrips_permission_for_opencode_and_omp() {
-    for kind in [AgentKind::Opencode, AgentKind::Omp] {
+    for kind in [ProviderId::new("opencode"), ProviderId::new("omp")] {
         let temp = tempfile::tempdir().unwrap();
         let binary = script_binary(
             temp.path(),
@@ -723,11 +723,11 @@ async fn acp_process_contract_cancels_inflight_prompt() {
         &acp_fake_script(temp.path(), true),
     );
     let runtime = runtime_with(
-        profile_for(&[AgentKind::Opencode], None),
-        [(AgentKind::Opencode, binary)],
+        profile_for(&[ProviderId::new("opencode")], None),
+        [(ProviderId::new("opencode"), binary)],
     );
     let driver = runtime
-        .driver(AgentKind::Opencode, Some(temp.path()))
+        .driver(ProviderId::new("opencode"), Some(temp.path()))
         .await
         .unwrap();
     let sink = Arc::new(RecordingEventSink::default());
@@ -791,9 +791,9 @@ printf '{"id":%s,"result":{"session_id":"omp-sess-1","ok":true}}\n' "$prompt_id"
     .replace("__PERM_LOG__", &perm_log.to_string_lossy())
     .replace("__QUESTION_LOG__", &question_log.to_string_lossy());
     let binary = script_binary(temp.path(), "fake-omp", &script);
-    let runtime = runtime_with(native_omp_profile(), [(AgentKind::Omp, binary)]);
+    let runtime = runtime_with(native_omp_profile(), [(ProviderId::new("omp"), binary)]);
     let driver = runtime
-        .driver(AgentKind::Omp, Some(temp.path()))
+        .driver(ProviderId::new("omp"), Some(temp.path()))
         .await
         .unwrap();
     let runtime_id = runtime.runtime_manager().runtime_ids()[0].clone();
@@ -913,9 +913,9 @@ printf '{"id":%s,"result":{"session_id":"omp-sess-resume","ok":true}}\n' "$promp
 "#
     .replace("__ARGS_LOG__", &args_log.to_string_lossy());
     let binary = script_binary(temp.path(), "fake-omp-resume", &script);
-    let runtime = runtime_with(native_omp_profile(), [(AgentKind::Omp, binary)]);
+    let runtime = runtime_with(native_omp_profile(), [(ProviderId::new("omp"), binary)]);
     let driver = runtime
-        .driver(AgentKind::Omp, Some(temp.path()))
+        .driver(ProviderId::new("omp"), Some(temp.path()))
         .await
         .unwrap();
     let sink = Arc::new(RecordingEventSink::default());
@@ -977,11 +977,11 @@ done
 "#;
     let binary = script_binary(temp.path(), "fake-pi", body);
     let runtime = runtime_with(
-        profile_for(&[AgentKind::Pi], None),
-        [(AgentKind::Pi, binary)],
+        profile_for(&[ProviderId::new("pi")], None),
+        [(ProviderId::new("pi"), binary)],
     );
     let driver = runtime
-        .driver(AgentKind::Pi, Some(temp.path()))
+        .driver(ProviderId::new("pi"), Some(temp.path()))
         .await
         .expect("Pi RPC driver");
     let sink = Arc::new(RecordingEventSink::default());
@@ -1072,11 +1072,11 @@ done
     .replace("__UI_LOG__", &ui_log.to_string_lossy());
     let binary = script_binary(temp.path(), "fake-pi-ui", &body);
     let runtime = runtime_with(
-        profile_for(&[AgentKind::Pi], None),
-        [(AgentKind::Pi, binary)],
+        profile_for(&[ProviderId::new("pi")], None),
+        [(ProviderId::new("pi"), binary)],
     );
     let driver = runtime
-        .driver(AgentKind::Pi, Some(temp.path()))
+        .driver(ProviderId::new("pi"), Some(temp.path()))
         .await
         .expect("Pi RPC driver");
     let sink = Arc::new(RecordingEventSink::default());
@@ -1176,11 +1176,11 @@ done
     .replace("__PROMPT_LOG__", &prompt_log.to_string_lossy());
     let binary = script_binary(temp.path(), "fake-pi-image", &body);
     let runtime = runtime_with(
-        profile_for(&[AgentKind::Pi], None),
-        [(AgentKind::Pi, binary)],
+        profile_for(&[ProviderId::new("pi")], None),
+        [(ProviderId::new("pi"), binary)],
     );
     let driver = runtime
-        .driver(AgentKind::Pi, Some(temp.path()))
+        .driver(ProviderId::new("pi"), Some(temp.path()))
         .await
         .expect("Pi RPC driver");
     let sink = Arc::new(RecordingEventSink::default());

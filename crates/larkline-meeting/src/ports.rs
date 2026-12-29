@@ -8,7 +8,7 @@ use larkline_contract::model::settings::EffectiveSessionSettings;
 use larkline_contract::ports::agent::{AgentError, HeadlessAgentOutcome, HeadlessAgentRequest};
 use larkline_core::chat::RunLimiter;
 use larkline_i18n::Localizer;
-use larkline_kernel::config::AgentKind;
+use larkline_kernel::config::ProviderId;
 
 use crate::domain::{MeetingActivityItem, MeetingConfig};
 
@@ -107,8 +107,8 @@ pub trait MeetingHost: Send + Sync {
         &self,
         request: HeadlessAgentRequest,
     ) -> Result<HeadlessAgentOutcome, AgentError>;
-    async fn resume_session(&self, scope: &str, agent: AgentKind, cwd: &str) -> Option<String>;
-    async fn save_session(&self, scope: &str, agent: AgentKind, session_key: &str, cwd: &str);
+    async fn resume_session(&self, scope: &str, agent: ProviderId, cwd: &str) -> Option<String>;
+    async fn save_session(&self, scope: &str, agent: ProviderId, session_key: &str, cwd: &str);
     async fn send_im_text(&self, to: &str, text: &str);
     async fn send_im_text_reply(&self, to: &str, target: ImReplyTarget<'_>, text: &str) {
         let _ = target;

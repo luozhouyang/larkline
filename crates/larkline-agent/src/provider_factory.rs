@@ -7,14 +7,15 @@
 use std::sync::Arc;
 
 use larkline_contract::ports::agent_driver::AgentDriver;
-use larkline_kernel::config::AgentKind;
 use larkline_kernel::domain::{AgentError, AgentTransport, ProviderId};
 
-use crate::driver::{DriverBuildRequest, DriverRegistry, FnProviderFactory, ProviderFactory};
+use crate::driver::{
+    DriverBuildRequest, DriverRegistry, FnProviderFactory, FnTransportFactory, ProviderFactory,
+};
 use crate::native::claude::ClaudeNativeConfig;
 use crate::native::codex::{CodexNativeConfig, CodexNativeMode};
 use crate::native::omp::OmpNativeConfig;
-use crate::provider::{claude, codex, omp, opencode, pi};
+use crate::provider::{claude, codex, omp, pi};
 
 fn claude_config(request: &DriverBuildRequest) -> claude::ClaudeLaunchSpec {
     let mut config = ClaudeNativeConfig::default().with_binary(request.binary.clone());
@@ -69,24 +70,36 @@ fn omp_config(request: &DriverBuildRequest) -> omp::OmpLaunchSpec {
     omp::OmpLaunchSpec::from_config(&config)
 }
 
-fn acp_args(request: &DriverBuildRequest, default_args: &[String]) -> Vec<String> {
-    if request.launch_args.is_empty() {
-        default_args.to_vec()
+/// Build the driver for an ACP provider from its catalog definition.
+fn acp_driver(request: DriverBuildRequest) -> Result<Arc<dyn AgentDriver>, AgentError> {
+    let args = if request.launch_args.is_empty() {
+        request.definition.default_args.clone()
     } else {
         request.launch_args.clone()
-    }
+    };
+    let spec = crate::acp::runtime::AcpLaunchSpec::from_definition(
+        &request.definition,
+        request.binary.clone(),
+        args,
+    );
+    Ok(Arc::new(crate::acp::driver::AcpDriver::new(spec)))
 }
 
-/// Register the built-in provider drivers (Claude, Codex, OpenCode, Pi, OMP).
+/// Register the built-in provider drivers (Claude, Codex, Pi, OMP native) and
+/// the generic ACP transport fallback.
 ///
-/// Claude and Codex retain their stable native transports. OpenCode and Oh
-/// My Pi use ACP, while Pi Coding Agent uses its native JSONL RPC transport.
+/// OpenCode, Oh My Pi's ACP transport, the built-in ACP presets and custom
+/// ACP providers are all built by the transport fallback from their catalog
+/// definition.
 pub fn register_default_providers(registry: &DriverRegistry) {
     register_claude(registry);
     register_codex(registry);
-    register_opencode(registry);
     register_pi(registry);
-    register_omp(registry);
+    register_omp_native(registry);
+    registry.register_transport_factory(Arc::new(FnTransportFactory::new(
+        AgentTransport::AcpStdio,
+        acp_driver,
+    )));
 }
 
 pub fn builtin_provider_factories() -> Vec<Arc<dyn ProviderFactory>> {
@@ -118,17 +131,6 @@ pub fn builtin_provider_factories() -> Vec<Arc<dyn ProviderFactory>> {
         },
     )));
 
-    factories.push(Arc::new(FnProviderFactory::new(
-        ProviderId::OPENCODE,
-        AgentTransport::AcpStdio,
-        |request: DriverBuildRequest| -> Result<Arc<dyn AgentDriver>, AgentError> {
-            let defaults = opencode::OpenCodeProviderConfig::default();
-            let args = acp_args(&request, &defaults.args);
-            let config = defaults.binary(request.binary).args(args);
-            Ok(Arc::new(opencode::driver(config)))
-        },
-    )));
-
     for transport in [AgentTransport::NativeJsonRpc, AgentTransport::NativeStdio] {
         factories.push(Arc::new(FnProviderFactory::new(
             ProviderId::PI,
@@ -148,19 +150,6 @@ pub fn builtin_provider_factories() -> Vec<Arc<dyn ProviderFactory>> {
 
     factories.push(Arc::new(FnProviderFactory::new(
         ProviderId::OMP,
-        AgentTransport::AcpStdio,
-        |request: DriverBuildRequest| -> Result<Arc<dyn AgentDriver>, AgentError> {
-            let defaults = omp::DEFAULT_ACP_ARGS
-                .iter()
-                .map(|arg| (*arg).to_string())
-                .collect::<Vec<_>>();
-            let args = acp_args(&request, &defaults);
-            Ok(Arc::new(omp::acp_driver(request.binary.clone(), args)))
-        },
-    )));
-
-    factories.push(Arc::new(FnProviderFactory::new(
-        ProviderId::OMP,
         AgentTransport::NativeStdio,
         |request: DriverBuildRequest| -> Result<Arc<dyn AgentDriver>, AgentError> {
             let config = omp_config(&request).to_config();
@@ -173,7 +162,7 @@ pub fn builtin_provider_factories() -> Vec<Arc<dyn ProviderFactory>> {
 
 fn register_claude(registry: &DriverRegistry) {
     registry.register_factory(Arc::new(FnProviderFactory::new(
-        ProviderId::CLAUDE,
+        ProviderId::new(ProviderId::CLAUDE),
         AgentTransport::NativeStdio,
         |request: DriverBuildRequest| -> Result<Arc<dyn AgentDriver>, AgentError> {
             let config = claude_config(&request).to_config();
@@ -185,7 +174,7 @@ fn register_claude(registry: &DriverRegistry) {
 fn register_codex(registry: &DriverRegistry) {
     for transport in [AgentTransport::NativeStdio, AgentTransport::NativeJsonRpc] {
         registry.register_factory(Arc::new(FnProviderFactory::new(
-            ProviderId::CODEX,
+            ProviderId::new(ProviderId::CODEX),
             transport,
             |request: DriverBuildRequest| -> Result<Arc<dyn AgentDriver>, AgentError> {
                 let config = codex_config(&request).to_config();
@@ -195,24 +184,10 @@ fn register_codex(registry: &DriverRegistry) {
     }
 }
 
-fn register_opencode(registry: &DriverRegistry) {
-    registry.register_factory(Arc::new(FnProviderFactory::new(
-        ProviderId::OPENCODE,
-        AgentTransport::AcpStdio,
-        |request: DriverBuildRequest| -> Result<Arc<dyn AgentDriver>, AgentError> {
-            let defaults = opencode::OpenCodeProviderConfig::default();
-            let args = acp_args(&request, &defaults.args);
-            Ok(Arc::new(opencode::driver(
-                defaults.binary(request.binary).args(args),
-            )))
-        },
-    )));
-}
-
 fn register_pi(registry: &DriverRegistry) {
     for transport in [AgentTransport::NativeJsonRpc, AgentTransport::NativeStdio] {
         registry.register_factory(Arc::new(FnProviderFactory::new(
-            ProviderId::PI,
+            ProviderId::new(ProviderId::PI),
             transport,
             |request: DriverBuildRequest| -> Result<Arc<dyn AgentDriver>, AgentError> {
                 let defaults = pi::PiProviderConfig::default();
@@ -229,23 +204,11 @@ fn register_pi(registry: &DriverRegistry) {
     }
 }
 
-fn register_omp(registry: &DriverRegistry) {
-    registry.register_factory(Arc::new(FnProviderFactory::new(
-        ProviderId::OMP,
-        AgentTransport::AcpStdio,
-        |request: DriverBuildRequest| -> Result<Arc<dyn AgentDriver>, AgentError> {
-            let defaults = omp::DEFAULT_ACP_ARGS
-                .iter()
-                .map(|arg| (*arg).to_string())
-                .collect::<Vec<_>>();
-            let args = acp_args(&request, &defaults);
-            Ok(Arc::new(omp::acp_driver(request.binary.clone(), args)))
-        },
-    )));
-    // Keep the legacy native transport available for explicit opt-in and
+fn register_omp_native(registry: &DriverRegistry) {
+    // Legacy native transport remains available for explicit opt-in and
     // existing embedding/tests.
     registry.register_factory(Arc::new(FnProviderFactory::new(
-        ProviderId::OMP,
+        ProviderId::new(ProviderId::OMP),
         AgentTransport::NativeStdio,
         |request: DriverBuildRequest| -> Result<Arc<dyn AgentDriver>, AgentError> {
             let config = omp_config(&request).to_config();
@@ -261,17 +224,12 @@ pub fn default_driver_registry() -> DriverRegistry {
     registry
 }
 
-/// Map an `AgentKind` to its stable provider id.
-pub fn provider_id(kind: AgentKind) -> ProviderId {
-    ProviderId::from_agent_kind(kind)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn default_registry_has_all_five_providers_and_expected_transports() {
+    fn default_registry_has_native_factories_and_acp_transport_fallback() {
         let registry = default_driver_registry();
         assert!(registry.has_factory(
             &ProviderId::new(ProviderId::CLAUDE),
@@ -286,10 +244,6 @@ mod tests {
             AgentTransport::NativeJsonRpc
         ));
         assert!(registry.has_factory(
-            &ProviderId::new(ProviderId::OPENCODE),
-            AgentTransport::AcpStdio
-        ));
-        assert!(registry.has_factory(
             &ProviderId::new(ProviderId::PI),
             AgentTransport::NativeJsonRpc
         ));
@@ -297,21 +251,32 @@ mod tests {
             &ProviderId::new(ProviderId::PI),
             AgentTransport::NativeStdio
         ));
-        assert!(registry.has_factory(&ProviderId::new(ProviderId::OMP), AgentTransport::AcpStdio));
         assert!(registry.has_factory(
             &ProviderId::new(ProviderId::OMP),
             AgentTransport::NativeStdio
         ));
-        assert_eq!(registry.provider_ids().len(), 5);
+        assert!(registry.has_transport_factory(AgentTransport::AcpStdio));
+        // ACP providers are served by the transport fallback, not a per-provider factory.
+        assert!(!registry.has_factory(
+            &ProviderId::new(ProviderId::OPENCODE),
+            AgentTransport::AcpStdio
+        ));
+        assert!(!registry.has_transport_factory(AgentTransport::NativeStdio));
     }
 
     #[test]
     fn pi_uses_rpc_and_omp_uses_acp_by_default() {
         assert_eq!(
-            AgentKind::Pi.default_transport(),
+            ProviderId::new(ProviderId::PI).default_transport(),
             AgentTransport::NativeJsonRpc
         );
-        assert_eq!(AgentKind::Omp.default_transport(), AgentTransport::AcpStdio);
-        assert_ne!(provider_id(AgentKind::Pi), provider_id(AgentKind::Omp));
+        assert_eq!(
+            ProviderId::new(ProviderId::OMP).default_transport(),
+            AgentTransport::AcpStdio
+        );
+        assert_ne!(
+            ProviderId::new(ProviderId::PI),
+            ProviderId::new(ProviderId::OMP)
+        );
     }
 }

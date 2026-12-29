@@ -36,6 +36,8 @@ pub async fn execute(cli: &Cli, args: &OnboardArgs) -> anyhow::Result<()> {
         None => suggest_profile_name(ctx.root.profiles.keys().map(String::as_str)),
     };
 
+    let selected = crate::context::resolve_builtin_provider(&args.agent)?;
+
     println!("Creating a new Feishu/Lark app for profile {name}...");
     let session = qr::begin(&RegistrationOptions {
         domain: args.tenant.into(),
@@ -78,7 +80,7 @@ pub async fn execute(cli: &Cli, args: &OnboardArgs) -> anyhow::Result<()> {
                 "profile {name} already exists"
             )));
         }
-        create_profile(root, &name, args.agent.into(), &app_id, tenant, &wrapper)?;
+        create_profile(root, &name, selected, &app_id, tenant, &wrapper)?;
         initialize_new_profile_agents(root, &name)?;
         if !args.no_use {
             set_active_profile(root, &name)?;
@@ -90,7 +92,7 @@ pub async fn execute(cli: &Cli, args: &OnboardArgs) -> anyhow::Result<()> {
 
     println!(
         "created profile {name} ({}, {app_id})",
-        larkline_core::AgentKind::from(args.agent).binary_name()
+        selected.binary_name()
     );
     if args.no_use {
         println!("activate it with `larkline profile use {name}`");

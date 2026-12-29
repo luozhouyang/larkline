@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use larkline_i18n::Localizer;
 use serde::{Deserialize, Serialize};
 
-use crate::config::AgentKind;
+use crate::domain::ids::ProviderId;
 
 /// Result of checking whether an adapter's binary is usable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +86,134 @@ impl CapabilitySupport {
     }
 }
 
+/// Explicit capability overrides supplied by a provider configuration.
+///
+/// These are only for capabilities the ACP handshake cannot express and that
+/// the provider adapter or user configuration has confirmed out-of-band.
+/// Unset fields keep the value negotiated from `initialize` (or `Unknown` /
+/// `false` when absent).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilityOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streaming: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<CapabilitySupport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_updates: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_requests: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_questions: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_input: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_attachments: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_resume: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_selection: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_selection: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_selection: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_updates: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_updates: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagents: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_extensions: Vec<String>,
+}
+
+impl CapabilityOverrides {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// Merge `higher` on top of `self`; fields set by `higher` win.
+    pub fn merge(&self, higher: &Self) -> Self {
+        let pick_bool = |lower: Option<bool>, higher: Option<bool>| higher.or(lower);
+        Self {
+            streaming: pick_bool(self.streaming, higher.streaming),
+            thinking: higher.thinking.or(self.thinking),
+            tool_updates: pick_bool(self.tool_updates, higher.tool_updates),
+            permission_requests: pick_bool(self.permission_requests, higher.permission_requests),
+            user_questions: pick_bool(self.user_questions, higher.user_questions),
+            image_input: pick_bool(self.image_input, higher.image_input),
+            file_attachments: pick_bool(self.file_attachments, higher.file_attachments),
+            session_resume: pick_bool(self.session_resume, higher.session_resume),
+            model_selection: pick_bool(self.model_selection, higher.model_selection),
+            effort_selection: pick_bool(self.effort_selection, higher.effort_selection),
+            mode_selection: pick_bool(self.mode_selection, higher.mode_selection),
+            plan_updates: pick_bool(self.plan_updates, higher.plan_updates),
+            diff_updates: pick_bool(self.diff_updates, higher.diff_updates),
+            usage: pick_bool(self.usage, higher.usage),
+            subagents: pick_bool(self.subagents, higher.subagents),
+            native_extensions: if higher.native_extensions.is_empty() {
+                self.native_extensions.clone()
+            } else {
+                higher.native_extensions.clone()
+            },
+        }
+    }
+
+    /// Apply confirmed overrides on top of a capability snapshot.
+    pub fn apply(&self, capabilities: &mut AgentCapabilities) {
+        if let Some(value) = self.streaming {
+            capabilities.streaming = value;
+        }
+        if let Some(value) = self.thinking {
+            capabilities.thinking = value;
+        }
+        if let Some(value) = self.tool_updates {
+            capabilities.tool_updates = value;
+        }
+        if let Some(value) = self.permission_requests {
+            capabilities.permission_requests = value;
+        }
+        if let Some(value) = self.user_questions {
+            capabilities.user_questions = value;
+        }
+        if let Some(value) = self.image_input {
+            capabilities.image_input = value;
+        }
+        if let Some(value) = self.file_attachments {
+            capabilities.file_attachments = value;
+        }
+        if let Some(value) = self.session_resume {
+            capabilities.session_resume = value;
+        }
+        if let Some(value) = self.model_selection {
+            capabilities.model_selection = value;
+        }
+        if let Some(value) = self.effort_selection {
+            capabilities.effort_selection = value;
+        }
+        if let Some(value) = self.mode_selection {
+            capabilities.mode_selection = value;
+        }
+        if let Some(value) = self.plan_updates {
+            capabilities.plan_updates = value;
+        }
+        if let Some(value) = self.diff_updates {
+            capabilities.diff_updates = value;
+        }
+        if let Some(value) = self.usage {
+            capabilities.usage = value;
+        }
+        if let Some(value) = self.subagents {
+            capabilities.subagents = value;
+        }
+        if !self.native_extensions.is_empty() {
+            capabilities.native_extensions = self.native_extensions.clone();
+        }
+    }
+}
+
 /// Capability snapshot reported by a provider runtime.
 ///
 /// The legacy `agent`/`available`/`models`/`efforts` fields remain populated
@@ -93,7 +221,7 @@ impl CapabilitySupport {
 /// protocol-neutral capability flags negotiated from the runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCapabilities {
-    pub agent: AgentKind,
+    pub agent: ProviderId,
     pub available: bool,
     pub unavailable_reason: Option<String>,
     pub models: Vec<AgentOption>,
@@ -140,16 +268,16 @@ impl AgentCapabilities {
     /// OpenCode fall back to default-only options until their adapter reports
     /// cached config options.
     pub fn from_availability(
-        kind: AgentKind,
+        kind: ProviderId,
         availability: &AgentAvailability,
         locale: Localizer,
     ) -> Self {
         Self {
+            models: static_models(&kind, locale),
+            efforts: static_efforts(&kind, locale),
             agent: kind,
             available: availability.available,
             unavailable_reason: availability.reason.clone(),
-            models: static_models(kind, locale),
-            efforts: static_efforts(kind, locale),
             streaming: false,
             thinking: CapabilitySupport::Unknown,
             tool_updates: false,
@@ -184,38 +312,13 @@ impl AgentCapabilities {
     }
 }
 
-/// Static capability snapshot for a built-in agent, marked available.
+/// Static capability snapshot for a provider, marked available.
 ///
-/// OpenCode has no static model/effort table; this returns its default-only
-/// placeholder until the ACP adapter supplies cached config options.
-pub fn static_capabilities(agent: AgentKind, locale: Localizer) -> AgentCapabilities {
-    AgentCapabilities {
-        agent,
-        available: true,
-        unavailable_reason: None,
-        models: static_models(agent, locale),
-        efforts: static_efforts(agent, locale),
-        streaming: true,
-        thinking: if agent == AgentKind::Opencode {
-            CapabilitySupport::Unknown
-        } else {
-            CapabilitySupport::Supported
-        },
-        tool_updates: true,
-        permission_requests: true,
-        user_questions: agent != AgentKind::Opencode,
-        image_input: agent != AgentKind::Opencode,
-        file_attachments: true,
-        session_resume: true,
-        model_selection: true,
-        effort_selection: true,
-        mode_selection: agent != AgentKind::Opencode,
-        plan_updates: true,
-        diff_updates: true,
-        usage: true,
-        subagents: false,
-        native_extensions: Vec::new(),
-    }
+/// Uses the built-in catalog baseline (conservative ACP placeholder for
+/// unknown/custom providers until their adapter negotiates or a profile
+/// catalog supplies overrides).
+pub fn static_capabilities(agent: ProviderId, locale: Localizer) -> AgentCapabilities {
+    crate::provider_catalog::static_capabilities_for(agent, locale)
 }
 
 pub fn default_option(locale: Localizer) -> AgentOption {
@@ -321,23 +424,45 @@ pub fn codex_efforts(locale: Localizer) -> Vec<AgentOption> {
     ]
 }
 
-/// Static model options for a built-in agent (default-only for OpenCode).
-pub fn static_models(kind: AgentKind, locale: Localizer) -> Vec<AgentOption> {
-    match kind {
-        AgentKind::Claude => claude_models(locale),
-        AgentKind::Codex => codex_models(locale),
-        AgentKind::Opencode | AgentKind::Pi | AgentKind::Omp => vec![default_option(locale)],
+/// Static model options keyed by `OptionTable`.
+pub fn models_for_table(
+    table: crate::provider_catalog::OptionTable,
+    locale: Localizer,
+) -> Vec<AgentOption> {
+    match table {
+        crate::provider_catalog::OptionTable::Claude => claude_models(locale),
+        crate::provider_catalog::OptionTable::Codex => codex_models(locale),
+        crate::provider_catalog::OptionTable::DefaultOnly => vec![default_option(locale)],
     }
 }
 
-/// Static effort options for a built-in agent (default-only for dynamic ACP
-/// and native providers until they report options).
-pub fn static_efforts(kind: AgentKind, locale: Localizer) -> Vec<AgentOption> {
-    match kind {
-        AgentKind::Claude => claude_efforts(locale),
-        AgentKind::Codex => codex_efforts(locale),
-        AgentKind::Opencode | AgentKind::Pi | AgentKind::Omp => vec![default_option(locale)],
+/// Static effort options keyed by `OptionTable`.
+pub fn efforts_for_table(
+    table: crate::provider_catalog::OptionTable,
+    locale: Localizer,
+) -> Vec<AgentOption> {
+    match table {
+        crate::provider_catalog::OptionTable::Claude => claude_efforts(locale),
+        crate::provider_catalog::OptionTable::Codex => codex_efforts(locale),
+        crate::provider_catalog::OptionTable::DefaultOnly => vec![default_option(locale)],
     }
+}
+
+/// Static model options for a built-in provider (default-only unless its
+/// catalog baseline declares a static table).
+pub fn static_models(kind: &ProviderId, locale: Localizer) -> Vec<AgentOption> {
+    let table = crate::provider_catalog::builtin_baseline_for(kind)
+        .map(|baseline| baseline.models)
+        .unwrap_or(crate::provider_catalog::OptionTable::DefaultOnly);
+    models_for_table(table, locale)
+}
+
+/// Static effort options for a built-in provider.
+pub fn static_efforts(kind: &ProviderId, locale: Localizer) -> Vec<AgentOption> {
+    let table = crate::provider_catalog::builtin_baseline_for(kind)
+        .map(|baseline| baseline.efforts)
+        .unwrap_or(crate::provider_catalog::OptionTable::DefaultOnly);
+    efforts_for_table(table, locale)
 }
 
 /// Normalize a user-supplied model/effort value.
@@ -358,7 +483,7 @@ pub fn normalize_selection_value(raw: &str) -> Option<String> {
 /// `model`/`effort` are `None` when the default option is selected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentSelectionValidation {
-    pub agent: AgentKind,
+    pub agent: ProviderId,
     pub model: Option<String>,
     pub effort: Option<String>,
 }
@@ -370,15 +495,15 @@ pub type ValidatedSelection = AgentSelectionValidation;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectionError {
     AgentUnavailable {
-        agent: AgentKind,
+        agent: ProviderId,
         reason: Option<String>,
     },
     UnknownModel {
-        agent: AgentKind,
+        agent: ProviderId,
         model: String,
     },
     UnknownEffort {
-        agent: AgentKind,
+        agent: ProviderId,
         effort: String,
     },
 }
@@ -386,26 +511,31 @@ pub enum SelectionError {
 impl SelectionError {
     /// Localized user-facing message for this selection error.
     pub fn localized(&self, locale: Localizer) -> String {
+        let agent_name = match self {
+            SelectionError::AgentUnavailable { agent, .. }
+            | SelectionError::UnknownModel { agent, .. }
+            | SelectionError::UnknownEffort { agent, .. } => agent.display_name(),
+        };
         match self {
-            SelectionError::AgentUnavailable { agent, reason } => {
+            SelectionError::AgentUnavailable { agent: _, reason } => {
                 match reason.as_deref().filter(|r| !r.trim().is_empty()) {
                     Some(reason) => locale.t(
                         "kernel.selection.agent_unavailable_reason",
-                        &[("agent", agent.display_name()), ("reason", reason)],
+                        &[("agent", agent_name.as_str()), ("reason", reason)],
                     ),
                     None => locale.t(
                         "kernel.selection.agent_unavailable",
-                        &[("agent", agent.display_name())],
+                        &[("agent", agent_name.as_str())],
                     ),
                 }
             }
-            SelectionError::UnknownModel { agent, model } => locale.t(
+            SelectionError::UnknownModel { agent: _, model } => locale.t(
                 "kernel.selection.unknown_model",
-                &[("agent", agent.display_name()), ("model", model)],
+                &[("agent", agent_name.as_str()), ("model", model)],
             ),
-            SelectionError::UnknownEffort { agent, effort } => locale.t(
+            SelectionError::UnknownEffort { agent: _, effort } => locale.t(
                 "kernel.selection.unknown_effort",
-                &[("agent", agent.display_name()), ("effort", effort)],
+                &[("agent", agent_name.as_str()), ("effort", effort)],
             ),
         }
     }
@@ -521,12 +651,10 @@ fn resolve_option_fallback(
     if is_valid(capabilities, &value) {
         Some(value)
     } else {
+        let agent_name = capabilities.agent.display_name();
         notices.push(locale.t(
             notice_key,
-            &[
-                ("value", value.as_str()),
-                ("agent", capabilities.agent.display_name()),
-            ],
+            &[("value", value.as_str()), ("agent", agent_name.as_str())],
         ));
         None
     }
@@ -582,7 +710,7 @@ mod tests {
                 .any(|option| option.id.as_deref() == Some("max"))
         );
 
-        let opencode = static_capabilities(AgentKind::Opencode, locale);
+        let opencode = static_capabilities(ProviderId::new("opencode"), locale);
         assert_eq!(opencode.models.len(), 1);
         assert!(opencode.models[0].is_default);
         assert_eq!(opencode.efforts.len(), 1);
@@ -602,9 +730,12 @@ mod tests {
     #[test]
     fn capabilities_from_unavailable_availability_keep_static_options() {
         let availability = AgentAvailability::unavailable("binary missing");
-        let caps =
-            AgentCapabilities::from_availability(AgentKind::Claude, &availability, Localizer::zh());
-        assert_eq!(caps.agent, AgentKind::Claude);
+        let caps = AgentCapabilities::from_availability(
+            ProviderId::new("claude"),
+            &availability,
+            Localizer::zh(),
+        );
+        assert_eq!(caps.agent, ProviderId::new("claude"));
         assert!(!caps.available);
         assert_eq!(caps.unavailable_reason.as_deref(), Some("binary missing"));
         assert!(caps.has_model("claude-sonnet-5"));
@@ -613,9 +744,9 @@ mod tests {
 
     #[test]
     fn validate_selection_accepts_default_and_known_values() {
-        let caps = static_capabilities(AgentKind::Claude, Localizer::zh());
+        let caps = static_capabilities(ProviderId::new("claude"), Localizer::zh());
         let default = validate_selection(&caps, None, None).unwrap();
-        assert_eq!(default.agent, AgentKind::Claude);
+        assert_eq!(default.agent, ProviderId::new("claude"));
         assert_eq!(default.model, None);
         assert_eq!(default.effort, None);
 
@@ -634,13 +765,13 @@ mod tests {
 
     #[test]
     fn validate_selection_rejects_unknown_model_and_effort() {
-        let caps = static_capabilities(AgentKind::Claude, Localizer::zh());
+        let caps = static_capabilities(ProviderId::new("claude"), Localizer::zh());
 
         let err = validate_selection(&caps, Some("no-such-model"), None).unwrap_err();
         assert!(matches!(
             &err,
             SelectionError::UnknownModel { agent, model }
-                if *agent == AgentKind::Claude && model == "no-such-model"
+                if *agent == ProviderId::new("claude") && model == "no-such-model"
         ));
         assert!(err.to_string().contains("no-such-model"), "{err}");
 
@@ -648,7 +779,7 @@ mod tests {
         assert!(matches!(
             &err,
             SelectionError::UnknownEffort { agent, effort }
-                if *agent == AgentKind::Claude && effort == "turbo"
+                if *agent == ProviderId::new("claude") && effort == "turbo"
         ));
         assert!(err.to_string().contains("turbo"), "{err}");
     }
@@ -656,13 +787,16 @@ mod tests {
     #[test]
     fn validate_selection_rejects_unavailable_agent_with_reason() {
         let availability = AgentAvailability::unavailable("binary not found");
-        let mut caps =
-            AgentCapabilities::from_availability(AgentKind::Codex, &availability, Localizer::zh());
+        let mut caps = AgentCapabilities::from_availability(
+            ProviderId::new("codex"),
+            &availability,
+            Localizer::zh(),
+        );
         let err = validate_selection(&caps, None, None).unwrap_err();
         assert!(matches!(
             &err,
             SelectionError::AgentUnavailable { agent, reason }
-                if *agent == AgentKind::Codex
+                if *agent == ProviderId::new("codex")
                     && reason.as_deref() == Some("binary not found")
         ));
         assert!(err.to_string().contains("binary not found"), "{err}");
@@ -676,10 +810,10 @@ mod tests {
     #[test]
     fn fallback_selection_drops_unknown_values_with_notices() {
         let locale = Localizer::zh();
-        let caps = static_capabilities(AgentKind::Codex, locale);
+        let caps = static_capabilities(ProviderId::new("codex"), locale);
         let result =
             resolve_selection_with_fallback(&caps, Some("gone"), Some("gone-effort"), locale);
-        assert_eq!(result.selection.agent, AgentKind::Codex);
+        assert_eq!(result.selection.agent, ProviderId::new("codex"));
         assert_eq!(result.selection.model, None);
         assert_eq!(result.selection.effort, None);
         assert_eq!(result.notices.len(), 2, "{:?}", result.notices);
@@ -721,7 +855,7 @@ mod tests {
     }
     #[test]
     fn localize_capabilities_relabels_options_without_losing_negotiated_flags() {
-        let mut caps = static_capabilities(AgentKind::Claude, Localizer::zh());
+        let mut caps = static_capabilities(ProviderId::new("claude"), Localizer::zh());
         caps.image_input = true;
         caps.native_extensions = vec!["claude.custom".into()];
         let relocalized = localize_capabilities(caps, Localizer::en());
@@ -730,7 +864,7 @@ mod tests {
             relocalized.native_extensions,
             vec!["claude.custom".to_string()]
         );
-        let expected = static_capabilities(AgentKind::Claude, Localizer::en());
+        let expected = static_capabilities(ProviderId::new("claude"), Localizer::en());
         assert_eq!(relocalized.models[0].label, expected.models[0].label);
         assert_eq!(relocalized.efforts[0].label, expected.efforts[0].label);
     }

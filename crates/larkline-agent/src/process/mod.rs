@@ -9,12 +9,12 @@ pub mod stdio;
 pub mod supervisor;
 
 pub use child::{
-    AGENT_ENV_ALLOWLIST, AGENT_ENV_PREFIX_ALLOWLIST, FORBIDDEN_AGENT_ENV, ProcessExit, ProcessSpec,
-    SpawnedChild, agent_env_vars, agent_env_vars_from_map, agent_env_vars_from_pairs,
-    apply_agent_env, apply_agent_env_std, cleanup_process_group, cmd_shim_payload,
-    configure_process_group, configure_std_process_group, escape_cmd_shim_arg,
-    is_allowed_inherited_agent_env, is_forbidden_agent_env, kill_process_tree,
-    kill_process_tree_sync, signal_process, signal_process_tree, spawn_child,
+    AGENT_ENV_ALLOWLIST, FORBIDDEN_AGENT_ENV, ProcessExit, ProcessSpec, SpawnedChild,
+    agent_env_vars, agent_env_vars_from_map, agent_env_vars_from_pairs, apply_agent_env,
+    apply_agent_env_std, cleanup_process_group, cmd_shim_payload, configure_process_group,
+    configure_std_process_group, escape_cmd_shim_arg, is_allowed_inherited_agent_env,
+    is_forbidden_agent_env, kill_process_tree, kill_process_tree_sync, signal_process,
+    signal_process_tree, spawn_child,
 };
 #[cfg(windows)]
 pub use child::{cmd_shim_std_command, cmd_shim_tokio_command};

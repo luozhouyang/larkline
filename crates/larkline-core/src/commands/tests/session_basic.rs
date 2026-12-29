@@ -159,7 +159,7 @@ async fn cd_is_admin_gated_and_resets_the_scope_session() {
             ScopeSettings {
                 project_name: Some("old-project".into()),
                 cwd: Some(old_cwd.clone()),
-                agent_id: Some(AgentKind::Claude),
+                agent_id: Some(ProviderId::new("claude")),
                 model: Some("claude-sonnet-5".into()),
                 effort: Some("high".into()),
                 ..Default::default()
@@ -213,7 +213,7 @@ async fn cd_is_admin_gated_and_resets_the_scope_session() {
         Some(canonical.to_string_lossy().as_ref())
     );
     assert_eq!(synced.project_name, None);
-    assert_eq!(synced.agent_id, Some(AgentKind::Claude));
+    assert_eq!(synced.agent_id, Some(ProviderId::new("claude")));
     assert_eq!(synced.model.as_deref(), Some("claude-sonnet-5"));
     assert_eq!(synced.effort.as_deref(), Some("high"));
     assert_eq!(
@@ -266,7 +266,7 @@ async fn clear_and_reset_interrupt_clear_context_and_keep_settings() {
     let saved_settings = ScopeSettings {
         project_name: Some("saved".into()),
         cwd: Some(cwd.clone()),
-        agent_id: Some(AgentKind::Claude),
+        agent_id: Some(ProviderId::new("claude")),
         model: Some("claude-sonnet-5".into()),
         effort: Some("high".into()),
         created_at: Some(42),
@@ -309,16 +309,16 @@ async fn clear_and_reset_interrupt_clear_context_and_keep_settings() {
     // A run that started before `/clear` finishes later: its save is
     // rejected because the scope generation moved on.
     assert!(
-            !bridge
-                .save_scope_session_if_current(
-                    "oc_1",
-                    AgentKind::Claude,
-                    "sess-late",
-                    &cwd,
-                    generation,
-                )
-                .await
-        );
+        !bridge
+            .save_scope_session_if_current(
+                "oc_1",
+                ProviderId::new("claude"),
+                "sess-late",
+                &cwd,
+                generation,
+            )
+            .await
+    );
     assert_eq!(
         bridge.sessions.lock().await.resume_for("oc_1", &cwd),
         None,
@@ -330,7 +330,7 @@ async fn clear_and_reset_interrupt_clear_context_and_keep_settings() {
         .sessions
         .lock()
         .await
-        .set_agent("oc_1", AgentKind::Claude, "sess-reset", &cwd)
+        .set_agent("oc_1", ProviderId::new("claude"), "sess-reset", &cwd)
         .unwrap();
     let idle = dispatch(&bridge, &group("/reset"), "/reset").await;
     assert_eq!(idle.reply, "已清空上下文，会话设置已保留。");
@@ -388,7 +388,7 @@ async fn resume_command_preserves_queued_messages_and_sends_card() {
         .sessions
         .lock()
         .await
-        .resume_for_agent("oc_1", AgentKind::Claude, &cwd.to_string_lossy())
+        .resume_for_agent("oc_1", ProviderId::new("claude"), &cwd.to_string_lossy())
         .map(str::to_string);
     assert_eq!(bound.as_deref(), Some("sess-queued"));
     assert!(
@@ -405,7 +405,7 @@ async fn resume_command_preserves_queued_messages_and_sends_card() {
 async fn resume_accepts_codex_threads_now() {
     let root = tempfile::tempdir().unwrap();
     let profile = ProfileConfig {
-        agent_kind: AgentKind::Codex,
+        agent_kind: ProviderId::new("codex"),
         access: Some(Access {
             admins: vec!["ou_admin".into()],
             ..Access::default()
@@ -444,7 +444,7 @@ async fn resume_accepts_codex_threads_now() {
     assert_eq!(
         bridge.sessions.lock().await.resume_for_agent(
             "oc_1",
-            AgentKind::Codex,
+            ProviderId::new("codex"),
             &cwd.to_string_lossy()
         ),
         Some("thread-1")
@@ -747,7 +747,7 @@ async fn session_show_is_open_but_modifications_require_admin() {
     let settings = ScopeSettings {
         project_name: Some("demo".into()),
         cwd: Some(cwd_text.clone()),
-        agent_id: Some(AgentKind::Claude),
+        agent_id: Some(ProviderId::new("claude")),
         model: Some("claude-sonnet-5".into()),
         effort: Some("high".into()),
         ..Default::default()
@@ -768,7 +768,12 @@ async fn session_show_is_open_but_modifications_require_admin() {
         .sessions
         .lock()
         .await
-        .set_agent("oc_1", AgentKind::Claude, "sess-123456789", &cwd_text)
+        .set_agent(
+            "oc_1",
+            ProviderId::new("claude"),
+            "sess-123456789",
+            &cwd_text,
+        )
         .unwrap();
 
     let shown = dispatch(&bridge, &group("/session"), "/session").await;
@@ -825,7 +830,7 @@ async fn session_project_switches_location_and_clears_context() {
     let initial = ScopeSettings {
         project_name: Some("old".into()),
         cwd: Some(old_text.clone()),
-        agent_id: Some(AgentKind::Claude),
+        agent_id: Some(ProviderId::new("claude")),
         model: Some("claude-sonnet-5".into()),
         effort: Some("high".into()),
         ..Default::default()
@@ -840,7 +845,7 @@ async fn session_project_switches_location_and_clears_context() {
         .sessions
         .lock()
         .await
-        .set_agent("oc_1", AgentKind::Claude, "sess-old", &old_text)
+        .set_agent("oc_1", ProviderId::new("claude"), "sess-old", &old_text)
         .unwrap();
 
     let text = format!("/session project {}", new.display());
@@ -872,7 +877,7 @@ async fn session_project_switches_location_and_clears_context() {
         .expect("synced settings");
     assert_eq!(stored.cwd.as_deref(), Some(new_text.as_str()));
     assert_eq!(stored.project_name, None);
-    assert_eq!(stored.agent_id, Some(AgentKind::Claude));
+    assert_eq!(stored.agent_id, Some(ProviderId::new("claude")));
     assert_eq!(stored.model.as_deref(), Some("claude-sonnet-5"));
     assert_eq!(stored.effort.as_deref(), Some("high"));
     assert_eq!(
@@ -960,9 +965,9 @@ async fn session_agent_validates_and_resets_invalid_options() {
     fake_executable(&codex_binary);
     let mut profile = admin_profile();
     profile.agents = Some(crate::config::AgentsConfig {
-        enabled: Some(vec![AgentKind::Claude, AgentKind::Codex]),
+        enabled: Some(vec![ProviderId::new("claude"), ProviderId::new("codex")]),
         binaries: Some(BTreeMap::from([(
-            AgentKind::Codex,
+            ProviderId::new("codex"),
             codex_binary.to_string_lossy().to_string(),
         )])),
         ..Default::default()
@@ -974,7 +979,7 @@ async fn session_agent_validates_and_resets_invalid_options() {
     let initial = ScopeSettings {
         project_name: None,
         cwd: Some(cwd_text.clone()),
-        agent_id: Some(AgentKind::Claude),
+        agent_id: Some(ProviderId::new("claude")),
         model: Some("claude-sonnet-5".into()),
         effort: Some("high".into()),
         ..Default::default()
@@ -989,7 +994,7 @@ async fn session_agent_validates_and_resets_invalid_options() {
         .sessions
         .lock()
         .await
-        .set_agent("oc_1", AgentKind::Claude, "sess-old", &cwd_text)
+        .set_agent("oc_1", ProviderId::new("claude"), "sess-old", &cwd_text)
         .unwrap();
     let live = bridge.spawn_tracked("oc_1", std::future::pending::<()>());
 
@@ -1037,7 +1042,7 @@ async fn session_agent_validates_and_resets_invalid_options() {
     match switched.effect {
         CommandEffect::SessionAgentChanged { ref scope, agent } => {
             assert_eq!(scope, "oc_1");
-            assert_eq!(agent, AgentKind::Codex);
+            assert_eq!(agent, ProviderId::new("codex"));
         }
         other => panic!("unexpected effect: {other:?}"),
     }
@@ -1048,7 +1053,7 @@ async fn session_agent_validates_and_resets_invalid_options() {
         .get("oc_1")
         .cloned()
         .expect("synced settings");
-    assert_eq!(stored.agent_id, Some(AgentKind::Codex));
+    assert_eq!(stored.agent_id, Some(ProviderId::new("codex")));
     assert_eq!(stored.model, None);
     assert_eq!(stored.effort.as_deref(), Some("high"));
     assert_eq!(stored.cwd.as_deref(), Some(cwd_text.as_str()));
@@ -1072,9 +1077,9 @@ async fn session_agent_validates_and_resets_invalid_options() {
     fake_executable(&root2.path().join("nonexistent-agent"));
     let mut profile2 = admin_profile();
     profile2.agents = Some(crate::config::AgentsConfig {
-        enabled: Some(vec![AgentKind::Claude, AgentKind::Codex]),
+        enabled: Some(vec![ProviderId::new("claude"), ProviderId::new("codex")]),
         binaries: Some(BTreeMap::from([(
-            AgentKind::Codex,
+            ProviderId::new("codex"),
             root2
                 .path()
                 .join("missing-codex")
@@ -1090,7 +1095,7 @@ async fn session_agent_validates_and_resets_invalid_options() {
     let initial2 = ScopeSettings {
         project_name: None,
         cwd: Some(cwd2_text.clone()),
-        agent_id: Some(AgentKind::Claude),
+        agent_id: Some(ProviderId::new("claude")),
         model: None,
         effort: None,
         ..Default::default()
@@ -1135,7 +1140,7 @@ async fn session_model_and_effort_validate_without_interrupting() {
     let initial = ScopeSettings {
         project_name: None,
         cwd: Some(cwd_text.clone()),
-        agent_id: Some(AgentKind::Claude),
+        agent_id: Some(ProviderId::new("claude")),
         model: Some("claude-sonnet-5".into()),
         effort: Some("high".into()),
         ..Default::default()
@@ -1150,7 +1155,7 @@ async fn session_model_and_effort_validate_without_interrupting() {
         .sessions
         .lock()
         .await
-        .set_agent("oc_1", AgentKind::Claude, "sess-keep", &cwd_text)
+        .set_agent("oc_1", ProviderId::new("claude"), "sess-keep", &cwd_text)
         .unwrap();
     let generation = bridge.scope_generation("oc_1");
     let live = bridge.spawn_tracked("oc_1", std::future::pending::<()>());
@@ -1204,7 +1209,7 @@ async fn session_model_and_effort_validate_without_interrupting() {
         let stored = store.get("oc_1").expect("settings");
         assert_eq!(stored.model.as_deref(), Some("claude-opus-4-8"));
         assert_eq!(stored.effort.as_deref(), Some("high"));
-        assert_eq!(stored.agent_id, Some(AgentKind::Claude));
+        assert_eq!(stored.agent_id, Some(ProviderId::new("claude")));
     }
     assert!(!live.is_finished());
     assert_eq!(
@@ -1212,7 +1217,7 @@ async fn session_model_and_effort_validate_without_interrupting() {
             .sessions
             .lock()
             .await
-            .resume_for_agent("oc_1", AgentKind::Claude, &cwd_text)
+            .resume_for_agent("oc_1", ProviderId::new("claude"), &cwd_text)
             .map(str::to_string),
         Some("sess-keep".to_string())
     );
@@ -1268,7 +1273,7 @@ async fn session_model_and_effort_validate_without_interrupting() {
             .sessions
             .lock()
             .await
-            .resume_for_agent("oc_1", AgentKind::Claude, &cwd_text)
+            .resume_for_agent("oc_1", ProviderId::new("claude"), &cwd_text)
             .map(str::to_string),
         Some("sess-keep".to_string())
     );

@@ -130,7 +130,7 @@ impl TurnRepository for TestDurableStore {
                 provider_id: data
                     .agent_sessions
                     .get(&turn.agent_session_id)
-                    .map(|session| session.provider_id.clone())
+                    .map(|session| session.provider_id)
                     .unwrap_or_else(|| ProviderId::new("unknown")),
                 native_session_id: data
                     .agent_sessions

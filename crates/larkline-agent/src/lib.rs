@@ -29,6 +29,7 @@ pub mod provider_runtime;
 #[cfg(test)]
 pub(crate) static TEST_FAKE_AGENT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+pub use acp::probe::{AcpProbeReport, probe_acp_initialize};
 pub use acp::{
     AcpPromptTermination, AcpTranslator, CustomInput, ElicitationForm, ElicitationSchema,
     FieldError, FieldErrorKind, FormField, FormFieldKind, FormOption, UnsupportedSchema,
@@ -45,10 +46,11 @@ pub use codex_app_server::{
 };
 pub use detect::{DetectError, ResolvedBinary, needs_cmd_shim, resolve_executable};
 pub use driver::{
-    DriverBuildRequest, DriverRegistry, FnProviderFactory, ProviderFactory, ProviderSelection,
-    configured_transport, is_provider_enabled, launch_fingerprint, provider_config,
-    resolve_provider_selection, resolve_provider_selection_with, resolve_runtime_key,
-    select_provider_binary, select_provider_transport,
+    DriverBuildRequest, DriverRegistry, FnProviderFactory, FnTransportFactory, ProviderFactory,
+    ProviderSelection, TransportFactory, binary_command_for, configured_transport,
+    is_provider_enabled, launch_fingerprint, provider_config, resolve_provider_selection,
+    resolve_provider_selection_with, resolve_runtime_key, select_provider_binary,
+    select_provider_transport,
 };
 pub use event_context::EventContext;
 pub use fake_driver::{
@@ -66,6 +68,6 @@ pub use prompt::{
     build_agent_prompt_with_attachments, build_bridge_system_prompt, prefix_bridge_system_prompt,
 };
 pub use provider_factory::{
-    builtin_provider_factories, default_driver_registry, provider_id, register_default_providers,
+    builtin_provider_factories, default_driver_registry, register_default_providers,
 };
-pub use provider_runtime::DriverAgentRuntime;
+pub use provider_runtime::{DriverAgentRuntime, supported_transport};

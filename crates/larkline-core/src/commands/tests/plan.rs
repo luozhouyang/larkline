@@ -8,7 +8,7 @@ use chrono::Utc;
 use serde_json::json;
 
 use crate::commands::{CommandOutcome, handle};
-use crate::config::{Access, AgentKind, ProfileConfig, SecretInput, TenantBrand};
+use crate::config::{Access, ProfileConfig, ProviderId, SecretInput, TenantBrand};
 use crate::test_support::{TestAgentAdapter, TestBridge};
 use larkline_contract::ports::agent::{
     AgentRuntimeSnapshot, AgentSessionSummary, SessionOperation, SessionOperationOutcome,
@@ -23,7 +23,7 @@ use larkline_kernel::domain::agent_event::{
 use larkline_kernel::domain::message::InboundMessage;
 use larkline_kernel::domain::permission::{AccessMode, ClaudePermissionMode, RunPermissions};
 use larkline_kernel::domain::{
-    AgentAvailability, AgentCapabilities, AgentError, EventId, ProviderId, SessionId,
+    AgentAvailability, AgentCapabilities, AgentError, EventId, SessionId,
 };
 
 struct PlanProbeDriver {
@@ -59,7 +59,7 @@ impl AgentDriver for PlanProbeDriver {
         _context: &DriverContext,
     ) -> Result<AgentCapabilities, AgentError> {
         Ok(AgentCapabilities::from_availability(
-            AgentKind::Claude,
+            ProviderId::new("claude"),
             &AgentAvailability::available(PathBuf::from("/bin/true")),
             larkline_i18n::Localizer::default(),
         ))
@@ -142,7 +142,7 @@ impl AgentDriver for PlanProbeDriver {
                 session_id: session.session_id.clone(),
                 agent_session_id: session.agent_session_id.clone(),
                 turn_id: Some(request.turn_id.clone()),
-                provider_id: session.provider_id.clone(),
+                provider_id: session.provider_id,
                 sequence: (index + 1) as u64,
                 occurred_at: Utc::now(),
                 event,
@@ -184,8 +184,8 @@ struct PlanProbeAdapter(Arc<PlanProbeDriver>);
 
 #[async_trait]
 impl TestAgentAdapter for PlanProbeAdapter {
-    fn kind(&self) -> AgentKind {
-        AgentKind::Claude
+    fn kind(&self) -> ProviderId {
+        ProviderId::new("claude")
     }
 
     async fn availability(&self) -> AgentAvailability {
@@ -198,7 +198,7 @@ impl TestAgentAdapter for PlanProbeAdapter {
         locale: larkline_i18n::Localizer,
     ) -> AgentCapabilities {
         AgentCapabilities::from_availability(
-            AgentKind::Claude,
+            ProviderId::new("claude"),
             &AgentAvailability::available(PathBuf::from("/bin/true")),
             locale,
         )
@@ -255,7 +255,7 @@ async fn dispatch(bridge: &Arc<TestBridge>, text: &str) -> CommandOutcome {
 async fn plan_mode_applies_read_only_permissions_and_plan_prefix_to_next_run() {
     let root = tempfile::tempdir().unwrap();
     let mut profile = ProfileConfig::new(
-        AgentKind::Claude,
+        ProviderId::new("claude"),
         "cli_test",
         SecretInput::Plain("secret".into()),
         TenantBrand::Feishu,

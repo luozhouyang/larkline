@@ -20,8 +20,8 @@ pub mod settings;
 pub mod test_support;
 
 pub use config::{
-    AgentKind, AgentsConfig, MessageReplyMode, Preferences, ProfileConfig, ProviderConfig,
-    RootConfig, SecretInput, SecretRef, SessionDefaults, TenantBrand,
+    AgentsConfig, MessageReplyMode, Preferences, ProbeConfig, ProfileConfig, ProviderConfig,
+    ProviderId, RootConfig, SecretInput, SecretRef, SessionDefaults, TenantBrand,
 };
 pub use larkline_kernel::config;
 pub use larkline_kernel::domain::{
@@ -30,10 +30,11 @@ pub use larkline_kernel::domain::{
     AgentTransport, CapabilitySupport, ChatId, ChatType, ClaudePermissionMode, ContentBlock,
     Conversation, ConversationScopeId, DeliveryTarget, EventId, FallbackSelection, InboundMessage,
     InteractionId, InteractionStatus, MessageId, OpenId, PendingInteraction, PermissionDecision,
-    PermissionKind, ProviderDescriptor, ProviderId, RunPermissions, RuntimeId, RuntimeKey,
-    ScopeKey, SelectionError, SessionId, TurnId, TurnStatus, ValidatedSelection, clamp_access,
+    PermissionKind, ProviderDescriptor, RunPermissions, RuntimeId, RuntimeKey, ScopeKey,
+    SelectionError, SessionId, TurnId, TurnStatus, ValidatedSelection, clamp_access,
     static_capabilities, static_models, validate_selection,
 };
+pub use larkline_kernel::provider_catalog;
 
 /// Crate version, embedded at compile time.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

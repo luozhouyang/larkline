@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use larkline_i18n::Localizer;
-use larkline_kernel::config::AgentKind;
+use larkline_kernel::config::ProviderId;
 use larkline_kernel::domain::{
     AgentAvailability, AgentCapabilities, AgentTransport, ConfigOption, ProfileId, RunPermissions,
     RuntimeHealth, RuntimeKey, UsageInfo,
@@ -74,7 +74,7 @@ pub struct HeadlessAgentRequest {
     pub profile_id: ProfileId,
     pub scope: String,
     pub idempotency_key: String,
-    pub kind: AgentKind,
+    pub kind: ProviderId,
     pub cwd: PathBuf,
     pub prompt: String,
     pub native_session_id: Option<String>,
@@ -94,7 +94,7 @@ pub struct HeadlessAgentOutcome {
 
 #[async_trait]
 pub trait AgentRuntime: Send + Sync {
-    fn is_enabled(&self, kind: AgentKind) -> bool;
+    fn is_enabled(&self, kind: ProviderId) -> bool;
 
     /// Snapshot of managed provider runtimes for diagnostics.
     fn runtime_health(&self) -> Vec<RuntimeHealth> {
@@ -108,7 +108,7 @@ pub trait AgentRuntime: Send + Sync {
     /// runtimes must resolve the launch selection without spawning a process.
     fn driver_runtime_key(
         &self,
-        kind: AgentKind,
+        kind: ProviderId,
         project: Option<&Path>,
     ) -> Result<RuntimeKey, AgentError> {
         let _ = (kind, project);
@@ -117,18 +117,24 @@ pub trait AgentRuntime: Send + Sync {
         ))
     }
 
-    async fn availability(&self, kind: AgentKind) -> AgentAvailability;
+    async fn availability(&self, kind: ProviderId) -> AgentAvailability;
 
     async fn capabilities(
         &self,
-        kind: AgentKind,
+        kind: ProviderId,
         project: Option<&Path>,
         locale: Localizer,
     ) -> AgentCapabilities;
 
+    /// Whether a negotiated capability snapshot from a live provider
+    /// handshake is currently cached for `kind`.
+    fn has_negotiated_capabilities(&self, _kind: ProviderId) -> bool {
+        false
+    }
+
     async fn runtime_snapshot(
         &self,
-        kind: AgentKind,
+        kind: ProviderId,
         project: Option<&Path>,
         session_id: Option<&str>,
     ) -> AgentRuntimeSnapshot;
@@ -138,7 +144,7 @@ pub trait AgentRuntime: Send + Sync {
     /// honest guidance instead of pretending the operation succeeded.
     async fn session_operation(
         &self,
-        kind: AgentKind,
+        kind: ProviderId,
         _cwd: &Path,
         _native_session_id: Option<&str>,
         _model: Option<&str>,
@@ -152,20 +158,20 @@ pub trait AgentRuntime: Send + Sync {
     }
 
     /// Age in seconds of the cached provider snapshot when available.
-    fn snapshot_cache_age_secs(&self, kind: AgentKind) -> Option<i64> {
+    fn snapshot_cache_age_secs(&self, kind: ProviderId) -> Option<i64> {
         let _ = kind;
         None
     }
 
     async fn list_sessions(
         &self,
-        kind: AgentKind,
+        kind: ProviderId,
         cwd: &Path,
     ) -> Result<Vec<AgentSessionSummary>, AgentError>;
 
     async fn apply_session_config(
         &self,
-        _kind: AgentKind,
+        _kind: ProviderId,
         _session_id: &str,
         _cwd: &Path,
         _model: Option<&str>,
@@ -176,7 +182,7 @@ pub trait AgentRuntime: Send + Sync {
 
     async fn driver(
         &self,
-        kind: AgentKind,
+        kind: ProviderId,
         project: Option<&Path>,
     ) -> Result<Arc<dyn AgentDriver>, AgentError>;
 

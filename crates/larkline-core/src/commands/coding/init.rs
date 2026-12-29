@@ -55,12 +55,13 @@ pub(crate) async fn handle_init(
     }
 
     let effective = bridge.resolve_effective_settings(&scope, false).await;
-    let filename = if effective.agent == crate::config::AgentKind::Claude {
-        "CLAUDE.md"
-    } else {
-        "AGENTS.md"
-    };
-    let path = effective.cwd.join(filename);
+    let profile = bridge.live_profile();
+    let catalog = larkline_kernel::provider_catalog::ProviderCatalog::effective(&profile);
+    let filename = catalog
+        .get(&effective.agent)
+        .map(|definition| definition.instructions_file_name().to_string())
+        .unwrap_or_else(|| "AGENTS.md".to_string());
+    let path = effective.cwd.join(&filename);
     let force = trimmed.eq_ignore_ascii_case("--force") || trimmed.eq_ignore_ascii_case("force");
     if path.exists() && !force {
         return CommandOutcome::reply(larkline_i18n::tr!(

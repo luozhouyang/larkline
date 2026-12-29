@@ -18,12 +18,13 @@ pub(crate) async fn handle_agents(
                 larkline_i18n::tr!(
                     locale,
                     "commands.agent.current",
-                    name = effective.agent.display_name()
+                    name = crate::commands::provider_display_name(&profile, effective.agent)
                 ),
                 larkline_i18n::tr!(
                     locale,
                     "commands.agent.default",
-                    name = profile.default_agent().display_name()
+                    name =
+                        crate::commands::provider_display_name(&profile, profile.default_agent())
                 ),
             ];
             for kind in profile.enabled_agents() {
@@ -33,7 +34,7 @@ pub(crate) async fn handle_agents(
                     .await;
                 lines.push(format!(
                     "- {} (`{}`) · transport={} · available={} · subagents={}",
-                    kind.display_name(),
+                    crate::commands::provider_display_name(&profile, kind),
                     kind.binary_name(),
                     provider_transport_label(bridge, kind),
                     if availability.available { "yes" } else { "no" },
@@ -44,11 +45,13 @@ pub(crate) async fn handle_agents(
             CommandOutcome::reply(lines.join("\n"))
         }
         ["show", raw] => {
-            let Some(kind) = crate::commands::parse_provider_id(raw) else {
+            let Some(kind) = crate::commands::resolve_provider_for_profile(&profile, raw) else {
+                let available = crate::commands::available_providers_text(&profile);
                 return CommandOutcome::reply(larkline_i18n::tr!(
                     locale,
                     "commands.agent.unknown_agent",
-                    raw = raw
+                    raw = raw,
+                    available = available
                 ));
             };
             let availability = registry.availability(kind).await;
@@ -59,7 +62,11 @@ pub(crate) async fn handle_agents(
                 .runtime_snapshot(kind, Some(effective.cwd.as_path()), None)
                 .await;
             let mut lines = vec![
-                format!("{} (`{}`)", kind.display_name(), kind.binary_name()),
+                format!(
+                    "{} (`{}`)",
+                    crate::commands::provider_display_name(&profile, kind),
+                    kind.binary_name()
+                ),
                 format!("transport: {}", provider_transport_label(bridge, kind)),
                 format!(
                     "available: {}{}",

@@ -16,7 +16,7 @@ use larkline_contract::ports::repositories::{
     KeystoreStatus, PendingRepository, ProfileRepository, ProjectRepository, RepositoryError,
     ScopeSettingsRepository, SessionRepository, WorkspaceRepository,
 };
-use larkline_kernel::config::{AgentKind, ProfileConfig, RootConfig};
+use larkline_kernel::config::{ProfileConfig, ProviderId, RootConfig};
 
 use crate::error::CoreError;
 use crate::keystore::Keystore;
@@ -64,7 +64,7 @@ impl SessionRepository for FileSessionRepository {
     async fn resume_for_agent(
         &self,
         scope: &str,
-        agent: AgentKind,
+        agent: ProviderId,
         cwd: &str,
     ) -> Result<Option<String>, RepositoryError> {
         Ok(self
@@ -90,7 +90,7 @@ impl SessionRepository for FileSessionRepository {
     async fn set_agent(
         &self,
         scope: &str,
-        agent: AgentKind,
+        agent: ProviderId,
         session_id: &str,
         cwd: &str,
     ) -> Result<(), RepositoryError> {
@@ -129,7 +129,7 @@ impl SessionRepository for FileSessionRepository {
             .map_err(repo_error)
     }
 
-    async fn fill_legacy_agent(&self, fallback: AgentKind) -> Result<usize, RepositoryError> {
+    async fn fill_legacy_agent(&self, fallback: ProviderId) -> Result<usize, RepositoryError> {
         let mut store = self.store.lock().await;
         let filled = store.fill_legacy_agent(fallback);
         if filled > 0 {
@@ -138,7 +138,7 @@ impl SessionRepository for FileSessionRepository {
         Ok(filled)
     }
 
-    async fn migrate_legacy_agent(&self, fallback: AgentKind) -> Result<usize, RepositoryError> {
+    async fn migrate_legacy_agent(&self, fallback: ProviderId) -> Result<usize, RepositoryError> {
         self.store
             .lock()
             .await

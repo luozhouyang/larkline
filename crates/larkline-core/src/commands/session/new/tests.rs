@@ -11,7 +11,7 @@ fn wizard(request_id: &str, step: WizardStep) -> PendingWizard {
         selected_project: Some("/work/repo".to_string()),
         selected_cwd: Some("/work/repo".to_string()),
         save_project_name: None,
-        selected_agent: AgentKind::Claude,
+        selected_agent: ProviderId::new("claude"),
         selected_model: None,
         selected_effort: None,
         group_name: None,
@@ -33,7 +33,7 @@ fn parser_handles_quotes_paths_and_all_flags() {
         NewSessionArgs {
             name: Some("refactor chat".to_string()),
             project: Some("/Users/me/My Repo".to_string()),
-            agent: Some(AgentKind::Opencode),
+            agent: Some(ProviderId::new("opencode")),
             model: Some("anthropic/claude-sonnet-5".to_string()),
             effort: Some("high".to_string()),
         }
@@ -44,7 +44,7 @@ fn parser_handles_quotes_paths_and_all_flags() {
             .expect("inline args");
     assert_eq!(inline.name.as_deref(), Some("ops"));
     assert_eq!(inline.project.as_deref(), Some("/tmp/a b"));
-    assert_eq!(inline.agent, Some(AgentKind::Claude));
+    assert_eq!(inline.agent, Some(ProviderId::new("claude")));
     assert_eq!(inline.model.as_deref(), Some("default"));
     assert_eq!(inline.effort, None);
 
@@ -147,19 +147,19 @@ fn wizard_actions_round_trip_and_reject_malformed_forms() {
 fn default_group_name_uses_project_basename_and_bounds_length() {
     let locale = larkline_i18n::Localizer::zh();
     assert_eq!(
-        default_group_name("/Users/me/My Repo", AgentKind::Claude, locale),
+        default_group_name("/Users/me/My Repo", ProviderId::new("claude"), locale),
         "My Repo-claude"
     );
     assert_eq!(
-        default_group_name("saved", AgentKind::Codex, locale),
+        default_group_name("saved", ProviderId::new("codex"), locale),
         "saved-codex"
     );
     assert_eq!(
-        default_group_name("", AgentKind::Opencode, locale),
+        default_group_name("", ProviderId::new("opencode"), locale),
         "新会话-opencode"
     );
     let long = "a".repeat(200);
-    let name = default_group_name(&long, AgentKind::Claude, locale);
+    let name = default_group_name(&long, ProviderId::new("claude"), locale);
     assert_eq!(name.chars().count(), MAX_GROUP_NAME_CHARS);
     assert!(validate_group_name("  ops  ", locale).unwrap() == "ops");
     assert!(validate_group_name("   ", locale).is_err());

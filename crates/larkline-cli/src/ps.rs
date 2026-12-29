@@ -52,7 +52,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use larkline_core::{AgentKind, TenantBrand};
+use larkline_core::{ProviderId, TenantBrand};
 use serde::{Deserialize, Serialize};
 
 /// How long the CLI waits after `SIGTERM` before escalating to `SIGKILL`.
@@ -73,7 +73,7 @@ pub struct ProcessEntry {
     /// Profile the bridge runs for.
     pub profile_name: String,
     /// `claude`, `codex` or `opencode`.
-    pub agent_kind: AgentKind,
+    pub agent_kind: ProviderId,
     /// Path to the config file that was loaded.
     pub config_path: String,
     /// ISO-8601 start time (`new Date().toISOString()`).
@@ -504,7 +504,7 @@ mod tests {
 
         assert_eq!(entries[0].id, "ab12");
         assert_eq!(entries[0].bot_name.as_deref(), Some("小助手"));
-        assert_eq!(entries[0].agent_kind, AgentKind::Codex);
+        assert_eq!(entries[0].agent_kind, ProviderId::new("codex"));
 
         assert_eq!(entries[1].tenant, TenantBrand::Lark);
         assert_eq!(entries[1].bot_name, None);
@@ -531,8 +531,12 @@ mod tests {
         );
 
         let entries = read_registry_at(&path);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].id, "ee");
+        // Unknown provider ids are preserved (string ids) instead of dropping
+        // the whole entry; only structurally invalid entries are filtered.
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, "cc");
+        assert_eq!(entries[0].agent_kind, ProviderId::new("gpt"));
+        assert_eq!(entries[1].id, "ee");
     }
 
     #[test]
@@ -626,7 +630,7 @@ mod tests {
                 app_id: "cli".to_string(),
                 tenant: TenantBrand::Feishu,
                 profile_name: "claude".to_string(),
-                agent_kind: AgentKind::Claude,
+                agent_kind: ProviderId::new("claude"),
                 config_path: "/c".to_string(),
                 started_at: "t".to_string(),
                 version: "v".to_string(),

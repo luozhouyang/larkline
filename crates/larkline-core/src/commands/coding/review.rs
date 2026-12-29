@@ -5,7 +5,7 @@ use super::*;
 use crate::execution::task::SequentialTaskPlanner;
 use larkline_contract::model::ChatTaskGroup;
 use larkline_contract::ports::task::{TaskPlanRequest, TaskPlanner};
-use larkline_kernel::domain::ids::{ProviderId, SessionId};
+use larkline_kernel::domain::ids::SessionId;
 
 pub(crate) async fn handle_review(
     bridge: &Arc<CoreRuntime>,
@@ -75,7 +75,7 @@ pub(crate) async fn handle_review(
     let request = TaskPlanRequest {
         parent_session_id: SessionId::new(format!("chat:{scope}")),
         parent_turn_id: None,
-        provider_id: ProviderId::from_agent_kind(effective.agent),
+        provider_id: effective.agent,
         workspace: cwd.clone(),
         goal: goal.clone(),
         worktree_isolated: false,
@@ -100,7 +100,7 @@ pub(crate) async fn handle_review(
         source_message_id: Some(message.message_id.0.clone()),
         goal: goal.clone(),
         agent: effective.agent,
-        provider_id: ProviderId::from_agent_kind(effective.agent),
+        provider_id: effective.agent,
         cwd,
         worktree: false,
         max_tasks: 1,

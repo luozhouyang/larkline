@@ -9,7 +9,7 @@ use larkline_contract::ports::task::{
     AgentTaskRunner, AgentTaskState, AgentTaskStatus, TaskPlanRequest, TaskPlanner,
 };
 use larkline_contract::presentation::cards::{PanelCardButton, PanelCardInput};
-use larkline_kernel::domain::ids::{ProviderId, SessionId};
+use larkline_kernel::domain::ids::SessionId;
 
 #[derive(Debug)]
 pub(super) enum TaskCommand {
@@ -585,9 +585,18 @@ pub(crate) async fn handle_task(
                 return CommandOutcome::reply(locale.t("commands.coding.task.goal_empty", &[]));
             }
             let effective = bridge.resolve_effective_settings(&scope, false).await;
+            let profile = bridge.live_profile();
             let agent_kind = match agent.as_deref() {
-                Some(raw) => match crate::commands::parse_provider_id(raw) {
-                    Some(agent) => agent,
+                Some(raw) => match crate::commands::resolve_provider_for_profile(&profile, raw) {
+                    Some(agent) if profile.enabled_agents().contains(&agent) => agent,
+                    Some(agent) => {
+                        return CommandOutcome::reply(larkline_i18n::tr!(
+                            locale,
+                            "commands.session.new.agent_not_enabled",
+                            name = crate::commands::provider_display_name(&profile, agent),
+                            binary = agent
+                        ));
+                    }
                     None => {
                         return CommandOutcome::reply(larkline_i18n::tr!(
                             locale,
@@ -612,7 +621,7 @@ pub(crate) async fn handle_task(
             let request = TaskPlanRequest {
                 parent_session_id: SessionId::new(format!("chat:{scope}")),
                 parent_turn_id: None,
-                provider_id: ProviderId::from_agent_kind(agent_kind),
+                provider_id: agent_kind,
                 workspace: cwd.clone(),
                 goal: goal.clone(),
                 worktree_isolated: worktree,
@@ -638,7 +647,7 @@ pub(crate) async fn handle_task(
                 source_message_id: Some(message.message_id.0.clone()),
                 goal: goal.clone(),
                 agent: agent_kind,
-                provider_id: ProviderId::from_agent_kind(agent_kind),
+                provider_id: agent_kind,
                 cwd: cwd.clone(),
                 worktree,
                 max_tasks,
@@ -699,7 +708,7 @@ async fn retry_task_group(
     let request = TaskPlanRequest {
         parent_session_id: SessionId::new(format!("chat:{}", group.scope)),
         parent_turn_id: None,
-        provider_id: group.provider_id.clone(),
+        provider_id: group.provider_id,
         workspace: group.cwd.clone(),
         goal: group.goal.clone(),
         worktree_isolated: group.worktree,

@@ -8,7 +8,7 @@
 //!
 //! ```text
 //! LARKLINE_REAL_TESTS=1 \
-//! LARKLINE_REAL_PROVIDER=claude,codex,opencode,pi,omp \
+//! LARKLINE_REAL_PROVIDER=claude,codex,opencode,pi,omp,antigravity,copilot,qwen,cursor,kimi,kiro,goose \
 //! LARKLINE_REAL_AGENT_SCENARIO=smoke \
 //! cargo test -p larkline-agent --test real_agents -- --ignored --test-threads=1 --nocapture
 //! ```
@@ -34,7 +34,7 @@ use larkline_contract::ports::agent_driver::{
     AgentDriver, AgentSessionHandle, DriverContext, ResumeSessionRequest, SendMessageRequest,
     StartSessionRequest, TurnHandle,
 };
-use larkline_kernel::config::{AgentKind, AgentsConfig, ProfileConfig};
+use larkline_kernel::config::{AgentsConfig, ProfileConfig, ProviderId};
 use larkline_kernel::domain::agent_event::{AgentEvent, AgentEventEnvelope, ContentBlock};
 use larkline_kernel::domain::interaction::PermissionDecision;
 use larkline_kernel::domain::permission::{AccessMode, ClaudePermissionMode, RunPermissions};
@@ -127,7 +127,7 @@ fn scenarios() -> Result<Vec<Scenario>, String> {
     Ok(result)
 }
 
-fn binary_for(kind: AgentKind, provider: &str) -> Result<PathBuf, String> {
+fn binary_for(kind: ProviderId, provider: &str) -> Result<PathBuf, String> {
     let env_key = format!("LARKLINE_REAL_{}_BIN", provider.to_ascii_uppercase());
     let command = std::env::var(&env_key)
         .ok()
@@ -142,19 +142,20 @@ fn binary_for(kind: AgentKind, provider: &str) -> Result<PathBuf, String> {
         })
 }
 
-fn model_for(kind: AgentKind, provider: &str) -> Option<String> {
+fn model_for(kind: ProviderId, provider: &str) -> Option<String> {
     let env_key = format!("LARKLINE_REAL_{}_MODEL", provider.to_ascii_uppercase());
     std::env::var(env_key)
         .ok()
         .filter(|value| !value.trim().is_empty())
-        .or_else(|| match kind {
-            AgentKind::Claude | AgentKind::Codex => None,
-            AgentKind::Opencode => Some("opencode/deepseek-v4.1-flash-free".to_string()),
-            AgentKind::Pi | AgentKind::Omp => Some("opencode-go/deepseek-v4.1-flash".to_string()),
+        .or_else(|| match kind.as_str() {
+            "claude" | "codex" => None,
+            "opencode" => Some("opencode/deepseek-v4.1-flash-free".to_string()),
+            "pi" | "omp" => Some("opencode-go/deepseek-v4.1-flash".to_string()),
+            _ => None,
         })
 }
 
-fn profile_for(kind: AgentKind) -> ProfileConfig {
+fn profile_for(kind: ProviderId) -> ProfileConfig {
     ProfileConfig {
         agents: Some(AgentsConfig {
             enabled: Some(vec![kind]),
@@ -164,16 +165,16 @@ fn profile_for(kind: AgentKind) -> ProfileConfig {
     }
 }
 
-fn permissions_for(kind: AgentKind) -> RunPermissions {
+fn permissions_for(kind: ProviderId) -> RunPermissions {
     RunPermissions {
         default_access: AccessMode::Workspace,
         max_access: AccessMode::Workspace,
-        claude_permission_mode: (kind == AgentKind::Claude)
+        claude_permission_mode: (kind == ProviderId::new("claude"))
             .then_some(ClaudePermissionMode::Default),
     }
 }
 
-fn context(kind: AgentKind, session: &str, cwd: &Path) -> DriverContext {
+fn context(kind: ProviderId, session: &str, cwd: &Path) -> DriverContext {
     DriverContext {
         profile_id: ProfileId::from("real-agent-smoke"),
         conversation_id: ConversationScopeId::from("real-agent-smoke"),
@@ -195,7 +196,7 @@ struct RealSession {
     session_id: String,
 }
 
-async fn start_session(kind: AgentKind, provider: &str) -> Result<RealSession, String> {
+async fn start_session(kind: ProviderId, provider: &str) -> Result<RealSession, String> {
     let binary = binary_for(kind, provider)?;
     let model = model_for(kind, provider);
     let temp = tempfile::tempdir().map_err(|error| format!("tempdir: {error}"))?;
@@ -532,7 +533,7 @@ async fn wait_for_tool_started_from(
     }
 }
 
-async fn run_smoke(session: &RealSession, kind: AgentKind, provider: &str) -> Result<(), String> {
+async fn run_smoke(session: &RealSession, kind: ProviderId, provider: &str) -> Result<(), String> {
     let marker = format!("REAL-{}-OK", provider.to_ascii_uppercase());
     let start = session.sink.events().len();
     let turn = send_turn(
@@ -590,7 +591,7 @@ async fn run_multi(session: &RealSession, provider: &str) -> Result<(), String> 
     Ok(())
 }
 
-async fn run_resume(session: &RealSession, kind: AgentKind, provider: &str) -> Result<(), String> {
+async fn run_resume(session: &RealSession, kind: ProviderId, provider: &str) -> Result<(), String> {
     let marker1 = format!("REAL-{}-RESUME-ONE", provider.to_ascii_uppercase());
     let start1 = session.sink.events().len();
     send_turn(
@@ -842,7 +843,7 @@ async fn run_cancel(session: &RealSession, provider: &str) -> Result<(), String>
     }
 }
 
-async fn run_scenario(kind: AgentKind, provider: &str, scenario: Scenario) -> Result<(), String> {
+async fn run_scenario(kind: ProviderId, provider: &str, scenario: Scenario) -> Result<(), String> {
     let session = start_session(kind, provider).await?;
     let result = match scenario {
         Scenario::Smoke => run_smoke(&session, kind, provider).await,
@@ -861,7 +862,7 @@ async fn run_scenario(kind: AgentKind, provider: &str, scenario: Scenario) -> Re
     }
 }
 
-async fn run_if_selected(kind: AgentKind, provider: &str) {
+async fn run_if_selected(kind: ProviderId, provider: &str) {
     if !selected(provider) {
         return;
     }
@@ -887,29 +888,50 @@ async fn run_if_selected(kind: AgentKind, provider: &str) {
 #[tokio::test]
 #[ignore = "requires real claude CLI and LARKLINE_REAL_TESTS=1"]
 async fn real_claude_roundtrip() {
-    run_if_selected(AgentKind::Claude, "claude").await;
+    run_if_selected(ProviderId::new("claude"), "claude").await;
 }
 
 #[tokio::test]
 #[ignore = "requires real codex CLI and LARKLINE_REAL_TESTS=1"]
 async fn real_codex_roundtrip() {
-    run_if_selected(AgentKind::Codex, "codex").await;
+    run_if_selected(ProviderId::new("codex"), "codex").await;
 }
 
 #[tokio::test]
 #[ignore = "requires real opencode CLI and LARKLINE_REAL_TESTS=1"]
 async fn real_opencode_roundtrip() {
-    run_if_selected(AgentKind::Opencode, "opencode").await;
+    run_if_selected(ProviderId::new("opencode"), "opencode").await;
 }
 
 #[tokio::test]
 #[ignore = "requires real pi CLI and LARKLINE_REAL_TESTS=1"]
 async fn real_pi_roundtrip() {
-    run_if_selected(AgentKind::Pi, "pi").await;
+    run_if_selected(ProviderId::new("pi"), "pi").await;
 }
 
 #[tokio::test]
 #[ignore = "requires real omp CLI and LARKLINE_REAL_TESTS=1"]
 async fn real_omp_roundtrip() {
-    run_if_selected(AgentKind::Omp, "omp").await;
+    run_if_selected(ProviderId::new("omp"), "omp").await;
+}
+
+/// Optional built-in ACP presets share one env-selected smoke entry. Select
+/// one or more with `LARKLINE_REAL_PROVIDER=<preset,...>` and override the
+/// binary/model via `LARKLINE_REAL_<PROVIDER>_BIN` / `_MODEL`.
+#[tokio::test]
+#[ignore = "requires real ACP preset CLIs and LARKLINE_REAL_TESTS=1"]
+async fn real_acp_preset_roundtrip() {
+    for preset in [
+        "antigravity",
+        "copilot",
+        "qwen",
+        "cursor",
+        "kimi",
+        "kiro",
+        "goose",
+    ] {
+        if selected(preset) {
+            run_if_selected(ProviderId::new(preset), preset).await;
+        }
+    }
 }

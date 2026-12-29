@@ -6,7 +6,7 @@ use chrono::{TimeZone, Utc};
 use serde_json::json;
 
 use crate::commands::{CommandEffect, CommandOutcome, handle};
-use crate::config::{Access, AgentKind, ProfileConfig, SecretInput, TenantBrand};
+use crate::config::{Access, ProfileConfig, ProviderId, SecretInput, TenantBrand};
 use crate::test_support::{TestAgentAdapter, TestBridge};
 use larkline_contract::ports::agent::{
     AgentRuntimeSnapshot, AgentSessionSummary, SessionOperation, SessionOperationOutcome,
@@ -16,11 +16,11 @@ use larkline_kernel::domain::agent_event::{AgentEvent, AgentEventEnvelope};
 use larkline_kernel::domain::message::InboundMessage;
 use larkline_kernel::domain::{
     AgentAvailability, AgentCapabilities, AgentError, AgentErrorKind, AgentSessionRecordId,
-    EventId, ProviderId, SessionId, Turn, TurnId, TurnStatus, UsageInfo,
+    EventId, SessionId, Turn, TurnId, TurnStatus, UsageInfo,
 };
 
 struct OpsAdapter {
-    kind: AgentKind,
+    kind: ProviderId,
     ops: StdMutex<Vec<SessionOperation>>,
     stats: Option<SessionOperationOutcome>,
     compact_unsupported: bool,
@@ -28,7 +28,7 @@ struct OpsAdapter {
 }
 
 impl OpsAdapter {
-    fn new(kind: AgentKind) -> Self {
+    fn new(kind: ProviderId) -> Self {
         Self {
             kind,
             ops: StdMutex::new(Vec::new()),
@@ -41,7 +41,7 @@ impl OpsAdapter {
 
 #[async_trait]
 impl TestAgentAdapter for OpsAdapter {
-    fn kind(&self) -> AgentKind {
+    fn kind(&self) -> ProviderId {
         self.kind
     }
 
@@ -111,7 +111,7 @@ impl TestAgentAdapter for OpsAdapter {
 
 fn admin_profile() -> ProfileConfig {
     let mut profile = ProfileConfig::new(
-        AgentKind::Claude,
+        ProviderId::new("claude"),
         "cli_test",
         SecretInput::Plain("secret".into()),
         TenantBrand::Feishu,
@@ -125,7 +125,7 @@ fn admin_profile() -> ProfileConfig {
 
 fn plain_profile() -> ProfileConfig {
     let mut profile = ProfileConfig::new(
-        AgentKind::Claude,
+        ProviderId::new("claude"),
         "cli_test",
         SecretInput::Plain("secret".into()),
         TenantBrand::Feishu,
@@ -164,7 +164,7 @@ async fn set_cwd(bridge: &Arc<TestBridge>, cwd: &Path) {
         .expect("set workspace");
 }
 
-async fn bind_session(bridge: &Arc<TestBridge>, agent: AgentKind, id: &str) {
+async fn bind_session(bridge: &Arc<TestBridge>, agent: ProviderId, id: &str) {
     let cwd = bridge
         .core
         .resolve_effective_settings("oc_1", false)
@@ -215,7 +215,7 @@ fn help_lists_expanded_commands() {
 async fn model_and_effort_aliases_query_and_update_scope() {
     let root = tempfile::tempdir().unwrap();
     let bridge = TestBridge::new(root.path(), admin_profile());
-    let adapter = Arc::new(OpsAdapter::new(AgentKind::Claude));
+    let adapter = Arc::new(OpsAdapter::new(ProviderId::new("claude")));
     bridge.agent.register(adapter);
 
     let query = dispatch(&bridge, "/model").await;
@@ -257,7 +257,7 @@ async fn model_and_effort_aliases_query_and_update_scope() {
     let denied = TestBridge::new(root2.path(), plain_profile());
     denied
         .agent
-        .register(Arc::new(OpsAdapter::new(AgentKind::Claude)));
+        .register(Arc::new(OpsAdapter::new(ProviderId::new("claude"))));
     let response = dispatch(&denied, "/model claude-sonnet-5").await;
     assert_eq!(
         response.reply,
@@ -271,9 +271,9 @@ async fn context_and_usage_use_provider_stats_and_fallback() {
     let cwd = root.path().join("workspace");
     let bridge = TestBridge::new(root.path(), admin_profile());
     set_cwd(&bridge, &cwd).await;
-    bind_session(&bridge, AgentKind::Claude, "sess-1").await;
+    bind_session(&bridge, ProviderId::new("claude"), "sess-1").await;
     let adapter = Arc::new(OpsAdapter {
-        kind: AgentKind::Claude,
+        kind: ProviderId::new("claude"),
         ops: StdMutex::new(Vec::new()),
         stats: Some(SessionOperationOutcome {
             message: "stats".to_string(),
@@ -304,7 +304,7 @@ async fn context_and_usage_use_provider_stats_and_fallback() {
     let fallback = TestBridge::new(root2.path(), admin_profile());
     fallback
         .agent
-        .register(Arc::new(OpsAdapter::new(AgentKind::Claude)));
+        .register(Arc::new(OpsAdapter::new(ProviderId::new("claude"))));
     let empty = dispatch(&fallback, "/usage").await;
     assert!(empty.reply.contains("暂无用量数据"), "{}", empty.reply);
 }
@@ -315,8 +315,8 @@ async fn compact_uses_provider_operation_and_reports_unsupported() {
     let cwd = root.path().join("workspace");
     let bridge = TestBridge::new(root.path(), admin_profile());
     set_cwd(&bridge, &cwd).await;
-    bind_session(&bridge, AgentKind::Claude, "sess-1").await;
-    let adapter = Arc::new(OpsAdapter::new(AgentKind::Claude));
+    bind_session(&bridge, ProviderId::new("claude"), "sess-1").await;
+    let adapter = Arc::new(OpsAdapter::new(ProviderId::new("claude")));
     bridge.agent.register(adapter.clone());
 
     let ok = dispatch(&bridge, "/compact focus on tests").await;
@@ -332,9 +332,9 @@ async fn compact_uses_provider_operation_and_reports_unsupported() {
     let cwd2 = root2.path().join("workspace");
     let unsupported = TestBridge::new(root2.path(), admin_profile());
     set_cwd(&unsupported, &cwd2).await;
-    bind_session(&unsupported, AgentKind::Claude, "sess-1").await;
+    bind_session(&unsupported, ProviderId::new("claude"), "sess-1").await;
     unsupported.agent.register(Arc::new(OpsAdapter {
-        kind: AgentKind::Claude,
+        kind: ProviderId::new("claude"),
         ops: StdMutex::new(Vec::new()),
         stats: None,
         compact_unsupported: true,
@@ -392,7 +392,7 @@ async fn init_previews_confirms_and_protects_existing_file() {
     set_cwd(&bridge, &cwd).await;
     bridge
         .agent
-        .register(Arc::new(OpsAdapter::new(AgentKind::Claude)));
+        .register(Arc::new(OpsAdapter::new(ProviderId::new("claude"))));
 
     let preview = dispatch(&bridge, "/init").await;
     assert!(preview.reply.contains("建议写入"), "{}", preview.reply);
@@ -425,7 +425,7 @@ async fn permissions_mcp_skills_memory_and_agents_are_read_only_views() {
     set_cwd(&bridge, &cwd).await;
     bridge
         .agent
-        .register(Arc::new(OpsAdapter::new(AgentKind::Claude)));
+        .register(Arc::new(OpsAdapter::new(ProviderId::new("claude"))));
 
     std::fs::write(
         cwd.join(".mcp.json"),
@@ -534,7 +534,7 @@ async fn fork_switches_scope_and_undo_reports_provider_limitations() {
     let cwd = root.path().join("workspace");
     let bridge = TestBridge::new(root.path(), admin_profile());
     set_cwd(&bridge, &cwd).await;
-    bind_session(&bridge, AgentKind::Pi, "old-session").await;
+    bind_session(&bridge, ProviderId::new("pi"), "old-session").await;
     // The default profile agent is Claude; force the effective agent to Pi.
     bridge
         .scope_settings
@@ -544,13 +544,13 @@ async fn fork_switches_scope_and_undo_reports_provider_limitations() {
             "oc_1",
             larkline_contract::model::scope_settings::ScopeSettings {
                 cwd: Some(cwd.to_string_lossy().to_string()),
-                agent_id: Some(AgentKind::Pi),
+                agent_id: Some(ProviderId::new("pi")),
                 ..Default::default()
             },
         )
         .unwrap();
     let adapter = Arc::new(OpsAdapter {
-        kind: AgentKind::Pi,
+        kind: ProviderId::new("pi"),
         ops: StdMutex::new(Vec::new()),
         stats: None,
         compact_unsupported: false,
@@ -573,7 +573,7 @@ async fn fork_switches_scope_and_undo_reports_provider_limitations() {
             .sessions
             .lock()
             .await
-            .resume_for_agent("oc_1", AgentKind::Pi, &cwd_text),
+            .resume_for_agent("oc_1", ProviderId::new("pi"), &cwd_text),
         Some("fork-session")
     );
 
@@ -615,7 +615,7 @@ async fn review_creates_background_review_task() {
     set_cwd(&bridge, &cwd).await;
     bridge
         .agent
-        .register(Arc::new(OpsAdapter::new(AgentKind::Claude)));
+        .register(Arc::new(OpsAdapter::new(ProviderId::new("claude"))));
 
     let reply = dispatch(&bridge, "/review").await;
     assert!(

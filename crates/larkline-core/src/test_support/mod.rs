@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use serde_json::json;
 
-use larkline_kernel::config::{AgentKind, ProfileConfig, RootConfig};
+use larkline_kernel::config::{ProfileConfig, ProviderId, RootConfig};
 use larkline_kernel::domain::agent_event::AgentEventEnvelope;
 use larkline_kernel::domain::capabilities::{AgentAvailability, AgentCapabilities};
 use larkline_kernel::domain::message::InboundMessage;
@@ -52,8 +52,8 @@ use larkline_kernel::domain::card::RenderedCard as CoreRenderedCard;
 use larkline_kernel::domain::ids::MessageId;
 use larkline_kernel::domain::{
     AgentError as KernelAgentError, AgentSession, AgentSessionRecordId, EventId, InteractionId,
-    InteractionResponse, InteractionStatus, PendingInteraction, ProviderId, SessionId, Turn,
-    TurnId, TurnStatus,
+    InteractionResponse, InteractionStatus, PendingInteraction, SessionId, Turn, TurnId,
+    TurnStatus,
 };
 
 mod durable;
@@ -109,7 +109,7 @@ impl TestSessionStore {
             .and_then(|entry| entry.session_id.as_deref())
     }
 
-    pub fn resume_for_agent(&self, chat_id: &str, agent: AgentKind, cwd: &str) -> Option<&str> {
+    pub fn resume_for_agent(&self, chat_id: &str, agent: ProviderId, cwd: &str) -> Option<&str> {
         self.data
             .get(chat_id)
             .and_then(|entry| entry.resume_for_agent(agent, cwd))
@@ -147,7 +147,7 @@ impl TestSessionStore {
     pub fn set_agent(
         &mut self,
         chat_id: &str,
-        agent: AgentKind,
+        agent: ProviderId,
         session_id: &str,
         cwd: &str,
     ) -> Result<(), RepositoryError> {
@@ -179,7 +179,7 @@ impl TestSessionStore {
         self.save()
     }
 
-    pub fn fill_legacy_agent(&mut self, fallback_agent: AgentKind) -> usize {
+    pub fn fill_legacy_agent(&mut self, fallback_agent: ProviderId) -> usize {
         let mut filled = 0;
         for entry in self.data.values_mut() {
             if entry.agent_id.is_none() {
@@ -192,7 +192,7 @@ impl TestSessionStore {
 
     pub fn migrate_legacy_agent(
         &mut self,
-        fallback_agent: AgentKind,
+        fallback_agent: ProviderId,
     ) -> Result<usize, RepositoryError> {
         let filled = self.fill_legacy_agent(fallback_agent);
         if filled > 0 {
@@ -303,7 +303,7 @@ impl SessionRepository for TestSessionRepository {
     async fn resume_for_agent(
         &self,
         scope: &str,
-        agent: AgentKind,
+        agent: ProviderId,
         cwd: &str,
     ) -> Result<Option<String>, RepositoryError> {
         Ok(self
@@ -325,7 +325,7 @@ impl SessionRepository for TestSessionRepository {
     async fn set_agent(
         &self,
         scope: &str,
-        agent: AgentKind,
+        agent: ProviderId,
         session_id: &str,
         cwd: &str,
     ) -> Result<(), RepositoryError> {
@@ -352,7 +352,7 @@ impl SessionRepository for TestSessionRepository {
         self.0.lock().await.clear_idle_timeout_override(scope)
     }
 
-    async fn fill_legacy_agent(&self, fallback: AgentKind) -> Result<usize, RepositoryError> {
+    async fn fill_legacy_agent(&self, fallback: ProviderId) -> Result<usize, RepositoryError> {
         let mut store = self.0.lock().await;
         let filled = store.fill_legacy_agent(fallback);
         if filled > 0 {
@@ -361,7 +361,7 @@ impl SessionRepository for TestSessionRepository {
         Ok(filled)
     }
 
-    async fn migrate_legacy_agent(&self, fallback: AgentKind) -> Result<usize, RepositoryError> {
+    async fn migrate_legacy_agent(&self, fallback: ProviderId) -> Result<usize, RepositoryError> {
         self.0.lock().await.migrate_legacy_agent(fallback)
     }
 
@@ -1299,7 +1299,7 @@ impl OwnerDirectory for FailingOwnerDirectory {
 
 #[async_trait]
 pub trait TestAgentAdapter: Send + Sync {
-    fn kind(&self) -> AgentKind;
+    fn kind(&self) -> ProviderId;
     async fn availability(&self) -> AgentAvailability;
     async fn capabilities(
         &self,
@@ -1336,7 +1336,7 @@ pub trait TestAgentAdapter: Send + Sync {
 pub struct FakeAgentRuntime {
     profile: ProfileConfig,
     default_binary: PathBuf,
-    overrides: StdMutex<BTreeMap<AgentKind, Arc<dyn TestAgentAdapter>>>,
+    overrides: StdMutex<BTreeMap<ProviderId, Arc<dyn TestAgentAdapter>>>,
 }
 
 impl FakeAgentRuntime {
@@ -1355,11 +1355,11 @@ impl FakeAgentRuntime {
             .insert(adapter.kind(), adapter);
     }
 
-    fn override_for(&self, kind: AgentKind) -> Option<Arc<dyn TestAgentAdapter>> {
+    fn override_for(&self, kind: ProviderId) -> Option<Arc<dyn TestAgentAdapter>> {
         self.overrides.lock().unwrap().get(&kind).cloned()
     }
 
-    fn binary_for(&self, kind: AgentKind) -> Option<PathBuf> {
+    fn binary_for(&self, kind: ProviderId) -> Option<PathBuf> {
         if let Some(binaries) = self
             .profile
             .agents
@@ -1378,11 +1378,11 @@ impl FakeAgentRuntime {
 
 #[async_trait]
 impl AgentRuntime for FakeAgentRuntime {
-    fn is_enabled(&self, kind: AgentKind) -> bool {
+    fn is_enabled(&self, kind: ProviderId) -> bool {
         self.profile.enabled_agents().contains(&kind)
     }
 
-    async fn availability(&self, kind: AgentKind) -> AgentAvailability {
+    async fn availability(&self, kind: ProviderId) -> AgentAvailability {
         if !self.is_enabled(kind) {
             return AgentAvailability::unavailable("not enabled");
         }
@@ -1400,7 +1400,7 @@ impl AgentRuntime for FakeAgentRuntime {
 
     async fn capabilities(
         &self,
-        kind: AgentKind,
+        kind: ProviderId,
         project: Option<&Path>,
         locale: larkline_i18n::Localizer,
     ) -> AgentCapabilities {
@@ -1413,7 +1413,7 @@ impl AgentRuntime for FakeAgentRuntime {
 
     async fn runtime_snapshot(
         &self,
-        kind: AgentKind,
+        kind: ProviderId,
         project: Option<&Path>,
         session_id: Option<&str>,
     ) -> AgentRuntimeSnapshot {
@@ -1425,7 +1425,7 @@ impl AgentRuntime for FakeAgentRuntime {
 
     async fn session_operation(
         &self,
-        kind: AgentKind,
+        kind: ProviderId,
         cwd: &Path,
         native_session_id: Option<&str>,
         model: Option<&str>,
@@ -1444,7 +1444,7 @@ impl AgentRuntime for FakeAgentRuntime {
 
     async fn list_sessions(
         &self,
-        kind: AgentKind,
+        kind: ProviderId,
         cwd: &Path,
     ) -> Result<Vec<AgentSessionSummary>, AgentError> {
         if let Some(adapter) = self.override_for(kind) {
@@ -1457,7 +1457,7 @@ impl AgentRuntime for FakeAgentRuntime {
 
     async fn apply_session_config(
         &self,
-        _kind: AgentKind,
+        _kind: ProviderId,
         _session_id: &str,
         _cwd: &Path,
         _model: Option<&str>,
@@ -1468,7 +1468,7 @@ impl AgentRuntime for FakeAgentRuntime {
 
     async fn driver(
         &self,
-        kind: AgentKind,
+        kind: ProviderId,
         _project: Option<&Path>,
     ) -> Result<Arc<dyn AgentDriver>, AgentError> {
         if let Some(adapter) = self.override_for(kind)

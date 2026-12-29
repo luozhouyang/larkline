@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use larkline_contract::model::settings::EffectiveSessionSettings;
 use larkline_contract::ports::agent::{AgentError, HeadlessAgentOutcome, HeadlessAgentRequest};
 use larkline_kernel::config::Access;
-use larkline_kernel::config::AgentKind;
+use larkline_kernel::config::ProviderId;
 use larkline_kernel::domain::UsageInfo;
 use serde_json::json;
 
@@ -168,7 +168,7 @@ impl MeetingHost for FakeHost {
         EffectiveSessionSettings {
             project_name: None,
             cwd: std::env::temp_dir(),
-            agent: AgentKind::Claude,
+            agent: ProviderId::new("claude"),
             model: None,
             effort: None,
             headless: true,
@@ -202,11 +202,12 @@ impl MeetingHost for FakeHost {
         })
     }
 
-    async fn resume_session(&self, _scope: &str, _agent: AgentKind, _cwd: &str) -> Option<String> {
+    async fn resume_session(&self, _scope: &str, _agent: ProviderId, _cwd: &str) -> Option<String> {
         None
     }
 
-    async fn save_session(&self, _scope: &str, _agent: AgentKind, _session_key: &str, _cwd: &str) {}
+    async fn save_session(&self, _scope: &str, _agent: ProviderId, _session_key: &str, _cwd: &str) {
+    }
 
     async fn send_im_text(&self, to: &str, text: &str) {
         lock(&self.im).push((to.to_string(), text.to_string()));

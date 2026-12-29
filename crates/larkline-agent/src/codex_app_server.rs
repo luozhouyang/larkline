@@ -590,7 +590,7 @@ impl CodexAppServerTranslator {
                         session_id: self.context.session_id.clone(),
                         agent_session_id: self.context.agent_session_id.clone(),
                         turn_id: self.context.turn_id.clone(),
-                        provider_id: self.context.provider_id.clone(),
+                        provider_id: self.context.provider_id,
                         kind: PermissionKind::Command,
                         title: "Bash".to_string(),
                         description: params
@@ -628,7 +628,7 @@ impl CodexAppServerTranslator {
                         session_id: self.context.session_id.clone(),
                         agent_session_id: self.context.agent_session_id.clone(),
                         turn_id: self.context.turn_id.clone(),
-                        provider_id: self.context.provider_id.clone(),
+                        provider_id: self.context.provider_id,
                         kind: PermissionKind::FileWrite,
                         title: "apply_patch".to_string(),
                         description: params
@@ -648,7 +648,7 @@ impl CodexAppServerTranslator {
                     session_id: self.context.session_id.clone(),
                     agent_session_id: self.context.agent_session_id.clone(),
                     turn_id: self.context.turn_id.clone(),
-                    provider_id: self.context.provider_id.clone(),
+                    provider_id: self.context.provider_id,
                     kind: PermissionKind::Tool,
                     title: "permissions".to_string(),
                     description: params
@@ -675,7 +675,7 @@ impl CodexAppServerTranslator {
                         session_id: self.context.session_id.clone(),
                         agent_session_id: self.context.agent_session_id.clone(),
                         turn_id: self.context.turn_id.clone(),
-                        provider_id: self.context.provider_id.clone(),
+                        provider_id: self.context.provider_id,
                         title: "request_user_input".to_string(),
                         questions,
                         expires_at: None,

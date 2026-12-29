@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use larkline_kernel::config::{AgentKind, ProfileConfig, RootConfig};
+use larkline_kernel::config::{ProfileConfig, ProviderId, RootConfig};
 
 use crate::model::pending::LoadedPending;
 use crate::model::project::ProjectEntry;
@@ -42,7 +42,7 @@ pub trait SessionRepository: Send + Sync {
     async fn resume_for_agent(
         &self,
         scope: &str,
-        agent: AgentKind,
+        agent: ProviderId,
         cwd: &str,
     ) -> Result<Option<String>, RepositoryError>;
     async fn entries(&self) -> Result<BTreeMap<String, SessionEntry>, RepositoryError>;
@@ -50,7 +50,7 @@ pub trait SessionRepository: Send + Sync {
     async fn set_agent(
         &self,
         scope: &str,
-        agent: AgentKind,
+        agent: ProviderId,
         session_id: &str,
         cwd: &str,
     ) -> Result<(), RepositoryError>;
@@ -62,8 +62,8 @@ pub trait SessionRepository: Send + Sync {
         minutes: u64,
     ) -> Result<(), RepositoryError>;
     async fn clear_idle_timeout_override(&self, scope: &str) -> Result<bool, RepositoryError>;
-    async fn fill_legacy_agent(&self, fallback: AgentKind) -> Result<usize, RepositoryError>;
-    async fn migrate_legacy_agent(&self, fallback: AgentKind) -> Result<usize, RepositoryError>;
+    async fn fill_legacy_agent(&self, fallback: ProviderId) -> Result<usize, RepositoryError>;
+    async fn migrate_legacy_agent(&self, fallback: ProviderId) -> Result<usize, RepositoryError>;
     async fn save(&self) -> Result<(), RepositoryError>;
     fn path(&self) -> Option<&Path> {
         None

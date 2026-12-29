@@ -806,7 +806,7 @@ mod tests {
                 };
                 result.push(RecoverableTurn {
                     turn: turn.clone(),
-                    provider_id: agent_session.provider_id.clone(),
+                    provider_id: agent_session.provider_id,
                     native_session_id: agent_session.native_session_id.clone(),
                     runtime_id: agent_session.runtime_id.clone(),
                     origin: None,

@@ -50,7 +50,7 @@ impl AgentRuntimeManager {
         entry.version = snapshot.descriptor.version.clone();
         state
             .snapshot_latest
-            .insert(snapshot.descriptor.id.clone(), runtime_id.clone());
+            .insert(snapshot.descriptor.id, runtime_id.clone());
         state
             .snapshot_cached_at
             .insert(runtime_id.clone(), Utc::now());
@@ -73,7 +73,7 @@ impl AgentRuntimeManager {
         entry.version = snapshot.descriptor.version.clone();
         state
             .snapshot_latest
-            .insert(snapshot.descriptor.id.clone(), runtime_id.clone());
+            .insert(snapshot.descriptor.id, runtime_id.clone());
         state
             .snapshot_cached_at
             .insert(runtime_id.clone(), Utc::now());

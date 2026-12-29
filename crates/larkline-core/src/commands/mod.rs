@@ -63,7 +63,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::config::{Access, AgentKind};
+use crate::config::{Access, ProviderId};
 use larkline_contract::model::ScopeSettings;
 use larkline_contract::model::project::validate_project_name;
 use larkline_kernel::domain::message::{ChatType, InboundMessage, MessageSenderType};
@@ -192,7 +192,7 @@ pub enum CommandEffect {
         project_name: Option<String>,
     },
     /// `/session agent` switched the scope's agent and cleared its context.
-    SessionAgentChanged { scope: String, agent: AgentKind },
+    SessionAgentChanged { scope: String, agent: ProviderId },
     /// `/session model` changed the scope's model without clearing context.
     SessionModelChanged {
         scope: String,
@@ -574,7 +574,7 @@ pub(crate) fn short_path_label(path: &Path, max_chars: usize) -> String {
     larkline_kernel::domain::text::truncate_chars(&path.to_string_lossy(), max_chars)
 }
 
-async fn context_status(bridge: &CoreRuntime, scope: &str, agent: AgentKind, cwd: &str) -> String {
+async fn context_status(bridge: &CoreRuntime, scope: &str, agent: ProviderId, cwd: &str) -> String {
     let locale = bridge.localizer_for_scope(scope).await;
     let Ok(Some(entry)) = bridge.sessions.raw(scope).await else {
         return locale.t("commands.common.none", &[]);
@@ -600,7 +600,8 @@ async fn context_status(bridge: &CoreRuntime, scope: &str, agent: AgentKind, cwd
 
 pub use agent::{
     AGENT_USAGE_KEY, AgentCommand, agent_kind_label, agent_transport,
-    agent_transport_is_configured, parse_agent, parse_provider_id, parse_session_agent,
+    agent_transport_is_configured, agent_usage_text, available_providers_text, parse_agent,
+    parse_provider_id, parse_session_agent, provider_display_name, resolve_provider_for_profile,
 };
 pub(crate) use coding::checks::detect_tool_command;
 pub use ops::exit::parse_exit_target;

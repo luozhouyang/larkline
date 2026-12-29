@@ -22,7 +22,7 @@ use larkline_contract::model::settings::{
     profile_default_workspace,
 };
 use larkline_i18n::Localizer;
-use larkline_kernel::config::{AgentKind, ProfileConfig};
+use larkline_kernel::config::{ProfileConfig, ProviderId};
 use larkline_kernel::domain::capabilities::{
     AgentCapabilities, normalize_selection_value, static_capabilities,
 };
@@ -108,7 +108,15 @@ impl<'a> SettingsSources<'a> {
             .is_none()
             .then(|| static_capabilities(agent, locale));
         let effective_caps = capabilities.or(static_caps.as_ref());
-        let validate_options = capabilities.is_some() || agent != AgentKind::Opencode;
+        let catalog = larkline_kernel::provider_catalog::ProviderCatalog::effective(self.profile);
+        let static_validation = catalog
+            .get(&agent)
+            .map(|definition| {
+                definition.capability_baseline.validation
+                    == larkline_kernel::provider_catalog::OptionValidation::Static
+            })
+            .unwrap_or(true);
+        let validate_options = capabilities.is_some() || static_validation;
         let caps = if validate_options {
             effective_caps
         } else {
@@ -292,7 +300,7 @@ struct PickOption<'a> {
     is_model: bool,
     locale: Localizer,
     label_key: &'a str,
-    agent: AgentKind,
+    agent: ProviderId,
     notices: &'a mut Vec<String>,
 }
 

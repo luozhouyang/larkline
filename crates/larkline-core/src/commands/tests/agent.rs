@@ -4,7 +4,7 @@ use crate::test_support::{TestAgentAdapter, TestBridge};
 use async_trait::async_trait;
 use larkline_contract::model::scope_settings::ScopeSettings;
 use larkline_contract::ports::agent::{AgentError, AgentRuntimeSnapshot, AgentSessionSummary};
-use larkline_kernel::config::AgentKind;
+use larkline_kernel::config::ProviderId;
 use larkline_kernel::domain::capabilities::{AgentAvailability, AgentCapabilities};
 use larkline_kernel::domain::message::InboundMessage;
 use serde_json::json;
@@ -13,12 +13,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 struct StaticAdapter {
-    kind: AgentKind,
+    kind: ProviderId,
 }
 
 #[async_trait]
 impl TestAgentAdapter for StaticAdapter {
-    fn kind(&self) -> AgentKind {
+    fn kind(&self) -> ProviderId {
         self.kind
     }
 
@@ -47,7 +47,10 @@ impl TestAgentAdapter for StaticAdapter {
     }
 }
 
-fn admin_profile(enabled: Vec<AgentKind>, binaries: BTreeMap<AgentKind, String>) -> ProfileConfig {
+fn admin_profile(
+    enabled: Vec<ProviderId>,
+    binaries: BTreeMap<ProviderId, String>,
+) -> ProfileConfig {
     ProfileConfig {
         agents: Some(AgentsConfig {
             enabled: Some(enabled),
@@ -102,11 +105,14 @@ async fn list_shows_enabled_available_and_marks_unavailable() {
     fake_executable(&claude);
     let codex_missing = root.path().join("missing-codex");
     let profile = admin_profile(
-        vec![AgentKind::Claude, AgentKind::Codex],
+        vec![ProviderId::new("claude"), ProviderId::new("codex")],
         BTreeMap::from([
-            (AgentKind::Claude, claude.to_string_lossy().to_string()),
             (
-                AgentKind::Codex,
+                ProviderId::new("claude"),
+                claude.to_string_lossy().to_string(),
+            ),
+            (
+                ProviderId::new("codex"),
                 codex_missing.to_string_lossy().to_string(),
             ),
         ]),
@@ -137,11 +143,14 @@ async fn show_and_capabilities_report_provider_transport_and_unsupported_feature
     let claude = root.path().join("claude-bin");
     fake_executable(&claude);
     let mut profile = admin_profile(
-        vec![AgentKind::Claude],
-        BTreeMap::from([(AgentKind::Claude, claude.to_string_lossy().to_string())]),
+        vec![ProviderId::new("claude")],
+        BTreeMap::from([(
+            ProviderId::new("claude"),
+            claude.to_string_lossy().to_string(),
+        )]),
     );
     profile.agents.as_mut().unwrap().providers = Some(BTreeMap::from([(
-        AgentKind::Claude,
+        ProviderId::new("claude"),
         crate::config::ProviderConfig {
             transport: Some("native".to_string()),
             ..Default::default()
@@ -149,7 +158,7 @@ async fn show_and_capabilities_report_provider_transport_and_unsupported_feature
     )]));
     let bridge = TestBridge::new(root.path(), profile);
     bridge.agent_registry().register(Arc::new(StaticAdapter {
-        kind: AgentKind::Claude,
+        kind: ProviderId::new("claude"),
     }));
 
     let shown = run_agent(&bridge, "show").await;
@@ -207,10 +216,16 @@ async fn use_switches_provider_without_deleting_other_session_records() {
     fake_executable(&claude);
     fake_executable(&codex);
     let profile = admin_profile(
-        vec![AgentKind::Claude, AgentKind::Codex],
+        vec![ProviderId::new("claude"), ProviderId::new("codex")],
         BTreeMap::from([
-            (AgentKind::Claude, claude.to_string_lossy().to_string()),
-            (AgentKind::Codex, codex.to_string_lossy().to_string()),
+            (
+                ProviderId::new("claude"),
+                claude.to_string_lossy().to_string(),
+            ),
+            (
+                ProviderId::new("codex"),
+                codex.to_string_lossy().to_string(),
+            ),
         ]),
     );
     let bridge = TestBridge::new(root.path(), profile);
@@ -225,7 +240,7 @@ async fn use_switches_provider_without_deleting_other_session_records() {
             "oc_1",
             ScopeSettings {
                 cwd: Some(cwd_text.clone()),
-                agent_id: Some(AgentKind::Claude),
+                agent_id: Some(ProviderId::new("claude")),
                 model: Some("claude-sonnet-5".to_string()),
                 effort: Some("high".to_string()),
                 ..ScopeSettings::default()
@@ -236,7 +251,7 @@ async fn use_switches_provider_without_deleting_other_session_records() {
         .sessions
         .lock()
         .await
-        .set_agent("oc_1", AgentKind::Claude, "sess-claude", &cwd_text)
+        .set_agent("oc_1", ProviderId::new("claude"), "sess-claude", &cwd_text)
         .unwrap();
 
     let switched = run_agent(&bridge, "use codex").await;
@@ -251,7 +266,7 @@ async fn use_switches_provider_without_deleting_other_session_records() {
         switched.effect,
         CommandEffect::SessionAgentChanged {
             scope: "oc_1".to_string(),
-            agent: AgentKind::Codex,
+            agent: ProviderId::new("codex"),
         }
     );
     let stored = bridge
@@ -261,7 +276,7 @@ async fn use_switches_provider_without_deleting_other_session_records() {
         .get("oc_1")
         .cloned()
         .expect("settings");
-    assert_eq!(stored.agent_id, Some(AgentKind::Codex));
+    assert_eq!(stored.agent_id, Some(ProviderId::new("codex")));
     // The old provider's session record is preserved.
     let entry = bridge
         .sessions
@@ -270,7 +285,7 @@ async fn use_switches_provider_without_deleting_other_session_records() {
         .raw("oc_1")
         .cloned()
         .expect("session record preserved");
-    assert_eq!(entry.agent_id, Some(AgentKind::Claude));
+    assert_eq!(entry.agent_id, Some(ProviderId::new("claude")));
     assert_eq!(entry.session_id.as_deref(), Some("sess-claude"));
     // And it is never resumed through the new provider.
     assert_eq!(
@@ -278,7 +293,7 @@ async fn use_switches_provider_without_deleting_other_session_records() {
             .sessions
             .lock()
             .await
-            .resume_for_agent("oc_1", AgentKind::Codex, &cwd_text),
+            .resume_for_agent("oc_1", ProviderId::new("codex"), &cwd_text),
         None
     );
     assert_eq!(
@@ -286,7 +301,7 @@ async fn use_switches_provider_without_deleting_other_session_records() {
             .sessions
             .lock()
             .await
-            .resume_for_agent("oc_1", AgentKind::Claude, &cwd_text),
+            .resume_for_agent("oc_1", ProviderId::new("claude"), &cwd_text),
         Some("sess-claude")
     );
 }
@@ -297,8 +312,11 @@ async fn use_rejects_unknown_and_disabled_providers_without_changes() {
     let claude = root.path().join("claude-bin");
     fake_executable(&claude);
     let profile = admin_profile(
-        vec![AgentKind::Claude],
-        BTreeMap::from([(AgentKind::Claude, claude.to_string_lossy().to_string())]),
+        vec![ProviderId::new("claude")],
+        BTreeMap::from([(
+            ProviderId::new("claude"),
+            claude.to_string_lossy().to_string(),
+        )]),
     );
     let bridge = TestBridge::new(root.path(), profile);
 
@@ -330,7 +348,7 @@ async fn use_is_admin_gated() {
     fake_executable(&claude);
     let profile = ProfileConfig {
         agents: Some(AgentsConfig {
-            enabled: Some(vec![AgentKind::Claude, AgentKind::Codex]),
+            enabled: Some(vec![ProviderId::new("claude"), ProviderId::new("codex")]),
             ..AgentsConfig::default()
         }),
         access: Some(Access::default()),
@@ -366,9 +384,9 @@ async fn use_is_admin_gated() {
 #[test]
 fn new_session_parser_accepts_new_provider_ids() {
     for (input, expected) in [
-        ("--agent pi", AgentKind::Pi),
-        ("ops --agent=omp", AgentKind::Omp),
-        ("\"my group\" --agent \"pi\"", AgentKind::Pi),
+        ("--agent pi", ProviderId::new("pi")),
+        ("ops --agent=omp", ProviderId::new("omp")),
+        ("\"my group\" --agent \"pi\"", ProviderId::new("pi")),
     ] {
         let args = crate::commands::session::new::parse_new_session_args(input)
             .unwrap_or_else(|error| panic!("{input}: {error}"));

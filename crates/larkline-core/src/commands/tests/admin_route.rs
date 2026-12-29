@@ -101,9 +101,15 @@ fn parsers_match_the_typescript_shapes() {
     assert_eq!(parse_session("project"), SessionCommand::Usage);
     assert_eq!(parse_session("agent"), SessionCommand::Usage);
     assert_eq!(parse_session("nope"), SessionCommand::Usage);
-    assert_eq!(parse_session_agent("claude"), Some(AgentKind::Claude));
-    assert_eq!(parse_session_agent("CODEX"), Some(AgentKind::Codex));
-    assert_eq!(parse_session_agent("opencode"), Some(AgentKind::Opencode));
+    assert_eq!(
+        parse_session_agent("claude"),
+        Some(ProviderId::new("claude"))
+    );
+    assert_eq!(parse_session_agent("CODEX"), Some(ProviderId::new("codex")));
+    assert_eq!(
+        parse_session_agent("opencode"),
+        Some(ProviderId::new("opencode"))
+    );
     assert_eq!(parse_session_agent("bogus"), None);
 
     assert_eq!(new_chat_alias_args("chat"), Some(""));

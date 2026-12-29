@@ -9,7 +9,7 @@ async fn durable_runtime_bridge_writes_live_turn_and_unified_events() {
         OutboxRepository, TurnRepository,
     };
     use larkline_core::durable::{BeginRun, DurableRuntime};
-    use larkline_kernel::config::AgentKind;
+    use larkline_kernel::config::ProviderId;
     use larkline_kernel::domain::agent_event::{AgentEvent, AgentEventEnvelope};
     use larkline_kernel::domain::{AgentTransport, EventId};
 
@@ -24,7 +24,7 @@ async fn durable_runtime_bridge_writes_live_turn_and_unified_events() {
     let BeginRun::Active(mut run) = durable
         .begin_run(
             "oc_live",
-            AgentKind::Claude,
+            ProviderId::new("claude"),
             AgentTransport::NativeStdio,
             std::path::PathBuf::from("/workspace"),
             "message:om_live",
@@ -39,7 +39,7 @@ async fn durable_runtime_bridge_writes_live_turn_and_unified_events() {
     let session_id = run.session_id().clone();
     let agent_session_id = run.agent_session_id().clone();
     let turn_id = run.turn_id().clone();
-    let provider_id = run.provider_id().clone();
+    let provider_id = *run.provider_id();
     let envelope = |event| AgentEventEnvelope {
         event_id: EventId::new(format!(
             "evt-{}",
@@ -48,7 +48,7 @@ async fn durable_runtime_bridge_writes_live_turn_and_unified_events() {
         session_id: session_id.clone(),
         agent_session_id: agent_session_id.clone(),
         turn_id: Some(turn_id.clone()),
-        provider_id: provider_id.clone(),
+        provider_id,
         sequence: 0,
         occurred_at: chrono::Utc::now(),
         event,
@@ -107,7 +107,7 @@ async fn durable_runtime_bridge_writes_live_turn_and_unified_events() {
         durable
             .begin_run(
                 "oc_live",
-                AgentKind::Claude,
+                ProviderId::new("claude"),
                 AgentTransport::NativeStdio,
                 std::path::PathBuf::from("/workspace"),
                 "message:om_live",

@@ -94,62 +94,101 @@ pub fn keystore_for(root_dir: &Path, profile: &str) -> anyhow::Result<Keystore> 
     ))
 }
 
-/// Resolve an agent binary, honouring `CLAUDE_BIN` / `CODEX_BIN` / `OPENCODE_BIN`.
-pub fn resolve_agent_binary(
-    kind: larkline_core::AgentKind,
-) -> Result<PathBuf, larkline_agent::detect::DetectError> {
-    let name = kind.binary_name();
-    let configured =
-        larkline_persistence::env::agent_bin_override(name).unwrap_or_else(|| name.to_string());
-    larkline_agent::resolve_executable(&configured).map(|resolved| resolved.path)
+/// Parse a built-in provider id/alias for CLI arguments.
+pub fn resolve_builtin_provider(raw: &str) -> anyhow::Result<larkline_core::ProviderId> {
+    let available = larkline_core::provider_catalog::builtin_ids()
+        .iter()
+        .map(|id| id.as_str().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    match larkline_core::ProviderId::parse_canonical(raw) {
+        Some(id)
+            if larkline_core::provider_catalog::ProviderCatalog::builtin().contains_key(&id) =>
+        {
+            Ok(id)
+        }
+        _ => anyhow::bail!("unknown agent `{raw}`; available: {available}"),
+    }
 }
 
-/// Resolve an agent binary for a profile: `agents.binaries.<agent>` first,
-/// then the environment override, then PATH. Matches the registry override
-/// precedence used by `larkline run`.
+/// Parse a provider id/alias accepted by the active profile (built-in or
+/// custom ACP provider).
+pub fn resolve_profile_provider(
+    profile: &larkline_core::ProfileConfig,
+    raw: &str,
+) -> anyhow::Result<larkline_core::ProviderId> {
+    let catalog = larkline_core::provider_catalog::ProviderCatalog::effective(profile);
+    let available = profile
+        .enabled_agents()
+        .iter()
+        .map(|id| id.as_str().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    match larkline_core::ProviderId::parse_canonical(raw) {
+        Some(id) if catalog.get(&id).is_some() => Ok(id),
+        _ => anyhow::bail!(
+            "unknown agent `{raw}`; available: {}",
+            if available.is_empty() {
+                "-"
+            } else {
+                &available
+            }
+        ),
+    }
+}
+
+/// Resolve an agent binary using the unified precedence:
+/// `agents.binaries.<id>` -> `agents.providers.<id>.binary` -> `<ID>_BIN`
+/// -> catalog default -> provider id.
+pub fn resolve_agent_binary(
+    kind: larkline_core::ProviderId,
+) -> Result<PathBuf, larkline_agent::detect::DetectError> {
+    resolve_agent_binary_for_profile(None, kind)
+}
+
+/// Resolve an agent binary for a profile using the unified precedence.
 pub fn resolve_agent_binary_for_profile(
     profile: Option<&larkline_core::ProfileConfig>,
-    kind: larkline_core::AgentKind,
+    kind: larkline_core::ProviderId,
 ) -> Result<PathBuf, larkline_agent::detect::DetectError> {
-    if let Some(configured) = profile
-        .and_then(|profile| profile.agents.as_ref())
-        .and_then(|agents| agents.binaries.as_ref())
-        .and_then(|binaries| binaries.get(&kind))
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-    {
-        return larkline_agent::resolve_executable(configured).map(|resolved| resolved.path);
-    }
-    resolve_agent_binary(kind)
+    let fallback_profile;
+    let profile_ref = match profile {
+        Some(profile) => profile,
+        None => {
+            fallback_profile = larkline_core::ProfileConfig::default();
+            &fallback_profile
+        }
+    };
+    let catalog = larkline_core::provider_catalog::ProviderCatalog::effective(profile_ref);
+    let definition = catalog.get(&kind);
+    let command = larkline_agent::binary_command_for(profile_ref, kind, definition, &|name| {
+        std::env::var(name).ok()
+    });
+    larkline_agent::resolve_executable(&command).map(|resolved| resolved.path)
 }
 
-/// How long a single agent probe (`--version` / `acp --help`) may run.
+/// Default timeout for a single agent version probe.
 pub const AGENT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Result of pre-flighting one agent binary. No login or network check is done.
+/// Result of pre-flighting one agent binary (version probe only; ACP is
+/// verified separately with a real `initialize` handshake).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentPreflight {
-    pub kind: larkline_core::AgentKind,
+    pub kind: larkline_core::ProviderId,
     pub binary: PathBuf,
     pub version: String,
-    /// Only probed for OpenCode: `Some(true)` when `acp --help` exits 0.
-    pub acp_supported: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreflightError {
     Binary {
-        kind: larkline_core::AgentKind,
+        kind: larkline_core::ProviderId,
         message: String,
     },
     Version {
-        kind: larkline_core::AgentKind,
+        kind: larkline_core::ProviderId,
         binary: PathBuf,
-        message: String,
-    },
-    Acp {
-        kind: larkline_core::AgentKind,
-        binary: PathBuf,
+        args: Vec<String>,
         message: String,
     },
 }
@@ -166,24 +205,15 @@ impl fmt::Display for PreflightError {
             PreflightError::Version {
                 kind,
                 binary,
+                args,
                 message,
             } => write!(
                 f,
-                "{} ({}) at {}: `--version` failed: {message}",
+                "{} ({}) at {}: `{}` failed: {message}",
                 kind.display_name(),
                 kind.binary_name(),
-                binary.display()
-            ),
-            PreflightError::Acp {
-                kind,
-                binary,
-                message,
-            } => write!(
-                f,
-                "{} ({}) at {}: `acp --help` failed (OpenCode ACP unsupported): {message}",
-                kind.display_name(),
-                kind.binary_name(),
-                binary.display()
+                binary.display(),
+                args.join(" ")
             ),
         }
     }
@@ -191,38 +221,82 @@ impl fmt::Display for PreflightError {
 
 impl std::error::Error for PreflightError {}
 
-/// Resolve and probe `kind` using a profile's `agents.binaries` override.
+/// Effective probe arguments and timeout for `kind` under `profile`.
+pub fn probe_spec_for(
+    profile: Option<&larkline_core::ProfileConfig>,
+    kind: larkline_core::ProviderId,
+) -> (Vec<String>, Duration) {
+    let fallback_profile;
+    let profile_ref = match profile {
+        Some(profile) => profile,
+        None => {
+            fallback_profile = larkline_core::ProfileConfig::default();
+            &fallback_profile
+        }
+    };
+    let catalog = larkline_core::provider_catalog::ProviderCatalog::effective(profile_ref);
+    match catalog.get(&kind) {
+        Some(definition) => (
+            definition.probe.version_args.clone(),
+            Duration::from_millis(definition.probe.timeout_ms.max(100)),
+        ),
+        None => (vec!["--version".to_string()], AGENT_PROBE_TIMEOUT),
+    }
+}
+
+/// Resolve and probe `kind` using a profile's catalog/config probe settings.
 pub fn preflight_agent_for_profile(
     profile: Option<&larkline_core::ProfileConfig>,
-    kind: larkline_core::AgentKind,
+    kind: larkline_core::ProviderId,
 ) -> Result<AgentPreflight, PreflightError> {
-    preflight_agent_for_profile_with_timeout(profile, kind, AGENT_PROBE_TIMEOUT)
+    let (args, timeout) = probe_spec_for(profile, kind);
+    preflight_agent_for_profile_with_probe(profile, kind, &args, timeout)
 }
 
 /// Same as [`preflight_agent_for_profile`] with an explicit timeout for tests.
 pub fn preflight_agent_for_profile_with_timeout(
     profile: Option<&larkline_core::ProfileConfig>,
-    kind: larkline_core::AgentKind,
+    kind: larkline_core::ProviderId,
+    timeout: Duration,
+) -> Result<AgentPreflight, PreflightError> {
+    let (args, _) = probe_spec_for(profile, kind);
+    preflight_agent_for_profile_with_probe(profile, kind, &args, timeout)
+}
+
+fn preflight_agent_for_profile_with_probe(
+    profile: Option<&larkline_core::ProfileConfig>,
+    kind: larkline_core::ProviderId,
+    args: &[String],
     timeout: Duration,
 ) -> Result<AgentPreflight, PreflightError> {
     let binary =
         resolve_agent_binary_for_profile(profile, kind).map_err(|err| PreflightError::Binary {
             kind,
             message: format!(
-                "{err}; install {} or set {}_BIN / agents.binaries.{}",
+                "{err}; install {} or set {} / agents.binaries.{}",
                 kind.display_name(),
-                kind.binary_name().to_ascii_uppercase(),
-                kind.binary_name()
+                kind.env_bin_var(),
+                kind
             ),
         })?;
-    preflight_binary(kind, &binary, timeout)
+    preflight_binary_with_args(kind, &binary, args, timeout)
 }
 
-/// Check that `binary` exists and is executable, then run `--version`.
-/// OpenCode additionally must accept `acp --help`. Login state is not checked.
+/// Check that `binary` exists and is executable, then run the catalog probe
+/// arguments (default `--version`).
 pub fn preflight_binary(
-    kind: larkline_core::AgentKind,
+    kind: larkline_core::ProviderId,
     binary: &Path,
+    timeout: Duration,
+) -> Result<AgentPreflight, PreflightError> {
+    let (args, _) = probe_spec_for(None, kind);
+    preflight_binary_with_args(kind, binary, &args, timeout)
+}
+
+fn preflight_binary_with_args(
+    kind: larkline_core::ProviderId,
+    binary: &Path,
+    args: &[String],
     timeout: Duration,
 ) -> Result<AgentPreflight, PreflightError> {
     match std::fs::metadata(binary) {
@@ -248,9 +322,10 @@ pub fn preflight_binary(
     }
 
     let version_output =
-        run_probe(binary, &["--version"], timeout).map_err(|message| PreflightError::Version {
+        run_probe(binary, args, timeout).map_err(|message| PreflightError::Version {
             kind,
             binary: binary.to_path_buf(),
+            args: args.to_vec(),
             message,
         })?;
     let version = first_nonempty_line(&version_output);
@@ -260,34 +335,46 @@ pub fn preflight_binary(
         version
     };
 
-    let acp_supported = if kind == larkline_core::AgentKind::Opencode {
-        match run_probe(binary, &["acp", "--help"], timeout) {
-            Ok(_) => Some(true),
-            Err(message) => {
-                return Err(PreflightError::Acp {
-                    kind,
-                    binary: binary.to_path_buf(),
-                    message,
-                });
-            }
-        }
-    } else {
-        None
-    };
-
     Ok(AgentPreflight {
         kind,
         binary: binary.to_path_buf(),
         version,
-        acp_supported,
     })
 }
 
-fn probe_command(binary: &Path, args: &[&str]) -> Result<Command, String> {
+/// Build the ACP launch spec used by `doctor` to perform a real handshake.
+pub fn acp_probe_spec(
+    profile: &larkline_core::ProfileConfig,
+    kind: larkline_core::ProviderId,
+    binary: &Path,
+) -> larkline_agent::acp::runtime::AcpLaunchSpec {
+    let catalog = larkline_core::provider_catalog::ProviderCatalog::effective(profile);
+    let definition = catalog.get(&kind).cloned();
+    let args = profile
+        .agents
+        .as_ref()
+        .and_then(|agents| agents.providers.as_ref())
+        .and_then(|providers| providers.get(&kind))
+        .and_then(|config| config.args.clone())
+        .or_else(|| definition.as_ref().map(|def| def.default_args.clone()))
+        .unwrap_or_default();
+    match definition {
+        Some(definition) => larkline_agent::acp::runtime::AcpLaunchSpec::from_definition(
+            &definition,
+            binary.to_path_buf(),
+            args,
+        ),
+        None => {
+            larkline_agent::acp::runtime::AcpLaunchSpec::new(kind, binary.to_path_buf()).args(args)
+        }
+    }
+}
+
+fn probe_command(binary: &Path, args: &[String]) -> Result<Command, String> {
     #[cfg(windows)]
     {
         if larkline_agent::needs_cmd_shim(binary) {
-            let owned: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+            let owned: Vec<String> = args.to_vec();
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             let mut command = larkline_agent::process::cmd_shim_std_command(binary, &owned, &cwd)?;
             larkline_agent::process::apply_agent_env_std(
@@ -307,7 +394,7 @@ fn probe_command(binary: &Path, args: &[&str]) -> Result<Command, String> {
 
 /// Run a short-lived probe process. Returns combined output on exit status 0;
 /// kills and reaps the child (and its process tree) when it exceeds `timeout`.
-fn run_probe(binary: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+fn run_probe(binary: &Path, args: &[String], timeout: Duration) -> Result<String, String> {
     let mut command = probe_command(binary, args)?;
     command
         .stdin(Stdio::null())
@@ -427,7 +514,7 @@ pub(crate) fn write_executable_script(dir: &Path, name: &str, body: &str) -> Pat
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use larkline_core::AgentKind;
+    use larkline_core::ProviderId;
     use std::time::Duration;
 
     const OPENCODE_SCRIPT: &str = r#"
@@ -435,16 +522,12 @@ if [ "$1" = "--version" ]; then
     echo "opencode 1.2.3"
     exit 0
 fi
-if [ "$1" = "acp" ] && [ "$2" = "--help" ]; then
-    echo "usage: opencode acp"
-    exit 0
-fi
 echo "unexpected args: $@" >&2
 exit 2
 "#;
 
     #[test]
-    fn resolve_agent_binary_honours_opencode_bin() {
+    fn resolve_agent_binary_honours_env_override() {
         let _guard = TEST_ENV_LOCK.blocking_lock();
         let dir = tempfile::tempdir().unwrap();
         let script = write_executable_script(dir.path(), "fake-opencode", "exit 0");
@@ -452,7 +535,7 @@ exit 2
         unsafe {
             std::env::set_var("OPENCODE_BIN", &script);
         }
-        let resolved = resolve_agent_binary(AgentKind::Opencode);
+        let resolved = resolve_agent_binary(ProviderId::new("opencode"));
         unsafe {
             match previous {
                 Some(value) => std::env::set_var("OPENCODE_BIN", value),
@@ -464,43 +547,115 @@ exit 2
     }
 
     #[test]
-    fn preflight_opencode_checks_version_and_acp_help() {
+    fn resolve_agent_binary_prefers_profile_overrides_over_env() {
+        let _guard = TEST_ENV_LOCK.blocking_lock();
         let dir = tempfile::tempdir().unwrap();
-        let script = write_executable_script(dir.path(), "opencode", OPENCODE_SCRIPT);
-        let preflight =
-            preflight_binary(AgentKind::Opencode, &script, Duration::from_secs(10)).unwrap();
-        assert_eq!(preflight.kind, AgentKind::Opencode);
-        assert_eq!(preflight.binary, script);
-        assert_eq!(preflight.version, "opencode 1.2.3");
-        assert_eq!(preflight.acp_supported, Some(true));
+        let env_script = write_executable_script(dir.path(), "env-pi", "exit 0");
+        let provider_script = write_executable_script(dir.path(), "provider-pi", "exit 0");
+        let binaries_script = write_executable_script(dir.path(), "binaries-pi", "exit 0");
+        let previous = std::env::var_os("PI_BIN");
+        unsafe {
+            std::env::set_var("PI_BIN", &env_script);
+        }
+        let mut profile = larkline_core::ProfileConfig::default();
+        let providers = profile
+            .agents
+            .get_or_insert_with(Default::default)
+            .providers
+            .get_or_insert_with(Default::default);
+        providers.insert(
+            ProviderId::new("pi"),
+            larkline_core::ProviderConfig {
+                binary: Some(provider_script.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        );
+        let provider_resolved =
+            resolve_agent_binary_for_profile(Some(&profile), ProviderId::new("pi"));
+        profile
+            .agents
+            .as_mut()
+            .unwrap()
+            .binaries
+            .get_or_insert_with(Default::default)
+            .insert(
+                ProviderId::new("pi"),
+                binaries_script.to_string_lossy().into_owned(),
+            );
+        let binaries_resolved =
+            resolve_agent_binary_for_profile(Some(&profile), ProviderId::new("pi"));
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("PI_BIN", value),
+                None => std::env::remove_var("PI_BIN"),
+            }
+        }
+        assert_eq!(provider_resolved.unwrap(), provider_script);
+        assert_eq!(binaries_resolved.unwrap(), binaries_script);
     }
 
     #[test]
-    fn preflight_claude_does_not_probe_acp() {
+    fn preflight_probes_version_from_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_executable_script(dir.path(), "opencode", OPENCODE_SCRIPT);
+        let preflight = preflight_binary(
+            ProviderId::new("opencode"),
+            &script,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(preflight.kind, ProviderId::new("opencode"));
+        assert_eq!(preflight.binary, script);
+        assert_eq!(preflight.version, "opencode 1.2.3");
+    }
+
+    #[test]
+    fn preflight_uses_profile_probe_version_args() {
         let dir = tempfile::tempdir().unwrap();
         let script = write_executable_script(
             dir.path(),
-            "claude",
+            "qwen",
             r#"
-if [ "$1" = "acp" ]; then
-    echo "acp must not be probed for claude" >&2
-    exit 1
+if [ "$1" = "-V" ]; then
+    echo "qwen 0.9.0"
+    exit 0
 fi
-echo "claude 9.9.9"
+echo "unexpected args: $@" >&2
+exit 2
 "#,
         );
-        let preflight =
-            preflight_binary(AgentKind::Claude, &script, Duration::from_secs(10)).unwrap();
-        assert_eq!(preflight.version, "claude 9.9.9");
-        assert_eq!(preflight.acp_supported, None);
+        let mut profile = larkline_core::ProfileConfig::default();
+        profile
+            .agents
+            .get_or_insert_with(Default::default)
+            .providers
+            .get_or_insert_with(Default::default)
+            .insert(
+                ProviderId::new("qwen"),
+                larkline_core::ProviderConfig {
+                    binary: Some(script.to_string_lossy().into_owned()),
+                    probe: Some(larkline_core::ProbeConfig {
+                        version_args: Some(vec!["-V".to_string()]),
+                        timeout_ms: None,
+                    }),
+                    ..Default::default()
+                },
+            );
+        let preflight = preflight_agent_for_profile(Some(&profile), ProviderId::new("qwen"))
+            .expect("qwen -V probe");
+        assert_eq!(preflight.version, "qwen 0.9.0");
     }
 
     #[test]
     fn preflight_fails_when_version_command_fails() {
         let dir = tempfile::tempdir().unwrap();
         let script = write_executable_script(dir.path(), "broken", "echo boom >&2; exit 7");
-        let err = preflight_binary(AgentKind::Opencode, &script, Duration::from_secs(10))
-            .expect_err("failing --version must fail preflight");
+        let err = preflight_binary(
+            ProviderId::new("opencode"),
+            &script,
+            Duration::from_secs(10),
+        )
+        .expect_err("failing --version must fail preflight");
         assert!(matches!(err, PreflightError::Version { .. }), "{err:?}");
         let text = err.to_string();
         assert!(text.contains("--version"), "{text}");
@@ -508,40 +663,17 @@ echo "claude 9.9.9"
     }
 
     #[test]
-    fn preflight_fails_when_opencode_lacks_acp_help() {
-        let dir = tempfile::tempdir().unwrap();
-        let script = write_executable_script(
-            dir.path(),
-            "opencode-no-acp",
-            r#"
-if [ "$1" = "--version" ]; then
-    echo "opencode 1.2.3"
-    exit 0
-fi
-echo "unknown command acp" >&2
-exit 1
-"#,
-        );
-        let err = preflight_binary(AgentKind::Opencode, &script, Duration::from_secs(10))
-            .expect_err("missing ACP support must fail preflight");
-        assert!(matches!(err, PreflightError::Acp { .. }), "{err:?}");
-        let text = err.to_string();
-        assert!(text.contains("acp --help"), "{text}");
-        assert!(text.contains("unsupported"), "{text}");
-    }
-
-    #[test]
     fn preflight_rejects_missing_and_non_executable_binaries() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing");
-        let err = preflight_binary(AgentKind::Codex, &missing, Duration::from_secs(1))
+        let err = preflight_binary(ProviderId::new("codex"), &missing, Duration::from_secs(1))
             .expect_err("missing binary must fail");
         assert!(matches!(err, PreflightError::Binary { .. }), "{err:?}");
         assert!(err.to_string().contains("does not exist"), "{err}");
 
         let plain = dir.path().join("plain");
         std::fs::write(&plain, "not executable").unwrap();
-        let err = preflight_binary(AgentKind::Codex, &plain, Duration::from_secs(1))
+        let err = preflight_binary(ProviderId::new("codex"), &plain, Duration::from_secs(1))
             .expect_err("non-executable file must fail");
         assert!(matches!(err, PreflightError::Binary { .. }), "{err:?}");
         assert!(err.to_string().contains("not executable"), "{err}");
@@ -580,7 +712,7 @@ echo "probe 1.0"
         unsafe {
             std::env::set_var("LARKLINE_CALLBACK_SECRET", "top-secret");
         }
-        let result = preflight_binary(AgentKind::Codex, &script, Duration::from_secs(5));
+        let result = preflight_binary(ProviderId::new("codex"), &script, Duration::from_secs(5));
         // SAFETY: serialized through TEST_ENV_LOCK.
         unsafe {
             match previous {
@@ -600,7 +732,7 @@ echo "probe 1.0"
             "leaky",
             "echo 'api_key=sk-live-secret' >&2; exit 7",
         );
-        let err = preflight_binary(AgentKind::Codex, &script, Duration::from_secs(5))
+        let err = preflight_binary(ProviderId::new("codex"), &script, Duration::from_secs(5))
             .expect_err("failing version probe must error");
         let text = err.to_string();
         assert!(!text.contains("sk-live-secret"), "{text}");
@@ -612,8 +744,12 @@ echo "probe 1.0"
         let dir = tempfile::tempdir().unwrap();
         let script = write_executable_script(dir.path(), "hanging", "exec sleep 5");
         let started = Instant::now();
-        let err = preflight_binary(AgentKind::Codex, &script, Duration::from_millis(150))
-            .expect_err("hanging probe must time out");
+        let err = preflight_binary(
+            ProviderId::new("codex"),
+            &script,
+            Duration::from_millis(150),
+        )
+        .expect_err("hanging probe must time out");
         assert!(matches!(err, PreflightError::Version { .. }), "{err:?}");
         assert!(err.to_string().contains("timed out"), "{err}");
         assert!(

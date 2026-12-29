@@ -7,7 +7,7 @@ use crate::chat::{CoreRuntime, scope_key};
 use crate::commands::{CommandEffect, CommandOutcome};
 
 use super::{
-    NewSessionRequest, new_session_context_from_message, parse_new_session_args_localized,
+    NewSessionRequest, new_session_context_from_message, parse_new_session_args_for_profile,
 };
 
 /// Locale key for the legacy `/new chat` compatibility alias hint.
@@ -56,7 +56,8 @@ pub(crate) async fn handle_new_session_command(
             Err(error) => CommandOutcome::reply(with_new_chat_note(error, aliased, locale)),
         };
     }
-    let parsed = match parse_new_session_args_localized(rewritten, locale) {
+    let parsed = match parse_new_session_args_for_profile(rewritten, &bridge.live_profile(), locale)
+    {
         Ok(parsed) => parsed,
         Err(error) => return CommandOutcome::reply(with_new_chat_note(error, aliased, locale)),
     };

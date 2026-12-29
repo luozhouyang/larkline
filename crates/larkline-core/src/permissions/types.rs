@@ -187,7 +187,7 @@ impl InteractionView {
             session_id: pending.session_id.clone(),
             agent_session_id: pending.agent_session_id.clone(),
             turn_id: pending.turn_id.clone(),
-            provider_id: pending.provider_id.clone(),
+            provider_id: pending.provider_id,
             payload: pending.payload.clone(),
             status: pending.status,
             requested_at: pending.requested_at,

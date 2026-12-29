@@ -12,13 +12,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use larkline_kernel::config::AgentKind;
-use larkline_kernel::domain::{
-    AgentAvailability, AgentCapabilities, AgentError, AgentOption, CapabilitySupport, ProviderId,
-};
+use larkline_kernel::domain::{AgentCapabilities, AgentError, CapabilitySupport, ProviderId};
+use larkline_kernel::provider_catalog::{CapabilityBaseline, capabilities_for_baseline};
 
 use crate::acp::protocol::{
     ContentBlock as AcpContentBlock, InitializeResponse, InitializeResponseExt, LoadSessionRequest,
@@ -31,104 +28,7 @@ use crate::acp_client::{
 };
 pub use crate::acp_client::{DEFAULT_INITIALIZE_TIMEOUT, DEFAULT_SESSION_TIMEOUT};
 
-/// Explicit capability overrides supplied by a provider adapter.
-///
-/// These are only for capabilities the ACP handshake cannot express and that
-/// the provider adapter has confirmed out-of-band. Unset fields keep the
-/// value negotiated from `initialize` (or `Unknown` / `false` when absent).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CapabilityOverrides {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub streaming: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking: Option<CapabilitySupport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_updates: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permission_requests: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user_questions: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_input: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file_attachments: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_resume: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_selection: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort_selection: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode_selection: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan_updates: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diff_updates: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subagents: Option<bool>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub native_extensions: Vec<String>,
-}
-
-impl CapabilityOverrides {
-    pub fn is_empty(&self) -> bool {
-        self == &Self::default()
-    }
-
-    /// Apply confirmed overrides on top of a negotiated capability snapshot.
-    pub fn apply(&self, capabilities: &mut AgentCapabilities) {
-        if let Some(value) = self.streaming {
-            capabilities.streaming = value;
-        }
-        if let Some(value) = self.thinking {
-            capabilities.thinking = value;
-        }
-        if let Some(value) = self.tool_updates {
-            capabilities.tool_updates = value;
-        }
-        if let Some(value) = self.permission_requests {
-            capabilities.permission_requests = value;
-        }
-        if let Some(value) = self.user_questions {
-            capabilities.user_questions = value;
-        }
-        if let Some(value) = self.image_input {
-            capabilities.image_input = value;
-        }
-        if let Some(value) = self.file_attachments {
-            capabilities.file_attachments = value;
-        }
-        if let Some(value) = self.session_resume {
-            capabilities.session_resume = value;
-        }
-        if let Some(value) = self.model_selection {
-            capabilities.model_selection = value;
-        }
-        if let Some(value) = self.effort_selection {
-            capabilities.effort_selection = value;
-        }
-        if let Some(value) = self.mode_selection {
-            capabilities.mode_selection = value;
-        }
-        if let Some(value) = self.plan_updates {
-            capabilities.plan_updates = value;
-        }
-        if let Some(value) = self.diff_updates {
-            capabilities.diff_updates = value;
-        }
-        if let Some(value) = self.usage {
-            capabilities.usage = value;
-        }
-        if let Some(value) = self.subagents {
-            capabilities.subagents = value;
-        }
-        if !self.native_extensions.is_empty() {
-            capabilities.native_extensions = self.native_extensions.clone();
-        }
-    }
-}
+pub use larkline_kernel::domain::CapabilityOverrides;
 
 /// Provider-neutral description of how to launch one ACP agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,11 +40,14 @@ pub struct AcpLaunchSpec {
     /// Environment variable names inherited from the current process. Values
     /// are resolved at spawn time so secrets are never stored in config.
     pub env_allowlist: Vec<String>,
+    /// Additional inherited environment variable prefixes.
+    pub env_prefix_allowlist: Vec<String>,
     /// Explicit environment overrides layered over the allowlist.
     pub env: Vec<(String, String)>,
     pub cwd: Option<PathBuf>,
     pub initialize_timeout: Duration,
     pub session_timeout: Duration,
+    pub capability_baseline: CapabilityBaseline,
     pub capability_overrides: CapabilityOverrides,
 }
 
@@ -157,12 +60,31 @@ impl AcpLaunchSpec {
             binary: binary.into(),
             args: Vec::new(),
             env_allowlist: Vec::new(),
+            env_prefix_allowlist: Vec::new(),
             env: Vec::new(),
             cwd: None,
             initialize_timeout: DEFAULT_INITIALIZE_TIMEOUT,
             session_timeout: DEFAULT_SESSION_TIMEOUT,
+            capability_baseline: CapabilityBaseline::acp(),
             capability_overrides: CapabilityOverrides::default(),
         }
+    }
+
+    /// Build a launch spec from a catalog definition, the resolved binary and
+    /// effective launch arguments.
+    pub fn from_definition(
+        definition: &larkline_kernel::provider_catalog::ProviderDefinition,
+        binary: impl Into<PathBuf>,
+        args: Vec<String>,
+    ) -> Self {
+        Self::new(definition.id, binary)
+            .display_name(definition.display_name.clone())
+            .args(args)
+            .env_allowlist(definition.env_allowlist.iter().cloned())
+            .env_prefix_allowlist(definition.env_prefix_allowlist.iter().cloned())
+            .envs(definition.env.iter().cloned())
+            .capability_baseline(definition.capability_baseline.clone())
+            .capability_overrides(definition.capability_baseline.overrides.clone())
     }
 
     pub fn display_name(mut self, name: impl Into<String>) -> Self {
@@ -195,6 +117,20 @@ impl AcpLaunchSpec {
 
     pub fn allow_env(mut self, name: impl Into<String>) -> Self {
         self.env_allowlist.push(name.into());
+        self
+    }
+
+    pub fn env_prefix_allowlist<I, S>(mut self, prefixes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.env_prefix_allowlist = prefixes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn capability_baseline(mut self, baseline: CapabilityBaseline) -> Self {
+        self.capability_baseline = baseline;
         self
     }
 
@@ -261,6 +197,34 @@ impl AcpLaunchSpec {
                 resolved.insert(name.clone(), value);
             }
         }
+        if self
+            .env_prefix_allowlist
+            .iter()
+            .any(|prefix| !prefix.is_empty())
+        {
+            for (key, value) in std::env::vars_os() {
+                let key = key.to_string_lossy();
+                if key.is_empty()
+                    || key.contains(['=', '\0'])
+                    || crate::process::is_forbidden_agent_env(&key)
+                {
+                    continue;
+                }
+                let Ok(value) = value.into_string() else {
+                    continue;
+                };
+                if value.contains('\0') {
+                    continue;
+                }
+                if self
+                    .env_prefix_allowlist
+                    .iter()
+                    .any(|prefix| !prefix.is_empty() && key.starts_with(prefix.as_str()))
+                {
+                    resolved.insert(key.into_owned(), value);
+                }
+            }
+        }
         for (key, value) in &self.env {
             if crate::process::is_forbidden_agent_env(key) {
                 continue;
@@ -284,15 +248,6 @@ impl AcpLaunchSpec {
         options
     }
 
-    pub fn provider_kind(&self) -> Result<AgentKind, AgentError> {
-        self.provider_id.as_agent_kind().ok_or_else(|| {
-            AgentError::unsupported(format!(
-                "provider id `{}` has no ACP agent kind",
-                self.provider_id
-            ))
-        })
-    }
-
     /// Transport implied by every ACP launch spec.
     pub fn transport(&self) -> larkline_kernel::domain::AgentTransport {
         larkline_kernel::domain::AgentTransport::AcpStdio
@@ -304,15 +259,15 @@ impl AcpLaunchSpec {
         &self,
         response: &InitializeResponse,
         locale: larkline_i18n::Localizer,
-    ) -> Result<AgentCapabilities, AgentError> {
-        let kind = self.provider_kind()?;
-        Ok(map_initialize_capabilities(
-            kind,
+    ) -> AgentCapabilities {
+        map_initialize_capabilities(
+            self.provider_id,
+            &self.capability_baseline,
             &self.binary,
             response,
             &self.capability_overrides,
             locale,
-        ))
+        )
     }
 }
 
@@ -327,18 +282,17 @@ impl AcpLaunchSpec {
 ///   effort selection, plan/diff/usage updates, questions) begin disabled or
 ///   `Unknown` and may only be raised by explicit provider overrides.
 pub fn map_initialize_capabilities(
-    kind: AgentKind,
+    provider: ProviderId,
+    baseline: &CapabilityBaseline,
     binary: &std::path::Path,
     response: &InitializeResponse,
     overrides: &CapabilityOverrides,
     locale: larkline_i18n::Localizer,
 ) -> AgentCapabilities {
-    let availability = AgentAvailability::available(binary.to_path_buf());
-    let mut capabilities = AgentCapabilities::from_availability(kind, &availability, locale);
+    let mut capabilities = capabilities_for_baseline(&provider, baseline, locale);
+    let _ = binary;
     capabilities.available = true;
     capabilities.unavailable_reason = None;
-    capabilities.models = static_or_default_models(kind, &capabilities.models, locale);
-    capabilities.efforts = static_or_default_efforts(kind, &capabilities.efforts, locale);
 
     capabilities.streaming = true;
     capabilities.thinking = CapabilitySupport::Unknown;
@@ -362,32 +316,6 @@ pub fn map_initialize_capabilities(
 
     overrides.apply(&mut capabilities);
     capabilities
-}
-
-fn static_or_default_models(
-    kind: AgentKind,
-    current: &[AgentOption],
-    locale: larkline_i18n::Localizer,
-) -> Vec<AgentOption> {
-    if current.is_empty() {
-        let _ = kind;
-        vec![larkline_kernel::domain::default_option(locale)]
-    } else {
-        current.to_vec()
-    }
-}
-
-fn static_or_default_efforts(
-    kind: AgentKind,
-    current: &[AgentOption],
-    locale: larkline_i18n::Localizer,
-) -> Vec<AgentOption> {
-    if current.is_empty() {
-        let _ = kind;
-        vec![larkline_kernel::domain::default_option(locale)]
-    } else {
-        current.to_vec()
-    }
 }
 
 /// Thin runtime surface used by [`crate::acp::driver::AcpDriver`].
@@ -602,13 +530,14 @@ mod tests {
             "agentInfo": { "name": "Pi", "version": "1.2.3" }
         }));
         let caps = map_initialize_capabilities(
-            AgentKind::Pi,
+            ProviderId::new("pi"),
+            &CapabilityBaseline::acp(),
             std::path::Path::new("/usr/bin/pi"),
             &response,
             &CapabilityOverrides::default(),
             larkline_i18n::Localizer::zh(),
         );
-        assert_eq!(caps.agent, AgentKind::Pi);
+        assert_eq!(caps.agent, ProviderId::new("pi"));
         assert!(caps.available);
         assert!(caps.streaming);
         assert!(caps.tool_updates);
@@ -634,7 +563,8 @@ mod tests {
             "authMethods": []
         }));
         let caps = map_initialize_capabilities(
-            AgentKind::Opencode,
+            ProviderId::new("opencode"),
+            &CapabilityBaseline::acp(),
             std::path::Path::new("/usr/bin/opencode"),
             &response,
             &CapabilityOverrides::default(),
@@ -659,7 +589,8 @@ mod tests {
             ..CapabilityOverrides::default()
         };
         let caps = map_initialize_capabilities(
-            AgentKind::Pi,
+            ProviderId::new("pi"),
+            &CapabilityBaseline::acp(),
             std::path::Path::new("/usr/bin/pi"),
             &response,
             &overrides,

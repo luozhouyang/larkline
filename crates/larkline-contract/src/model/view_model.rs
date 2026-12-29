@@ -460,7 +460,7 @@ impl ConversationView {
             self.created_at = Some(occurred_at);
         }
         if self.provider_id.is_none() {
-            self.provider_id = Some(envelope.provider_id.clone());
+            self.provider_id = Some(envelope.provider_id);
         }
 
         if matches!(envelope.event, AgentEvent::Native) {
@@ -726,7 +726,7 @@ impl ConversationView {
         } else {
             self.interactions.push(InteractionView {
                 id: request.id.clone(),
-                provider_id: request.provider_id.clone(),
+                provider_id: request.provider_id,
                 turn_id: request.turn_id.clone(),
                 status: InteractionStatus::Pending,
                 payload: InteractionPayload::Permission(request.clone()),
@@ -753,7 +753,7 @@ impl ConversationView {
         } else {
             self.interactions.push(InteractionView {
                 id: request.id.clone(),
-                provider_id: request.provider_id.clone(),
+                provider_id: request.provider_id,
                 turn_id: request.turn_id.clone(),
                 status: InteractionStatus::Pending,
                 payload: InteractionPayload::Question(request.clone()),

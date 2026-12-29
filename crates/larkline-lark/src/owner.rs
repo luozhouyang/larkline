@@ -279,7 +279,7 @@ async fn lock<T>(mutex: &Mutex<T>) -> tokio::sync::MutexGuard<'_, T> {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use larkline_kernel::config::{Access, AgentKind};
+    use larkline_kernel::config::{Access, ProviderId};
     use serde_json::json;
 
     use async_trait::async_trait;
@@ -318,7 +318,7 @@ mod tests {
 
     fn profile() -> ProfileConfig {
         ProfileConfig {
-            agent_kind: AgentKind::Claude,
+            agent_kind: ProviderId::new("claude"),
             access: Some(Access::default()),
             ..ProfileConfig::default()
         }

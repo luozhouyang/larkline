@@ -28,82 +28,11 @@ pub enum TenantBrand {
     Lark,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum AgentKind {
-    #[default]
-    Claude,
-    Codex,
-    Opencode,
-    Pi,
-    Omp,
-}
+pub use crate::domain::capabilities::CapabilityOverrides;
+pub use crate::domain::ids::ProviderId;
 
-impl AgentKind {
-    /// All supported providers.
-    pub const ALL: [AgentKind; 5] = [
-        AgentKind::Claude,
-        AgentKind::Codex,
-        AgentKind::Opencode,
-        AgentKind::Pi,
-        AgentKind::Omp,
-    ];
-    /// Providers enabled when a profile has no explicit `agents.enabled`
-    /// list.
-    pub const DEFAULT_ENABLED: [AgentKind; 5] = [
-        AgentKind::Claude,
-        AgentKind::Codex,
-        AgentKind::Opencode,
-        AgentKind::Pi,
-        AgentKind::Omp,
-    ];
-
-    pub fn binary_name(self) -> &'static str {
-        match self {
-            AgentKind::Claude => "claude",
-            AgentKind::Codex => "codex",
-            AgentKind::Opencode => "opencode",
-            AgentKind::Pi => "pi",
-            AgentKind::Omp => "omp",
-        }
-    }
-
-    pub fn provider_id(self) -> &'static str {
-        self.binary_name()
-    }
-
-    pub fn from_provider_id(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "claude" => Some(AgentKind::Claude),
-            "codex" => Some(AgentKind::Codex),
-            "opencode" | "open-code" => Some(AgentKind::Opencode),
-            "pi" | "pi-coding-agent" => Some(AgentKind::Pi),
-            "omp" | "oh-my-pi" => Some(AgentKind::Omp),
-            _ => None,
-        }
-    }
-
-    pub fn display_name(self) -> &'static str {
-        match self {
-            AgentKind::Claude => "Claude Code",
-            AgentKind::Codex => "Codex",
-            AgentKind::Opencode => "OpenCode",
-            AgentKind::Pi => "Pi Coding Agent",
-            AgentKind::Omp => "Oh My Pi",
-        }
-    }
-
-    /// Default transport for this provider. Claude, Codex and Pi use native
-    /// transports; OpenCode and OMP use ACP (OMP can still opt into its
-    /// legacy native transport via provider config).
-    pub fn default_transport(self) -> crate::domain::runtime::AgentTransport {
-        use crate::domain::runtime::AgentTransport;
-        match self {
-            AgentKind::Claude | AgentKind::Codex => AgentTransport::NativeStdio,
-            AgentKind::Opencode | AgentKind::Omp => AgentTransport::AcpStdio,
-            AgentKind::Pi => AgentTransport::NativeJsonRpc,
-        }
-    }
+fn default_provider_id() -> ProviderId {
+    ProviderId::new(ProviderId::CLAUDE)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -383,13 +312,23 @@ pub struct Access {
 #[serde(rename_all = "camelCase")]
 pub struct AgentsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<Vec<AgentKind>>,
+    pub enabled: Option<Vec<ProviderId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default: Option<AgentKind>,
+    pub default: Option<ProviderId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub binaries: Option<BTreeMap<AgentKind, String>>,
+    pub binaries: Option<BTreeMap<ProviderId, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub providers: Option<BTreeMap<AgentKind, ProviderConfig>>,
+    pub providers: Option<BTreeMap<ProviderId, ProviderConfig>>,
+}
+
+/// Version/ACP probe configuration for a provider.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 /// Per-provider launch overrides (`agents.providers.<id>`).
@@ -404,15 +343,25 @@ pub struct ProviderConfig {
     pub mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_allowlist: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_prefix_allowlist: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<ProbeConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_overrides: Option<CapabilityOverrides>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
 
 impl ProviderConfig {
-    pub fn is_enabled(&self) -> bool {
-        self.enabled.unwrap_or(true)
-    }
-
     pub fn transport(&self) -> Option<crate::domain::runtime::AgentTransport> {
         self.transport
             .as_deref()
@@ -425,7 +374,7 @@ impl ProviderConfig {
 #[serde(rename_all = "camelCase")]
 pub struct SessionDefaults {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<AgentKind>,
+    pub agent: Option<ProviderId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -439,8 +388,8 @@ pub struct SessionDefaults {
 pub struct ProfileConfig {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
-    #[serde(default)]
-    pub agent_kind: AgentKind,
+    #[serde(default = "default_provider_id")]
+    pub agent_kind: ProviderId,
     #[serde(default)]
     pub mode: ProfileMode,
     #[serde(default)]
@@ -463,7 +412,7 @@ impl Default for ProfileConfig {
     fn default() -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
-            agent_kind: AgentKind::Claude,
+            agent_kind: default_provider_id(),
             mode: ProfileMode::Personal,
             accounts: Accounts::default(),
             preferences: Some(Preferences::default()),
@@ -477,7 +426,7 @@ impl Default for ProfileConfig {
 }
 
 impl ProfileConfig {
-    pub fn new(agent: AgentKind, app_id: &str, secret: SecretInput, tenant: TenantBrand) -> Self {
+    pub fn new(agent: ProviderId, app_id: &str, secret: SecretInput, tenant: TenantBrand) -> Self {
         Self {
             agent_kind: agent,
             accounts: Accounts {
@@ -566,60 +515,17 @@ impl ProfileConfig {
             .unwrap_or(5_000)
     }
 
-    /// Whether a per-provider override has not disabled `agent`.
-    fn provider_not_disabled(&self, agent: AgentKind) -> bool {
-        self.agents
-            .as_ref()
-            .and_then(|agents| agents.providers.as_ref())
-            .and_then(|providers| providers.get(&agent))
-            .is_none_or(ProviderConfig::is_enabled)
+    /// Enabled providers for this profile, de-duplicated in configured order.
+    /// Missing `agents.enabled` enables built-in default providers plus any
+    /// explicitly enabled presets and custom providers.
+    pub fn enabled_agents(&self) -> Vec<ProviderId> {
+        crate::provider_catalog::enabled_ids_for(self)
     }
 
-    /// Enabled agents for this profile, de-duplicated in configured order.
-    /// Missing `agents.enabled` enables the default provider set.
-    pub fn enabled_agents(&self) -> Vec<AgentKind> {
-        match self
-            .agents
-            .as_ref()
-            .and_then(|agents| agents.enabled.as_ref())
-        {
-            Some(enabled) => {
-                let mut deduped = Vec::new();
-                for &agent in enabled {
-                    if self.provider_not_disabled(agent) && !deduped.contains(&agent) {
-                        deduped.push(agent);
-                    }
-                }
-                deduped
-            }
-            None => AgentKind::DEFAULT_ENABLED
-                .into_iter()
-                .filter(|agent| self.provider_not_disabled(*agent))
-                .collect(),
-        }
-    }
-
-    /// Default agent: `defaults.agent` when enabled, then legacy
-    /// `agentKind`, then the first enabled agent.
-    pub fn default_agent(&self) -> AgentKind {
-        let enabled = self.enabled_agents();
-        if let Some(agent) = self
-            .agents
-            .as_ref()
-            .and_then(|agents| agents.default)
-            .filter(|agent| enabled.contains(agent))
-        {
-            return agent;
-        }
-        if let Some(agent) = self.defaults.as_ref().and_then(|defaults| defaults.agent)
-            && enabled.contains(&agent)
-        {
-            return agent;
-        }
-        if enabled.is_empty() || enabled.contains(&self.agent_kind) {
-            return self.agent_kind;
-        }
-        enabled[0]
+    /// Default provider: `agents.default` when enabled, then `defaults.agent`,
+    /// then legacy `agentKind`, then the first enabled provider.
+    pub fn default_agent(&self) -> ProviderId {
+        crate::provider_catalog::default_id_for(self)
     }
 
     /// Default model: `defaults.model`, falling back to legacy
@@ -730,7 +636,7 @@ mod tests {
 
         let root: RootConfig = serde_json::from_value(raw.clone()).unwrap();
         let profile = root.profile("bot").unwrap();
-        assert_eq!(profile.agent_kind, AgentKind::Codex);
+        assert_eq!(profile.agent_kind, ProviderId::new("codex"));
         assert_eq!(profile.app().unwrap().id, "cli_x");
         assert!(profile.extra.contains_key("meeting"));
         assert!(profile.extra.contains_key("workspaces"));
@@ -819,24 +725,24 @@ mod tests {
 
     #[test]
     fn opencode_agent_kind_serde_and_metadata() {
-        let encoded = serde_json::to_value(AgentKind::Opencode).unwrap();
+        let encoded = serde_json::to_value(ProviderId::new("opencode")).unwrap();
         assert_eq!(encoded, json!("opencode"));
 
-        let decoded: AgentKind = serde_json::from_value(json!("opencode")).unwrap();
-        assert_eq!(decoded, AgentKind::Opencode);
+        let decoded: ProviderId = serde_json::from_value(json!("opencode")).unwrap();
+        assert_eq!(decoded, ProviderId::new("opencode"));
         assert_eq!(decoded.binary_name(), "opencode");
         assert_eq!(decoded.display_name(), "OpenCode");
         assert_eq!(
-            AgentKind::DEFAULT_ENABLED,
+            crate::provider_catalog::default_enabled_ids(),
             [
-                AgentKind::Claude,
-                AgentKind::Codex,
-                AgentKind::Opencode,
-                AgentKind::Pi,
-                AgentKind::Omp
+                ProviderId::new("claude"),
+                ProviderId::new("codex"),
+                ProviderId::new("opencode"),
+                ProviderId::new("pi"),
+                ProviderId::new("omp")
             ]
         );
-        assert!(AgentKind::ALL.contains(&AgentKind::Omp));
+        assert!(crate::provider_catalog::builtin_ids().contains(&ProviderId::new("omp")));
     }
 
     #[test]
@@ -857,14 +763,18 @@ mod tests {
         let agents = profile.agents.as_ref().unwrap();
         assert_eq!(
             agents.enabled,
-            Some(vec![AgentKind::Opencode, AgentKind::Claude])
+            Some(vec![ProviderId::new("opencode"), ProviderId::new("claude")])
         );
         assert_eq!(
-            agents.binaries.as_ref().unwrap().get(&AgentKind::Opencode),
+            agents
+                .binaries
+                .as_ref()
+                .unwrap()
+                .get(&ProviderId::new("opencode")),
             Some(&"/opt/opencode".to_string())
         );
         let defaults = profile.defaults.as_ref().unwrap();
-        assert_eq!(defaults.agent, Some(AgentKind::Opencode));
+        assert_eq!(defaults.agent, Some(ProviderId::new("opencode")));
         assert_eq!(defaults.project.as_deref(), Some("/tmp/ws"));
         assert_eq!(defaults.model.as_deref(), Some("model-x"));
         assert_eq!(defaults.effort.as_deref(), Some("high"));
@@ -880,8 +790,11 @@ mod tests {
         let empty: ProfileConfig = serde_json::from_value(json!({})).unwrap();
         assert!(empty.agents.is_none());
         assert!(empty.defaults.is_none());
-        assert_eq!(empty.enabled_agents(), AgentKind::DEFAULT_ENABLED.to_vec());
-        assert_eq!(empty.default_agent(), AgentKind::Claude);
+        assert_eq!(
+            empty.enabled_agents(),
+            crate::provider_catalog::default_enabled_ids().to_vec()
+        );
+        assert_eq!(empty.default_agent(), ProviderId::new("claude"));
         assert_eq!(empty.default_model(), None);
         assert_eq!(empty.default_effort(), None);
         assert_eq!(empty.default_project(), None);
@@ -892,7 +805,7 @@ mod tests {
             "preferences": { "model": "legacy-model", "futureKnob": true }
         });
         let legacy_profile: ProfileConfig = serde_json::from_value(legacy).unwrap();
-        assert_eq!(legacy_profile.agent_kind, AgentKind::Codex);
+        assert_eq!(legacy_profile.agent_kind, ProviderId::new("codex"));
         let legacy_back = serde_json::to_value(&legacy_profile).unwrap();
         assert!(legacy_back.get("agents").is_none());
         assert!(legacy_back.get("defaults").is_none());
@@ -905,7 +818,7 @@ mod tests {
         let default_profile: ProfileConfig = serde_json::from_value(json!({})).unwrap();
         assert_eq!(
             default_profile.enabled_agents(),
-            AgentKind::DEFAULT_ENABLED.to_vec()
+            crate::provider_catalog::default_enabled_ids().to_vec()
         );
 
         let profile: ProfileConfig = serde_json::from_value(json!({
@@ -914,7 +827,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             profile.enabled_agents(),
-            vec![AgentKind::Opencode, AgentKind::Claude, AgentKind::Codex]
+            vec![
+                ProviderId::new("opencode"),
+                ProviderId::new("claude"),
+                ProviderId::new("codex")
+            ]
         );
 
         let none_enabled: ProfileConfig = serde_json::from_value(json!({
@@ -932,7 +849,10 @@ mod tests {
             "defaults": { "agent": "opencode" }
         }))
         .unwrap();
-        assert_eq!(defaults_enabled.default_agent(), AgentKind::Opencode);
+        assert_eq!(
+            defaults_enabled.default_agent(),
+            ProviderId::new("opencode")
+        );
 
         let defaults_not_enabled: ProfileConfig = serde_json::from_value(json!({
             "agentKind": "codex",
@@ -940,24 +860,30 @@ mod tests {
             "defaults": { "agent": "opencode" }
         }))
         .unwrap();
-        assert_eq!(defaults_not_enabled.default_agent(), AgentKind::Codex);
+        assert_eq!(
+            defaults_not_enabled.default_agent(),
+            ProviderId::new("codex")
+        );
 
         let legacy_not_enabled: ProfileConfig = serde_json::from_value(json!({
             "agentKind": "codex",
             "agents": { "enabled": ["claude", "opencode"] }
         }))
         .unwrap();
-        assert_eq!(legacy_not_enabled.default_agent(), AgentKind::Claude);
+        assert_eq!(
+            legacy_not_enabled.default_agent(),
+            ProviderId::new("claude")
+        );
 
         let implicit_legacy: ProfileConfig = serde_json::from_value(json!({
             "agents": { "enabled": ["opencode"] }
         }))
         .unwrap();
-        assert_eq!(implicit_legacy.default_agent(), AgentKind::Opencode);
+        assert_eq!(implicit_legacy.default_agent(), ProviderId::new("opencode"));
 
         let legacy: ProfileConfig =
             serde_json::from_value(json!({ "agentKind": "codex" })).unwrap();
-        assert_eq!(legacy.default_agent(), AgentKind::Codex);
+        assert_eq!(legacy.default_agent(), ProviderId::new("codex"));
     }
 
     #[test]

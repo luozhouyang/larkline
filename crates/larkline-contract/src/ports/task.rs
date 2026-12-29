@@ -71,7 +71,7 @@ impl AgentTaskSpec {
         Self {
             parent_session_id: request.parent_session_id.clone(),
             parent_turn_id: request.parent_turn_id.clone(),
-            provider_id: request.provider_id.clone(),
+            provider_id: request.provider_id,
             prompt,
             workspace: request.workspace.clone(),
             worktree_isolated: request.worktree_isolated,

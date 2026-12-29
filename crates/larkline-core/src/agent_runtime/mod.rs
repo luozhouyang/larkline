@@ -666,7 +666,7 @@ impl AgentRuntimeManager {
                 .map(|(id, _)| id.clone());
             match replacement {
                 Some(id) => {
-                    state.snapshot_latest.insert(key.provider_id.clone(), id);
+                    state.snapshot_latest.insert(key.provider_id, id);
                 }
                 None => {
                     state.snapshot_latest.remove(&key.provider_id);

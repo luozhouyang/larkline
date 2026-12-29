@@ -16,7 +16,6 @@ use std::sync::Arc;
 use chrono::{Duration, Utc};
 use serde_json::json;
 
-use larkline_kernel::config::AgentKind;
 use larkline_kernel::domain::agent_event::{AgentEvent, AgentEventEnvelope};
 use larkline_kernel::domain::{
     AgentError, AgentErrorKind, AgentSession, AgentSessionRecordId, AgentSessionStatus,
@@ -90,7 +89,7 @@ pub struct DurableDiagnostics {
 /// Input for starting a durable run, including optional crash-recovery origin.
 pub struct BeginRunRequest<'a> {
     pub scope: &'a str,
-    pub provider: AgentKind,
+    pub provider: ProviderId,
     pub transport: AgentTransport,
     pub cwd: PathBuf,
     pub idempotency_key: &'a str,
@@ -333,7 +332,7 @@ impl DurableRuntime {
     pub async fn begin_run(
         &self,
         scope: &str,
-        provider: AgentKind,
+        provider: ProviderId,
         transport: AgentTransport,
         cwd: PathBuf,
         idempotency_key: &str,
@@ -369,7 +368,7 @@ impl DurableRuntime {
         if let Some(existing) = self.turns.find_by_idempotency_key(idempotency_key).await? {
             return Ok(BeginRun::Duplicate(existing));
         }
-        let provider_id = ProviderId::from_agent_kind(provider);
+        let provider_id = provider;
         let session_id = SessionId::new(format!("session:{scope}"));
         let agent_session_id =
             AgentSessionRecordId::new(format!("agent-session:{scope}:{}", provider_id));
@@ -379,7 +378,7 @@ impl DurableRuntime {
             let session = AgentSession {
                 id: agent_session_id.clone(),
                 session_id: session_id.clone(),
-                provider_id: provider_id.clone(),
+                provider_id,
                 transport,
                 native_session_id: None,
                 runtime_id: None,
@@ -564,7 +563,7 @@ impl DurableRun {
             session_id: self.session_id.clone(),
             agent_session_id: self.agent_session_id.clone(),
             turn_id: Some(self.turn_id.clone()),
-            provider_id: self.provider_id.clone(),
+            provider_id: self.provider_id,
             sequence: 0,
             occurred_at: Utc::now(),
             event,
@@ -641,7 +640,7 @@ impl DurableRun {
             session_id: self.session_id.clone(),
             agent_session_id: self.agent_session_id.clone(),
             turn_id: Some(self.turn_id.clone()),
-            provider_id: self.provider_id.clone(),
+            provider_id: self.provider_id,
             sequence: 0,
             occurred_at: Utc::now(),
             event,
@@ -707,7 +706,7 @@ impl DurableRun {
         let mut record = existing.unwrap_or_else(|| AgentSession {
             id: self.agent_session_id.clone(),
             session_id: self.session_id.clone(),
-            provider_id: self.provider_id.clone(),
+            provider_id: self.provider_id,
             transport: AgentTransport::NativeStdio,
             native_session_id: None,
             runtime_id: None,
@@ -886,7 +885,7 @@ mod diagnostics {
         let BeginRun::Active(mut run) = durable
             .begin_run(
                 "scope-crash",
-                AgentKind::Claude,
+                ProviderId::new("claude"),
                 AgentTransport::NativeStdio,
                 PathBuf::new(),
                 "key-crash",

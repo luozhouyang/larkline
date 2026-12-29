@@ -114,7 +114,8 @@ impl CommentService {
                 .run_comment_agent(&event, &mention, &task_scope)
                 .await;
             let locale = service.host.localizer(&task_scope).await;
-            let text = comment_reply_text(&outcome, agent.display_name(), locale);
+            let agent_name = agent.display_name();
+            let text = comment_reply_text(&outcome, &agent_name, locale);
             service.post_comment_reply(&mention, &text).await;
             reaction.finish().await;
         };

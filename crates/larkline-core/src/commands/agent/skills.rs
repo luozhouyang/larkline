@@ -9,6 +9,9 @@ pub(crate) async fn handle_skills(
     let scope = scope_key(message);
     let locale = bridge.localizer_for_scope(&scope).await;
     let effective = bridge.resolve_effective_settings(&scope, false).await;
+    if !inspect_supported_provider(effective.agent) {
+        return CommandOutcome::reply(format!("unsupported for provider {}", effective.agent));
+    }
     let home = home();
     let mut roots: Vec<PathBuf> = vec![
         effective.cwd.join(".claude/skills"),

@@ -8,7 +8,7 @@
 //! `mention-policy.test.ts` contract.
 
 use larkline_core::InboundMessage;
-use larkline_core::config::{Access, AgentKind, ProfileConfig};
+use larkline_core::config::{Access, ProfileConfig, ProviderId};
 use larkline_core::policy;
 use serde_json::{Value, json};
 
@@ -16,7 +16,7 @@ const BOT: &str = "ou_bot";
 
 fn profile() -> ProfileConfig {
     ProfileConfig {
-        agent_kind: AgentKind::Claude,
+        agent_kind: ProviderId::new("claude"),
         access: Some(Access::default()),
         ..ProfileConfig::default()
     }

@@ -200,7 +200,7 @@ mod tests {
 
     fn profile_with_access(access: Access) -> ProfileConfig {
         let mut profile = ProfileConfig::new(
-            larkline_kernel::config::AgentKind::Claude,
+            larkline_kernel::config::ProviderId::new("claude"),
             "app_id",
             larkline_kernel::config::SecretInput::Plain("secret".into()),
             larkline_kernel::config::TenantBrand::Feishu,

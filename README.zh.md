@@ -7,7 +7,7 @@
 
 # larkline
 
-larkline 是一个单个静态 Rust 二进制，用来把飞书 / Lark 聊天和本机编程 agent 打通。启动 bridge，扫码绑定 PersonalAgent 应用，就可以在私聊、群聊、话题或云文档评论里与 Claude Code、Codex、OpenCode、Pi Coding Agent 或 Oh My Pi 对话。larkline 只负责启动本机已有的 CLI，不内置模型运行时，也不需要 Node.js 或 npm。
+larkline 是一个单个静态 Rust 二进制，用来把飞书 / Lark 聊天和本机编程 agent 打通。启动 bridge，扫码绑定 PersonalAgent 应用，就可以在私聊、群聊、话题或云文档评论里与 Claude Code、Codex、OpenCode、Pi Coding Agent、Oh My Pi，或内置/自定义 ACP agent 对话。larkline 只负责启动本机已有的 CLI，不内置模型运行时，也不需要 Node.js 或 npm。
 
 [完整中文文档](https://luozhouyang.com/larkline/) · [English documentation](https://luozhouyang.com/en/larkline/) · [English README](./README.md) · [产品说明](https://larkcommunity.feishu.cn/docx/OaRIdFIRFoLM3xxTmKwcetHqn5e)
 
@@ -17,7 +17,7 @@ larkline 是一个单个静态 Rust 二进制，用来把飞书 / Lark 聊天和
 
 ## 核心特性
 
-- **五种本地 agent，统一驱动模型。** Claude Code、Codex、OpenCode（ACP）、Pi Coding Agent（JSONL RPC）和 Oh My Pi（ACP）共享同一套事件与交互管线。可以在 profile 中启用，也可以按会话切换。
+- **统一驱动模型，内置与自定义 agent 皆可。** Claude Code、Codex、OpenCode（ACP）、Pi Coding Agent（JSONL RPC）、Oh My Pi（ACP）以及七个默认关闭的 ACP 预设（Antigravity CLI、GitHub Copilot CLI、Qwen Code、Cursor CLI、Kimi Code CLI、Kiro CLI、Goose）共享同一套事件与交互管线；其它 ACP agent 可直接在 `config.json` 的 `agents.providers.<id>` 中定义，无需重编译。可以在 profile 中启用，也可以按会话切换。
 - **会话即群聊。** `/new` 创建新的群聊并绑定会话，独立保存项目/工作目录、agent、模型和思考强度；`/session` 查看或修改设置，`/cd`、`/pwd`、`/ws` 管理目录和项目别名。
 - **流式卡片与长任务接续。** 答案和紧凑工具摘要持续更新在同一张卡片上，运行中的卡片带停止按钮。飞书约 10 分钟后会停止接受流式卡片更新，larkline 在约 8.5 分钟时自动接续到新卡片。
 - **授权与提问卡片。** Agent 权限请求、Claude/Codex/Pi 工具审批、用户选择题和 ACP 表单都会变成带按钮或输入框的飞书卡片。只有本轮发起人可以操作；超时或失败会 fail-closed 拒绝/取消。
@@ -35,6 +35,14 @@ larkline 是一个单个静态 Rust 二进制，用来把飞书 / Lark 聊天和
   - OpenCode：`opencode`，必须支持 ACP（`opencode acp --help`）；在终端执行 `opencode auth login` 登录 provider
   - Pi Coding Agent：`pi`
   - Oh My Pi：`omp`
+- 可选的 ACP 内置预设（默认关闭；通过 `agents.providers.<id>.enabled` 或 `agents.enabled` 显式启用）：
+  - Antigravity CLI：`agy`（`--process-per-session`）
+  - GitHub Copilot CLI：`copilot`
+  - Qwen Code：`qwen`
+  - Cursor CLI：`cursor-agent`
+  - Kimi Code CLI：`kimi`
+  - Kiro CLI：`kiro-cli`
+  - Goose：`goose`
 - 一个飞书 / Lark **PersonalAgent** 应用。`larkline onboard` 可以通过扫码创建并绑定。
 - 运行 bridge 的机器能访问飞书 / Lark 网络。
 
@@ -82,7 +90,33 @@ larkline profile create claude --app-id cli_xxx
 larkline doctor
 ```
 
-检查配置、凭据、keystore 解密、profile、已启用 agent 的二进制和协议支持、SQLite 运行时、进程注册表，并将 `lark-cli` 作为警告项检查。它不检查 provider 登录状态；OpenCode 请在终端运行 `opencode auth login`。
+检查配置、凭据、keystore 解密、profile、已启用 agent 的二进制和传输方式、SQLite 运行时、进程注册表，并将 `lark-cli` 作为警告项检查。ACP provider（OpenCode、Oh My Pi、内置预设与自定义 provider）会执行真实的 ACP `initialize` 握手（受 `probe.timeoutMs` 限制，默认 5 秒）。它不检查 provider 登录状态；OpenCode 请在终端运行 `opencode auth login`。
+
+### 自定义 ACP Provider
+
+任何 ACP 兼容 agent 都可以直接在 `config.json` 中定义，无需重新编译 larkline。自定义 provider 固定使用 `acp_stdio` 传输，`/init` 默认写入 `AGENTS.md`；当 agent 声明 `session/list` 能力时，`/resume` 会自动通过 ACP `session/list` 发现历史会话。
+
+```jsonc
+{
+  "agents": {
+    "providers": {
+      "my-acp": {
+        "enabled": true,
+        "displayName": "My ACP Agent",
+        "binary": "/usr/local/bin/my-acp",
+        "args": ["--acp"],
+        "envAllowlist": ["MY_ACP_API_KEY"],
+        "envPrefixAllowlist": ["MY_ACP_"],
+        "env": { "MY_ACP_TELEMETRY": "0" },
+        "probe": { "versionArgs": ["--version"], "timeoutMs": 5000 },
+        "capabilityOverrides": { "sessionResume": true, "thinking": "supported" }
+      }
+    }
+  }
+}
+```
+
+二进制解析优先级：`agents.binaries.<id>` → `agents.providers.<id>.binary` → `<ID>_BIN`（id 大写，非字母数字替换为 `_`，如 `MY_ACP_BIN`）→ catalog 默认值 → provider id。原生（非 ACP）agent 需要编译期适配器；自定义 provider 配置非 `acp_stdio` 传输时，`larkline doctor` 会报告并在运行时拒绝。未知 provider id 采用宽容加载，保存时保留，并由 `larkline doctor` 警告。
 
 ### 3. 前台运行
 

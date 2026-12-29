@@ -28,7 +28,7 @@ use larkline_core::agent_runtime::ManagedAgentRuntime;
 use larkline_core::chat::owner::OwnerGate;
 use larkline_core::chat::{CoreRuntime, CoreRuntimeDeps, RunLimiter, ScopeStopHook};
 use larkline_core::durable::outbox::OutboxTransport;
-use larkline_kernel::config::{AgentKind, ProfileConfig};
+use larkline_kernel::config::{ProfileConfig, ProviderId};
 use larkline_kernel::domain::message::InboundMessage;
 use larkline_kernel::domain::permission::RunPermissions;
 use larkline_lark::RestClient;
@@ -360,13 +360,13 @@ impl MeetingHost for CoreMeetingHost {
         self.runtime.run_headless(request).await
     }
 
-    async fn resume_session(&self, scope: &str, agent: AgentKind, cwd: &str) -> Option<String> {
+    async fn resume_session(&self, scope: &str, agent: ProviderId, cwd: &str) -> Option<String> {
         self.runtime
             .resume_scope_session_for_host(scope, agent, cwd)
             .await
     }
 
-    async fn save_session(&self, scope: &str, agent: AgentKind, session_key: &str, cwd: &str) {
+    async fn save_session(&self, scope: &str, agent: ProviderId, session_key: &str, cwd: &str) {
         self.runtime
             .save_scope_session_for_host(scope, agent, session_key, cwd)
             .await;
@@ -430,13 +430,13 @@ impl CommentHost for CoreCommentHost {
         self.runtime.resolve_headless_settings(scope).await
     }
 
-    async fn resume_session(&self, scope: &str, agent: AgentKind, cwd: &str) -> Option<String> {
+    async fn resume_session(&self, scope: &str, agent: ProviderId, cwd: &str) -> Option<String> {
         self.runtime
             .resume_scope_session_for_host(scope, agent, cwd)
             .await
     }
 
-    async fn save_session(&self, scope: &str, agent: AgentKind, session_key: &str, cwd: &str) {
+    async fn save_session(&self, scope: &str, agent: ProviderId, session_key: &str, cwd: &str) {
         self.runtime
             .save_scope_session_for_host(scope, agent, session_key, cwd)
             .await;
@@ -468,7 +468,7 @@ pub fn build_runtime(
     agent_binary: PathBuf,
     cwd: PathBuf,
     secret: &str,
-    persisted_default_agent: Option<AgentKind>,
+    persisted_default_agent: Option<ProviderId>,
 ) -> anyhow::Result<Runtime> {
     let app = profile
         .app()
@@ -591,7 +591,7 @@ pub fn build_runtime(
     );
 
     let default_agent = profile.default_agent();
-    let mut binary_overrides: std::collections::BTreeMap<AgentKind, PathBuf> = profile
+    let mut binary_overrides: std::collections::BTreeMap<ProviderId, PathBuf> = profile
         .agents
         .as_ref()
         .and_then(|agents| agents.binaries.as_ref())

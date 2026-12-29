@@ -22,12 +22,6 @@ pub fn in_bridge_context() -> bool {
     env::var("LARKLINE").ok().as_deref() == Some("1")
 }
 
-/// Read an optional agent binary override (`CLAUDE_BIN` / `CODEX_BIN`).
-pub fn agent_bin_override(kind: &str) -> Option<String> {
-    let upper = kind.to_ascii_uppercase();
-    non_empty(env::var(format!("{upper}_BIN")).ok())
-}
-
 fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|v| !v.is_empty())
 }

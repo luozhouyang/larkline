@@ -14,10 +14,10 @@ use lark_channel::event::{
     EventLoopOptions, OpenApiWebSocketEventConnector,
 };
 use lark_channel::lark_openapi::{TokioTungsteniteWebSocketTransport, WebSocketEventAck};
-use larkline_core::{AgentKind, ProfileConfig};
+use larkline_core::{ProfileConfig, ProviderId};
 use larkline_lark::Channel;
 
-use crate::cli::{AgentArg, Cli, RunArgs};
+use crate::cli::{Cli, RunArgs};
 use crate::context::AppContext;
 use crate::registry::{RegisterOptions, Registration};
 use crate::runtime::build_runtime;
@@ -38,7 +38,7 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
     // must bind old sessions to the profile's own default, not this process's
     // one-shot override.
     let persisted_default_agent = profile.default_agent();
-    let default_agent = apply_run_agent_override(&mut profile, args.agent);
+    let default_agent = apply_run_agent_override(&mut profile, args.agent.as_deref())?;
     let app = profile
         .app()
         .cloned()
@@ -52,10 +52,10 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
         path: crate::context::resolve_agent_binary_for_profile(Some(&profile), default_agent)
             .with_context(|| {
                 format!(
-                    "{} is not installed; install it, set {}_BIN, or configure agents.binaries.{}",
+                    "{} is not installed; install it, set {}, or configure agents.binaries.{}",
                     default_agent.display_name(),
-                    default_agent.binary_name().to_ascii_uppercase(),
-                    default_agent.binary_name()
+                    default_agent.env_bin_var(),
+                    default_agent
                 )
             })?,
     };
@@ -341,22 +341,28 @@ fn card_action_response(
 /// `default_agent()`.
 pub(crate) fn apply_run_agent_override(
     profile: &mut ProfileConfig,
-    agent: Option<AgentArg>,
-) -> AgentKind {
+    agent: Option<&str>,
+) -> anyhow::Result<ProviderId> {
     match agent {
-        Some(arg) => {
-            let kind = AgentKind::from(arg);
-            profile.agent_kind = kind;
-            profile.defaults.get_or_insert_with(Default::default).agent = Some(kind);
-            if let Some(agents) = profile.agents.as_mut()
-                && let Some(enabled) = agents.enabled.as_mut()
-                && !enabled.contains(&kind)
+        Some(raw) => {
+            let provider = crate::context::resolve_profile_provider(profile, raw)?;
+            profile.agent_kind = provider;
+            profile.defaults.get_or_insert_with(Default::default).agent = Some(provider);
+            let agents = profile.agents.get_or_insert_with(Default::default);
+            if let Some(enabled) = agents.enabled.as_mut()
+                && !enabled.contains(&provider)
             {
-                enabled.push(kind);
+                enabled.push(provider);
             }
-            kind
+            agents
+                .providers
+                .get_or_insert_with(Default::default)
+                .entry(provider)
+                .or_default()
+                .enabled = Some(true);
+            Ok(provider)
         }
-        None => profile.default_agent(),
+        None => Ok(profile.default_agent()),
     }
 }
 
@@ -418,34 +424,82 @@ mod tests {
     #[test]
     fn run_without_override_uses_profile_default_agent() {
         let mut profile = ProfileConfig {
-            agent_kind: AgentKind::Opencode,
+            agent_kind: ProviderId::new("opencode"),
             ..ProfileConfig::default()
         };
         assert_eq!(
-            apply_run_agent_override(&mut profile, None),
-            AgentKind::Opencode
+            apply_run_agent_override(&mut profile, None).unwrap(),
+            ProviderId::new("opencode")
         );
     }
 
     #[test]
     fn run_agent_override_wins_even_if_not_enabled() {
         let mut profile = ProfileConfig {
-            agent_kind: AgentKind::Claude,
+            agent_kind: ProviderId::new("claude"),
             agents: Some(AgentsConfig {
-                enabled: Some(vec![AgentKind::Claude]),
+                enabled: Some(vec![ProviderId::new("claude")]),
                 binaries: None,
                 ..Default::default()
             }),
             ..ProfileConfig::default()
         };
-        let chosen = apply_run_agent_override(&mut profile, Some(AgentArg::Opencode));
-        assert_eq!(chosen, AgentKind::Opencode);
-        assert_eq!(profile.default_agent(), AgentKind::Opencode);
-        assert!(profile.enabled_agents().contains(&AgentKind::Opencode));
+        let chosen = apply_run_agent_override(&mut profile, Some("opencode")).unwrap();
+        assert_eq!(chosen, ProviderId::new("opencode"));
+        assert_eq!(profile.default_agent(), ProviderId::new("opencode"));
+        assert!(
+            profile
+                .enabled_agents()
+                .contains(&ProviderId::new("opencode"))
+        );
         assert_eq!(
             profile.defaults.as_ref().and_then(|d| d.agent),
-            Some(AgentKind::Opencode)
+            Some(ProviderId::new("opencode"))
         );
+    }
+
+    #[test]
+    fn run_agent_override_enables_default_disabled_preset() {
+        let mut profile = ProfileConfig {
+            agent_kind: ProviderId::new("claude"),
+            ..ProfileConfig::default()
+        };
+        let chosen = apply_run_agent_override(&mut profile, Some("qwen-code")).unwrap();
+        assert_eq!(chosen, ProviderId::new("qwen"));
+        assert!(profile.enabled_agents().contains(&ProviderId::new("qwen")));
+        assert_eq!(profile.default_agent(), ProviderId::new("qwen"));
+        assert_eq!(
+            profile
+                .agents
+                .as_ref()
+                .and_then(|agents| agents.providers.as_ref())
+                .and_then(|providers| providers.get(&ProviderId::new("qwen")))
+                .and_then(|provider| provider.enabled),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn run_agent_override_reenables_explicitly_disabled_provider() {
+        let mut profile = ProfileConfig {
+            agent_kind: ProviderId::new("claude"),
+            agents: Some(AgentsConfig {
+                enabled: Some(vec![ProviderId::new("claude")]),
+                providers: Some(std::collections::BTreeMap::from([(
+                    ProviderId::new("qwen"),
+                    larkline_core::ProviderConfig {
+                        enabled: Some(false),
+                        ..Default::default()
+                    },
+                )])),
+                ..Default::default()
+            }),
+            ..ProfileConfig::default()
+        };
+        let chosen = apply_run_agent_override(&mut profile, Some("qwen")).unwrap();
+        assert_eq!(chosen, ProviderId::new("qwen"));
+        assert!(profile.enabled_agents().contains(&ProviderId::new("qwen")));
+        assert_eq!(profile.default_agent(), ProviderId::new("qwen"));
     }
 
     #[cfg(unix)]

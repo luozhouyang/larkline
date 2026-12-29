@@ -19,7 +19,8 @@ use crate::keystore::Keystore;
 use crate::lock::FileLock;
 use crate::paths::{DEFAULT_PROFILE, normalize_profile_name};
 use larkline_kernel::config::{
-    Access, AgentKind, ProfileConfig, RootConfig, SecretInput, SecretRef, SecretSource, TenantBrand,
+    Access, ProfileConfig, ProviderId, RootConfig, SecretInput, SecretRef, SecretSource,
+    TenantBrand,
 };
 
 const CONFIG_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -89,7 +90,7 @@ pub fn list_profile_names(root: &RootConfig) -> Vec<&str> {
 pub fn create_profile(
     root: &mut RootConfig,
     name: &str,
-    agent: AgentKind,
+    agent: ProviderId,
     app_id: &str,
     tenant: TenantBrand,
     wrapper_path: &Path,
@@ -150,7 +151,7 @@ pub fn set_active_profile(root: &mut RootConfig, name: &str) -> Result<()> {
 }
 
 /// Build a fresh profile config with the default access policy.
-pub fn default_profile(agent: AgentKind) -> ProfileConfig {
+pub fn default_profile(agent: ProviderId) -> ProfileConfig {
     ProfileConfig {
         agent_kind: agent,
         ..ProfileConfig::default()
@@ -439,7 +440,7 @@ mod tests {
             create_profile(
                 root,
                 "bot-a",
-                AgentKind::Codex,
+                ProviderId::new("codex"),
                 "cli_a",
                 TenantBrand::Feishu,
                 Path::new("/tmp/secrets-getter"),
@@ -453,7 +454,7 @@ mod tests {
 
         let root = load_root(&path).unwrap().unwrap();
         let profile = root.profile("bot-a").unwrap();
-        assert_eq!(profile.agent_kind, AgentKind::Codex);
+        assert_eq!(profile.agent_kind, ProviderId::new("codex"));
         assert_eq!(profile.message_reply(), MessageReplyMode::Markdown);
         assert_eq!(profile.app().unwrap().id, "cli_a");
         assert!(matches!(
@@ -474,7 +475,7 @@ mod tests {
             create_profile(
                 root,
                 "a",
-                AgentKind::Claude,
+                ProviderId::new("claude"),
                 "cli_a",
                 TenantBrand::Feishu,
                 Path::new("/w"),
@@ -482,7 +483,7 @@ mod tests {
             create_profile(
                 root,
                 "b",
-                AgentKind::Claude,
+                ProviderId::new("claude"),
                 "cli_b",
                 TenantBrand::Feishu,
                 Path::new("/w"),

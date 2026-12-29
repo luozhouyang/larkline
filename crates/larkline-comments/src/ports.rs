@@ -9,7 +9,7 @@ use larkline_contract::model::settings::EffectiveSessionSettings;
 use larkline_contract::ports::agent::{AgentError, HeadlessAgentOutcome, HeadlessAgentRequest};
 use larkline_core::chat::RunLimiter;
 use larkline_i18n::Localizer;
-use larkline_kernel::config::{AgentKind, ProfileConfig};
+use larkline_kernel::config::{ProfileConfig, ProviderId};
 
 use crate::domain::{Comment, CommentRef};
 
@@ -85,8 +85,8 @@ pub trait CommentHost: Send + Sync {
     fn bot_open_id(&self) -> Option<String>;
     fn bot_name(&self) -> Option<String>;
     async fn headless_settings(&self, scope: &str) -> EffectiveSessionSettings;
-    async fn resume_session(&self, scope: &str, agent: AgentKind, cwd: &str) -> Option<String>;
-    async fn save_session(&self, scope: &str, agent: AgentKind, session_key: &str, cwd: &str);
+    async fn resume_session(&self, scope: &str, agent: ProviderId, cwd: &str) -> Option<String>;
+    async fn save_session(&self, scope: &str, agent: ProviderId, session_key: &str, cwd: &str);
     async fn run_headless(
         &self,
         request: HeadlessAgentRequest,

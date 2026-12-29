@@ -24,7 +24,6 @@ use larkline_contract::ports::agent_driver::{
     AgentDriver, AgentEventSink, AgentSessionHandle, ConfigSnapshot, DriverContext,
     ResumeSessionRequest, SendMessageRequest, SetConfigRequest, StartSessionRequest, TurnHandle,
 };
-use larkline_kernel::config::AgentKind;
 use larkline_kernel::domain::AgentCapabilities;
 use larkline_kernel::domain::AgentError;
 use larkline_kernel::domain::agent_event::{
@@ -109,7 +108,7 @@ impl OmpNativeConfig {
     pub fn descriptor(&self) -> ProviderDescriptor {
         ProviderDescriptor {
             id: ProviderId::new(OMP_PROVIDER_ID),
-            display_name: AgentKind::Omp.display_name().into(),
+            display_name: ProviderId::new("omp").display_name(),
             version: None,
             transport: self.transport,
             binary: self.binary.clone(),
@@ -128,7 +127,7 @@ impl OmpNativeConfig {
 /// than claiming ACP/Pi parity.
 pub fn omp_capabilities(locale: larkline_i18n::Localizer) -> AgentCapabilities {
     let mut caps =
-        larkline_kernel::domain::capabilities::static_capabilities(AgentKind::Omp, locale);
+        larkline_kernel::domain::capabilities::static_capabilities(ProviderId::new("omp"), locale);
     caps.available = true;
     caps.unavailable_reason = None;
     caps.streaming = true;
@@ -651,7 +650,7 @@ impl OmpEventParser {
             session_id: context.session_id.clone(),
             agent_session_id: context.agent_session_id.clone(),
             turn_id: context.turn_id.clone(),
-            provider_id: context.provider_id.clone(),
+            provider_id: context.provider_id,
             kind: if command.is_some() {
                 PermissionKind::Command
             } else {
@@ -801,7 +800,7 @@ impl OmpEventParser {
             session_id: context.session_id.clone(),
             agent_session_id: context.agent_session_id.clone(),
             turn_id: context.turn_id.clone(),
-            provider_id: context.provider_id.clone(),
+            provider_id: context.provider_id,
             title,
             questions,
             expires_at: None,
@@ -1317,7 +1316,7 @@ impl AgentDriver for OmpNativeDriver {
         let mut emitter = NativeEnvelopeEmitter::new(
             state.handle.session_id.clone(),
             state.handle.agent_session_id.clone(),
-            state.handle.provider_id.clone(),
+            state.handle.provider_id,
             state.sequence,
         );
         let envelope = emitter.emit(None, UnifiedEvent::SessionEnded, None);
@@ -1359,7 +1358,7 @@ impl AgentDriver for OmpNativeDriver {
             let snapshot = OmpTurnSnapshot {
                 session_id: state.handle.session_id.clone(),
                 agent_session_id: state.handle.agent_session_id.clone(),
-                provider_id: state.handle.provider_id.clone(),
+                provider_id: state.handle.provider_id,
                 context: state.context.clone(),
                 cwd: state.cwd.clone(),
                 model: state.model.clone(),
@@ -1640,7 +1639,7 @@ async fn run_omp_turn(run: OmpTurnRun) {
     let mut emitter = NativeEnvelopeEmitter::new(
         snapshot.session_id.clone(),
         snapshot.agent_session_id.clone(),
-        snapshot.provider_id.clone(),
+        snapshot.provider_id,
         snapshot.sequence,
     );
     let mut parser = OmpEventParser::new();
@@ -1653,7 +1652,7 @@ async fn run_omp_turn(run: OmpTurnRun) {
         session_id: snapshot.session_id.clone(),
         agent_session_id: snapshot.agent_session_id.clone(),
         turn_id: turn_id.clone(),
-        provider_id: snapshot.provider_id.clone(),
+        provider_id: snapshot.provider_id,
         display_locale: snapshot.context.display_locale,
     };
 
@@ -2099,8 +2098,8 @@ mod tests {
             ProviderId::new(OMP_PROVIDER_ID),
             ProviderId::new(ProviderId::PI)
         );
-        assert_eq!(AgentKind::Omp.provider_id(), "omp");
-        assert_eq!(AgentKind::Omp.binary_name(), "omp");
+        assert_eq!(ProviderId::new("omp").provider_id(), "omp");
+        assert_eq!(ProviderId::new("omp").binary_name(), "omp");
 
         let config = OmpNativeConfig::default()
             .with_binary("/opt/omp")
@@ -2118,7 +2117,7 @@ mod tests {
         assert_eq!(config.resolved_args(None), vec!["--jsonl", "--verbose"]);
 
         let caps = config.capabilities_snapshot();
-        assert_eq!(caps.agent, AgentKind::Omp);
+        assert_eq!(caps.agent, ProviderId::new("omp"));
         assert_eq!(
             caps.thinking,
             larkline_kernel::domain::capabilities::CapabilitySupport::Unknown

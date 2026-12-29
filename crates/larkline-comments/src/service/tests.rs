@@ -5,7 +5,7 @@ use larkline_contract::model::settings::EffectiveSessionSettings;
 use larkline_contract::ports::agent::{AgentError, HeadlessAgentOutcome, HeadlessAgentRequest};
 use larkline_core::chat::RunLimiter;
 use larkline_kernel::config::ProfileConfig;
-use larkline_kernel::config::{Access, AgentKind};
+use larkline_kernel::config::{Access, ProviderId};
 use larkline_kernel::domain::UsageInfo;
 use serde_json::json;
 
@@ -15,7 +15,7 @@ use async_trait::async_trait;
 
 fn profile() -> ProfileConfig {
     ProfileConfig {
-        agent_kind: AgentKind::Claude,
+        agent_kind: ProviderId::new("claude"),
         ..ProfileConfig::default()
     }
 }
@@ -570,7 +570,7 @@ impl CommentHost for FakeHost {
         EffectiveSessionSettings {
             project_name: None,
             cwd: std::env::temp_dir(),
-            agent: AgentKind::Claude,
+            agent: ProviderId::new("claude"),
             model: None,
             effort: None,
             headless: true,
@@ -578,11 +578,12 @@ impl CommentHost for FakeHost {
         }
     }
 
-    async fn resume_session(&self, _scope: &str, _agent: AgentKind, _cwd: &str) -> Option<String> {
+    async fn resume_session(&self, _scope: &str, _agent: ProviderId, _cwd: &str) -> Option<String> {
         None
     }
 
-    async fn save_session(&self, _scope: &str, _agent: AgentKind, _session_key: &str, _cwd: &str) {}
+    async fn save_session(&self, _scope: &str, _agent: ProviderId, _session_key: &str, _cwd: &str) {
+    }
 
     async fn run_headless(
         &self,

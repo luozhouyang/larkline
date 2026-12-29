@@ -57,7 +57,7 @@ fn list(ctx: &AppContext) -> anyhow::Result<()> {
         let enabled = profile
             .enabled_agents()
             .iter()
-            .map(|agent| agent.binary_name())
+            .map(|agent| agent.as_str())
             .collect::<Vec<_>>()
             .join(",");
         let enabled = if enabled.is_empty() {
@@ -69,10 +69,10 @@ fn list(ctx: &AppContext) -> anyhow::Result<()> {
             "{:<3} {:<18} {:<8} {:<10} {:<24} {:<8} {}",
             marker,
             name,
-            profile.agent_kind.binary_name(),
+            profile.agent_kind.as_str(),
             tenant,
             app_id,
-            profile.default_agent().binary_name(),
+            profile.default_agent().as_str(),
             enabled
         );
     }
@@ -89,7 +89,7 @@ pub(crate) fn initialize_new_profile_agents(
         larkline_persistence::CoreError::Message(format!("profile {name} missing after creation"))
     })?;
     let selected = profile.agent_kind;
-    let mut enabled = larkline_core::AgentKind::DEFAULT_ENABLED.to_vec();
+    let mut enabled = larkline_core::provider_catalog::default_enabled_ids();
     if !enabled.contains(&selected) {
         enabled.push(selected);
     }
@@ -102,6 +102,7 @@ pub(crate) fn initialize_new_profile_agents(
 }
 
 fn create(ctx: &AppContext, args: &CreateArgs) -> anyhow::Result<()> {
+    let selected = crate::context::resolve_builtin_provider(&args.agent)?;
     let name = args.name.trim();
     let app_id = args.app_id.trim();
     if app_id.is_empty() {
@@ -128,14 +129,7 @@ fn create(ctx: &AppContext, args: &CreateArgs) -> anyhow::Result<()> {
     keystore.set(&secret_key_for_app(app_id), &secret)?;
 
     with_config_lock(&ctx.config_file, |root| {
-        create_profile(
-            root,
-            name,
-            args.agent.into(),
-            app_id,
-            args.tenant.into(),
-            &wrapper,
-        )?;
+        create_profile(root, name, selected, app_id, args.tenant.into(), &wrapper)?;
         initialize_new_profile_agents(root, name)?;
         if !args.no_use {
             set_active_profile(root, name)?;
@@ -146,7 +140,7 @@ fn create(ctx: &AppContext, args: &CreateArgs) -> anyhow::Result<()> {
     std::fs::create_dir_all(ctx.root_dir.join("profiles").join(name))?;
     println!(
         "created profile {name} ({}, {app_id})",
-        larkline_core::AgentKind::from(args.agent).binary_name()
+        selected.binary_name()
     );
     if args.no_use {
         println!("activate it with `larkline profile use {name}`");
@@ -229,12 +223,18 @@ mod tests {
 
         let ctx = AppContext::load(&cli).unwrap();
         let profile = ctx.root.profile("demo").expect("profile saved");
-        assert_eq!(profile.agent_kind, larkline_core::AgentKind::Opencode);
+        assert_eq!(
+            profile.agent_kind,
+            larkline_core::ProviderId::new("opencode")
+        );
         assert_eq!(
             profile.enabled_agents(),
-            larkline_core::AgentKind::DEFAULT_ENABLED.to_vec()
+            larkline_core::provider_catalog::default_enabled_ids()
         );
-        assert_eq!(profile.default_agent(), larkline_core::AgentKind::Opencode);
+        assert_eq!(
+            profile.default_agent(),
+            larkline_core::ProviderId::new("opencode")
+        );
         assert_eq!(profile.default_agent().binary_name(), "opencode");
 
         let shown = serde_json::to_string_pretty(profile).unwrap();
@@ -269,27 +269,30 @@ mod tests {
 
         let ctx = AppContext::load(&cli).unwrap();
         let profile = ctx.root.profile("demo-omp").expect("profile saved");
-        assert_eq!(profile.agent_kind, larkline_core::AgentKind::Omp);
-        assert_eq!(profile.default_agent(), larkline_core::AgentKind::Omp);
+        assert_eq!(profile.agent_kind, larkline_core::ProviderId::new("omp"));
+        assert_eq!(
+            profile.default_agent(),
+            larkline_core::ProviderId::new("omp")
+        );
         assert!(
             profile
                 .enabled_agents()
-                .contains(&larkline_core::AgentKind::Omp)
+                .contains(&larkline_core::ProviderId::new("omp"))
         );
         assert_eq!(
-            larkline_core::AgentKind::Claude.default_transport(),
+            larkline_core::ProviderId::new("claude").default_transport(),
             larkline_core::AgentTransport::NativeStdio
         );
         assert_eq!(
-            larkline_core::AgentKind::Codex.default_transport(),
+            larkline_core::ProviderId::new("codex").default_transport(),
             larkline_core::AgentTransport::NativeStdio
         );
         assert_eq!(
-            larkline_core::AgentKind::Pi.default_transport(),
+            larkline_core::ProviderId::new("pi").default_transport(),
             larkline_core::AgentTransport::NativeJsonRpc
         );
         assert_eq!(
-            larkline_core::AgentKind::Omp.default_transport(),
+            larkline_core::ProviderId::new("omp").default_transport(),
             larkline_core::AgentTransport::AcpStdio
         );
     }

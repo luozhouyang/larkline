@@ -330,12 +330,12 @@ fn read_sandbox(value: Option<&Value>) -> Option<AccessMode> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AgentKind;
+    use crate::config::ProviderId;
     use serde_json::json;
 
     fn profile() -> ProfileConfig {
         ProfileConfig {
-            agent_kind: AgentKind::Claude,
+            agent_kind: ProviderId::new("claude"),
             ..ProfileConfig::default()
         }
     }

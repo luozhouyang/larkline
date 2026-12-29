@@ -293,7 +293,7 @@ impl AcpDriver {
         let handle = AgentSessionHandle {
             session_id: context.session_id.clone(),
             agent_session_id,
-            provider_id: self.spec.provider_id.clone(),
+            provider_id: self.spec.provider_id,
             transport: AgentTransport::AcpStdio,
             native_session_id: Some(native_session_id.clone()),
         };
@@ -446,7 +446,7 @@ impl AgentDriver for AcpDriver {
     async fn describe(&self) -> Result<ProviderDescriptor, AgentError> {
         let version = lock(&self.state.version).clone();
         Ok(ProviderDescriptor {
-            id: self.spec.provider_id.clone(),
+            id: self.spec.provider_id,
             display_name: self.spec.display_name.clone(),
             version,
             transport: AgentTransport::AcpStdio,
@@ -455,10 +455,10 @@ impl AgentDriver for AcpDriver {
     }
 
     async fn capabilities(&self, context: &DriverContext) -> Result<AgentCapabilities, AgentError> {
-        let kind = self.spec.provider_kind()?;
         let (_runtime, initialize) = self.ensure_runtime(Some(context.cwd.clone())).await?;
         Ok(map_initialize_capabilities(
-            kind,
+            self.spec.provider_id,
+            &self.spec.capability_baseline,
             &self.spec.binary,
             &initialize,
             &self.spec.capability_overrides,
@@ -1310,7 +1310,7 @@ fn unified_permission_request(
         session_id: entry.handle.session_id.clone(),
         agent_session_id: entry.handle.agent_session_id.clone(),
         turn_id,
-        provider_id: entry.handle.provider_id.clone(),
+        provider_id: entry.handle.provider_id,
         kind: map_permission_kind(tool.fields.kind),
         title,
         description: None,
@@ -1556,7 +1556,7 @@ impl AcpServerRequestHandler for DriverRequestHandler {
             session_id: entry.handle.session_id.clone(),
             agent_session_id: entry.handle.agent_session_id.clone(),
             turn_id: turn_id.clone(),
-            provider_id: entry.handle.provider_id.clone(),
+            provider_id: entry.handle.provider_id,
             title: if message.trim().is_empty() {
                 "Input required".to_string()
             } else {
@@ -1897,7 +1897,7 @@ mod tests {
 
         let sink = Arc::new(RecordingSink::default());
         let caps = driver.capabilities(&context()).await.expect("capabilities");
-        assert_eq!(caps.agent, larkline_kernel::config::AgentKind::Pi);
+        assert_eq!(caps.agent, larkline_kernel::config::ProviderId::new("pi"));
         assert!(caps.streaming);
         assert!(caps.tool_updates);
         assert!(caps.permission_requests);

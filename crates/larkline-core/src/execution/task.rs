@@ -146,7 +146,7 @@ impl AgentTaskRunner for DriverTaskExecutor {
                 id: id.clone(),
                 parent_session_id: spec.parent_session_id.clone(),
                 agent_session_id: None,
-                provider_id: spec.provider_id.clone(),
+                provider_id: spec.provider_id,
                 workspace: spec.workspace.clone(),
                 status: AgentTaskStatus::Queued,
                 result_summary: None,
@@ -335,10 +335,7 @@ async fn run_task(
         tasks,
         task_id,
     } = context;
-    let kind = spec
-        .provider_id
-        .as_agent_kind()
-        .ok_or_else(|| TaskFailure::Failed(format!("unknown provider `{}`", spec.provider_id)))?;
+    let kind = spec.provider_id;
     let workspace = if spec.worktree_isolated {
         let worktree = spec
             .workspace
@@ -542,11 +539,11 @@ mod tests {
     use larkline_contract::model::WorktreeInfo;
     use larkline_contract::ports::agent::{AgentRuntimeSnapshot, AgentSessionSummary};
     use larkline_contract::ports::agent_driver::AgentSessionHandle;
-    use larkline_kernel::config::{AgentKind, ProfileConfig};
+    use larkline_kernel::config::{ProfileConfig, ProviderId};
     use larkline_kernel::domain::AgentCapabilities as Caps;
+    use larkline_kernel::domain::ProviderDescriptor;
     use larkline_kernel::domain::agent_event::{AgentEventEnvelope, MessageRole};
     use larkline_kernel::domain::capabilities::{AgentAvailability, AgentCapabilities};
-    use larkline_kernel::domain::{ProviderDescriptor, ProviderId};
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex as StdMutex;
@@ -574,7 +571,7 @@ mod tests {
         }
         async fn capabilities(&self, _c: &DriverContext) -> Result<AgentCapabilities, AgentError> {
             Ok(Caps::from_availability(
-                AgentKind::Claude,
+                ProviderId::new("claude"),
                 &AgentAvailability::available(PathBuf::from("/bin/true")),
                 larkline_i18n::Localizer::default(),
             ))
@@ -633,7 +630,7 @@ mod tests {
                     session_id: session.session_id.clone(),
                     agent_session_id: session.agent_session_id.clone(),
                     turn_id: Some(request.turn_id.clone()),
-                    provider_id: session.provider_id.clone(),
+                    provider_id: session.provider_id,
                     sequence: seq as u64 + 1,
                     occurred_at: chrono::Utc::now(),
                     event,
@@ -671,8 +668,8 @@ mod tests {
     struct TinyAdapter(Arc<TinyDriver>);
     #[async_trait]
     impl TestAgentAdapter for TinyAdapter {
-        fn kind(&self) -> AgentKind {
-            AgentKind::Claude
+        fn kind(&self) -> ProviderId {
+            ProviderId::new("claude")
         }
         async fn availability(&self) -> AgentAvailability {
             AgentAvailability::available(PathBuf::from("/bin/true"))
@@ -683,7 +680,7 @@ mod tests {
             locale: larkline_i18n::Localizer,
         ) -> AgentCapabilities {
             Caps::from_availability(
-                AgentKind::Claude,
+                ProviderId::new("claude"),
                 &AgentAvailability::available(PathBuf::from("/bin/true")),
                 locale,
             )
@@ -755,7 +752,7 @@ mod tests {
     async fn executor_runs_planned_tasks_in_worktrees() {
         let dir = tempfile::tempdir().unwrap();
         let profile = ProfileConfig {
-            agent_kind: AgentKind::Claude,
+            agent_kind: ProviderId::new("claude"),
             ..ProfileConfig::default()
         };
         let runtime = Arc::new(FakeAgentRuntime::new(profile, PathBuf::from("/bin/true")));

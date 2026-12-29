@@ -23,7 +23,7 @@ use larkline_core::test_support::{
     build_runtime_harness_with_store_and_sessions,
 };
 use larkline_kernel::config::{
-    AgentKind, AgentsConfig, MessageReplyMode, Preferences, ProfileConfig, SessionDefaults,
+    AgentsConfig, MessageReplyMode, Preferences, ProfileConfig, ProviderId, SessionDefaults,
 };
 use larkline_kernel::domain::interaction::permission_action;
 use larkline_kernel::domain::message::InboundMessage;
@@ -62,7 +62,7 @@ impl RuntimeScenario {
     }
 }
 
-fn selected_providers() -> Vec<(AgentKind, &'static str)> {
+fn selected_providers() -> Vec<(ProviderId, &'static str)> {
     if std::env::var("LARKLINE_REAL_TESTS").as_deref() != Ok("1") {
         eprintln!("skipping real provider runtime smoke: set LARKLINE_REAL_TESTS=1 to enable");
         return Vec::new();
@@ -73,11 +73,11 @@ fn selected_providers() -> Vec<(AgentKind, &'static str)> {
     for part in raw.split(',') {
         let provider = part.trim().to_ascii_lowercase();
         let kind = match provider.as_str() {
-            "claude" => Some((AgentKind::Claude, "claude")),
-            "codex" => Some((AgentKind::Codex, "codex")),
-            "opencode" => Some((AgentKind::Opencode, "opencode")),
-            "pi" => Some((AgentKind::Pi, "pi")),
-            "omp" => Some((AgentKind::Omp, "omp")),
+            "claude" => Some((ProviderId::new("claude"), "claude")),
+            "codex" => Some((ProviderId::new("codex"), "codex")),
+            "opencode" => Some((ProviderId::new("opencode"), "opencode")),
+            "pi" => Some((ProviderId::new("pi"), "pi")),
+            "omp" => Some((ProviderId::new("omp"), "omp")),
             "" => None,
             other => panic!("unknown provider `{other}`"),
         };
@@ -121,7 +121,7 @@ fn runtime_scenarios() -> Vec<RuntimeScenario> {
     scenarios
 }
 
-fn binary_for(kind: AgentKind, provider: &str) -> PathBuf {
+fn binary_for(kind: ProviderId, provider: &str) -> PathBuf {
     let command = std::env::var(format!(
         "LARKLINE_REAL_{}_BIN",
         provider.to_ascii_uppercase()
@@ -134,21 +134,22 @@ fn binary_for(kind: AgentKind, provider: &str) -> PathBuf {
         .path
 }
 
-fn model_for(kind: AgentKind, provider: &str) -> Option<String> {
+fn model_for(kind: ProviderId, provider: &str) -> Option<String> {
     std::env::var(format!(
         "LARKLINE_REAL_{}_MODEL",
         provider.to_ascii_uppercase()
     ))
     .ok()
     .filter(|value| !value.trim().is_empty())
-    .or_else(|| match kind {
-        AgentKind::Claude | AgentKind::Codex => None,
-        AgentKind::Opencode => Some("opencode/deepseek-v4.1-flash-free".to_string()),
-        AgentKind::Pi | AgentKind::Omp => Some("opencode-go/deepseek-v4.1-flash".to_string()),
+    .or_else(|| match kind.as_str() {
+        "claude" | "codex" => None,
+        "opencode" => Some("opencode/deepseek-v4.1-flash-free".to_string()),
+        "pi" | "omp" => Some("opencode-go/deepseek-v4.1-flash".to_string()),
+        _ => None,
     })
 }
 
-fn profile_for(kind: AgentKind, provider: &str) -> ProfileConfig {
+fn profile_for(kind: ProviderId, provider: &str) -> ProfileConfig {
     ProfileConfig {
         agent_kind: kind,
         defaults: Some(SessionDefaults {
@@ -173,14 +174,14 @@ fn profile_for(kind: AgentKind, provider: &str) -> ProfileConfig {
 struct ProviderSetup {
     temp: tempfile::TempDir,
     workspace: PathBuf,
-    kind: AgentKind,
+    kind: ProviderId,
     provider: &'static str,
     profile: ProfileConfig,
     binary: PathBuf,
 }
 
 impl ProviderSetup {
-    fn new(kind: AgentKind, provider: &'static str) -> Result<Self, String> {
+    fn new(kind: ProviderId, provider: &'static str) -> Result<Self, String> {
         let temp = tempfile::tempdir().map_err(|error| format!("tempdir: {error}"))?;
         let workspace = temp.path().join("workspace");
         std::fs::create_dir_all(&workspace)
@@ -550,7 +551,7 @@ async fn run_cancel(setup: &ProviderSetup) -> Result<(), String> {
 async fn wait_for_session_binding(
     harness: &RuntimeHarness,
     chat: &str,
-    kind: AgentKind,
+    kind: ProviderId,
     cwd: &str,
 ) -> Result<String, String> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -699,7 +700,7 @@ async fn run_resume(setup: &ProviderSetup) -> Result<(), String> {
 }
 
 async fn run_provider(
-    kind: AgentKind,
+    kind: ProviderId,
     provider: &'static str,
     scenario: RuntimeScenario,
 ) -> Result<(), String> {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::{Access, AgentKind, ProfileConfig, ProfileMode, SecretInput, TenantBrand};
+use crate::config::{Access, ProfileConfig, ProfileMode, ProviderId, SecretInput, TenantBrand};
 use crate::test_support::{FailingOwnerDirectory, TestBridge};
 use async_trait::async_trait;
 use larkline_contract::model::action::{
@@ -47,7 +47,7 @@ impl CallbackAuthPort for AcceptValidToken {
 
 fn profile_with(access: Option<Access>, mode: ProfileMode) -> ProfileConfig {
     let mut profile = ProfileConfig::new(
-        AgentKind::Claude,
+        ProviderId::new("claude"),
         "app_owner",
         SecretInput::Plain("secret".into()),
         TenantBrand::Feishu,

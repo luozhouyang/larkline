@@ -4,10 +4,9 @@
 //! non-zero when any check fails, so CI and scripts can gate on it.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
-use larkline_core::{AgentKind, AgentTransport, ProfileConfig};
+use larkline_core::provider_catalog::ProviderCatalog;
+use larkline_core::{AgentTransport, ProfileConfig, ProviderId};
 use larkline_i18n::Localizer;
 use larkline_persistence::sqlite::SqliteStore;
 
@@ -128,9 +127,8 @@ pub fn execute(ctx: &AppContext, strict: bool, json: bool) -> anyhow::Result<()>
                 }
             }
 
-            checks.extend(collect_agent_checks(profile, |kind| {
-                crate::context::preflight_agent_for_profile(Some(profile), kind)
-            }));
+            checks.extend(provider_reference_checks(profile));
+            checks.extend(collect_agent_checks(profile));
         }
     }
 
@@ -196,7 +194,7 @@ pub fn execute(ctx: &AppContext, strict: bool, json: bool) -> anyhow::Result<()>
 
 /// Default agent first, then every other enabled agent. The default check is
 /// fatal on failure; other enabled agents only warn.
-fn agent_check_order(profile: &ProfileConfig) -> Vec<(AgentKind, bool)> {
+fn agent_check_order(profile: &ProfileConfig) -> Vec<(ProviderId, bool)> {
     let default = profile.default_agent();
     let mut kinds = vec![default];
     for kind in profile.enabled_agents() {
@@ -210,6 +208,21 @@ fn agent_check_order(profile: &ProfileConfig) -> Vec<(AgentKind, bool)> {
         .collect()
 }
 
+fn provider_reference_checks(profile: &ProfileConfig) -> Vec<Check> {
+    ProviderCatalog::effective(profile)
+        .unknown_references(profile)
+        .into_iter()
+        .map(|reference| {
+            let detail = format!("{}: {}", reference.location, reference.detail);
+            if reference.fatal {
+                Check::fail("providers", detail)
+            } else {
+                Check::warn("providers", detail)
+            }
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 struct TransportSpec {
     transport: AgentTransport,
@@ -217,73 +230,97 @@ struct TransportSpec {
     invalid: Option<String>,
 }
 
-fn profile_transport(profile: &ProfileConfig, kind: AgentKind) -> TransportSpec {
+fn profile_transport(profile: &ProfileConfig, kind: ProviderId) -> TransportSpec {
+    let catalog = ProviderCatalog::effective(profile);
+    let Some(definition) = catalog.get(&kind) else {
+        return TransportSpec {
+            transport: kind.default_transport(),
+            configured: false,
+            invalid: Some(format!("unknown provider `{kind}`")),
+        };
+    };
     let raw = profile
         .agents
         .as_ref()
         .and_then(|agents| agents.providers.as_ref())
         .and_then(|providers| providers.get(&kind))
-        .and_then(|provider| provider.transport.as_deref());
+        .and_then(|provider| provider.transport.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     match raw {
         Some(value) => match AgentTransport::parse(value) {
-            Some(transport) => TransportSpec {
+            Some(transport) if definition.supports_transport(transport) => TransportSpec {
                 transport,
                 configured: true,
                 invalid: None,
             },
+            Some(_) => TransportSpec {
+                transport: definition.transport,
+                configured: true,
+                invalid: Some(value.to_string()),
+            },
             None => TransportSpec {
-                transport: kind.default_transport(),
+                transport: definition.transport,
                 configured: true,
                 invalid: Some(value.to_string()),
             },
         },
         None => TransportSpec {
-            transport: kind.default_transport(),
+            transport: definition.transport,
             configured: false,
             invalid: None,
         },
     }
 }
 
-fn collect_agent_checks(
-    profile: &ProfileConfig,
-    mut probe: impl FnMut(AgentKind) -> Result<AgentPreflight, PreflightError>,
-) -> Vec<Check> {
+fn collect_agent_checks(profile: &ProfileConfig) -> Vec<Check> {
     let locale = Localizer::new(profile.display_locale());
     agent_check_order(profile)
         .into_iter()
         .map(|(kind, is_default)| {
             let transport = profile_transport(profile, kind);
-            agent_check(kind, is_default, transport, probe(kind), locale)
+            let preflight = crate::context::preflight_agent_for_profile(Some(profile), kind);
+            agent_check(profile, kind, is_default, transport, preflight, locale)
         })
         .collect()
 }
 
 fn agent_check(
-    kind: AgentKind,
+    profile: &ProfileConfig,
+    kind: ProviderId,
     is_default: bool,
     transport: TransportSpec,
     result: Result<AgentPreflight, PreflightError>,
     locale: Localizer,
 ) -> Check {
+    let catalog = ProviderCatalog::effective(profile);
+    let definition = catalog.get(&kind);
+    let display_name = definition
+        .map(|definition| definition.display_name.clone())
+        .unwrap_or_else(|| kind.display_name());
     let name = format!("agent:{}", kind.binary_name());
+    let origin = if transport.configured {
+        "configured"
+    } else {
+        "default"
+    };
     match result {
         Ok(preflight) => {
             let mut detail = format!(
-                "{} ({}) -> {} [{}] · transport={} ({})",
-                kind.display_name(),
+                "{} ({}) -> {} [{}] · transport={} ({origin})",
+                display_name,
                 kind.binary_name(),
                 preflight.binary.display(),
                 preflight.version,
                 transport.transport.as_str(),
-                if transport.configured {
-                    "configured"
-                } else {
-                    "default"
-                },
             );
             if let Some(invalid) = &transport.invalid {
                 detail.push_str(&format!(" · invalid configured transport `{invalid}`"));
+                if let Some(hint) =
+                    definition.and_then(|definition| definition.auth_hint.as_deref())
+                {
+                    detail.push_str(&format!(" · {hint}"));
+                }
                 return if is_default {
                     Check::fail(name, format!("default agent: {detail}"))
                 } else {
@@ -291,56 +328,58 @@ fn agent_check(
                 };
             }
             if transport.transport == AgentTransport::AcpStdio {
-                let acp_ok = if kind == AgentKind::Opencode {
-                    preflight.acp_supported == Some(true)
-                } else {
-                    match probe_acp(kind, &preflight.binary, crate::context::AGENT_PROBE_TIMEOUT) {
-                        Ok(()) => true,
-                        Err(message) => {
-                            detail.push_str(&format!(" · ACP unsupported: {message}"));
-                            false
+                match probe_acp(profile, kind, &preflight.binary, locale) {
+                    Ok(report) => {
+                        let agent_info = match (&report.agent_name, &report.agent_version) {
+                            (Some(name), Some(version)) => format!(" · ACP agent={name} {version}"),
+                            (Some(name), None) => format!(" · ACP agent={name}"),
+                            _ => String::new(),
+                        };
+                        detail.push_str(&format!(
+                            " · ACP supported{agent_info} · protocol={} · auth_methods={}",
+                            report.protocol_version, report.auth_method_count
+                        ));
+                        detail.push_str(&format!(
+                            " · capabilities(source=negotiated): {}",
+                            capability_summary(&report.capabilities)
+                        ));
+                        return Check::ok(name, detail);
+                    }
+                    Err(message) => {
+                        detail.push_str(&format!(" · ACP initialize failed: {message}"));
+                        if let Some(hint) =
+                            definition.and_then(|definition| definition.auth_hint.as_deref())
+                        {
+                            detail.push_str(&format!(" · {hint}"));
                         }
+                        return if is_default {
+                            Check::fail(name, format!("default agent: {detail}"))
+                        } else {
+                            Check::warn(name, detail)
+                        };
                     }
-                };
-                if acp_ok {
-                    detail.push_str(" · ACP supported");
-                } else {
-                    if !detail.contains("ACP unsupported") {
-                        detail.push_str(" · ACP unsupported");
-                    }
-                    return if is_default {
-                        Check::fail(name, format!("default agent: {detail}"))
-                    } else {
-                        Check::warn(name, detail)
-                    };
                 }
-            } else {
-                detail.push_str(" · native transport supported");
             }
-            let capabilities = larkline_core::static_capabilities(kind, locale);
+            detail.push_str(" · native transport supported");
+            let capabilities = catalog.static_capabilities(&kind, locale);
             detail.push_str(&format!(
-                " · capabilities: {}",
+                " · capabilities(source=static): {}",
                 capability_summary(&capabilities)
             ));
             Check::ok(name, detail)
         }
         Err(err) => {
             let mut detail = format!(
-                "{} ({}) transport={} ({}) {err}",
-                kind.display_name(),
+                "{} ({}) transport={} ({origin}) {err}",
+                display_name,
                 kind.binary_name(),
                 transport.transport.as_str(),
-                if transport.configured {
-                    "configured"
-                } else {
-                    "default"
-                },
             );
             if let Some(invalid) = &transport.invalid {
                 detail.push_str(&format!(" · invalid configured transport `{invalid}`"));
             }
-            if kind == AgentKind::Opencode {
-                detail.push_str("; for login issues, run `opencode auth login` in a terminal");
+            if let Some(hint) = definition.and_then(|definition| definition.auth_hint.as_deref()) {
+                detail.push_str(&format!(" · {hint}"));
             }
             if is_default {
                 Check::fail(name, format!("default agent: {detail}"))
@@ -349,6 +388,29 @@ fn agent_check(
             }
         }
     }
+}
+
+fn probe_acp(
+    profile: &ProfileConfig,
+    kind: ProviderId,
+    binary: &std::path::Path,
+    locale: Localizer,
+) -> Result<larkline_agent::AcpProbeReport, String> {
+    let spec = crate::context::acp_probe_spec(profile, kind, binary);
+    let (_, timeout) = crate::context::probe_spec_for(Some(profile), kind);
+    let cwd = larkline_contract::model::settings::profile_default_workspace(profile)
+        .unwrap_or_else(|| {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+        });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("cannot start async runtime: {error}"))?;
+    runtime
+        .block_on(larkline_agent::probe_acp_initialize(
+            &spec, &cwd, timeout, locale,
+        ))
+        .map_err(|error| error.to_string())
 }
 
 fn capability_summary(capabilities: &larkline_core::AgentCapabilities) -> String {
@@ -385,61 +447,6 @@ fn capability_summary(capabilities: &larkline_core::AgentCapabilities) -> String
             "thinking={thinking}, unsupported: {}",
             unsupported.join(",")
         )
-    }
-}
-
-/// Short, bounded `acp --help` capability probe for ACP providers other than
-/// OpenCode (whose preflight already performs the same probe).
-fn probe_acp(kind: AgentKind, binary: &Path, timeout: Duration) -> Result<(), String> {
-    let args: &[&str] = match kind {
-        AgentKind::Opencode => &["acp", "--help"],
-        AgentKind::Omp => &["--help"],
-        _ => &["--help"],
-    };
-    let mut command = Command::new(binary);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    let mut attempts = 0u8;
-    let mut child = loop {
-        match command.spawn() {
-            Ok(child) => break child,
-            Err(err) if err.raw_os_error() == Some(26) && attempts < 10 => {
-                attempts += 1;
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(err) => return Err(format!("cannot spawn: {err}")),
-        }
-    };
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if status.success() {
-                    return Ok(());
-                }
-                let stderr = child
-                    .wait_with_output()
-                    .map(|output| String::from_utf8_lossy(&output.stderr).trim().to_string())
-                    .unwrap_or_default();
-                return Err(if stderr.is_empty() {
-                    format!("exited with {status}")
-                } else {
-                    format!("exited with {status}: {stderr}")
-                });
-            }
-            Ok(None) => {
-                if started.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("timed out after {}ms", timeout.as_millis()));
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(err) => return Err(format!("cannot wait: {err}")),
-        }
     }
 }
 
@@ -682,9 +689,10 @@ fn check_home(root: &Path) -> Check {
 mod tests {
     use super::*;
     use larkline_core::AgentsConfig;
-    use std::time::Duration;
+    use std::collections::BTreeMap;
+    use std::path::Path;
 
-    fn profile_with(default: AgentKind, enabled: Vec<AgentKind>) -> ProfileConfig {
+    fn profile_with(default: ProviderId, enabled: Vec<ProviderId>) -> ProfileConfig {
         ProfileConfig {
             agent_kind: default,
             agents: Some(AgentsConfig {
@@ -696,32 +704,63 @@ mod tests {
         }
     }
 
+    fn profile_with_binaries(
+        default: ProviderId,
+        enabled: Vec<ProviderId>,
+        binaries: &[(ProviderId, &Path)],
+    ) -> ProfileConfig {
+        let mut profile = profile_with(default, enabled);
+        profile.agents.as_mut().unwrap().binaries = Some(
+            binaries
+                .iter()
+                .map(|(kind, path)| (*kind, path.to_string_lossy().into_owned()))
+                .collect::<BTreeMap<_, _>>(),
+        );
+        profile
+    }
+
+    fn acp_script(version: &str) -> String {
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "{version}"
+  exit 0
+fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n -e 's/.*"id":\("[^"]*"\).*/\1/p' -e 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  case "$method" in
+    initialize)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true,"promptCapabilities":{{"image":false,"embeddedContext":true}},"sessionCapabilities":{{"resume":{{}}}}}},"authMethods":[{{"id":"oauth","name":"OAuth"}}],"agentInfo":{{"name":"Fake ACP","version":"2.0.0"}}}}}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        )
+    }
+
     #[test]
     fn doctor_checks_default_and_other_enabled_agents() {
         let dir = tempfile::tempdir().unwrap();
         let opencode = crate::context::write_executable_script(
             dir.path(),
             "opencode",
-            r#"
-if [ "$1" = "--version" ]; then echo "opencode 1.2.3"; exit 0; fi
-if [ "$1" = "acp" ] && [ "$2" = "--help" ]; then echo "usage: acp"; exit 0; fi
-exit 2
-"#,
+            &acp_script("opencode 1.2.3"),
         );
         let missing = dir.path().join("missing-claude");
-        let profile = profile_with(
-            AgentKind::Opencode,
-            vec![AgentKind::Opencode, AgentKind::Claude],
+        let profile = profile_with_binaries(
+            ProviderId::new("opencode"),
+            vec![ProviderId::new("opencode"), ProviderId::new("claude")],
+            &[
+                (ProviderId::new("opencode"), &opencode),
+                (ProviderId::new("claude"), &missing),
+            ],
         );
-        let timeout = Duration::from_secs(10);
-        let checks = collect_agent_checks(&profile, |kind| match kind {
-            AgentKind::Opencode => crate::context::preflight_binary(kind, &opencode, timeout),
-            _ => crate::context::preflight_binary(kind, &missing, timeout),
-        });
+        let checks = collect_agent_checks(&profile);
 
         assert_eq!(checks.len(), 2, "{checks:?}");
         assert_eq!(checks[0].name, "agent:opencode");
-        assert_eq!(checks[0].status, Status::Ok);
+        assert_eq!(checks[0].status, Status::Ok, "{}", checks[0].detail);
         assert!(
             checks[0].detail.contains("OpenCode"),
             "{}",
@@ -733,24 +772,43 @@ exit 2
             checks[0].detail
         );
         assert!(checks[0].detail.contains(&opencode.display().to_string()));
-        assert!(checks[0].detail.contains("ACP supported"));
+        assert!(
+            checks[0].detail.contains("ACP supported"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            checks[0].detail.contains("agent=Fake ACP 2.0.0"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            checks[0].detail.contains("capabilities(source=negotiated)"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            !checks[0].detail.contains("session_resume"),
+            "negotiated loadSession should make session_resume supported: {}",
+            checks[0].detail
+        );
 
         assert_eq!(checks[1].name, "agent:claude");
-        assert_eq!(checks[1].status, Status::Warn);
+        assert_eq!(checks[1].status, Status::Warn, "{}", checks[1].detail);
         assert!(
             checks[1].detail.contains("Claude Code"),
             "{}",
             checks[1].detail
         );
         assert!(
-            checks[1].detail.contains("does not exist"),
+            checks[1].detail.contains("binary unavailable"),
             "{}",
             checks[1].detail
         );
     }
 
     #[test]
-    fn doctor_fails_default_opencode_without_acp() {
+    fn doctor_fails_default_acp_provider_when_initialize_fails() {
         let dir = tempfile::tempdir().unwrap();
         let no_acp = crate::context::write_executable_script(
             dir.path(),
@@ -761,21 +819,22 @@ echo "acp: unknown command" >&2
 exit 1
 "#,
         );
-        let profile = profile_with(AgentKind::Opencode, vec![AgentKind::Opencode]);
-        let timeout = Duration::from_secs(10);
-        let checks = collect_agent_checks(&profile, |kind| {
-            crate::context::preflight_binary(kind, &no_acp, timeout)
-        });
-        assert_eq!(checks.len(), 1);
+        let profile = profile_with_binaries(
+            ProviderId::new("opencode"),
+            vec![ProviderId::new("opencode")],
+            &[(ProviderId::new("opencode"), &no_acp)],
+        );
+        let checks = collect_agent_checks(&profile);
+        assert_eq!(checks.len(), 1, "{checks:?}");
         assert_eq!(checks[0].name, "agent:opencode");
-        assert_eq!(checks[0].status, Status::Fail);
+        assert_eq!(checks[0].status, Status::Fail, "{}", checks[0].detail);
         assert!(
             checks[0].detail.contains("default agent"),
             "{}",
             checks[0].detail
         );
         assert!(
-            checks[0].detail.contains("acp --help"),
+            checks[0].detail.contains("ACP initialize failed"),
             "{}",
             checks[0].detail
         );
@@ -787,22 +846,16 @@ exit 1
         let opencode = crate::context::write_executable_script(
             dir.path(),
             "custom-opencode",
-            r#"
-if [ "$1" = "--version" ]; then echo "opencode 9.9.9"; exit 0; fi
-if [ "$1" = "acp" ] && [ "$2" = "--help" ]; then echo "usage: acp"; exit 0; fi
-exit 2
-"#,
+            &acp_script("opencode 9.9.9"),
         );
-        let mut profile = profile_with(AgentKind::Opencode, vec![AgentKind::Opencode]);
-        profile.agents.as_mut().unwrap().binaries = Some(std::collections::BTreeMap::from([(
-            AgentKind::Opencode,
-            opencode.to_string_lossy().into_owned(),
-        )]));
-        let checks = collect_agent_checks(&profile, |kind| {
-            crate::context::preflight_agent_for_profile(Some(&profile), kind)
-        });
+        let profile = profile_with_binaries(
+            ProviderId::new("opencode"),
+            vec![ProviderId::new("opencode")],
+            &[(ProviderId::new("opencode"), &opencode)],
+        );
+        let checks = collect_agent_checks(&profile);
         assert_eq!(checks.len(), 1);
-        assert_eq!(checks[0].status, Status::Ok, "{checks:?}");
+        assert_eq!(checks[0].status, Status::Ok, "{:?}", checks[0]);
         assert!(
             checks[0].detail.contains("opencode 9.9.9"),
             "{}",
@@ -816,18 +869,19 @@ exit 2
     fn doctor_fails_missing_default_and_warns_missing_non_default() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("nowhere");
-        let timeout = Duration::from_secs(10);
-        let profile = profile_with(
-            AgentKind::Codex,
-            vec![AgentKind::Codex, AgentKind::Opencode],
+        let profile = profile_with_binaries(
+            ProviderId::new("codex"),
+            vec![ProviderId::new("codex"), ProviderId::new("opencode")],
+            &[
+                (ProviderId::new("codex"), &missing),
+                (ProviderId::new("opencode"), &missing),
+            ],
         );
-        let checks = collect_agent_checks(&profile, |kind| {
-            crate::context::preflight_binary(kind, &missing, timeout)
-        });
+        let checks = collect_agent_checks(&profile);
         assert_eq!(checks[0].name, "agent:codex");
-        assert_eq!(checks[0].status, Status::Fail);
+        assert_eq!(checks[0].status, Status::Fail, "{}", checks[0].detail);
         assert_eq!(checks[1].name, "agent:opencode");
-        assert_eq!(checks[1].status, Status::Warn);
+        assert_eq!(checks[1].status, Status::Warn, "{}", checks[1].detail);
     }
 
     #[test]
@@ -838,17 +892,17 @@ exit 2
             "pi",
             r#"
 if [ "$1" = "--version" ]; then echo "pi 0.4.0"; exit 0; fi
-if [ "$1" = "acp" ] && [ "$2" = "--help" ]; then echo "usage: acp"; exit 0; fi
 exit 2
 "#,
         );
-        let profile = profile_with(AgentKind::Pi, vec![AgentKind::Pi]);
-        let timeout = Duration::from_secs(10);
-        let checks = collect_agent_checks(&profile, |kind| {
-            crate::context::preflight_binary(kind, &pi, timeout)
-        });
+        let profile = profile_with_binaries(
+            ProviderId::new("pi"),
+            vec![ProviderId::new("pi")],
+            &[(ProviderId::new("pi"), &pi)],
+        );
+        let checks = collect_agent_checks(&profile);
         assert_eq!(checks.len(), 1, "{checks:?}");
-        assert_eq!(checks[0].status, Status::Ok, "{checks:?}");
+        assert_eq!(checks[0].status, Status::Ok, "{}", checks[0].detail);
         assert!(
             checks[0].detail.contains("Pi Coding Agent"),
             "{}",
@@ -872,7 +926,7 @@ exit 2
             checks[0].detail
         );
         assert!(
-            checks[0].detail.contains("capabilities:"),
+            checks[0].detail.contains("capabilities(source=static)"),
             "{}",
             checks[0].detail
         );
@@ -884,92 +938,38 @@ exit 2
     }
 
     #[test]
-    fn doctor_fails_acp_provider_without_acp_and_supports_pi_native_rpc() {
-        let dir = tempfile::tempdir().unwrap();
-        let no_acp = crate::context::write_executable_script(
-            dir.path(),
-            "opencode-no-acp",
-            r#"
-if [ "$1" = "--version" ]; then echo "opencode 1.0.0"; exit 0; fi
-echo "acp: unknown command" >&2
-exit 1
-"#,
-        );
-        let timeout = Duration::from_secs(10);
-        let profile = profile_with(AgentKind::Opencode, vec![AgentKind::Opencode]);
-        let checks = collect_agent_checks(&profile, |kind| {
-            crate::context::preflight_binary(kind, &no_acp, timeout)
-        });
-        assert_eq!(checks[0].status, Status::Fail, "{checks:?}");
-        assert!(
-            checks[0].detail.contains("ACP unsupported"),
-            "{}",
-            checks[0].detail
-        );
-
-        let pi = crate::context::write_executable_script(
-            dir.path(),
-            "pi-native",
-            r#"
-if [ "$1" = "--version" ]; then echo "pi 1.11.0"; exit 0; fi
-exit 0
-"#,
-        );
-        let profile = profile_with(AgentKind::Pi, vec![AgentKind::Pi]);
-        let checks = collect_agent_checks(&profile, |kind| {
-            crate::context::preflight_binary(kind, &pi, timeout)
-        });
-        assert_eq!(checks[0].status, Status::Ok, "{checks:?}");
-        assert!(
-            checks[0]
-                .detail
-                .contains("transport=native_json_rpc (default)"),
-            "{}",
-            checks[0].detail
-        );
-        assert!(
-            checks[0].detail.contains("native transport supported"),
-            "{}",
-            checks[0].detail
-        );
-    }
-
-    #[test]
     fn doctor_flags_invalid_configured_transport_and_omp_defaults_to_acp() {
         let dir = tempfile::tempdir().unwrap();
-        let omp = crate::context::write_executable_script(
-            dir.path(),
-            "omp",
-            r#"
-if [ "$1" = "--version" ]; then echo "omp 1.0.0"; exit 0; fi
-if [ "$1" = "--help" ]; then echo "usage: omp [--mode acp|json|rpc]"; exit 0; fi
-exit 2
-"#,
+        let omp =
+            crate::context::write_executable_script(dir.path(), "omp", &acp_script("omp 1.0.0"));
+        let profile = profile_with_binaries(
+            ProviderId::new("omp"),
+            vec![ProviderId::new("omp")],
+            &[(ProviderId::new("omp"), &omp)],
         );
-        let timeout = Duration::from_secs(10);
-        let profile = profile_with(AgentKind::Omp, vec![AgentKind::Omp]);
-        let checks = collect_agent_checks(&profile, |kind| {
-            crate::context::preflight_binary(kind, &omp, timeout)
-        });
-        assert_eq!(checks[0].status, Status::Ok, "{checks:?}");
+        let checks = collect_agent_checks(&profile);
+        assert_eq!(checks[0].status, Status::Ok, "{}", checks[0].detail);
         assert!(
             checks[0].detail.contains("transport=acp_stdio (default)"),
             "{}",
             checks[0].detail
         );
+        assert!(
+            checks[0].detail.contains("ACP supported"),
+            "{}",
+            checks[0].detail
+        );
 
-        let mut invalid = profile_with(AgentKind::Omp, vec![AgentKind::Omp]);
-        invalid.agents.as_mut().unwrap().providers = Some(std::collections::BTreeMap::from([(
-            AgentKind::Omp,
+        let mut invalid = profile.clone();
+        invalid.agents.as_mut().unwrap().providers = Some(BTreeMap::from([(
+            ProviderId::new("omp"),
             larkline_kernel::config::ProviderConfig {
                 transport: Some("bogus".to_string()),
                 ..Default::default()
             },
         )]));
-        let checks = collect_agent_checks(&invalid, |kind| {
-            crate::context::preflight_binary(kind, &omp, timeout)
-        });
-        assert_eq!(checks[0].status, Status::Fail, "{checks:?}");
+        let checks = collect_agent_checks(&invalid);
+        assert_eq!(checks[0].status, Status::Fail, "{}", checks[0].detail);
         assert!(
             checks[0]
                 .detail
@@ -978,6 +978,84 @@ exit 2
             checks[0].detail
         );
     }
+
+    #[test]
+    fn doctor_warns_on_unknown_references_and_fails_unknown_default() {
+        let profile: ProfileConfig = serde_json::from_value(serde_json::json!({
+            "agentKind": "claude",
+            "agents": {
+                "enabled": ["claude", "ghost"],
+                "default": "missing",
+                "providers": {
+                    "bad-custom": { "transport": "native_stdio" }
+                }
+            }
+        }))
+        .unwrap();
+        let checks = provider_reference_checks(&profile);
+        assert!(
+            checks.iter().any(|check| check.status == Status::Warn
+                && check.detail.contains("agents.enabled")
+                && check.detail.contains("ghost")),
+            "{checks:?}"
+        );
+        assert!(
+            checks.iter().any(
+                |check| check.status == Status::Fail && check.detail.contains("agents.default")
+            ),
+            "{checks:?}"
+        );
+        assert!(
+            checks.iter().any(|check| check.status == Status::Warn
+                && check.detail.contains("bad-custom")
+                && check.detail.contains("acp_stdio")),
+            "{checks:?}"
+        );
+    }
+
+    #[test]
+    fn doctor_validates_custom_acp_provider_with_handshake() {
+        let dir = tempfile::tempdir().unwrap();
+        let custom = crate::context::write_executable_script(
+            dir.path(),
+            "demo-acp",
+            &acp_script("demo-acp 1.0.0"),
+        );
+        let profile: ProfileConfig = serde_json::from_value(serde_json::json!({
+            "agents": {
+                "enabled": ["demo-acp"],
+                "providers": {
+                    "demo-acp": {
+                        "displayName": "Demo ACP",
+                        "binary": custom.to_string_lossy(),
+                        "args": ["--serve"],
+                        "capabilityOverrides": { "thinking": "supported" }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let checks = collect_agent_checks(&profile);
+        assert_eq!(checks.len(), 1, "{checks:?}");
+        assert_eq!(checks[0].name, "agent:demo-acp");
+        assert_eq!(checks[0].status, Status::Ok, "{}", checks[0].detail);
+        assert!(
+            checks[0].detail.contains("Demo ACP"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            checks[0].detail.contains("ACP supported"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            checks[0].detail.contains("capabilities(source=negotiated)"),
+            "{}",
+            checks[0].detail
+        );
+    }
+
     #[test]
     fn doctor_reports_live_and_stale_process_registry_entries() {
         let dir = tempfile::tempdir().unwrap();

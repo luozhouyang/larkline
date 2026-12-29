@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use larkline_cli::context::AppContext;
 use larkline_cli::runtime::build_runtime;
-use larkline_kernel::config::{AgentKind, ProfileConfig, RootConfig, SecretInput, TenantBrand};
+use larkline_kernel::config::{ProfileConfig, ProviderId, RootConfig, SecretInput, TenantBrand};
 use larkline_persistence::{AppPaths, SessionStore};
 use serde_json::json;
 
@@ -32,22 +32,22 @@ async fn cli_migration_binds_legacy_sessions_to_the_persisted_default_agent() {
     .unwrap();
 
     let persisted_profile = ProfileConfig::new(
-        AgentKind::Claude,
+        ProviderId::new("claude"),
         "cli_test_app",
         SecretInput::Plain("secret".into()),
         TenantBrand::Feishu,
     );
     let persisted_default_agent = persisted_profile.default_agent();
-    assert_eq!(persisted_default_agent, AgentKind::Claude);
+    assert_eq!(persisted_default_agent, ProviderId::new("claude"));
 
     // Mirror `larkline run --agent codex`: only the in-memory profile is
     // overridden; legacy migration must still use the persisted default.
     let mut overridden_profile = persisted_profile.clone();
-    overridden_profile.agent_kind = AgentKind::Codex;
+    overridden_profile.agent_kind = ProviderId::new("codex");
     overridden_profile
         .defaults
         .get_or_insert_with(Default::default)
-        .agent = Some(AgentKind::Codex);
+        .agent = Some(ProviderId::new("codex"));
 
     let fake_binary = root.join("fake-codex-bin");
     fs::write(&fake_binary, "#!/bin/sh\nexit 0\n").unwrap();
@@ -72,7 +72,7 @@ async fn cli_migration_binds_legacy_sessions_to_the_persisted_default_agent() {
     assert_eq!(
         runtime
             .core
-            .resume_scope_session("oc_legacy", AgentKind::Claude, &legacy_cwd_str)
+            .resume_scope_session("oc_legacy", ProviderId::new("claude"), &legacy_cwd_str)
             .await
             .as_deref(),
         Some("sess-legacy")
@@ -80,14 +80,14 @@ async fn cli_migration_binds_legacy_sessions_to_the_persisted_default_agent() {
     assert_eq!(
         runtime
             .core
-            .resume_scope_session("oc_legacy", AgentKind::Codex, &legacy_cwd_str)
+            .resume_scope_session("oc_legacy", ProviderId::new("codex"), &legacy_cwd_str)
             .await,
         None
     );
     let on_disk = SessionStore::load(&paths.sessions_file).expect("reload sessions");
     assert_eq!(
         on_disk.raw("oc_legacy").and_then(|entry| entry.agent_id),
-        Some(AgentKind::Claude),
+        Some(ProviderId::new("claude")),
         "legacy session migrates to the persisted default, not the transient override"
     );
 
@@ -95,11 +95,11 @@ async fn cli_migration_binds_legacy_sessions_to_the_persisted_default_agent() {
         .core
         .resolve_effective_settings("oc_any", false)
         .await;
-    assert_eq!(effective.agent, AgentKind::Codex);
+    assert_eq!(effective.agent, ProviderId::new("codex"));
     let availability = runtime
         .core
         .agent_registry()
-        .availability(AgentKind::Codex)
+        .availability(ProviderId::new("codex"))
         .await;
     assert!(availability.available, "{availability:?}");
     assert_eq!(
@@ -119,7 +119,7 @@ async fn cli_migration_binds_legacy_sessions_to_the_persisted_default_agent() {
     let _driver = runtime
         .core
         .agent_registry()
-        .driver(AgentKind::Codex, Some(workspace.as_path()))
+        .driver(ProviderId::new("codex"), Some(workspace.as_path()))
         .await
         .expect("driver through shared composition runtime");
     let infos = runtime.runtime_manager.runtime_infos();
@@ -155,7 +155,7 @@ async fn meeting_poller_starts_lazily_on_first_use() {
     fs::create_dir_all(&paths.profile_dir).unwrap();
 
     let mut profile = ProfileConfig::new(
-        AgentKind::Claude,
+        ProviderId::new("claude"),
         "cli_test_app",
         SecretInput::Plain("secret".into()),
         TenantBrand::Feishu,
@@ -216,7 +216,7 @@ async fn build_runtime_wires_and_prunes_persisted_callback_nonces() {
     .unwrap();
 
     let mut profile = ProfileConfig::new(
-        AgentKind::Claude,
+        ProviderId::new("claude"),
         "cli_test_app",
         SecretInput::Plain("secret".into()),
         TenantBrand::Feishu,

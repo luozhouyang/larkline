@@ -147,7 +147,7 @@ fn validate_scope(scope: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use larkline_kernel::config::AgentKind;
+    use larkline_kernel::config::ProviderId;
     use serde_json::json;
 
     fn temp_path() -> (tempfile::TempDir, PathBuf) {
@@ -160,7 +160,7 @@ mod tests {
         ScopeSettings {
             project_name: Some("app".into()),
             cwd: Some("/work/app".into()),
-            agent_id: Some(AgentKind::Opencode),
+            agent_id: Some(ProviderId::new("opencode")),
             model: Some("model-x".into()),
             effort: Some("high".into()),
             created_at: Some(1_700_000_000_000),
@@ -191,7 +191,7 @@ mod tests {
 
         // Same scope replaces the whole entry.
         let mut updated = sample();
-        updated.agent_id = Some(AgentKind::Claude);
+        updated.agent_id = Some(ProviderId::new("claude"));
         updated.model = None;
         updated.effort = None;
         store.set("oc_1", updated.clone()).unwrap();
@@ -239,16 +239,21 @@ mod tests {
         )
         .unwrap();
         let store = ScopeSettingsStore::load(&path).unwrap();
-        assert_eq!(store.entries().len(), 1);
+        // Unknown provider ids are preserved (provider identity is an open
+        // string); only structurally invalid entries are dropped.
+        assert_eq!(store.entries().len(), 2);
         assert_eq!(
             store.get("good").unwrap().cwd.as_deref(),
             Some("/work/good")
         );
         assert_eq!(
             store.get("good").unwrap().agent_id,
-            Some(AgentKind::Opencode)
+            Some(ProviderId::new("opencode"))
         );
-        assert!(store.get("bad-agent").is_none());
+        assert_eq!(
+            store.get("bad-agent").unwrap().agent_id,
+            Some(ProviderId::new("unknown-agent"))
+        );
         assert!(store.get("empty-object").is_none());
 
         for garbage in ["not json", "{", "[]", "null", "3"] {

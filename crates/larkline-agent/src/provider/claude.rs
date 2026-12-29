@@ -2,7 +2,6 @@
 
 use std::path::PathBuf;
 
-use larkline_kernel::config::AgentKind;
 use larkline_kernel::domain::AgentCapabilities;
 use larkline_kernel::domain::ProviderId;
 use larkline_kernel::domain::permission::ClaudePermissionMode;
@@ -21,7 +20,6 @@ pub const DEFAULT_BINARY: &str = "claude";
 pub struct ClaudeProviderMetadata {
     pub provider_id: ProviderId,
     pub display_name: String,
-    pub agent_kind: AgentKind,
     pub transport: AgentTransport,
     pub default_binary: String,
     pub default_args: Vec<String>,
@@ -32,8 +30,7 @@ pub fn provider_metadata() -> ClaudeProviderMetadata {
     ClaudeProviderMetadata {
         provider_id: ProviderId::new(PROVIDER_ID),
         display_name: DISPLAY_NAME_STR.to_string(),
-        agent_kind: AgentKind::Claude,
-        transport: AgentKind::Claude.default_transport(),
+        transport: ProviderId::new("claude").default_transport(),
         default_binary: DEFAULT_BINARY.to_string(),
         default_args: Vec::new(),
         capability_source: "static_tables+native_stream_json",
@@ -69,7 +66,7 @@ impl Default for ClaudeLaunchSpec {
     fn default() -> Self {
         Self {
             provider_id: ProviderId::new(PROVIDER_ID),
-            display_name: AgentKind::Claude.display_name().into(),
+            display_name: ProviderId::new("claude").display_name(),
             binary: PathBuf::from("claude"),
             args: Vec::new(),
             approvals: true,
@@ -83,7 +80,7 @@ impl ClaudeLaunchSpec {
     pub fn from_config(config: &ClaudeNativeConfig) -> Self {
         Self {
             provider_id: ProviderId::new(PROVIDER_ID),
-            display_name: AgentKind::Claude.display_name().into(),
+            display_name: ProviderId::new("claude").display_name(),
             binary: config.binary.clone(),
             args: config.extra_args.clone(),
             approvals: config.approvals,
@@ -124,7 +121,7 @@ impl ClaudeLaunchSpec {
 
     pub fn descriptor(&self) -> ProviderDescriptor {
         ProviderDescriptor {
-            id: self.provider_id.clone(),
+            id: self.provider_id,
             display_name: self.display_name.clone(),
             version: None,
             transport: self.transport,

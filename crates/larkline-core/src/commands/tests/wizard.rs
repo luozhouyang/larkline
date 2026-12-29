@@ -16,7 +16,7 @@ async fn resume_uses_the_effective_agent_for_use_and_list() {
             ScopeSettings {
                 project_name: None,
                 cwd: Some(cwd_text.clone()),
-                agent_id: Some(AgentKind::Codex),
+                agent_id: Some(ProviderId::new("codex")),
                 model: None,
                 effort: None,
                 ..Default::default()
@@ -44,7 +44,7 @@ async fn resume_uses_the_effective_agent_for_use_and_list() {
         let settings_store = bridge.scope_settings_store();
         let mut store = settings_store.lock().await;
         let mut settings = store.get("oc_1").cloned().expect("settings");
-        settings.agent_id = Some(AgentKind::Claude);
+        settings.agent_id = Some(ProviderId::new("claude"));
         store.set("oc_1", settings).unwrap();
     }
     let claude = dispatch(
@@ -66,10 +66,10 @@ async fn resume_uses_the_effective_agent_for_use_and_list() {
         let sessions = bridge.sessions.lock().await;
         assert_eq!(
             sessions.raw("oc_1").and_then(|entry| entry.agent_id),
-            Some(AgentKind::Claude)
+            Some(ProviderId::new("claude"))
         );
         assert_eq!(
-            sessions.resume_for_agent("oc_1", AgentKind::Claude, &cwd_text),
+            sessions.resume_for_agent("oc_1", ProviderId::new("claude"), &cwd_text),
             Some("sess-claude")
         );
     }
@@ -204,13 +204,16 @@ async fn new_session_wizard_agent_callback_switches_agent_and_returns_updated_ca
     fake_executable(&codex_binary);
     let mut profile = plain_profile();
     profile.agents = Some(crate::config::AgentsConfig {
-        enabled: Some(vec![AgentKind::Claude, AgentKind::Codex]),
+        enabled: Some(vec![ProviderId::new("claude"), ProviderId::new("codex")]),
         binaries: Some(BTreeMap::from([
             (
-                AgentKind::Claude,
+                ProviderId::new("claude"),
                 claude_binary.to_string_lossy().to_string(),
             ),
-            (AgentKind::Codex, codex_binary.to_string_lossy().to_string()),
+            (
+                ProviderId::new("codex"),
+                codex_binary.to_string_lossy().to_string(),
+            ),
         ])),
         ..Default::default()
     });
@@ -264,7 +267,7 @@ async fn new_session_wizard_agent_callback_switches_agent_and_returns_updated_ca
         .new_session_broker()
         .get(&opened.request_id)
         .expect("wizard remains tracked");
-    assert_eq!(wizard.selected_agent, AgentKind::Codex);
+    assert_eq!(wizard.selected_agent, ProviderId::new("codex"));
     assert!(
         bridge
             .core

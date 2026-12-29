@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::chat::CoreRuntime;
-use larkline_kernel::config::AgentKind;
+use larkline_kernel::config::ProviderId;
 pub(super) fn home() -> Option<PathBuf> {
     crate::chat::path::home_directory()
 }
@@ -107,9 +107,20 @@ pub(super) fn skill_names(dir: &Path) -> Vec<String> {
     names.sort();
     names
 }
-pub(super) fn provider_transport_label(bridge: &Arc<CoreRuntime>, kind: AgentKind) -> String {
+pub(super) fn provider_transport_label(bridge: &Arc<CoreRuntime>, kind: ProviderId) -> String {
     let profile = bridge.live_profile();
     crate::commands::agent_transport(&profile, kind)
         .as_str()
         .to_string()
+}
+
+/// Whether the legacy file-layout inspectors (mcp/memory/skills) know this
+/// provider's config locations. Custom and preset ACP providers have no
+/// hardcoded path metadata yet and must report unsupported rather than
+/// guessing built-in paths.
+pub(super) fn inspect_supported_provider(kind: ProviderId) -> bool {
+    matches!(
+        kind.as_str(),
+        "claude" | "codex" | "opencode" | "pi" | "omp"
+    )
 }

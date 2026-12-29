@@ -121,7 +121,7 @@ impl AcpEventMapper {
             session_id: self.context.session_id.clone(),
             agent_session_id: self.context.agent_session_id.clone(),
             turn_id,
-            provider_id: self.context.provider_id.clone(),
+            provider_id: self.context.provider_id,
             sequence: self.sequence,
             occurred_at: Utc::now(),
             event,
@@ -266,7 +266,7 @@ pub fn acp_event_context(
     session_id: impl Into<String>,
     agent_session_id: impl Into<String>,
     turn_id: impl Into<String>,
-    provider_id: impl Into<String>,
+    provider_id: impl AsRef<str>,
 ) -> EventContext {
     EventContext::new(
         larkline_kernel::domain::SessionId::new(session_id),

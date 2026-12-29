@@ -7,7 +7,7 @@
 
 # larkline
 
-larkline is a single static Rust binary that connects Feishu / Lark chats with local coding agents. Start the bridge, bind a PersonalAgent app by QR code, and talk to Claude Code, Codex, OpenCode, Pi Coding Agent, or Oh My Pi from a DM, group chat, topic, or document comment. larkline spawns your existing CLI; it does not bundle a model runtime, Node.js, or npm.
+larkline is a single static Rust binary that connects Feishu / Lark chats with local coding agents. Start the bridge, bind a PersonalAgent app by QR code, and talk to Claude Code, Codex, OpenCode, Pi Coding Agent, Oh My Pi, or a built-in/custom ACP agent from a DM, group chat, topic, or document comment. larkline spawns your existing CLI; it does not bundle a model runtime, Node.js, or npm.
 
 [Full documentation](https://luozhouyang.com/en/larkline/) · [中文文档](https://luozhouyang.com/larkline/) · [中文 README](./README.zh.md) · [Product walkthrough](https://larkcommunity.feishu.cn/docx/OaRIdFIRFoLM3xxTmKwcetHqn5e)
 
@@ -17,7 +17,7 @@ larkline is a single static Rust binary that connects Feishu / Lark chats with l
 
 ## Core features
 
-- **Five local agents, one driver model.** Claude Code, Codex, OpenCode (ACP), Pi Coding Agent (JSONL RPC), and Oh My Pi (ACP) share one event and interaction pipeline. Enable providers globally or switch per session.
+- **One driver model, built-in and custom agents.** Claude Code, Codex, OpenCode (ACP), Pi Coding Agent (JSONL RPC), Oh My Pi (ACP), and seven optional ACP presets (Antigravity CLI, GitHub Copilot CLI, Qwen Code, Cursor CLI, Kimi Code CLI, Kiro CLI, Goose) share one event and interaction pipeline. Any other ACP agent can be added from `config.json` under `agents.providers.<id>` without recompiling. Enable providers globally or switch per session.
 - **Sessions as group chats.** `/new` creates a new group chat and binds a session to it, with its own project/working directory, agent, model, and reasoning effort. `/session` shows or changes those settings; `/cd`, `/pwd`, and `/ws` manage projects and directories.
 - **Streaming cards with stop and rollover.** The answer and a compact tool summary update on one card while the agent works, with a stop button. When Feishu's ten-minute streaming-card limit approaches, larkline rolls progress over to a fresh card at about 8.5 minutes.
 - **Approvals and questions as cards.** Agent permission requests, Codex/Claude/Pi tool approvals, user questions, and ACP forms become Feishu cards with buttons or inputs. Only the run's initiator can answer; timeouts and failures deny or cancel fail-closed.
@@ -35,6 +35,14 @@ larkline is a single static Rust binary that connects Feishu / Lark chats with l
   - OpenCode: `opencode` with ACP support (`opencode acp --help`); log in with `opencode auth login`
   - Pi Coding Agent: `pi`
   - Oh My Pi: `omp`
+- Optional built-in ACP presets (disabled by default; enable under `agents.providers.<id>.enabled` or list them in `agents.enabled`):
+  - Antigravity CLI: `agy` (`--process-per-session`)
+  - GitHub Copilot CLI: `copilot`
+  - Qwen Code: `qwen`
+  - Cursor CLI: `cursor-agent`
+  - Kimi Code CLI: `kimi`
+  - Kiro CLI: `kiro-cli`
+  - Goose: `goose`
 - A Feishu / Lark **PersonalAgent** app. `larkline onboard` can create and bind one through the QR flow.
 - Network access from the bridge host to Feishu / Lark.
 
@@ -82,7 +90,33 @@ The command prompts for the App Secret without echoing it. You do not need to ch
 larkline doctor
 ```
 
-Checks config, credentials, keystore decryption, profiles, each enabled agent binary and protocol support, the SQLite runtime, process registry, and (as a warning) `lark-cli`. Provider login is not probed; for OpenCode run `opencode auth login` in a terminal.
+Checks config, credentials, keystore decryption, profiles, each enabled agent binary and transport, the SQLite runtime, process registry, and (as a warning) `lark-cli`. ACP providers (OpenCode, Oh My Pi, presets and custom providers) are verified with a real ACP `initialize` handshake (bounded by `probe.timeoutMs`, default 5s). Provider login is not probed; for OpenCode run `opencode auth login` in a terminal.
+
+### Custom ACP providers
+
+Any ACP-compatible agent can be defined in `config.json` without changing larkline. Custom providers use the `acp_stdio` transport, default to `AGENTS.md` for `/init`, and get history discovery from ACP `session/list` when the agent advertises it.
+
+```jsonc
+{
+  "agents": {
+    "providers": {
+      "my-acp": {
+        "enabled": true,
+        "displayName": "My ACP Agent",
+        "binary": "/usr/local/bin/my-acp",
+        "args": ["--acp"],
+        "envAllowlist": ["MY_ACP_API_KEY"],
+        "envPrefixAllowlist": ["MY_ACP_"],
+        "env": { "MY_ACP_TELEMETRY": "0" },
+        "probe": { "versionArgs": ["--version"], "timeoutMs": 5000 },
+        "capabilityOverrides": { "sessionResume": true, "thinking": "supported" }
+      }
+    }
+  }
+}
+```
+
+Binary resolution order: `agents.binaries.<id>` → `agents.providers.<id>.binary` → `<ID>_BIN` (uppercase id, non-alphanumerics become `_`, e.g. `MY_ACP_BIN`) → catalog default → provider id. Native (non-ACP) providers require a compiled adapter; configuring a non-`acp_stdio` transport for a custom provider is reported by `larkline doctor` and rejected at runtime. Unknown provider ids are loaded tolerantly, preserved on save, and flagged by `larkline doctor`.
 
 ### 3. Run in the foreground
 

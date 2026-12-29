@@ -31,7 +31,7 @@ use larkline_contract::ports::agent_driver::{
 use larkline_contract::ports::media::{NormalizedAttachment, to_prompt_attachments};
 use larkline_contract::ports::platform::PlatformStream;
 use larkline_contract::presentation::{CardRenderOptions, PermissionCardInput, QuestionCardInput};
-use larkline_kernel::config::{AgentKind, MessageReplyMode, ProfileConfig};
+use larkline_kernel::config::{MessageReplyMode, ProfileConfig, ProviderId};
 use larkline_kernel::domain::PermissionDecision;
 use larkline_kernel::domain::agent_event::{
     AgentEvent, AgentEventEnvelope, ContentBlock, ImageSource,
@@ -202,7 +202,7 @@ impl CoreRuntime {
             durable_run.session_id().clone(),
             durable_run.agent_session_id().clone(),
         );
-        view.provider_id = Some(durable_run.provider_id().clone());
+        view.provider_id = Some(*durable_run.provider_id());
         view.turn_id = Some(durable_run.turn_id().clone());
         view.status = larkline_contract::model::view_model::ConversationStatus::Running;
         view.model = effective.model.clone();
@@ -825,7 +825,7 @@ impl CoreRuntime {
         run: &mut DurableRun,
         view: &mut ConversationView,
         error: AgentError,
-        agent: AgentKind,
+        agent: ProviderId,
         locale: larkline_i18n::Localizer,
     ) {
         let status = crate::durable::failure_turn_status(&error);

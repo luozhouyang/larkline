@@ -45,9 +45,11 @@ else
   LARKLINE=()
 fi
 
-for provider in claude codex opencode pi omp; do
-  if command -v "${provider}" >/dev/null 2>&1; then
-    printf 'OK   %-14s %s\n' "${provider}" "$(command -v "${provider}")"
+for entry in claude:claude codex:codex opencode:opencode pi:pi omp:omp antigravity:agy copilot:copilot qwen:qwen cursor:cursor-agent kimi:kimi kiro:kiro-cli goose:goose; do
+  provider="${entry%%:*}"
+  binary="${entry##*:}"
+  if command -v "${binary}" >/dev/null 2>&1; then
+    printf 'OK   %-14s %s\n' "${provider}" "$(command -v "${binary}")"
   else
     printf 'WARN %-14s missing (only needed if this provider is enabled)\n' "${provider}"
   fi

@@ -23,7 +23,6 @@ use larkline_contract::ports::agent_driver::{
     AgentDriver, AgentEventSink, AgentSessionHandle, ConfigSnapshot, DriverContext,
     ResumeSessionRequest, SendMessageRequest, SetConfigRequest, StartSessionRequest, TurnHandle,
 };
-use larkline_kernel::config::AgentKind;
 use larkline_kernel::domain::AgentCapabilities;
 use larkline_kernel::domain::agent_event::{
     AgentEvent as UnifiedEvent, ContentBlock, MessageRole, NativeEventPayload, ToolInfo,
@@ -110,7 +109,7 @@ impl PiNativeConfig {
     pub fn descriptor(&self) -> ProviderDescriptor {
         ProviderDescriptor {
             id: ProviderId::new(PI_PROVIDER_ID),
-            display_name: AgentKind::Pi.display_name().into(),
+            display_name: ProviderId::new("pi").display_name(),
             version: None,
             transport: AgentTransport::NativeJsonRpc,
             binary: self.binary.clone(),
@@ -150,7 +149,7 @@ impl PiNativeConfig {
 /// Static capability snapshot for the Pi RPC integration.
 pub fn pi_capabilities(locale: larkline_i18n::Localizer) -> AgentCapabilities {
     let mut caps =
-        larkline_kernel::domain::capabilities::static_capabilities(AgentKind::Pi, locale);
+        larkline_kernel::domain::capabilities::static_capabilities(ProviderId::new("pi"), locale);
     caps.available = true;
     caps.unavailable_reason = None;
     caps.streaming = true;
@@ -417,7 +416,7 @@ impl PiNativeDriver {
         let mut emitter = NativeEnvelopeEmitter::new(
             handle.session_id.clone(),
             handle.agent_session_id.clone(),
-            handle.provider_id.clone(),
+            handle.provider_id,
             0,
         );
         let initial = emitter.emit(
@@ -774,7 +773,7 @@ fn build_question_request(
         session_id: handle.session_id.clone(),
         agent_session_id: handle.agent_session_id.clone(),
         turn_id,
-        provider_id: handle.provider_id.clone(),
+        provider_id: handle.provider_id,
         title: title.to_string(),
         questions: vec![UserQuestion {
             id: "0".to_string(),
@@ -1061,7 +1060,7 @@ async fn run_pi_session(
                                     session_id: handle.session_id.clone(),
                                     agent_session_id: handle.agent_session_id.clone(),
                                     turn_id,
-                                    provider_id: handle.provider_id.clone(),
+                                    provider_id: handle.provider_id,
                                     kind: permission_kind_for_tool(&tool),
                                     title: format!("Allow {tool}?"),
                                     description: Some(

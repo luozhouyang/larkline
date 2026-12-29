@@ -5,12 +5,12 @@ use crate::test_support::{TestAgentAdapter, TestBridge};
 use larkline_contract::ports::agent_driver::{
     AgentSessionHandle, ConfigSnapshot, SetConfigRequest, StartSessionRequest,
 };
-use larkline_kernel::config::{AgentKind, Preferences, ProfileConfig};
+use larkline_kernel::config::{Preferences, ProfileConfig, ProviderId};
 use larkline_kernel::domain::agent_event::{AgentEvent as Event, MessageRole};
 use larkline_kernel::domain::interaction::{PermissionOption, QuestionOption, UserQuestion};
 use larkline_kernel::domain::{
     AgentAvailability, AgentCapabilities, AgentSessionRecordId, AgentTransport, ProviderDescriptor,
-    ProviderId, SessionId, TurnId,
+    SessionId, TurnId,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -62,7 +62,7 @@ impl larkline_contract::ports::agent_driver::AgentDriver for EchoDriver {
         _context: &DriverContext,
     ) -> Result<AgentCapabilities, AgentError> {
         Ok(AgentCapabilities::from_availability(
-            AgentKind::Claude,
+            ProviderId::new("claude"),
             &AgentAvailability::available(PathBuf::from("/bin/true")),
             larkline_i18n::Localizer::default(),
         ))
@@ -127,7 +127,7 @@ impl larkline_contract::ports::agent_driver::AgentDriver for EchoDriver {
                     session_id: session.session_id.clone(),
                     agent_session_id: session.agent_session_id.clone(),
                     turn_id: Some(request.turn_id.clone()),
-                    provider_id: session.provider_id.clone(),
+                    provider_id: session.provider_id,
                     sequence,
                     occurred_at: Utc::now(),
                     event,
@@ -163,7 +163,7 @@ impl larkline_contract::ports::agent_driver::AgentDriver for EchoDriver {
                 session_id: session.session_id.clone(),
                 agent_session_id: session.agent_session_id.clone(),
                 turn_id: Some(request.turn_id.clone()),
-                provider_id: session.provider_id.clone(),
+                provider_id: session.provider_id,
                 sequence,
                 occurred_at: Utc::now(),
                 event,
@@ -202,8 +202,8 @@ struct EchoAdapter(Arc<EchoDriver>);
 
 #[async_trait]
 impl TestAgentAdapter for EchoAdapter {
-    fn kind(&self) -> AgentKind {
-        AgentKind::Claude
+    fn kind(&self) -> ProviderId {
+        ProviderId::new("claude")
     }
     async fn availability(&self) -> AgentAvailability {
         AgentAvailability::available(PathBuf::from("/bin/true"))
@@ -214,7 +214,7 @@ impl TestAgentAdapter for EchoAdapter {
         locale: larkline_i18n::Localizer,
     ) -> AgentCapabilities {
         AgentCapabilities::from_availability(
-            AgentKind::Claude,
+            ProviderId::new("claude"),
             &AgentAvailability::available(PathBuf::from("/bin/true")),
             locale,
         )
@@ -285,7 +285,7 @@ impl InteractionDriver {
             session_id: session.session_id.clone(),
             agent_session_id: session.agent_session_id.clone(),
             turn_id: Some(turn_id.clone()),
-            provider_id: session.provider_id.clone(),
+            provider_id: session.provider_id,
             sequence,
             occurred_at: Utc::now(),
             event,
@@ -322,7 +322,7 @@ impl InteractionDriver {
             session_id: session.session_id.clone(),
             agent_session_id: session.agent_session_id.clone(),
             turn_id: turn_id.clone(),
-            provider_id: session.provider_id.clone(),
+            provider_id: session.provider_id,
             kind: larkline_kernel::domain::PermissionKind::Command,
             title: "Run shell".into(),
             description: Some("run a command".into()),
@@ -358,7 +358,7 @@ impl InteractionDriver {
             session_id: session.session_id.clone(),
             agent_session_id: session.agent_session_id.clone(),
             turn_id: turn_id.clone(),
-            provider_id: session.provider_id.clone(),
+            provider_id: session.provider_id,
             title: "Pick a fruit".into(),
             questions: vec![UserQuestion {
                 id: "fruit".into(),
@@ -399,7 +399,7 @@ impl larkline_contract::ports::agent_driver::AgentDriver for InteractionDriver {
         _context: &DriverContext,
     ) -> Result<AgentCapabilities, AgentError> {
         Ok(AgentCapabilities::from_availability(
-            AgentKind::Claude,
+            ProviderId::new("claude"),
             &AgentAvailability::available(PathBuf::from("/bin/true")),
             larkline_i18n::Localizer::default(),
         ))
@@ -553,8 +553,8 @@ struct InteractionAdapter(Arc<InteractionDriver>);
 
 #[async_trait]
 impl TestAgentAdapter for InteractionAdapter {
-    fn kind(&self) -> AgentKind {
-        AgentKind::Claude
+    fn kind(&self) -> ProviderId {
+        ProviderId::new("claude")
     }
     async fn availability(&self) -> AgentAvailability {
         AgentAvailability::available(PathBuf::from("/bin/true"))
@@ -565,7 +565,7 @@ impl TestAgentAdapter for InteractionAdapter {
         locale: larkline_i18n::Localizer,
     ) -> AgentCapabilities {
         AgentCapabilities::from_availability(
-            AgentKind::Claude,
+            ProviderId::new("claude"),
             &AgentAvailability::available(PathBuf::from("/bin/true")),
             locale,
         )
@@ -593,7 +593,7 @@ fn interaction_bridge(
     mode: InteractionMode,
 ) -> (Arc<TestBridge>, Arc<InteractionDriver>) {
     let mut profile = ProfileConfig::new(
-        AgentKind::Claude,
+        ProviderId::new("claude"),
         "cli_test_app",
         larkline_kernel::config::SecretInput::Plain("secret".into()),
         larkline_kernel::config::TenantBrand::Feishu,
@@ -801,7 +801,7 @@ async fn unified_run_cancellation_preserves_partial_answer_and_cancels_turn() {
 async fn unified_run_persists_events_turn_outbox_and_native_session() {
     let root = tempfile::tempdir().unwrap();
     let mut profile = ProfileConfig::new(
-        AgentKind::Claude,
+        ProviderId::new("claude"),
         "cli_test_app",
         larkline_kernel::config::SecretInput::Plain("secret".into()),
         larkline_kernel::config::TenantBrand::Feishu,
@@ -874,7 +874,7 @@ async fn unified_run_persists_events_turn_outbox_and_native_session() {
 async fn duplicate_idempotency_turn_is_rejected() {
     let root = tempfile::tempdir().unwrap();
     let mut profile = ProfileConfig::new(
-        AgentKind::Claude,
+        ProviderId::new("claude"),
         "cli_test_app",
         larkline_kernel::config::SecretInput::Plain("secret".into()),
         larkline_kernel::config::TenantBrand::Feishu,
@@ -940,7 +940,7 @@ async fn unified_run_retries_transient_outbox_failure_without_losing_reply() {
 
     let root = tempfile::tempdir().unwrap();
     let mut profile = ProfileConfig::new(
-        AgentKind::Claude,
+        ProviderId::new("claude"),
         "cli_test_app",
         larkline_kernel::config::SecretInput::Plain("secret".into()),
         larkline_kernel::config::TenantBrand::Feishu,
@@ -1045,7 +1045,7 @@ async fn unified_runtime_store_recovery_marks_inflight_unknown_without_replay() 
     let BeginRun::Active(mut run) = durable
         .begin_run(
             "oc_recovery",
-            AgentKind::Claude,
+            ProviderId::new("claude"),
             AgentTransport::NativeStdio,
             root.path().to_path_buf(),
             "message:om_recovery",
@@ -1061,7 +1061,7 @@ async fn unified_runtime_store_recovery_marks_inflight_unknown_without_replay() 
         session_id: run.session_id().clone(),
         agent_session_id: run.agent_session_id().clone(),
         turn_id: Some(run.turn_id().clone()),
-        provider_id: run.provider_id().clone(),
+        provider_id: *run.provider_id(),
         sequence: 0,
         occurred_at: Utc::now(),
         event: Event::TurnStarted,
@@ -1098,7 +1098,7 @@ async fn unified_runtime_store_recovery_marks_inflight_unknown_without_replay() 
 async fn unified_run_records_process_exit_as_unknown_durable_turn() {
     let root = tempfile::tempdir().unwrap();
     let mut profile = ProfileConfig::new(
-        AgentKind::Claude,
+        ProviderId::new("claude"),
         "cli_test_app",
         larkline_kernel::config::SecretInput::Plain("secret".into()),
         larkline_kernel::config::TenantBrand::Feishu,
@@ -1152,7 +1152,7 @@ async fn unified_run_records_process_exit_as_unknown_durable_turn() {
 async fn doctor_echo_runs_opt_in_probe_without_durable_side_effects() {
     let root = tempfile::tempdir().unwrap();
     let mut profile = ProfileConfig::new(
-        AgentKind::Claude,
+        ProviderId::new("claude"),
         "cli_test_app",
         larkline_kernel::config::SecretInput::Plain("secret".into()),
         larkline_kernel::config::TenantBrand::Feishu,
@@ -1197,7 +1197,7 @@ async fn doctor_echo_runs_opt_in_probe_without_durable_side_effects() {
 #[test]
 fn card_metadata_note_includes_agent_elapsed_model_effort_and_output_tokens() {
     let profile = ProfileConfig {
-        agent_kind: AgentKind::Claude,
+        agent_kind: ProviderId::new("claude"),
         ..ProfileConfig::default()
     };
     let mut view = larkline_contract::model::view_model::ConversationView::new(
@@ -1247,7 +1247,7 @@ fn card_metadata_note_includes_agent_elapsed_model_effort_and_output_tokens() {
 #[test]
 fn english_card_metadata_note_is_localized() {
     let profile = ProfileConfig {
-        agent_kind: AgentKind::Claude,
+        agent_kind: ProviderId::new("claude"),
         ..ProfileConfig::default()
     };
     let mut view = larkline_contract::model::view_model::ConversationView::new(

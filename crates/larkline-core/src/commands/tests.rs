@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::config::{Access, AgentKind, Preferences, ProfileConfig, SecretInput, TenantBrand};
+use crate::config::{Access, Preferences, ProfileConfig, ProviderId, SecretInput, TenantBrand};
 use crate::test_support::TestBridge as Bridge;
 use larkline_kernel::domain::message::InboundMessage as NormalizedMessage;
 use serde_json::json;
@@ -21,7 +21,7 @@ fn admin_profile() -> ProfileConfig {
 
 fn app_admin_profile(app_id: &str) -> ProfileConfig {
     let mut profile = ProfileConfig::new(
-        AgentKind::Claude,
+        ProviderId::new("claude"),
         app_id,
         SecretInput::Plain("secret".into()),
         TenantBrand::Feishu,
@@ -154,8 +154,8 @@ struct FakeOpenCodeAdapter {
 
 #[async_trait]
 impl TestAgentAdapter for FakeOpenCodeAdapter {
-    fn kind(&self) -> AgentKind {
-        AgentKind::Opencode
+    fn kind(&self) -> ProviderId {
+        ProviderId::new("opencode")
     }
 
     async fn availability(&self) -> AgentAvailability {
@@ -167,7 +167,7 @@ impl TestAgentAdapter for FakeOpenCodeAdapter {
         _project: Option<&Path>,
         locale: larkline_i18n::Localizer,
     ) -> AgentCapabilities {
-        let mut capabilities = static_capabilities(AgentKind::Opencode, locale);
+        let mut capabilities = static_capabilities(ProviderId::new("opencode"), locale);
         capabilities.models = vec![default_option(locale), option("p/m2", "Model 2")];
         capabilities.efforts = vec![default_option(locale), option("high", "High")];
         capabilities

@@ -696,3 +696,36 @@ fn renderers_resolve_localizer_at_boundaries_not_raw_locale_helpers() {
     }
     assert!(root.exists());
 }
+
+#[test]
+fn provider_identity_is_open_string_not_closed_agent_kind_enum() {
+    for name in [
+        "larkline-kernel",
+        "larkline-contract",
+        "larkline-core",
+        "larkline-agent",
+        "larkline-persistence",
+        "larkline-cli",
+        "larkline-lark",
+        "larkline-meeting",
+        "larkline-comments",
+    ] {
+        let root = crate_dir(name).join("src");
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                    let text = fs::read_to_string(&path).unwrap();
+                    assert!(
+                        !text.contains("AgentKind"),
+                        "closed AgentKind enum must not return: {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+}

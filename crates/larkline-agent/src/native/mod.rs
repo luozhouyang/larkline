@@ -33,7 +33,6 @@ use larkline_contract::ports::agent_driver::{
     AgentDriver, AgentEventSink, AgentSessionHandle, ConfigSnapshot, DriverContext,
     ResumeSessionRequest, SendMessageRequest, SetConfigRequest, StartSessionRequest, TurnHandle,
 };
-use larkline_kernel::config::AgentKind;
 use larkline_kernel::domain::agent_event::{
     AgentEvent, AgentEventEnvelope, ConfigOption, ConfigOptionChoice, ContentBlock, ImageSource,
     NativeEventPayload,
@@ -391,13 +390,13 @@ pub(crate) enum NativeTranslator {
 }
 
 impl NativeTranslator {
-    pub(crate) fn new(kind: AgentKind) -> Result<Self, AgentError> {
-        match kind {
-            AgentKind::Claude => Ok(Self::Claude(ClaudeStreamTranslator::new())),
-            AgentKind::Codex => Ok(Self::Codex(CodexJsonlTranslator::new())),
-            other => Err(AgentError::unsupported(format!(
+    pub(crate) fn new(provider: ProviderId) -> Result<Self, AgentError> {
+        match provider.as_str() {
+            "claude" => Ok(Self::Claude(ClaudeStreamTranslator::new())),
+            "codex" => Ok(Self::Codex(CodexJsonlTranslator::new())),
+            _ => Err(AgentError::unsupported(format!(
                 "{} has no line-oriented translator",
-                other.display_name()
+                provider.display_name()
             ))),
         }
     }
@@ -474,7 +473,7 @@ pub struct NativeTurnPlan {
 /// Provider strategy used by [`NativeLineDriver`].
 #[async_trait]
 pub trait NativeProvider: Send + Sync + 'static {
-    fn kind(&self) -> AgentKind;
+    fn kind(&self) -> ProviderId;
 
     fn descriptor(&self) -> ProviderDescriptor;
 
@@ -891,7 +890,7 @@ impl<P: NativeProvider> AgentDriver for NativeLineDriver<P> {
         let mut emitter = NativeEnvelopeEmitter::new(
             handle.session_id.clone(),
             handle.agent_session_id.clone(),
-            handle.provider_id.clone(),
+            handle.provider_id,
             0,
         );
         let envelope = emitter.emit(None, AgentEvent::SessionStarted, None);
@@ -968,7 +967,7 @@ impl<P: NativeProvider> AgentDriver for NativeLineDriver<P> {
         let mut emitter = NativeEnvelopeEmitter::new(
             handle.session_id.clone(),
             handle.agent_session_id.clone(),
-            handle.provider_id.clone(),
+            handle.provider_id,
             0,
         );
         let envelope = emitter.emit(None, AgentEvent::SessionResumed, None);
@@ -1007,7 +1006,7 @@ impl<P: NativeProvider> AgentDriver for NativeLineDriver<P> {
         let mut emitter = NativeEnvelopeEmitter::new(
             state.handle.session_id.clone(),
             state.handle.agent_session_id.clone(),
-            state.handle.provider_id.clone(),
+            state.handle.provider_id,
             state.sequence,
         );
         let envelope = emitter.emit(None, AgentEvent::SessionEnded, None);
@@ -1040,7 +1039,7 @@ impl<P: NativeProvider> AgentDriver for NativeLineDriver<P> {
                 session_id: state.handle.session_id.clone(),
                 agent_session_id: state.handle.agent_session_id.clone(),
                 turn_id: turn_id.clone(),
-                provider_id: state.handle.provider_id.clone(),
+                provider_id: state.handle.provider_id,
                 context: state.context.clone(),
                 cwd: state.cwd.clone(),
                 prompt: rendered.text,
@@ -1087,7 +1086,7 @@ impl<P: NativeProvider> AgentDriver for NativeLineDriver<P> {
         let emitter = NativeEnvelopeEmitter::new(
             session.session_id.clone(),
             session.agent_session_id.clone(),
-            session.provider_id.clone(),
+            session.provider_id,
             sequence_start,
         );
         let state = self.state.clone();
@@ -1547,7 +1546,7 @@ impl NativeEnvelopeEmitter {
             session_id: self.session_id.clone(),
             agent_session_id: self.agent_session_id.clone(),
             turn_id,
-            provider_id: self.provider_id.clone(),
+            provider_id: self.provider_id,
             sequence: self.sequence,
             occurred_at: Utc::now(),
             event,

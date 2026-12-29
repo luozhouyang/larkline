@@ -20,10 +20,10 @@ use larkline_contract::ports::workspace::WorktreeManager;
 use larkline_core::agent_runtime::ManagedAgentRuntime;
 use larkline_core::agent_runtime::{AgentRuntimeManager, RuntimeLimits};
 use larkline_core::execution::task::{DriverTaskExecutor, PlanExecutor};
-use larkline_kernel::config::{AgentKind, AgentsConfig, ProfileConfig};
+use larkline_kernel::config::{AgentsConfig, ProfileConfig, ProviderId};
 use larkline_kernel::domain::RunPermissions;
 use larkline_kernel::domain::ids::{
-    AgentSessionRecordId, ConversationScopeId, ProfileId, ProviderId, SessionId, WorkspaceId,
+    AgentSessionRecordId, ConversationScopeId, ProfileId, SessionId, WorkspaceId,
 };
 
 fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
@@ -60,7 +60,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
     );
     let profile = ProfileConfig {
         agents: Some(AgentsConfig {
-            enabled: Some(vec![AgentKind::Claude]),
+            enabled: Some(vec![ProviderId::new("claude")]),
             ..AgentsConfig::default()
         }),
         ..ProfileConfig::default()
@@ -70,7 +70,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
         Arc::new(
             DriverAgentRuntime::with_default_registry(
                 profile,
-                BTreeMap::from([(AgentKind::Claude, binary)]),
+                BTreeMap::from([(ProviderId::new("claude"), binary)]),
             )
             .with_profile_id("lifecycle"),
         ),
@@ -82,7 +82,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
     let spec = |prompt: &str| AgentTaskSpec {
         parent_session_id: SessionId::new("parent"),
         parent_turn_id: None,
-        provider_id: ProviderId::from_agent_kind(AgentKind::Claude),
+        provider_id: ProviderId::new("claude"),
         prompt: prompt.to_string(),
         workspace: workspace.clone(),
         worktree_isolated: false,
@@ -118,7 +118,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
     // The reused runtime has max_sessions = 1; a second live session is
     // rejected before it can reach the provider process.
     let driver = runtime
-        .driver(AgentKind::Claude, Some(&workspace))
+        .driver(ProviderId::new("claude"), Some(&workspace))
         .await
         .expect("reused managed driver");
     let sink: Arc<dyn AgentEventSink> = Arc::new(larkline_agent::RecordingEventSink::default());
@@ -176,7 +176,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
     );
     let profile = ProfileConfig {
         agents: Some(AgentsConfig {
-            enabled: Some(vec![AgentKind::Claude]),
+            enabled: Some(vec![ProviderId::new("claude")]),
             ..AgentsConfig::default()
         }),
         ..ProfileConfig::default()
@@ -186,7 +186,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
         Arc::new(
             DriverAgentRuntime::with_default_registry(
                 profile,
-                BTreeMap::from([(AgentKind::Claude, binary)]),
+                BTreeMap::from([(ProviderId::new("claude"), binary)]),
             )
             .with_profile_id("multi"),
         ),
@@ -203,7 +203,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
         .plan(&TaskPlanRequest {
             parent_session_id: SessionId::new("parent"),
             parent_turn_id: None,
-            provider_id: ProviderId::from_agent_kind(AgentKind::Claude),
+            provider_id: ProviderId::new("claude"),
             workspace: workspace.clone(),
             goal: "- first\n- second\n- third".into(),
             worktree_isolated: false,
@@ -217,7 +217,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
         .execute(&TaskPlanRequest {
             parent_session_id: SessionId::new("parent"),
             parent_turn_id: None,
-            provider_id: ProviderId::from_agent_kind(AgentKind::Claude),
+            provider_id: ProviderId::new("claude"),
             workspace,
             goal: "- first\n- second\n- third".into(),
             worktree_isolated: false,

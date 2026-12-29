@@ -116,7 +116,7 @@ use larkline_contract::ports::repositories::{
     PendingRepository, ProfileRepository, ProjectRepository, ScopeSettingsRepository,
     SessionRepository, WorkspaceRepository,
 };
-use larkline_kernel::config::{AgentKind, Preferences, ProfileConfig};
+use larkline_kernel::config::{Preferences, ProfileConfig, ProviderId};
 use larkline_kernel::domain::message::InboundMessage;
 use owner::OwnerGate;
 use pending_queue::{PendingQueue, QueueLimits};
