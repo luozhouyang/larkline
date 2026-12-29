@@ -4,7 +4,8 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use larkline_core::run::{RUN_SLOT_TIMEOUT_REPLY, RUN_SLOT_WAIT, RUN_TIMEOUT, ReactionState};
+use larkline_core::chat::{RUN_SLOT_TIMEOUT_REPLY, RUN_SLOT_WAIT, RUN_TIMEOUT};
+use larkline_core::execution::reaction::ReactionState;
 use larkline_kernel::domain::permission::RunPermissions;
 use serde_json::Value;
 

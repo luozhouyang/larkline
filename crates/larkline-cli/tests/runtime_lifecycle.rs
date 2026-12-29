@@ -9,7 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use larkline_agent::{DriverAgentRuntime, RuntimeLimits};
+use larkline_agent::DriverAgentRuntime;
 use larkline_cli::runtime::worktree::GitWorktreeManager;
 use larkline_contract::ports::agent::AgentRuntime;
 use larkline_contract::ports::agent_driver::{AgentEventSink, DriverContext, StartSessionRequest};
@@ -17,7 +17,9 @@ use larkline_contract::ports::task::{
     AgentTaskRunner, AgentTaskSpec, AgentTaskStatus, TaskPlanRequest, TaskPlanner,
 };
 use larkline_contract::ports::workspace::WorktreeManager;
-use larkline_core::task::{DriverTaskExecutor, PlanExecutor};
+use larkline_core::agent_runtime::ManagedAgentRuntime;
+use larkline_core::agent_runtime::{AgentRuntimeManager, RuntimeLimits};
+use larkline_core::execution::task::{DriverTaskExecutor, PlanExecutor};
 use larkline_kernel::config::{AgentKind, AgentsConfig, ProfileConfig};
 use larkline_kernel::domain::RunPermissions;
 use larkline_kernel::domain::ids::{
@@ -63,15 +65,18 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
         }),
         ..ProfileConfig::default()
     };
-    let runtime = Arc::new(
-        DriverAgentRuntime::with_default_registry(
-            profile,
-            BTreeMap::from([(AgentKind::Claude, binary)]),
-        )
-        .with_profile_id("lifecycle")
-        .with_runtime_limits(RuntimeLimits::new(1, 1)),
-    );
-    let manager = runtime.runtime_manager().clone();
+    let manager = AgentRuntimeManager::new();
+    let runtime = Arc::new(ManagedAgentRuntime::with_limits(
+        Arc::new(
+            DriverAgentRuntime::with_default_registry(
+                profile,
+                BTreeMap::from([(AgentKind::Claude, binary)]),
+            )
+            .with_profile_id("lifecycle"),
+        ),
+        manager.clone(),
+        RuntimeLimits::new(1, 1),
+    ));
     let worktrees: Arc<dyn WorktreeManager> = Arc::new(GitWorktreeManager::new());
     let executor = DriverTaskExecutor::new(runtime.clone(), worktrees, ProfileId::new("lifecycle"));
     let spec = |prompt: &str| AgentTaskSpec {
@@ -174,21 +179,24 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
         }),
         ..ProfileConfig::default()
     };
-    let runtime = Arc::new(
-        DriverAgentRuntime::with_default_registry(
-            profile,
-            BTreeMap::from([(AgentKind::Claude, binary)]),
-        )
-        .with_profile_id("multi"),
-    );
-    let manager = runtime.runtime_manager().clone();
+    let manager = AgentRuntimeManager::new();
+    let runtime = Arc::new(ManagedAgentRuntime::new(
+        Arc::new(
+            DriverAgentRuntime::with_default_registry(
+                profile,
+                BTreeMap::from([(AgentKind::Claude, binary)]),
+            )
+            .with_profile_id("multi"),
+        ),
+        manager.clone(),
+    ));
     let worktrees: Arc<dyn WorktreeManager> = Arc::new(GitWorktreeManager::new());
     let executor = Arc::new(DriverTaskExecutor::new(
         runtime.clone(),
         worktrees,
         ProfileId::new("multi"),
     ));
-    let planner = larkline_core::task::SequentialTaskPlanner { max_tasks: 3 };
+    let planner = larkline_core::execution::task::SequentialTaskPlanner { max_tasks: 3 };
     let plan = planner
         .plan(&TaskPlanRequest {
             parent_session_id: SessionId::new("parent"),

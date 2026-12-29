@@ -7,13 +7,13 @@
 
 use std::sync::Arc;
 
+use crate::runtime::keepalive::start_keepalive;
 use anyhow::{Context as _, bail};
 use lark_channel::event::{
     CardActionResponse, CardActionToast, CardActionToastType, ChannelEvent, EventLoop,
     EventLoopOptions, OpenApiWebSocketEventConnector,
 };
 use lark_channel::lark_openapi::{TokioTungsteniteWebSocketTransport, WebSocketEventAck};
-use larkline_core::keepalive::start_keepalive;
 use larkline_core::{AgentKind, ProfileConfig};
 use larkline_lark::Channel;
 

@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use larkline_kernel::config::AgentKind;
 use larkline_kernel::domain::{
     AgentAvailability, AgentCapabilities, AgentTransport, ConfigOption, ProfileId, RunPermissions,
-    RuntimeHealth, UsageInfo,
+    RuntimeHealth, RuntimeKey, UsageInfo,
 };
 
 use crate::ports::agent_driver::AgentDriver;
@@ -97,6 +97,22 @@ pub trait AgentRuntime: Send + Sync {
     /// Snapshot of managed provider runtimes for diagnostics.
     fn runtime_health(&self) -> Vec<RuntimeHealth> {
         Vec::new()
+    }
+
+    /// Resolve the runtime identity a driver would be registered under.
+    ///
+    /// Managed runtimes use this to deduplicate/reuse provider processes
+    /// without coupling the core runtime manager to concrete providers. Raw
+    /// runtimes must resolve the launch selection without spawning a process.
+    fn driver_runtime_key(
+        &self,
+        kind: AgentKind,
+        project: Option<&Path>,
+    ) -> Result<RuntimeKey, AgentError> {
+        let _ = (kind, project);
+        Err(AgentError::unsupported(
+            "runtime does not expose a driver runtime key",
+        ))
     }
 
     async fn availability(&self, kind: AgentKind) -> AgentAvailability;

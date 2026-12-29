@@ -1,6 +1,7 @@
 //! Application prompt assembly helpers.
 
 pub mod prompt;
+pub mod reply;
 pub mod text;
 
 pub use prompt::{

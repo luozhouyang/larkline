@@ -7,7 +7,7 @@ use larkline_contract::ports::durable::{
     CleanupReport, DurableMaintenancePort, InteractionRepository, OutboxRepository, TurnRepository,
     TurnTransition,
 };
-use larkline_core::retention::DurableCleanupPolicy;
+use larkline_core::durable::retention::DurableCleanupPolicy;
 use larkline_core::{AgentError, TurnId, TurnStatus};
 use larkline_persistence::sqlite::{SqliteStore, import_legacy_state};
 

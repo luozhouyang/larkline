@@ -12,8 +12,8 @@ use serde_json::Value;
 
 use larkline_contract::model::durable::OutboxEntry;
 use larkline_contract::ports::platform::PlatformPort;
-use larkline_core::outbox::{OutboxTransport, OutboxTransportError};
-use larkline_core::reply;
+use larkline_core::durable::outbox::{OutboxTransport, OutboxTransportError};
+use larkline_core::presentation::reply;
 use larkline_kernel::domain::card::RenderedCard;
 
 pub struct PlatformOutboxTransport {

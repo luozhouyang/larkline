@@ -932,7 +932,7 @@ async fn session_show_model_validation_and_doctor_expose_dynamic_options_and_run
 
 #[tokio::test]
 async fn maintenance_cleanup_updates_status_metrics_and_doctor() {
-    use crate::retention::DurableCleanupPolicy;
+    use crate::durable::retention::DurableCleanupPolicy;
     use chrono::{Duration as ChronoDuration, Utc};
     use larkline_contract::model::durable::OutboxEntry;
     use larkline_contract::model::durable::OutboxStatus;
@@ -999,7 +999,7 @@ async fn maintenance_cleanup_updates_status_metrics_and_doctor() {
 
 #[tokio::test]
 async fn maintenance_cleanup_batch_guard_skip_status_metrics_and_doctor() {
-    use crate::retention::CleanupSkipReason;
+    use crate::durable::retention::CleanupSkipReason;
     use chrono::{Duration as ChronoDuration, Utc};
     use larkline_contract::model::durable::{OutboxEntry, OutboxStatus};
     use larkline_contract::ports::durable::OutboxRepository;

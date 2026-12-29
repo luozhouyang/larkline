@@ -127,7 +127,48 @@ fn core_has_flat_feature_modules() {
         !core.join("src/domain").exists(),
         "shared domain primitives belong in larkline-kernel, not larkline-core"
     );
-    for required in ["src/commands/mod.rs", "src/run/mod.rs", "src/events/mod.rs"] {
+    for forbidden in [
+        "src/run",
+        "src/events",
+        "src/outbox.rs",
+        "src/recovery.rs",
+        "src/retention.rs",
+        "src/queue.rs",
+        "src/locale.rs",
+        "src/owner.rs",
+        "src/path.rs",
+        "src/reply.rs",
+        "src/cot",
+        "src/task.rs",
+        "src/workspace_policy.rs",
+        "src/keepalive",
+    ] {
+        assert!(
+            !core.join(forbidden).exists(),
+            "obsolete core module layout must not return: {forbidden}"
+        );
+    }
+    for required in [
+        "src/commands/mod.rs",
+        "src/chat/mod.rs",
+        "src/chat/locale.rs",
+        "src/chat/owner.rs",
+        "src/chat/path.rs",
+        "src/chat/pending_queue.rs",
+        "src/execution/mod.rs",
+        "src/execution/cot/mod.rs",
+        "src/execution/prompt.rs",
+        "src/execution/reaction.rs",
+        "src/execution/render.rs",
+        "src/execution/state.rs",
+        "src/execution/task.rs",
+        "src/execution/watchdog.rs",
+        "src/execution/workspace_policy.rs",
+        "src/durable/mod.rs",
+        "src/durable/events/mod.rs",
+        "src/agent_runtime/mod.rs",
+        "src/presentation/reply.rs",
+    ] {
         assert!(
             core.join(required).exists(),
             "missing core module {required}"
@@ -199,6 +240,166 @@ fn test_modules_follow_rust_layout() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn runtime_governance_lives_in_core_and_agent_runtime_is_split() {
+    let core = crate_dir("larkline-core");
+    let agent = crate_dir("larkline-agent");
+    let cli = crate_dir("larkline-cli");
+    assert!(
+        cli.join("src/runtime/keepalive/mod.rs").exists(),
+        "connection keepalive belongs to the CLI runtime host"
+    );
+    assert!(
+        core.join("src/agent_runtime/mod.rs").exists(),
+        "runtime governance must live in larkline-core/src/agent_runtime"
+    );
+    assert!(
+        core.join("src/agent_runtime/managed.rs").exists(),
+        "managed AgentRuntime wrapper must live in larkline-core/src/agent_runtime"
+    );
+    for obsolete in [
+        "src/runtime_manager/mod.rs",
+        "src/runtime_manager",
+        "src/managed_runtime.rs",
+    ] {
+        assert!(
+            !core.join(obsolete).exists(),
+            "obsolete runtime layout must not return: {obsolete}"
+        );
+    }
+    assert!(
+        !agent.join("src/runtime_manager.rs").exists()
+            && !agent.join("src/runtime_manager").exists(),
+        "larkline-agent must not own runtime lifecycle governance"
+    );
+    assert!(
+        !agent.join("src/runtime.rs").exists() && !agent.join("src/runtime").exists(),
+        "agent provider runtime must live in provider_runtime"
+    );
+    for required in [
+        "src/provider_runtime/mod.rs",
+        "src/provider_runtime/launch.rs",
+        "src/provider_runtime/history.rs",
+    ] {
+        assert!(
+            agent.join(required).exists(),
+            "missing split agent runtime file {required}"
+        );
+    }
+    assert!(
+        !normal_dependencies("larkline-agent").contains("larkline-core"),
+        "provider adapters must not depend on core at runtime"
+    );
+}
+
+#[test]
+fn core_commands_are_organized_by_theme() {
+    let commands = crate_dir("larkline-core").join("src/commands");
+    for removed in ["admin", "dev", "extensions"] {
+        assert!(
+            !commands.join(removed).exists(),
+            "generic command grouping `{removed}` must not return"
+        );
+    }
+    assert!(
+        !commands.join("parser.rs").exists(),
+        "command parsers belong to command modules, not one central parser.rs"
+    );
+    for removed in ["session.rs", "agent.rs", "workspace.rs", "new_session"] {
+        assert!(
+            !commands.join(removed).exists(),
+            "commands must be grouped by theme instead of flat root `{removed}`"
+        );
+    }
+    for removed in ["session_support.rs", "workspace/alias.rs", "new_session"] {
+        assert!(
+            !commands.join(removed).exists(),
+            "obsolete command layout must not return: {removed}"
+        );
+    }
+    assert!(
+        !crate_dir("larkline-core").join("src/new_session").exists(),
+        "the /new wizard belongs to commands/session/new"
+    );
+    assert!(
+        !crate_dir("larkline-core")
+            .join("src/workspace_alias.rs")
+            .exists(),
+        "workspace alias helpers belong to commands/workspace/mod.rs"
+    );
+    for required in [
+        "session/mod.rs",
+        "session/new/mod.rs",
+        "session/new/command.rs",
+        "session/new/state.rs",
+        "session/new/wizard.rs",
+        "session/resume.rs",
+        "session/clear.rs",
+        "session/compact.rs",
+        "session/model.rs",
+        "session/effort.rs",
+        "session/timeout.rs",
+        "session/context.rs",
+        "session/usage.rs",
+        "session/fork.rs",
+        "session/export.rs",
+        "session/plan.rs",
+        "session/undo.rs",
+        "agent/mod.rs",
+        "agent/agents.rs",
+        "agent/permissions.rs",
+        "agent/mcp.rs",
+        "agent/skills.rs",
+        "agent/memory.rs",
+        "workspace/mod.rs",
+        "workspace/cd.rs",
+        "coding/mod.rs",
+        "coding/diff.rs",
+        "coding/git.rs",
+        "coding/review.rs",
+        "coding/pr.rs",
+        "coding/ci.rs",
+        "coding/checks.rs",
+        "coding/task.rs",
+        "coding/project.rs",
+        "coding/init.rs",
+        "settings/mod.rs",
+        "settings/account.rs",
+        "settings/config.rs",
+        "settings/access.rs",
+        "settings/invite.rs",
+        "settings/remove.rs",
+        "settings/language.rs",
+        "ops/mod.rs",
+        "ops/doctor.rs",
+        "ops/ps.rs",
+        "ops/reconnect.rs",
+        "ops/exit.rs",
+    ] {
+        assert!(
+            commands.join(required).exists(),
+            "missing themed command module {required}"
+        );
+    }
+}
+
+#[test]
+fn adapter_crates_never_depend_on_core_even_for_tests() {
+    for name in [
+        "larkline-kernel",
+        "larkline-contract",
+        "larkline-i18n",
+        "larkline-agent",
+        "larkline-lark",
+        "larkline-persistence",
+    ] {
+        assert!(
+            !dependencies(name).contains("larkline-core"),
+            "{name} must not depend on larkline-core, including dev-dependencies"
+        );
     }
 }
 

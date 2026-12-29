@@ -24,7 +24,7 @@ impl Runtime {
         }
         let command = text.split_whitespace().next().unwrap_or_default();
         if command == "/meeting" {
-            let scope = larkline_core::run::scope_key(&message);
+            let scope = larkline_core::chat::scope_key(&message);
             self.core.discard_pending(&scope);
             // `/meeting join|ask|notes` can perform REST calls or run the
             // agent for up to `RUN_TIMEOUT`; detach it so the WebSocket event
@@ -35,7 +35,7 @@ impl Runtime {
                 if reply.is_empty() {
                     return;
                 }
-                let scope = larkline_core::run::scope_key(&message);
+                let scope = larkline_core::chat::scope_key(&message);
                 runtime
                     .core
                     .send_text_reply_with_target(
@@ -54,7 +54,7 @@ impl Runtime {
     async fn handle_meeting_command(self: &Arc<Self>, message: &InboundMessage) -> String {
         let profile = self.core.live_profile();
         let config = larkline_meeting::domain::config_from_profile(&profile);
-        let scope = larkline_core::run::scope_key(message);
+        let scope = larkline_core::chat::scope_key(message);
         let locale = self.core.localizer_for_scope(&scope).await;
         if !config.enabled {
             return locale.text(MEETING_DISABLED_REPLY);

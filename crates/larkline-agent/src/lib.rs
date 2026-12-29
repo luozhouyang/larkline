@@ -23,8 +23,7 @@ pub mod process;
 pub mod prompt;
 pub mod provider;
 pub mod provider_factory;
-pub mod runtime;
-pub mod runtime_manager;
+pub mod provider_runtime;
 
 /// Serializes fake-agent script creation/spawning in unit tests.
 #[cfg(test)]
@@ -69,5 +68,4 @@ pub use prompt::{
 pub use provider_factory::{
     builtin_provider_factories, default_driver_registry, provider_id, register_default_providers,
 };
-pub use runtime::DriverAgentRuntime;
-pub use runtime_manager::{AgentRuntimeManager, RuntimeLimits};
+pub use provider_runtime::DriverAgentRuntime;

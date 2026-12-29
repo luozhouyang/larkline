@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use larkline_contract::model::settings::EffectiveSessionSettings;
 use larkline_contract::ports::agent::{AgentError, HeadlessAgentOutcome, HeadlessAgentRequest};
-use larkline_core::run::RunLimiter;
+use larkline_core::chat::RunLimiter;
 use larkline_kernel::config::ProfileConfig;
 use larkline_kernel::config::{Access, AgentKind};
 use larkline_kernel::domain::UsageInfo;

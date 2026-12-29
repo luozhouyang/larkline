@@ -13,10 +13,10 @@ use larkline_kernel::domain::agent_event::AgentEventEnvelope;
 use larkline_kernel::domain::capabilities::{AgentAvailability, AgentCapabilities};
 use larkline_kernel::domain::message::InboundMessage;
 
-use crate::durable_runtime::DurableRuntime;
-use crate::outbox::{OutboxTransport, OutboxTransportError};
-use crate::owner::OwnerGate;
-use crate::run::{CoreRuntime, CoreRuntimeDeps, RunLimiter};
+use crate::chat::owner::OwnerGate;
+use crate::chat::{CoreRuntime, CoreRuntimeDeps, RunLimiter};
+use crate::durable::DurableRuntime;
+use crate::durable::outbox::{OutboxTransport, OutboxTransportError};
 use larkline_contract::model::cot::{CotCompleteReason, CotEvent, CotRef};
 use larkline_contract::model::durable::{
     OutboxEntry, OutboxStatus, RecoverableTurn, StoredEvent, TurnOrigin,

@@ -1,0 +1,962 @@
+//! Unified AgentDriver run loop.
+//!
+//! A run owns one driver session/turn, consumes `AgentEventEnvelope`s directly
+//! from the driver sink, persists/folds them through [`DurableRun`], renders
+//! [`ConversationView`] cards, and resolves unified permission/question
+//! interactions via [`PermissionManager`].
+
+use crate::chat::*;
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use async_trait::async_trait;
+use chrono::Utc;
+
+use crate::chat::{CARD_UPDATE_INTERVAL, STREAM_PAUSED_NOTE, STREAMING_ELEMENT_ID};
+use crate::durable::{BeginRun, DurableRun};
+use crate::execution::cot::{COT_DEGRADED_NOTICE, CotPlan, CotRun, CotRunParams};
+use crate::execution::prompt::*;
+use crate::execution::reaction::*;
+use crate::execution::render::*;
+use crate::execution::state::*;
+use crate::execution::watchdog::*;
+use crate::presentation::build_agent_prompt_with_attachments;
+use crate::presentation::reply;
+use larkline_contract::model::prompt::PromptContext;
+use larkline_contract::model::view_model::ConversationView;
+use larkline_contract::ports::agent_driver::{
+    AgentEventSink, AgentSessionHandle, DriverContext, SendMessageRequest,
+};
+use larkline_contract::ports::media::{NormalizedAttachment, to_prompt_attachments};
+use larkline_contract::ports::platform::PlatformStream;
+use larkline_contract::presentation::{CardRenderOptions, PermissionCardInput, QuestionCardInput};
+use larkline_kernel::config::{AgentKind, MessageReplyMode, ProfileConfig};
+use larkline_kernel::domain::PermissionDecision;
+use larkline_kernel::domain::agent_event::{
+    AgentEvent, AgentEventEnvelope, ContentBlock, ImageSource,
+};
+use larkline_kernel::domain::card::RenderedCard;
+use larkline_kernel::domain::interaction::{
+    PermissionRequest as UnifiedPermissionRequest, QuestionAnswer as KernelQuestionAnswer,
+    QuestionRequest as UnifiedQuestionRequest,
+};
+use larkline_kernel::domain::message::{ChatType, InboundMessage, MessageSenderType};
+use larkline_kernel::domain::permission::RunPermissions;
+use larkline_kernel::domain::{
+    AgentError, AgentErrorKind, AgentSessionStatus, ConversationScopeId, ProfileId,
+    QuestionResponse as KernelQuestionResponse, TurnStatus, UsageInfo, WorkspaceId,
+};
+
+mod cards;
+pub mod cot;
+mod headless;
+mod interactions;
+pub(crate) mod prompt;
+pub mod reaction;
+pub(crate) mod render;
+pub(crate) mod state;
+pub mod task;
+pub(crate) mod watchdog;
+pub mod workspace_policy;
+
+impl CoreRuntime {
+    pub(super) async fn run_batch(
+        self: Arc<Self>,
+        batch: Vec<InboundMessage>,
+        interrupt: Arc<RunInterrupt>,
+        generation: u64,
+        run_id: u64,
+        operator: String,
+        mut interaction_rx: tokio::sync::mpsc::UnboundedReceiver<InteractionDecision>,
+    ) -> anyhow::Result<()> {
+        let Some(first) = batch.first() else {
+            return Ok(());
+        };
+        let chat_id = first.chat_id.0.clone();
+        let scope = scope_key(first);
+
+        let last_message_id = batch
+            .last()
+            .map(|message| message.message_id.0.clone())
+            .unwrap_or_else(|| first.message_id.0.clone());
+        let started = Instant::now();
+
+        let mut profile = self.live_profile();
+        let effective = self
+            .resolve_effective_settings_with_profile(&profile, &scope, false)
+            .await;
+        let agent = effective.agent;
+        profile.agent_kind = agent;
+        let cwd = self.ensure_run_cwd(effective.cwd.clone()).await;
+        let cwd_str = cwd.to_string_lossy().into_owned();
+        let resume = self
+            .sessions
+            .resume_for_agent(&scope, agent, &cwd_str)
+            .await
+            .ok()
+            .flatten();
+
+        let attachments = self.resolve_attachments(&batch, &profile).await;
+        let plan_mode = self.plan_mode_enabled(&scope);
+        let mut prompt = self.build_batch_prompt(&batch, &attachments);
+        if plan_mode {
+            prompt = format!(
+                "[Plan mode is enabled: analyze the request and produce a concrete implementation plan. Do not modify files or run mutating commands.]\n\n{prompt}"
+            );
+        }
+        let reply_mode = profile.message_reply();
+        let idle_minutes = self.run_idle_timeout_minutes(&scope).await;
+        let images = accepted_image_paths(&attachments);
+
+        // Durable turn/session creation. Duplicate message idempotency keys
+        // never execute the prompt again.
+        let idempotency_key = format!("message:{last_message_id}");
+        let descriptor = self
+            .agent_registry
+            .driver(agent, Some(&cwd))
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("{} driver unavailable: {error}", agent.display_name())
+            })?;
+        let described = descriptor
+            .describe()
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let origin = larkline_contract::model::durable::TurnOrigin {
+            profile_id: ProfileId::new(&self.profile_name),
+            scope: scope.clone(),
+            chat_id: chat_id.clone(),
+            source_message_id: last_message_id.clone(),
+            reply_mode: reply_mode_label(reply_mode).to_string(),
+        };
+        let mut durable_run = match self
+            .durable
+            .begin_run_with_origin(
+                &scope,
+                agent,
+                described.transport,
+                cwd.clone(),
+                &idempotency_key,
+                self.approval_timeout,
+                Some(origin),
+            )
+            .await?
+        {
+            BeginRun::Duplicate(turn) => {
+                tracing::info!(scope = %scope, turn = %turn.id, "duplicate run idempotency key; skipping");
+                return Ok(());
+            }
+            BeginRun::Active(run) => run,
+        };
+        self.metrics.run_started();
+
+        let _workspace_lease = self
+            .workspace_leases
+            .acquire(
+                &cwd,
+                crate::execution::workspace_policy::WorkspaceAccess::Write,
+            )
+            .await;
+
+        // COT process bubble (optional).
+        let mut cot = CotRun::prepare(
+            CotPlan::for_profile(&profile),
+            self.cot_transport.clone(),
+            CotRunParams {
+                chat_id: chat_id.clone(),
+                origin_message_id: last_message_id.clone(),
+                run_id: format!("run-{}", uuid::Uuid::new_v4()),
+                scope: scope.clone(),
+                input_preview: batch
+                    .last()
+                    .map(|message| message.text.clone())
+                    .unwrap_or_default(),
+                locale: self.localizer_for_scope(&scope).await,
+            },
+        );
+        if let Some(run) = cot.as_mut()
+            && !run.start().await
+        {
+            cot = None;
+        }
+        let cot_path = cot.is_some();
+        let card_format = if cot_path {
+            None
+        } else {
+            CardFormat::for_reply_mode(reply_mode)
+        };
+        let _working_reaction = (!cot_path).then(|| {
+            WorkingReaction::start(
+                Arc::clone(&self.reaction_transport),
+                last_message_id.clone(),
+            )
+        });
+
+        let mut view = ConversationView::new(
+            durable_run.session_id().clone(),
+            durable_run.agent_session_id().clone(),
+        );
+        view.provider_id = Some(durable_run.provider_id().clone());
+        view.turn_id = Some(durable_run.turn_id().clone());
+        view.status = larkline_contract::model::view_model::ConversationStatus::Running;
+        view.model = effective.model.clone();
+        view.effort = effective.effort.clone();
+
+        let mut streaming: Option<Box<dyn PlatformStream>> = None;
+        let mut message_id: Option<String> = None;
+        let mut paused = false;
+        let pause_deadline =
+            card_format.map(|_| tokio::time::Instant::from_std(started + self.card_safe_age));
+        if let Some(format) = card_format {
+            let card = self
+                .conversation_card(
+                    &profile,
+                    &view,
+                    format,
+                    &scope,
+                    started,
+                    Some((&scope, &self.tokens.sign(&scope, "stop"))),
+                    false,
+                )
+                .await;
+            match reply::start_streaming_card(
+                &*self.transport,
+                &scope,
+                &chat_id,
+                Some(&last_message_id),
+                card.clone(),
+                STREAMING_ELEMENT_ID,
+            )
+            .await
+            {
+                Ok(handle) => {
+                    message_id = Some(handle.message_id().to_string());
+                    streaming = Some(handle);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "cannot start streaming card; using message card");
+                    if let Ok(id) = reply::send_card(
+                        &*self.transport,
+                        &scope,
+                        &chat_id,
+                        Some(&last_message_id),
+                        &card,
+                    )
+                    .await
+                    {
+                        message_id = Some(id.0);
+                    }
+                }
+            }
+        }
+
+        let context = DriverContext {
+            profile_id: ProfileId::new(self.profile_name.clone()),
+            conversation_id: ConversationScopeId::new(scope.clone()),
+            session_id: durable_run.session_id().clone(),
+            workspace_id: WorkspaceId::new(format!("workspace:{}", cwd.display())),
+            cwd: cwd.clone(),
+        };
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<AgentEventEnvelope>();
+        let sink: Arc<dyn larkline_contract::ports::agent_driver::AgentEventSink> =
+            Arc::new(ChannelEventSink { tx: event_tx });
+        let mut run_permissions = RunPermissions::from_profile(&profile);
+        if plan_mode {
+            run_permissions = RunPermissions {
+                default_access: larkline_kernel::domain::permission::AccessMode::ReadOnly,
+                max_access: larkline_kernel::domain::permission::AccessMode::ReadOnly,
+                claude_permission_mode: Some(
+                    larkline_kernel::domain::permission::ClaudePermissionMode::Plan,
+                ),
+            };
+        }
+        let session: AgentSessionHandle = if let Some(native_session_id) = resume.clone() {
+            match descriptor
+                .resume_session(
+                    larkline_contract::ports::agent_driver::ResumeSessionRequest {
+                        context: context.clone(),
+                        agent_session_id: durable_run.agent_session_id().clone(),
+                        native_session_id,
+                        cwd: cwd.clone(),
+                        model: effective.model.clone(),
+                        effort: effective.effort.clone(),
+                        permissions: run_permissions,
+                        event_sink: Arc::clone(&sink),
+                    },
+                )
+                .await
+            {
+                Ok(session) => session,
+                Err(error) if error.kind == Some(AgentErrorKind::Unsupported) => {
+                    view.push_notice(format!(
+                        "{} 不支持恢复旧会话，已开始新会话",
+                        agent.display_name()
+                    ));
+                    match descriptor
+                        .start_session(
+                            larkline_contract::ports::agent_driver::StartSessionRequest {
+                                context: context.clone(),
+                                agent_session_id: durable_run.agent_session_id().clone(),
+                                cwd: cwd.clone(),
+                                model: effective.model.clone(),
+                                effort: effective.effort.clone(),
+                                permissions: run_permissions,
+                                event_sink: Arc::clone(&sink),
+                            },
+                        )
+                        .await
+                    {
+                        Ok(session) => session,
+                        Err(error) => {
+                            self.finish_failed_run(
+                                &mut durable_run,
+                                &mut view,
+                                error.clone(),
+                                agent,
+                            )
+                            .await;
+                            let _ = self
+                                .finalize_conversation(
+                                    &scope,
+                                    &chat_id,
+                                    &mut streaming,
+                                    message_id.as_deref(),
+                                    Some(&last_message_id),
+                                    &view,
+                                    reply_mode,
+                                    started,
+                                    paused,
+                                    agent,
+                                    Some(&mut durable_run),
+                                    crate::durable::failure_turn_status(&error),
+                                    Some(&error),
+                                )
+                                .await;
+                            return Err(error.into());
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.finish_failed_run(&mut durable_run, &mut view, error.clone(), agent)
+                        .await;
+                    let _ = self
+                        .finalize_conversation(
+                            &scope,
+                            &chat_id,
+                            &mut streaming,
+                            message_id.as_deref(),
+                            Some(&last_message_id),
+                            &view,
+                            reply_mode,
+                            started,
+                            paused,
+                            agent,
+                            Some(&mut durable_run),
+                            crate::durable::failure_turn_status(&error),
+                            Some(&error),
+                        )
+                        .await;
+                    return Err(error.into());
+                }
+            }
+        } else {
+            match descriptor
+                .start_session(
+                    larkline_contract::ports::agent_driver::StartSessionRequest {
+                        context: context.clone(),
+                        agent_session_id: durable_run.agent_session_id().clone(),
+                        cwd: cwd.clone(),
+                        model: effective.model.clone(),
+                        effort: effective.effort.clone(),
+                        permissions: run_permissions,
+                        event_sink: Arc::clone(&sink),
+                    },
+                )
+                .await
+            {
+                Ok(session) => session,
+                Err(error) => {
+                    self.finish_failed_run(&mut durable_run, &mut view, error.clone(), agent)
+                        .await;
+                    let _ = self
+                        .finalize_conversation(
+                            &scope,
+                            &chat_id,
+                            &mut streaming,
+                            message_id.as_deref(),
+                            Some(&last_message_id),
+                            &view,
+                            reply_mode,
+                            started,
+                            paused,
+                            agent,
+                            Some(&mut durable_run),
+                            crate::durable::failure_turn_status(&error),
+                            Some(&error),
+                        )
+                        .await;
+                    return Err(error.into());
+                }
+            }
+        };
+
+        let content = {
+            let mut blocks = vec![ContentBlock::text(prompt)];
+            for path in &images {
+                blocks.push(ContentBlock::Image {
+                    source: ImageSource::File {
+                        path: path.clone(),
+                        media_type: None,
+                    },
+                    alt: None,
+                });
+            }
+            blocks
+        };
+        if let Err(error) = descriptor
+            .send_message(
+                &session,
+                SendMessageRequest {
+                    turn_id: durable_run.turn_id().clone(),
+                    message_id: Some(last_message_id.clone()),
+                    idempotency_key: idempotency_key.clone(),
+                    content,
+                },
+            )
+            .await
+        {
+            descriptor.end_session(&session).await.ok();
+            self.finish_failed_run(&mut durable_run, &mut view, error.clone(), agent)
+                .await;
+            let _ = self
+                .finalize_conversation(
+                    &scope,
+                    &chat_id,
+                    &mut streaming,
+                    message_id.as_deref(),
+                    Some(&last_message_id),
+                    &view,
+                    reply_mode,
+                    started,
+                    paused,
+                    agent,
+                    Some(&mut durable_run),
+                    crate::durable::failure_turn_status(&error),
+                    Some(&error),
+                )
+                .await;
+            return Err(error.into());
+        }
+
+        let now = tokio::time::Instant::now();
+        let deadline = wall_clock_deadline(idle_minutes, now);
+        let mut watchdog = IdleWatchdog::new(idle_minutes, self.idle_timeout_unit, now);
+        let mut last_update = Instant::now();
+        let mut interrupted = false;
+        let mut timed_out = false;
+        let mut final_status = TurnStatus::Running;
+        let mut final_error: Option<AgentError> = None;
+
+        loop {
+            let pause_at = if paused { None } else { pause_deadline };
+            let idle_deadline = watchdog.deadline();
+            let tick = tokio::select! {
+                biased;
+                _ = interrupt.wait() => RunTick::Interrupted,
+                _ = wait_until_optional(idle_deadline) => RunTick::IdleTimeout,
+                _ = wait_until_optional(pause_at) => RunTick::PauseElapsed,
+                _ = wait_until_optional(deadline) => RunTick::TimedOut,
+                event = event_rx.recv() => match event {
+                    Some(event) => RunTick::Event(event),
+                    None => RunTick::Closed,
+                },
+            };
+            match tick {
+                RunTick::Interrupted => {
+                    interrupted = true;
+                    view.status =
+                        larkline_contract::model::view_model::ConversationStatus::Cancelled;
+                    view.push_notice("⏹ 已被中断");
+                    let _ = descriptor
+                        .cancel_turn(
+                            &session,
+                            &larkline_contract::ports::agent_driver::TurnHandle {
+                                turn_id: durable_run.turn_id().clone(),
+                                session_id: session.session_id.clone(),
+                                agent_session_id: session.agent_session_id.clone(),
+                            },
+                        )
+                        .await;
+                    final_status = TurnStatus::Cancelled;
+                    break;
+                }
+                RunTick::IdleTimeout => {
+                    timed_out = true;
+                    let minutes = watchdog.minutes().unwrap_or_default();
+                    view.status =
+                        larkline_contract::model::view_model::ConversationStatus::Cancelled;
+                    view.push_notice(format!("⏱ {minutes} 分钟无响应，已自动终止"));
+                    let turn = larkline_contract::ports::agent_driver::TurnHandle {
+                        turn_id: durable_run.turn_id().clone(),
+                        session_id: session.session_id.clone(),
+                        agent_session_id: session.agent_session_id.clone(),
+                    };
+                    let _ = descriptor.cancel_turn(&session, &turn).await;
+                    final_status = TurnStatus::Interrupted;
+                    final_error = Some(AgentError::with_kind(
+                        AgentErrorKind::Timeout,
+                        "idle timeout",
+                    ));
+                    break;
+                }
+                RunTick::TimedOut => {
+                    timed_out = true;
+                    view.status =
+                        larkline_contract::model::view_model::ConversationStatus::Cancelled;
+                    view.push_notice("运行超时（30 分钟），已终止。");
+                    let turn = larkline_contract::ports::agent_driver::TurnHandle {
+                        turn_id: durable_run.turn_id().clone(),
+                        session_id: session.session_id.clone(),
+                        agent_session_id: session.agent_session_id.clone(),
+                    };
+                    let _ = descriptor.cancel_turn(&session, &turn).await;
+                    final_status = TurnStatus::Interrupted;
+                    final_error = Some(AgentError::with_kind(
+                        AgentErrorKind::Timeout,
+                        "run wall-clock timeout",
+                    ));
+                    break;
+                }
+                RunTick::PauseElapsed => {
+                    if let Some(format) = card_format {
+                        if !view.is_empty() {
+                            let stop_token = self.tokens.sign(&scope, "stop");
+                            let stop = (!view.status.is_terminal())
+                                .then_some((scope.as_str(), stop_token.as_str()));
+                            let card = self
+                                .conversation_card(
+                                    &profile, &view, format, &scope, started, stop, false,
+                                )
+                                .await;
+                            let _ = reply::send_card(
+                                &*self.transport,
+                                &scope,
+                                &chat_id,
+                                Some(&last_message_id),
+                                &card,
+                            )
+                            .await;
+                        }
+                        paused = true;
+                    }
+                }
+                RunTick::Closed => {
+                    if final_status == TurnStatus::Running {
+                        final_status = TurnStatus::Unknown;
+                        final_error = Some(AgentError::new(
+                            "agent event stream closed before terminal state",
+                        ));
+                    }
+                    break;
+                }
+                RunTick::Event(envelope) => {
+                    if envelope.agent_session_id != session.agent_session_id {
+                        continue;
+                    }
+                    let deferred_terminal = matches!(
+                        &envelope.event,
+                        AgentEvent::TurnCompleted
+                            | AgentEvent::TurnFailed { .. }
+                            | AgentEvent::TurnCancelled
+                    );
+                    let record_result = if deferred_terminal {
+                        let _ = view.apply(&envelope);
+                        let snapshot = self
+                            .build_final_reply_payload(
+                                &profile,
+                                &scope,
+                                &chat_id,
+                                &last_message_id,
+                                message_id.as_deref(),
+                                &view,
+                                reply_mode,
+                                started,
+                                paused,
+                            )
+                            .await;
+                        if let Err(error) = durable_run.save_final_reply(&snapshot).await {
+                            tracing::warn!(%error, "cannot persist final reply snapshot");
+                        }
+                        durable_run.record_deferred_terminal(envelope.clone()).await
+                    } else {
+                        let result = durable_run.record(envelope.clone()).await;
+                        let _ = view.apply(&envelope);
+                        result
+                    };
+                    if let Err(error) = record_result {
+                        self.metrics.durable_event_failure();
+                        tracing::warn!(%error, "durable event record failed");
+                    }
+                    watchdog.observe(&envelope.event, tokio::time::Instant::now());
+                    if let Some(run) = cot.as_mut() {
+                        run.observe(&envelope.event).await;
+                    }
+                    match &envelope.event {
+                        AgentEvent::PermissionRequested { request } => {
+                            if let Err(error) = self
+                                .handle_unified_permission(
+                                    &scope,
+                                    &chat_id,
+                                    &last_message_id,
+                                    &operator,
+                                    run_id,
+                                    &profile,
+                                    &cwd_str,
+                                    &session,
+                                    descriptor.as_ref(),
+                                    request.clone(),
+                                    started,
+                                    &mut interaction_rx,
+                                    &interrupt,
+                                    &mut watchdog,
+                                    &mut view,
+                                    &mut streaming,
+                                    message_id.as_deref(),
+                                    &mut durable_run,
+                                )
+                                .await
+                            {
+                                tracing::warn!(%error, "permission interaction failed");
+                            }
+                        }
+                        AgentEvent::QuestionRequested { request } => {
+                            if let Err(error) = self
+                                .handle_unified_question(
+                                    &scope,
+                                    &chat_id,
+                                    &last_message_id,
+                                    &operator,
+                                    run_id,
+                                    &profile,
+                                    &session,
+                                    descriptor.as_ref(),
+                                    request.clone(),
+                                    &mut interaction_rx,
+                                    &interrupt,
+                                    &mut watchdog,
+                                    &mut view,
+                                    &mut durable_run,
+                                )
+                                .await
+                            {
+                                tracing::warn!(%error, "question interaction failed");
+                            }
+                        }
+                        AgentEvent::TurnCompleted => {
+                            final_status = TurnStatus::Completed;
+                            break;
+                        }
+                        AgentEvent::TurnFailed { error } => {
+                            final_status = crate::durable::failure_turn_status(error);
+                            final_error = Some(error.clone());
+                            break;
+                        }
+                        AgentEvent::TurnCancelled => {
+                            final_status = TurnStatus::Cancelled;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    if let Some(format) = card_format
+                        && !paused
+                        && last_update.elapsed() >= CARD_UPDATE_INTERVAL
+                        && !view.status.is_terminal()
+                    {
+                        self.refresh_conversation_card(
+                            &scope,
+                            &mut streaming,
+                            message_id.as_deref(),
+                            &profile,
+                            &view,
+                            format,
+                            started,
+                            Some((&scope, &self.tokens.sign(&scope, "stop"))),
+                        )
+                        .await;
+                        last_update = Instant::now();
+                    }
+                }
+            }
+        }
+
+        // Resolve any pending interactions and persist terminal state.
+        let _ = self
+            .permissions
+            .cancel_for_turn(
+                durable_run.turn_id(),
+                "turn ended before interaction resolution",
+            )
+            .await;
+        if final_status == TurnStatus::Running {
+            if interrupted || timed_out {
+                final_status = if timed_out {
+                    TurnStatus::Interrupted
+                } else {
+                    TurnStatus::Cancelled
+                };
+            } else {
+                final_status = TurnStatus::Failed;
+                final_error = Some(AgentError::new("agent run ended without a terminal event"));
+            }
+        }
+        if final_status == TurnStatus::Failed && final_error.is_none() {
+            final_error = Some(AgentError::new("agent run failed"));
+        }
+        let native_session = descriptor.session_native_id(&session);
+        let session_status = match final_status {
+            TurnStatus::Completed => AgentSessionStatus::Idle,
+            TurnStatus::Cancelled | TurnStatus::Interrupted => AgentSessionStatus::Closed,
+            _ => AgentSessionStatus::Failed,
+        };
+        durable_run
+            .record_native_session(native_session.as_deref(), session_status)
+            .await;
+        // Terminal turn persistence and the final reply outbox commit
+        // together in finalize_conversation below.
+        self.metrics.run_finished(final_status);
+        descriptor.end_session(&session).await.ok();
+
+        if let Some(native) = native_session.as_deref() {
+            self.save_scope_session_if_current(&scope, agent, native, &cwd_str, generation)
+                .await;
+        }
+
+        if let Some(run) = cot.take() {
+            let termination = match final_status {
+                TurnStatus::Completed => crate::execution::cot::CotTermination::Completed,
+                TurnStatus::Interrupted => crate::execution::cot::CotTermination::TimedOut,
+                TurnStatus::Cancelled => crate::execution::cot::CotTermination::Interrupted,
+                _ => crate::execution::cot::CotTermination::Failed,
+            };
+            if let Some(reason) = run
+                .finish(
+                    termination,
+                    final_error.as_ref().map(|error| error.message.as_str()),
+                )
+                .await
+            {
+                tracing::warn!(reason = %reason, "COT publishing degraded");
+                let _ = reply::send_markdown(
+                    &*self.transport,
+                    &scope,
+                    &chat_id,
+                    Some(&last_message_id),
+                    self.localizer_for_scope(&scope)
+                        .await
+                        .text(COT_DEGRADED_NOTICE),
+                )
+                .await;
+            }
+        }
+
+        let mut final_view = view.clone();
+        if cot_path {
+            final_view = answer_only_view(&final_view);
+        }
+        self.finalize_conversation(
+            &scope,
+            &chat_id,
+            &mut streaming,
+            message_id.as_deref(),
+            Some(&last_message_id),
+            &final_view,
+            reply_mode,
+            started,
+            paused,
+            agent,
+            Some(&mut durable_run),
+            final_status,
+            final_error.as_ref(),
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn finish_failed_run(
+        &self,
+        run: &mut DurableRun,
+        view: &mut ConversationView,
+        error: AgentError,
+        agent: AgentKind,
+    ) {
+        let status = crate::durable::failure_turn_status(&error);
+        let _ = run
+            .record_deferred_terminal_event(
+                AgentEvent::TurnFailed {
+                    error: error.clone(),
+                },
+                None,
+            )
+            .await;
+        view.status = larkline_contract::model::view_model::ConversationStatus::Failed;
+        view.error = Some(error.clone());
+        view.push_notice(format!(
+            "{} 启动失败：{}",
+            agent.display_name(),
+            error.message
+        ));
+        self.metrics.run_finished(status);
+        let _ = self
+            .permissions
+            .cancel_for_turn(run.turn_id(), "run failed before interaction resolution")
+            .await;
+        // The caller finalizes the turn and final reply outbox atomically.
+    }
+}
+
+impl CoreRuntime {
+    pub async fn dispatch_outbox_due(
+        &self,
+    ) -> Result<
+        crate::durable::outbox::DispatchReport,
+        larkline_contract::ports::repositories::RepositoryError,
+    > {
+        self.outbox_dispatcher.dispatch_due().await
+    }
+
+    pub(super) async fn resolve_attachments(
+        &self,
+        batch: &[InboundMessage],
+        profile: &ProfileConfig,
+    ) -> Vec<NormalizedAttachment> {
+        let mut resources = Vec::new();
+        for message in batch {
+            for resource in &message.resources {
+                let mut resource = resource.clone();
+                if resource.message_id.is_empty() {
+                    resource.message_id = message.message_id.0.clone();
+                }
+                resources.push(resource);
+            }
+        }
+        if resources.is_empty() {
+            return Vec::new();
+        }
+        let attachments = self.media.resolve(&resources, profile).await;
+        for attachment in &attachments {
+            tracing::info!(
+                decision = attachment.decision.as_str(),
+                kind = attachment.kind.as_str(),
+                hash = %attachment.hash,
+                size = attachment.size,
+                source_message_id = %attachment.source_message_id,
+                reason = attachment.rejection_reason.as_deref().unwrap_or(""),
+                "attachment decision"
+            );
+        }
+        attachments
+    }
+
+    pub(super) fn build_batch_prompt(
+        &self,
+        batch: &[InboundMessage],
+        attachments: &[NormalizedAttachment],
+    ) -> String {
+        let context = self.prompt_context(batch);
+        build_agent_prompt_with_attachments(
+            &context,
+            &batch_user_input(batch, !attachments.is_empty()),
+            &to_prompt_attachments(attachments),
+        )
+    }
+
+    pub(super) fn prompt_context(&self, batch: &[InboundMessage]) -> PromptContext {
+        let first = &batch[0];
+        let chat_type = match first.chat_type {
+            ChatType::P2p => "p2p",
+            ChatType::Group | ChatType::Topic => "group",
+            ChatType::Unknown => "unknown",
+        };
+        let sender_type = match first.sender.sender_type {
+            MessageSenderType::User => "user",
+            MessageSenderType::Bot => "bot",
+            MessageSenderType::Unknown => "unknown",
+        };
+        let mentions = merge_mentions(batch);
+        PromptContext {
+            chat_id: first.chat_id.0.clone(),
+            chat_type: chat_type.to_string(),
+            sender_id: first.sender_id.0.clone(),
+            sender_name: None,
+            sender_type: Some(sender_type.to_string()),
+            bot_open_id: self.bot_open_id.clone(),
+            mentions: (!mentions.is_empty()).then_some(mentions),
+            thread_id: first.thread_id.clone(),
+            message_ids: Some(
+                batch
+                    .iter()
+                    .map(|message| message.message_id.0.clone())
+                    .collect(),
+            ),
+            source: "im".to_string(),
+        }
+    }
+}
+
+struct ChannelEventSink {
+    tx: tokio::sync::mpsc::UnboundedSender<AgentEventEnvelope>,
+}
+
+#[async_trait]
+impl larkline_contract::ports::agent_driver::AgentEventSink for ChannelEventSink {
+    async fn publish(&self, event: AgentEventEnvelope) -> Result<(), AgentError> {
+        self.tx
+            .send(event)
+            .map_err(|_| AgentError::new("run driver event channel closed"))
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+enum RunTick {
+    Event(AgentEventEnvelope),
+    Closed,
+    Interrupted,
+    PauseElapsed,
+    IdleTimeout,
+    TimedOut,
+}
+
+async fn wait_until_optional(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn answer_only_view(view: &ConversationView) -> ConversationView {
+    let mut answer_only = view.clone();
+    answer_only.messages = view
+        .messages
+        .iter()
+        .filter(|message| message.role == larkline_kernel::domain::MessageRole::Assistant)
+        .map(|message| {
+            let mut message = message.clone();
+            message.parts.retain(|part| {
+                matches!(
+                    part,
+                    larkline_contract::model::view_model::MessagePart::Text { .. }
+                )
+            });
+            message
+        })
+        .filter(|message| !message.parts.is_empty())
+        .collect();
+    answer_only.tools.clear();
+    answer_only.plan = None;
+    answer_only.diff = None;
+    answer_only
+}
+
+#[cfg(test)]
+mod tests;

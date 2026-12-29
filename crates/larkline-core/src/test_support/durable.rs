@@ -300,7 +300,7 @@ impl EventRepository for TestDurableStore {
         data.events.retain(|event| {
             event.persisted_at >= cutoff
                 || (retain_critical
-                    && crate::events::ingestor::is_critical_event(&event.envelope.event))
+                    && crate::durable::events::ingestor::is_critical_event(&event.envelope.event))
         });
         Ok(before - data.events.len())
     }

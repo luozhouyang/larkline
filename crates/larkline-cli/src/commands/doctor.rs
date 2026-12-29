@@ -477,7 +477,7 @@ fn check_runtime_store(ctx: &AppContext) -> Check {
     };
     let retention = ctx
         .profile()
-        .map(larkline_core::retention::EventRetentionPolicy::from_profile)
+        .map(larkline_core::durable::retention::EventRetentionPolicy::from_profile)
         .unwrap_or_default();
     let retention_label = if retention.is_enabled() {
         format!("{}d", retention.days)
@@ -486,7 +486,7 @@ fn check_runtime_store(ctx: &AppContext) -> Check {
     };
     let cleanup_policy = ctx
         .profile()
-        .map(larkline_core::retention::DurableCleanupPolicy::from_profile)
+        .map(larkline_core::durable::retention::DurableCleanupPolicy::from_profile)
         .unwrap_or_default();
     let (session_cutoff, outbox_cutoff, inbound_cutoff, operations_cutoff) =
         cleanup_policy.cutoffs(chrono::Utc::now());

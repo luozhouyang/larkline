@@ -12,6 +12,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::runtime::keepalive::{ConnectionStatus, KeepaliveHost};
 use lark_channel::event::{
     EventConnection, EventConnectionItem, EventLoop, EventStreamConnector, ReceivedEvent,
 };
@@ -19,7 +20,6 @@ use lark_channel::lark_openapi::{
     WebSocketClientConfig, WebSocketEvent, WebSocketEventAck, WebSocketEventFrame,
 };
 use larkline_contract::ports::connection::ConnectionControl;
-use larkline_core::keepalive::{ConnectionStatus, KeepaliveHost};
 use tokio::sync::Notify;
 
 #[derive(Debug, Default)]

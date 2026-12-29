@@ -5,29 +5,16 @@
 //! domain types live in `larkline-kernel`; adapter ports and boundary models
 //! live in `larkline-contract`.
 
+pub mod agent_runtime;
+pub mod chat;
 pub mod commands;
-pub mod cot;
-pub mod durable_runtime;
-pub mod events;
-pub mod keepalive;
-pub mod locale;
+pub mod durable;
+pub mod execution;
 pub mod metrics;
-pub mod new_session;
-pub mod outbox;
-pub mod owner;
-pub mod path;
 pub mod permissions;
 pub mod policy;
 pub mod presentation;
-pub mod queue;
-pub mod recovery;
-pub mod reply;
-pub mod retention;
-pub mod run;
 pub mod settings;
-pub mod task;
-pub mod workspace_alias;
-pub mod workspace_policy;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

@@ -90,7 +90,7 @@ async fn new_session_wizard_next_form_callback_advances_to_step2() {
     fake_executable(&root.path().join("nonexistent-agent"));
     let bridge = test_bridge(root.path(), plain_profile());
     let mentioned = with_mentions(group("@Larkline /new"), &[("ou_bot", "Larkline", true)]);
-    let context = crate::new_session::new_session_context_from_message(&mentioned);
+    let context = crate::commands::session::new::new_session_context_from_message(&mentioned);
     let opened = bridge
         .core
         .open_new_session_wizard(context)
@@ -151,7 +151,10 @@ async fn new_session_wizard_next_form_callback_advances_to_step2() {
         .new_session_broker()
         .get(&opened.request_id)
         .expect("wizard remains tracked");
-    assert_eq!(wizard.step, crate::new_session::WizardStep::Step2);
+    assert_eq!(
+        wizard.step,
+        crate::commands::session::new::WizardStep::Step2
+    );
     let _followup = bridge
         .core
         .followup_card_for_form_submit(&action)
@@ -207,14 +210,14 @@ async fn new_session_wizard_agent_callback_switches_agent_and_returns_updated_ca
     });
     let bridge = test_bridge(root.path(), profile);
     let mentioned = with_mentions(group("@Larkline /new"), &[("ou_bot", "Larkline", true)]);
-    let scope = crate::run::scope_key(&mentioned);
-    let context = crate::new_session::new_session_context_from_message(&mentioned);
+    let scope = crate::chat::scope_key(&mentioned);
+    let context = crate::commands::session::new::new_session_context_from_message(&mentioned);
     let opened = bridge
         .core
         .open_new_session_wizard(context)
         .await
         .expect("wizard opens");
-    let action_name = crate::new_session::WizardAction::SelectAgent {
+    let action_name = crate::commands::session::new::WizardAction::SelectAgent {
         request_id: opened.request_id.clone(),
         value: "codex".to_string(),
     }

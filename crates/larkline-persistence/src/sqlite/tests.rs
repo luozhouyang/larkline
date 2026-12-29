@@ -2,17 +2,13 @@
 //! outbox scheduling, interaction expiry, reopen persistence, recovery and
 //! legacy import.
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
 
-use async_trait::async_trait;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use serde_json::json;
 
 use larkline_contract::model::durable::{OUTBOX_SENDING_TIMEOUT_SECS, OutboxEntry, OutboxStatus};
-use larkline_core::recovery::{ProviderTurnInspector, ProviderTurnState, RecoveryManager};
 use larkline_kernel::domain::agent_event::{AgentEvent, AgentEventEnvelope};
 use larkline_kernel::domain::ids::{
     AgentSessionRecordId, ConversationScopeId, EventId, InteractionId, ProfileId, ProviderId,
@@ -159,65 +155,4 @@ mod legacy_import;
 mod payload_bridge;
 mod reconciliation;
 mod records;
-mod recovery;
-mod snapshots;
 mod tasks;
-
-struct MapInspector {
-    states: HashMap<TurnId, ProviderTurnState>,
-}
-
-#[async_trait]
-impl ProviderTurnInspector for MapInspector {
-    async fn inspect(
-        &self,
-        turn: &larkline_contract::model::durable::RecoverableTurn,
-    ) -> ProviderTurnState {
-        self.states
-            .get(&turn.turn.id)
-            .copied()
-            .unwrap_or(ProviderTurnState::Unknown)
-    }
-}
-
-struct FixedClock(i64);
-
-impl larkline_contract::ports::time::Clock for FixedClock {
-    fn now_ms(&self) -> i64 {
-        self.0
-    }
-}
-
-struct ReconstructFinalReply;
-
-#[async_trait]
-impl larkline_core::recovery::RecoveryFinalReplyReconstructor for ReconstructFinalReply {
-    async fn reconstruct(
-        &self,
-        turn: &larkline_contract::model::RecoverableTurn,
-        _events: &[larkline_contract::model::StoredEvent],
-        terminal: &larkline_core::recovery::PersistedTerminalEvent,
-    ) -> Option<larkline_contract::model::OutboxEntry> {
-        if !matches!(
-            terminal,
-            larkline_core::recovery::PersistedTerminalEvent::Completed
-        ) {
-            return None;
-        }
-        Some(larkline_contract::model::OutboxEntry {
-            id: format!("outbox-final-{}", turn.turn.id.as_str()),
-            profile_id: ProfileId::new("test"),
-            conversation_id: None,
-            aggregate_id: format!("{}:final", turn.turn.id.as_str()),
-            aggregate_version: 1,
-            destination: "chat-reconstruct".to_string(),
-            payload: json!({"kind": "text", "text": "reconstructed reply"}),
-            status: OutboxStatus::Pending,
-            attempts: 0,
-            next_attempt_at: None,
-            last_error: None,
-            created_at: Utc::now(),
-            sent_at: None,
-        })
-    }
-}

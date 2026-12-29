@@ -3,7 +3,7 @@
 //! This module is a port of the handlers in `src/commands/index.ts` that need
 //! the command dispatcher (admin gating / session resets), plus the commands
 //! that were missing from the original port. `/pwd`, `/status`, `/config`,
-//! `/stop` and `/help` stay in [`crate::run`]; `/meeting` is
+//! `/stop` and `/help` stay in [`crate::chat`]; `/meeting` is
 //! claimed by the CLI composition root and routed to the meeting context.
 //!
 //! | command | TypeScript handler | Rust behaviour |
@@ -26,7 +26,7 @@
 //! | `/ws`, `/work` | `handleWs` | named workspace aliases through [`crate::WorkspaceStore`] |
 //!
 //! Everything user-visible is a text reply, routed by `run.rs` through the
-//! topic-aware [`crate::reply`] helpers. Commands never call the network:
+//! topic-aware [`crate::presentation::reply`] helpers. Commands never call the network:
 //! `all group` needs the chat-list API the port does not have, `/doctor`'s
 //! agent echo probe is not ported, and process control (`/exit`) belongs to
 //! the CLI. Those cases return explicit guidance instead of pretending to
@@ -39,16 +39,25 @@
 //! as admin commands. The handlers that stayed in `run.rs` keep their own
 //! gates; this module gates its admin-only commands (including `/cd`) with the
 //! same
-//! [`crate::owner::can_run_admin_command`] check used by `/meeting` and
+//! [`crate::chat::owner::can_run_admin_command`] check used by `/meeting` and
 //! `/config set` (configured admins, the legacy allowed-users fallback while
 //! the admin list is empty, and the runtime app owner). `/timeout` is open to
 //! everyone for the current scope and admin-only when it targets an explicit
 //! `comment:<hash>` scope, exactly like the TS handler.
 
-pub(crate) mod dev;
-mod extensions;
+pub(crate) mod admin_gate;
+pub mod agent;
+pub mod coding;
+pub mod common;
 pub(crate) mod help;
-pub mod parser;
+pub mod ops;
+pub mod router;
+pub mod session;
+pub mod settings;
+pub mod workspace;
+
+pub use common::*;
+pub(crate) use common::{COMMAND_TIMEOUT, DIFF_LIMIT, OUTPUT_LIMIT, truncate_output};
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -59,8 +68,7 @@ use larkline_contract::model::ScopeSettings;
 use larkline_contract::model::project::validate_project_name;
 use larkline_kernel::domain::message::{ChatType, InboundMessage, MessageSenderType};
 
-use crate::new_session::{NewSessionRequest, parse_new_session_args};
-use crate::run::{
+use crate::chat::{
     CoreRuntime, message_sender_id, profile_default_workspace, scope_key, validate_cd_target,
 };
 use larkline_kernel::domain::capabilities::{
@@ -120,9 +128,8 @@ const RECONNECT_UNAVAILABLE: &str = "⚠️ 当前宿主没有提供进程内连
 请在工作机上执行 `larkline restart`（托管服务），或停止前台进程后重新运行 `larkline run`。";
 
 /// Guard against a copied separator in a user-supplied alias.
-use crate::workspace_alias::{
-    WORKSPACE_NAME_SEPARATOR, scoped_alias_keys, scoped_alias_name, scoped_workspace_key,
-};
+#[cfg(test)]
+pub(crate) use workspace::{WORKSPACE_NAME_SEPARATOR, scoped_workspace_key};
 
 /// A user-visible reply plus the bridge state mutation it caused.
 ///
@@ -277,32 +284,49 @@ pub async fn handle(
         return Some(CommandOutcome::reply(ADMIN_DENIED_REPLY));
     }
 
-    if let Some(outcome) = dev::handle(bridge, message, canonical, args).await {
-        return Some(outcome);
-    }
-
-    if let Some(outcome) = extensions::handle(bridge, message, canonical, args).await {
-        return Some(outcome);
-    }
-
     let outcome = match canonical {
-        "/account" => handle_account(bridge, args).await,
-        "/agent" => handle_agent(bridge, message, args).await,
-        "/cd" => handle_cd(bridge, message, args).await,
+        "/account" => settings::account::handle_account(bridge, args).await,
+        "/agent" => agent::handle_agent(bridge, message, args).await,
+        "/cd" => workspace::cd::handle_cd(bridge, message, args).await,
         "/doc" => CommandOutcome::reply(DOC_REPLY),
-        "/doctor" => handle_doctor(bridge, message, args).await,
-        "/exit" => handle_exit(args),
-        "/invite" => handle_invite(bridge, message, args).await,
-        "/clear" | "/reset" => handle_clear(bridge, message).await,
-        "/new" => handle_new_session_command(bridge, message, args).await,
-        "/ps" => handle_ps(bridge),
-        "/reconnect" => handle_reconnect(bridge, args),
-        "/remove" => handle_remove(bridge, message, args).await,
-        "/resume" => handle_resume(bridge, message, args).await,
-        "/session" => handle_session(bridge, message, args).await,
-        "/timeout" => handle_timeout(bridge, message, args).await,
-        "/lang" => language::handle(bridge, message, args).await,
-        "/ws" => handle_ws(bridge, message, invoked, args).await,
+        "/doctor" => ops::doctor::handle_doctor(bridge, message, args).await,
+        "/exit" => ops::exit::handle_exit(args),
+        "/invite" => settings::invite::handle_invite(bridge, message, args).await,
+        "/clear" | "/reset" => session::clear::handle_clear(bridge, message).await,
+        "/new" => session::new::handle_new_session_command(bridge, message, args).await,
+        "/ps" => ops::ps::handle_ps(bridge),
+        "/reconnect" => ops::reconnect::handle_reconnect(bridge, args),
+        "/remove" => settings::remove::handle_remove(bridge, message, args).await,
+        "/resume" => session::resume::handle_resume(bridge, message, args).await,
+        "/session" => session::handle_session(bridge, message, args).await,
+        "/timeout" => session::timeout::handle_timeout(bridge, message, args).await,
+        "/lang" => settings::language::handle(bridge, message, args).await,
+        "/ws" => workspace::handle_ws(bridge, message, invoked, args).await,
+        "/task" => coding::task::handle_task(bridge, message, args).await,
+        "/review" => coding::review::handle_review(bridge, message, args).await,
+        "/diff" => coding::diff::handle_diff(bridge, message).await,
+        "/project" => coding::project::handle_project(bridge, message).await,
+        "/test" | "/build" | "/lint" => {
+            coding::checks::handle_tool_command(bridge, message, canonical.trim_start_matches('/'))
+                .await
+        }
+        "/pr" => coding::pr::handle_pr(bridge, message, args).await,
+        "/ci" => coding::ci::handle_ci(bridge, message).await,
+        "/model" | "/models" => session::model::handle_model(bridge, message, args).await,
+        "/effort" => session::effort::handle_effort(bridge, message, args).await,
+        "/context" => session::context::handle_context(bridge, message).await,
+        "/usage" => session::usage::handle_usage(bridge, message).await,
+        "/compact" => session::compact::handle_compact(bridge, message, args).await,
+        "/permissions" => agent::permissions::handle_permissions(bridge, message).await,
+        "/mcp" => agent::mcp::handle_mcp(bridge, message).await,
+        "/skills" => agent::skills::handle_skills(bridge, message).await,
+        "/memory" => agent::memory::handle_memory(bridge, message).await,
+        "/agents" => agent::agents::handle_agents(bridge, message, args).await,
+        "/init" => coding::init::handle_init(bridge, message, args).await,
+        "/export" => session::export::handle_export(bridge, message, args).await,
+        "/plan" => session::plan::handle_plan(bridge, message, args).await,
+        "/fork" => session::fork::handle_fork(bridge, message).await,
+        "/undo" => session::undo::handle_undo(bridge, message).await,
         _ => return None,
     };
     Some(outcome)
@@ -361,11 +385,6 @@ pub(crate) fn command_card_title(command: &str) -> &'static str {
         _ => "✨ 命令结果",
     }
 }
-
-/// `/session` usage text.
-/// Migration hint for the legacy `/new chat` compatibility alias.
-const NEW_CHAT_ALIAS_NOTE: &str =
-    "提示：`/new chat` 已迁移为 `/new`（保留兼容别名），后续请直接使用 `/new`。";
 
 // ---------------------------------------------------------------------------
 // Scope settings helpers shared by /cd, /ws, /session and /clear
@@ -570,28 +589,30 @@ async fn context_status(bridge: &CoreRuntime, scope: &str, agent: AgentKind, cwd
 // /cd and /clear
 // ---------------------------------------------------------------------------
 
-mod admin;
-mod agent;
-pub(crate) mod language;
-mod session;
-
-pub(crate) use admin::resume::handle_resume_card_action;
-use admin::{access::*, diagnostics::*, resume::*, workspace::*};
-use agent::*;
-pub use parser::{
-    AGENT_USAGE, AccessKind, AccountCommand, AgentCommand, CommandTarget, InviteCommand,
-    RemoveCommand, ResumeCommand, TimeoutRequest, WsCommand, access_remove_reply,
-    access_targets_reply, agent_kind_label, agent_transport, agent_transport_is_configured, dedupe,
-    global_idle_timeout_minutes, kind_from_tokens, kind_name, lower_tokens, normalize_session_id,
-    normalize_target_id, parse_account, parse_agent, parse_exit_target, parse_invite,
-    parse_provider_id, parse_remove, parse_resume, parse_timeout, parse_ws, secret_status,
-    tenant_label,
+pub use agent::{
+    AGENT_USAGE, AgentCommand, agent_kind_label, agent_transport, agent_transport_is_configured,
+    parse_agent, parse_provider_id, parse_session_agent,
 };
-pub use parser::{
-    SESSION_USAGE, SessionCommand, canonical_command, is_admin_command, is_owned_command,
-    new_chat_alias_args, parse_session, parse_session_agent, preserves_pending,
+pub(crate) use coding::checks::detect_tool_command;
+pub use ops::exit::parse_exit_target;
+pub use ops::reconnect::parse_reconnect;
+pub use router::{canonical_command, is_admin_command, is_owned_command, preserves_pending};
+pub use session::new::new_chat_alias_args;
+#[cfg(test)]
+pub(crate) use session::resume::build_resume_page_filtered;
+pub(crate) use session::resume::handle_resume_card_action;
+pub use session::resume::{ResumeCommand, normalize_session_id, parse_resume};
+pub use session::timeout::{TimeoutRequest, global_idle_timeout_minutes, parse_timeout};
+pub use session::{SESSION_USAGE, SessionCommand, parse_session};
+pub use settings::access::{
+    AccessKind, CommandTarget, InviteCommand, RemoveCommand, access_remove_reply,
+    access_targets_reply, dedupe, kind_from_tokens, kind_name, lower_tokens, normalize_target_id,
+    parse_invite, parse_remove,
 };
-use session::*;
+pub use settings::account::mask_app_id;
+pub use settings::account::{AccountCommand, parse_account};
+pub use settings::config::{CONFIG_USAGE, PreferenceEdit, parse_config_set};
+pub use workspace::{WsCommand, parse_ws};
 
 #[cfg(test)]
 mod tests;

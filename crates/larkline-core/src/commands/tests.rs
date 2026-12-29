@@ -124,6 +124,10 @@ async fn assert_admin_denied(root: &Path, text: &str) {
 }
 
 mod admin_route;
+mod agent;
+mod ops;
+mod parser;
+mod plan;
 mod session_basic;
 mod state_maintenance;
 mod tasks_catalog;

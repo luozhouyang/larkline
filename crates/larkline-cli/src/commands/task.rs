@@ -8,7 +8,9 @@ use anyhow::Context as _;
 use larkline_agent::DriverAgentRuntime;
 use larkline_contract::ports::task::{AgentTaskStatus, TaskPlanRequest};
 use larkline_contract::ports::workspace::WorktreeManager;
-use larkline_core::task::{DriverTaskExecutor, PlanExecutor, SequentialTaskPlanner};
+use larkline_core::agent_runtime::AgentRuntimeManager;
+use larkline_core::agent_runtime::ManagedAgentRuntime;
+use larkline_core::execution::task::{DriverTaskExecutor, PlanExecutor, SequentialTaskPlanner};
 use larkline_kernel::domain::ids::{ProfileId, ProviderId, SessionId};
 
 use crate::cli::{Cli, TaskArgs};
@@ -32,9 +34,12 @@ pub async fn execute(cli: &Cli, args: &TaskArgs) -> anyhow::Result<()> {
     let workspace = std::fs::canonicalize(&workspace)
         .with_context(|| format!("canonicalize workspace {}", workspace.display()))?;
 
-    let runtime = Arc::new(DriverAgentRuntime::with_default_registry(
-        profile,
-        BTreeMap::new(),
+    let runtime = Arc::new(ManagedAgentRuntime::new(
+        Arc::new(DriverAgentRuntime::with_default_registry(
+            profile,
+            BTreeMap::new(),
+        )),
+        AgentRuntimeManager::new(),
     ));
     let worktrees: Arc<dyn WorktreeManager> = Arc::new(GitWorktreeManager::new());
     let runner = Arc::new(DriverTaskExecutor::new(

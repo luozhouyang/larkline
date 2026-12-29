@@ -7,9 +7,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::Context as _;
 use async_trait::async_trait;
-use larkline_agent::{
-    AgentRuntimeManager, DriverAgentRuntime, DriverRegistry, default_driver_registry,
-};
+use larkline_agent::{DriverAgentRuntime, DriverRegistry, default_driver_registry};
 use larkline_comments::CommentService;
 use larkline_comments::ports::{CommentGateway, CommentHost};
 use larkline_contract::model::settings::EffectiveSessionSettings;
@@ -25,9 +23,11 @@ use larkline_contract::ports::repositories::{
     PendingRepository, ProfileRepository, ProjectRepository, ScopeSettingsRepository,
     SessionRepository, WorkspaceRepository,
 };
-use larkline_core::outbox::OutboxTransport;
-use larkline_core::owner::OwnerGate;
-use larkline_core::run::{CoreRuntime, CoreRuntimeDeps, RunLimiter, ScopeStopHook};
+use larkline_core::agent_runtime::AgentRuntimeManager;
+use larkline_core::agent_runtime::ManagedAgentRuntime;
+use larkline_core::chat::owner::OwnerGate;
+use larkline_core::chat::{CoreRuntime, CoreRuntimeDeps, RunLimiter, ScopeStopHook};
+use larkline_core::durable::outbox::OutboxTransport;
 use larkline_kernel::config::{AgentKind, ProfileConfig};
 use larkline_kernel::domain::message::InboundMessage;
 use larkline_kernel::domain::permission::RunPermissions;
@@ -171,7 +171,7 @@ impl Runtime {
     pub async fn prune_expired_events(
         &self,
     ) -> Result<
-        larkline_core::retention::RetentionReport,
+        larkline_core::durable::retention::RetentionReport,
         larkline_contract::ports::repositories::RepositoryError,
     > {
         self.core.prune_expired_events().await
@@ -201,7 +201,7 @@ impl Runtime {
             return false;
         }
         let core = Arc::clone(&self.core);
-        let interval = larkline_core::retention::DEFAULT_PRUNE_INTERVAL;
+        let interval = larkline_core::durable::retention::DEFAULT_PRUNE_INTERVAL;
         let handle = tokio::spawn(async move {
             let mut ticker =
                 tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
@@ -254,7 +254,7 @@ impl Runtime {
             AgentSessionRepository, DurableTransactionPort, EventRepository, InteractionRepository,
             OutboxRepository, TurnRepository,
         };
-        use larkline_core::recovery::{
+        use larkline_core::durable::recovery::{
             ProviderTurnInspector, RecoveryManager, UnknownProviderInspector,
         };
         let store = self.durable.clone();
@@ -279,7 +279,7 @@ impl Runtime {
         .with_policy(policy)
         .with_transactions(transactions)
         .with_reconstructor(Arc::new(
-            larkline_core::recovery::DefaultFinalReplyReconstructor,
+            larkline_core::durable::recovery::DefaultFinalReplyReconstructor,
         ));
         match manager.recover().await {
             Ok(report) => {
@@ -605,16 +605,14 @@ pub fn build_runtime(
     if !binary_overrides.contains_key(&default_agent) && !agent_binary.as_os_str().is_empty() {
         binary_overrides.insert(default_agent, agent_binary.clone());
     }
-    let agent_runtime = Arc::new(
-        DriverAgentRuntime::with_manager(
-            profile.clone(),
-            binary_overrides,
-            Arc::clone(&drivers),
-            runtime_manager.clone(),
-        )
-        .with_profile_id(ctx.profile_name().to_string()),
+    let raw_agent_runtime = Arc::new(
+        DriverAgentRuntime::new(profile.clone(), binary_overrides, Arc::clone(&drivers))
+            .with_profile_id(ctx.profile_name().to_string()),
     );
-    let agent_registry: Arc<dyn AgentRuntime> = agent_runtime;
+    let agent_registry: Arc<dyn AgentRuntime> = Arc::new(ManagedAgentRuntime::new(
+        raw_agent_runtime,
+        runtime_manager.clone(),
+    ));
 
     let durable = {
         use larkline_contract::ports::durable::{
@@ -628,7 +626,7 @@ pub fn build_runtime(
         let outbox: Arc<dyn OutboxRepository> = store.clone();
         let agent_sessions: Arc<dyn AgentSessionRepository> = store.clone();
         let inbound: Arc<dyn InboundMessageRepository> = store.clone();
-        larkline_core::durable_runtime::DurableRuntime::with_transactions(
+        larkline_core::durable::DurableRuntime::with_transactions(
             turns,
             events,
             interactions,

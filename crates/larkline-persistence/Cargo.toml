@@ -30,5 +30,4 @@ hostname.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
-larkline-core.workspace = true
 tempfile = "3"
