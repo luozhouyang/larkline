@@ -8,8 +8,8 @@
 //! `mention-policy.test.ts` contract.
 
 use larkline_core::InboundMessage;
-use larkline_core::application::policy;
 use larkline_core::config::{Access, AgentKind, ProfileConfig};
+use larkline_core::policy;
 use serde_json::{Value, json};
 
 const BOT: &str = "ou_bot";

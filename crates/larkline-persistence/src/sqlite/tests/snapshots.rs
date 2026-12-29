@@ -6,7 +6,7 @@ async fn recovery_prefers_persisted_snapshot_for_card_and_records_structured_rea
     use larkline_contract::ports::durable::{
         AgentSessionRepository, EventRepository, OutboxRepository, TurnRepository,
     };
-    use larkline_core::application::recovery::{
+    use larkline_core::recovery::{
         DefaultFinalReplyReconstructor, RecoveryManager, UnknownProviderInspector,
     };
     use larkline_kernel::domain::ProfileId;
@@ -98,9 +98,7 @@ async fn recovery_rejects_corrupt_snapshot_and_accepts_valid_card_update_snapsho
     use larkline_contract::ports::durable::{
         AgentSessionRepository, EventRepository, OutboxRepository, TurnRepository,
     };
-    use larkline_core::application::recovery::{
-        DefaultFinalReplyReconstructor, UnknownProviderInspector,
-    };
+    use larkline_core::recovery::{DefaultFinalReplyReconstructor, UnknownProviderInspector};
     use larkline_kernel::domain::ProfileId;
 
     let store = SqliteStore::open_in_memory().unwrap();

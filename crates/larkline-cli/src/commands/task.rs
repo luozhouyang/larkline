@@ -8,7 +8,7 @@ use anyhow::Context as _;
 use larkline_agent::DriverAgentRuntime;
 use larkline_contract::ports::task::{AgentTaskStatus, TaskPlanRequest};
 use larkline_contract::ports::workspace::WorktreeManager;
-use larkline_core::application::task::{DriverTaskExecutor, PlanExecutor, SequentialTaskPlanner};
+use larkline_core::task::{DriverTaskExecutor, PlanExecutor, SequentialTaskPlanner};
 use larkline_kernel::domain::ids::{ProfileId, ProviderId, SessionId};
 
 use crate::cli::{Cli, TaskArgs};

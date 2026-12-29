@@ -117,20 +117,26 @@ fn ports_belong_to_contract_not_kernel() {
 }
 
 #[test]
-fn core_application_module_exists() {
+fn core_has_flat_feature_modules() {
+    let core = crate_dir("larkline-core");
     assert!(
-        crate_dir("larkline-core")
-            .join("src/application/mod.rs")
-            .exists()
+        !core.join("src/application").exists(),
+        "core crate root is the application layer; do not nest an application module"
     );
+    assert!(
+        !core.join("src/domain").exists(),
+        "shared domain primitives belong in larkline-kernel, not larkline-core"
+    );
+    for required in ["src/commands/mod.rs", "src/run/mod.rs", "src/events/mod.rs"] {
+        assert!(
+            core.join(required).exists(),
+            "missing core module {required}"
+        );
+    }
 }
 
 #[test]
-fn core_has_no_separate_domain_directory() {
-    assert!(
-        !crate_dir("larkline-core").join("src/domain").exists(),
-        "larkline-core is the application layer; keep application state machines under src/application"
-    );
+fn core_has_no_layer_facade_references() {
     let core = crate_dir("larkline-core");
     let mut stack = vec![core.join("src")];
     while let Some(dir) = stack.pop() {
@@ -141,10 +147,16 @@ fn core_has_no_separate_domain_directory() {
                 stack.push(path);
             } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
                 let text = fs::read_to_string(path).unwrap();
-                assert!(
-                    !text.contains("crate::domain"),
-                    "core must not reference a local domain module"
-                );
+                for banned in [
+                    "crate::domain",
+                    "crate::application",
+                    "larkline_core::application",
+                ] {
+                    assert!(
+                        !text.contains(banned),
+                        "core must not reference layer facade `{banned}`"
+                    );
+                }
             }
         }
     }

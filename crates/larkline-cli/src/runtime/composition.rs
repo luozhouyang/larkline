@@ -25,9 +25,9 @@ use larkline_contract::ports::repositories::{
     PendingRepository, ProfileRepository, ProjectRepository, ScopeSettingsRepository,
     SessionRepository, WorkspaceRepository,
 };
-use larkline_core::application::outbox::OutboxTransport;
-use larkline_core::application::owner::OwnerGate;
-use larkline_core::application::run::{CoreRuntime, CoreRuntimeDeps, RunLimiter, ScopeStopHook};
+use larkline_core::outbox::OutboxTransport;
+use larkline_core::owner::OwnerGate;
+use larkline_core::run::{CoreRuntime, CoreRuntimeDeps, RunLimiter, ScopeStopHook};
 use larkline_kernel::config::{AgentKind, ProfileConfig};
 use larkline_kernel::domain::message::InboundMessage;
 use larkline_kernel::domain::permission::RunPermissions;
@@ -171,7 +171,7 @@ impl Runtime {
     pub async fn prune_expired_events(
         &self,
     ) -> Result<
-        larkline_core::application::retention::RetentionReport,
+        larkline_core::retention::RetentionReport,
         larkline_contract::ports::repositories::RepositoryError,
     > {
         self.core.prune_expired_events().await
@@ -201,7 +201,7 @@ impl Runtime {
             return false;
         }
         let core = Arc::clone(&self.core);
-        let interval = larkline_core::application::retention::DEFAULT_PRUNE_INTERVAL;
+        let interval = larkline_core::retention::DEFAULT_PRUNE_INTERVAL;
         let handle = tokio::spawn(async move {
             let mut ticker =
                 tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
@@ -254,7 +254,7 @@ impl Runtime {
             AgentSessionRepository, DurableTransactionPort, EventRepository, InteractionRepository,
             OutboxRepository, TurnRepository,
         };
-        use larkline_core::application::recovery::{
+        use larkline_core::recovery::{
             ProviderTurnInspector, RecoveryManager, UnknownProviderInspector,
         };
         let store = self.durable.clone();
@@ -279,7 +279,7 @@ impl Runtime {
         .with_policy(policy)
         .with_transactions(transactions)
         .with_reconstructor(Arc::new(
-            larkline_core::application::recovery::DefaultFinalReplyReconstructor,
+            larkline_core::recovery::DefaultFinalReplyReconstructor,
         ));
         match manager.recover().await {
             Ok(report) => {
@@ -620,7 +620,7 @@ pub fn build_runtime(
         let outbox: Arc<dyn OutboxRepository> = store.clone();
         let agent_sessions: Arc<dyn AgentSessionRepository> = store.clone();
         let inbound: Arc<dyn InboundMessageRepository> = store.clone();
-        larkline_core::application::durable_runtime::DurableRuntime::with_transactions(
+        larkline_core::durable_runtime::DurableRuntime::with_transactions(
             turns,
             events,
             interactions,

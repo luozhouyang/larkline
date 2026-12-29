@@ -189,7 +189,7 @@ async fn recovery_blocks_replay_when_terminal_event_written_before_finalization(
         AgentSessionRepository, EventRepository, InteractionRepository, OutboxRepository,
         TurnRepository,
     };
-    use larkline_core::application::recovery::{RecoveryManager, UnknownProviderInspector};
+    use larkline_core::recovery::{RecoveryManager, UnknownProviderInspector};
 
     let store = SqliteStore::open_in_memory().unwrap();
     AgentSessionRepository::upsert(
@@ -251,7 +251,7 @@ async fn recovery_reconstructs_completed_terminal_crash_window_atomically() {
         AgentSessionRepository, DurableTransactionPort, EventRepository, InteractionRepository,
         OutboxRepository, TurnRepository,
     };
-    use larkline_core::application::recovery::{
+    use larkline_core::recovery::{
         PersistedTerminalEvent, RecoveryFinalReplyReconstructor, RecoveryManager,
         UnknownProviderInspector,
     };
@@ -331,7 +331,7 @@ async fn recovery_reconciles_failed_and_cancelled_terminal_events_without_replay
         AgentSessionRepository, EventRepository, InteractionRepository, OutboxRepository,
         TurnRepository,
     };
-    use larkline_core::application::recovery::{RecoveryManager, UnknownProviderInspector};
+    use larkline_core::recovery::{RecoveryManager, UnknownProviderInspector};
 
     let store = SqliteStore::open_in_memory().unwrap();
     AgentSessionRepository::upsert(
@@ -422,7 +422,7 @@ async fn recovery_reconstructs_deterministic_final_reply_from_origin_and_events(
         AgentSessionRepository, EventRepository, InteractionRepository, OutboxRepository,
         TurnRepository,
     };
-    use larkline_core::application::recovery::{
+    use larkline_core::recovery::{
         DefaultFinalReplyReconstructor, RecoveryManager, UnknownProviderInspector,
     };
     use larkline_kernel::domain::MessageRole;

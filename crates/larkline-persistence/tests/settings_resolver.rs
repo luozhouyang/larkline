@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use larkline_contract::model::scope_settings::ScopeSettings;
-use larkline_core::application::settings::SettingsSources;
+use larkline_core::settings::SettingsSources;
 use larkline_kernel::config::{AgentKind, ProfileConfig};
 use larkline_kernel::config::{AgentsConfig, Preferences, SessionDefaults};
 use larkline_kernel::domain::capabilities::static_capabilities;

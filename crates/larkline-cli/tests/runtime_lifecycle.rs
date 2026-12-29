@@ -17,7 +17,7 @@ use larkline_contract::ports::task::{
     AgentTaskRunner, AgentTaskSpec, AgentTaskStatus, TaskPlanRequest, TaskPlanner,
 };
 use larkline_contract::ports::workspace::WorktreeManager;
-use larkline_core::application::task::{DriverTaskExecutor, PlanExecutor};
+use larkline_core::task::{DriverTaskExecutor, PlanExecutor};
 use larkline_kernel::config::{AgentKind, AgentsConfig, ProfileConfig};
 use larkline_kernel::domain::RunPermissions;
 use larkline_kernel::domain::ids::{
@@ -188,7 +188,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
         worktrees,
         ProfileId::new("multi"),
     ));
-    let planner = larkline_core::application::task::SequentialTaskPlanner { max_tasks: 3 };
+    let planner = larkline_core::task::SequentialTaskPlanner { max_tasks: 3 };
     let plan = planner
         .plan(&TaskPlanRequest {
             parent_session_id: SessionId::new("parent"),

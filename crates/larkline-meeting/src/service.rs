@@ -82,9 +82,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use larkline_contract::ports::agent::HeadlessAgentRequest;
-use larkline_core::application::run::{
-    RUN_SLOT_TIMEOUT_REPLY, RUN_SLOT_WAIT, RUN_TIMEOUT, RunLimiter,
-};
+use larkline_core::run::{RUN_SLOT_TIMEOUT_REPLY, RUN_SLOT_WAIT, RUN_TIMEOUT, RunLimiter};
 use larkline_kernel::config::ProfileConfig;
 use larkline_kernel::domain::AgentErrorKind;
 use larkline_kernel::domain::ProfileId;
@@ -145,7 +143,7 @@ pub use crate::domain::{
 /// fails closed, which is the safe default for a capability that exposes the
 /// bot to every participant.
 pub fn can_run_meeting_command(profile: &ProfileConfig, sender_id: &str) -> bool {
-    larkline_core::application::owner::can_run_admin_command(profile, None, sender_id)
+    larkline_core::owner::can_run_admin_command(profile, None, sender_id)
 }
 
 // ---------------------------------------------------------------------------

@@ -163,7 +163,7 @@ async fn durable_runtime_bridge_writes_live_turn_and_unified_events() {
         AgentSessionRepository, EventRepository, InboundMessageRepository, InteractionRepository,
         OutboxRepository, TurnRepository,
     };
-    use larkline_core::application::durable_runtime::{BeginRun, DurableRuntime};
+    use larkline_core::durable_runtime::{BeginRun, DurableRuntime};
     use larkline_kernel::config::AgentKind;
     use larkline_kernel::domain::agent_event::{AgentEvent, AgentEventEnvelope};
     use larkline_kernel::domain::{AgentTransport, EventId};

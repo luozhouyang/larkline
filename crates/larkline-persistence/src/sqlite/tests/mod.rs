@@ -12,9 +12,7 @@ use chrono::{DateTime, Duration, TimeZone, Utc};
 use serde_json::json;
 
 use larkline_contract::model::durable::{OUTBOX_SENDING_TIMEOUT_SECS, OutboxEntry, OutboxStatus};
-use larkline_core::application::recovery::{
-    ProviderTurnInspector, ProviderTurnState, RecoveryManager,
-};
+use larkline_core::recovery::{ProviderTurnInspector, ProviderTurnState, RecoveryManager};
 use larkline_kernel::domain::agent_event::{AgentEvent, AgentEventEnvelope};
 use larkline_kernel::domain::ids::{
     AgentSessionRecordId, ConversationScopeId, EventId, InteractionId, ProfileId, ProviderId,
@@ -193,18 +191,16 @@ impl larkline_contract::ports::time::Clock for FixedClock {
 struct ReconstructFinalReply;
 
 #[async_trait]
-impl larkline_core::application::recovery::RecoveryFinalReplyReconstructor
-    for ReconstructFinalReply
-{
+impl larkline_core::recovery::RecoveryFinalReplyReconstructor for ReconstructFinalReply {
     async fn reconstruct(
         &self,
         turn: &larkline_contract::model::RecoverableTurn,
         _events: &[larkline_contract::model::StoredEvent],
-        terminal: &larkline_core::application::recovery::PersistedTerminalEvent,
+        terminal: &larkline_core::recovery::PersistedTerminalEvent,
     ) -> Option<larkline_contract::model::OutboxEntry> {
         if !matches!(
             terminal,
-            larkline_core::application::recovery::PersistedTerminalEvent::Completed
+            larkline_core::recovery::PersistedTerminalEvent::Completed
         ) {
             return None;
         }

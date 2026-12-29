@@ -13,7 +13,7 @@ use lark_channel::event::{
     EventLoopOptions, OpenApiWebSocketEventConnector,
 };
 use lark_channel::lark_openapi::{TokioTungsteniteWebSocketTransport, WebSocketEventAck};
-use larkline_core::application::keepalive::start_keepalive;
+use larkline_core::keepalive::start_keepalive;
 use larkline_core::{AgentKind, ProfileConfig};
 use larkline_lark::Channel;
 

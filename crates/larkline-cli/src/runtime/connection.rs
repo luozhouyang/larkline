@@ -19,7 +19,7 @@ use lark_channel::lark_openapi::{
     WebSocketClientConfig, WebSocketEvent, WebSocketEventAck, WebSocketEventFrame,
 };
 use larkline_contract::ports::connection::ConnectionControl;
-use larkline_core::application::keepalive::{ConnectionStatus, KeepaliveHost};
+use larkline_core::keepalive::{ConnectionStatus, KeepaliveHost};
 use tokio::sync::Notify;
 
 #[derive(Debug, Default)]
