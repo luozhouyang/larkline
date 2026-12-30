@@ -516,8 +516,9 @@ impl ProfileConfig {
     }
 
     /// Enabled providers for this profile, de-duplicated in configured order.
-    /// Missing `agents.enabled` enables built-in default providers plus any
-    /// explicitly enabled presets and custom providers.
+    /// Missing `agents.enabled` enables default-enabled built-ins and custom
+    /// providers; an explicit list still includes non-disabled custom
+    /// providers and never overrides `providers.<id>.enabled = false`.
     pub fn enabled_agents(&self) -> Vec<ProviderId> {
         crate::provider_catalog::enabled_ids_for(self)
     }
@@ -734,13 +735,7 @@ mod tests {
         assert_eq!(decoded.display_name(), "OpenCode");
         assert_eq!(
             crate::provider_catalog::default_enabled_ids(),
-            [
-                ProviderId::new("claude"),
-                ProviderId::new("codex"),
-                ProviderId::new("opencode"),
-                ProviderId::new("pi"),
-                ProviderId::new("omp")
-            ]
+            crate::provider_catalog::builtin_ids()
         );
         assert!(crate::provider_catalog::builtin_ids().contains(&ProviderId::new("omp")));
     }

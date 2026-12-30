@@ -546,6 +546,7 @@ impl CoreRuntime {
                 ),
             })?;
         let cap = profile.max_concurrent_runs();
+        self.agent_registry.refresh_profile(&profile);
         *lock(&self.live_profile) = profile;
         if self.run_limit.set_cap(cap) {
             tracing::info!(cap, "global agent run concurrency cap updated");

@@ -147,7 +147,42 @@ async fn custom_acp_provider_builds_driver_capabilities_history_and_env() {
 }
 
 #[tokio::test]
-async fn custom_native_transport_is_rejected_and_preset_requires_enable() {
+async fn refresh_profile_adds_new_custom_provider_without_rebuilding_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let env_log = dir.path().join("env.log");
+    let script = script_binary(dir.path(), "late-acp", &demo_acp_script(&env_log));
+    let runtime = DriverAgentRuntime::new(
+        ProfileConfig::default(),
+        Default::default(),
+        Arc::new(larkline_agent::default_driver_registry()),
+    );
+    let provider = ProviderId::new("late-agent");
+    assert!(!runtime.is_enabled(provider));
+
+    let profile: ProfileConfig = serde_json::from_value(serde_json::json!({
+        "agents": {
+            "providers": {
+                "late-agent": {
+                    "displayName": "Late Agent",
+                    "binary": script.to_string_lossy(),
+                }
+            }
+        }
+    }))
+    .unwrap();
+    runtime.refresh_profile(&profile);
+    assert!(runtime.is_enabled(provider));
+    assert!(runtime.availability(provider).await.available);
+    let driver = runtime
+        .driver(provider, Some(dir.path()))
+        .await
+        .expect("new provider builds after refresh");
+    let descriptor = driver.describe().await.expect("describe");
+    assert_eq!(descriptor.display_name, "Late Agent");
+}
+
+#[tokio::test]
+async fn custom_native_transport_is_rejected_and_presets_enable_by_default() {
     let profile: ProfileConfig = serde_json::from_value(serde_json::json!({
         "agents": {
             "enabled": ["bad-native", "qwen"],
@@ -177,7 +212,18 @@ async fn custom_native_transport_is_rejected_and_preset_requires_enable() {
         Default::default(),
         Arc::new(larkline_agent::default_driver_registry()),
     );
-    // Presets are disabled by default until explicitly enabled in the profile.
+    // Built-in presets are enabled by default.
+    assert!(runtime.is_enabled(ProviderId::new("qwen")));
+
+    let disabled: ProfileConfig = serde_json::from_value(serde_json::json!({
+        "agents": { "providers": { "qwen": { "enabled": false } } }
+    }))
+    .unwrap();
+    let runtime = DriverAgentRuntime::new(
+        disabled,
+        Default::default(),
+        Arc::new(larkline_agent::default_driver_registry()),
+    );
     assert!(!runtime.is_enabled(ProviderId::new("qwen")));
     assert!(runtime.driver(ProviderId::new("qwen"), None).await.is_err());
 }

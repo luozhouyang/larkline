@@ -156,6 +156,46 @@ impl CoreRuntime {
         })
     }
 
+    pub(super) async fn conversation_cards(
+        &self,
+        context: ConversationCardContext<'_>,
+    ) -> Vec<RenderedCard> {
+        let ConversationCardContext {
+            profile,
+            view,
+            format,
+            scope,
+            started,
+            stop,
+            paused,
+        } = context;
+        let locale = self.localizer_for_scope(scope).await;
+        match format {
+            CardFormat::Markdown => self.cards.render_markdown_cards(
+                view,
+                &Self::markdown_card_options(profile, view, started, stop, locale),
+            ),
+            CardFormat::Rich => {
+                let note = Self::card_metadata_note(profile, view, started, locale);
+                let options = CardRenderOptions {
+                    show_reasoning: card_reasoning(profile),
+                    show_tools: profile.show_tool_calls(),
+                    locale,
+                    metadata_note: Some(note),
+                    stop_value: stop.map(Self::stop_callback_value),
+                    answer_element_id: Some(STREAMING_ELEMENT_ID.to_string()),
+                    max_bytes: 0,
+                    summary_override: paused
+                        .then_some(locale.t("execution.card.paused_summary", &[])),
+                    trailing_note: paused
+                        .then(|| locale.t(crate::chat::STREAM_PAUSED_NOTE_KEY, &[])),
+                };
+                let _ = scope;
+                self.cards.render_conversation_cards(view, &options)
+            }
+        }
+    }
+
     pub(super) async fn conversation_card(
         &self,
         context: ConversationCardContext<'_>,
@@ -262,8 +302,8 @@ impl CoreRuntime {
             }),
             MessageReplyMode::Markdown => {
                 if !paused && message_id.is_some() {
-                    let card = self
-                        .conversation_card(ConversationCardContext {
+                    let cards = self
+                        .conversation_cards(ConversationCardContext {
                             profile,
                             view,
                             format: CardFormat::Markdown,
@@ -273,14 +313,26 @@ impl CoreRuntime {
                             paused: false,
                         })
                         .await;
-                    serde_json::json!({
-                        "kind": "card_update",
-                        "scope": scope,
-                        "chat_id": chat_id,
-                        "source_message_id": source_message_id,
-                        "message_id": message_id.unwrap_or_default(),
-                        "card": card,
-                    })
+                    if cards.len() <= 1 {
+                        let card = cards.into_iter().next().map(Some).unwrap_or_default();
+                        serde_json::json!({
+                            "kind": "card_update",
+                            "scope": scope,
+                            "chat_id": chat_id,
+                            "source_message_id": source_message_id,
+                            "message_id": message_id.unwrap_or_default(),
+                            "card": card,
+                        })
+                    } else {
+                        serde_json::json!({
+                            "kind": "cards",
+                            "scope": scope,
+                            "chat_id": chat_id,
+                            "source_message_id": source_message_id,
+                            "message_id": message_id.unwrap_or_default(),
+                            "cards": cards,
+                        })
+                    }
                 } else {
                     serde_json::json!({
                         "kind": "markdown",
@@ -292,8 +344,8 @@ impl CoreRuntime {
                 }
             }
             MessageReplyMode::Card => {
-                let card = self
-                    .conversation_card(ConversationCardContext {
+                let cards = self
+                    .conversation_cards(ConversationCardContext {
                         profile,
                         view,
                         format: CardFormat::Rich,
@@ -304,21 +356,42 @@ impl CoreRuntime {
                     })
                     .await;
                 if !paused && message_id.is_some() {
-                    serde_json::json!({
-                        "kind": "card_update",
-                        "scope": scope,
-                        "chat_id": chat_id,
-                        "source_message_id": source_message_id,
-                        "message_id": message_id.unwrap_or_default(),
-                        "card": card,
-                    })
-                } else {
+                    if cards.len() <= 1 {
+                        let card = cards.into_iter().next().map(Some).unwrap_or_default();
+                        serde_json::json!({
+                            "kind": "card_update",
+                            "scope": scope,
+                            "chat_id": chat_id,
+                            "source_message_id": source_message_id,
+                            "message_id": message_id.unwrap_or_default(),
+                            "card": card,
+                        })
+                    } else {
+                        serde_json::json!({
+                            "kind": "cards",
+                            "scope": scope,
+                            "chat_id": chat_id,
+                            "source_message_id": source_message_id,
+                            "message_id": message_id.unwrap_or_default(),
+                            "cards": cards,
+                        })
+                    }
+                } else if cards.len() <= 1 {
+                    let card = cards.into_iter().next().map(Some).unwrap_or_default();
                     serde_json::json!({
                         "kind": "card",
                         "scope": scope,
                         "chat_id": chat_id,
                         "source_message_id": source_message_id,
                         "card": card,
+                    })
+                } else {
+                    serde_json::json!({
+                        "kind": "cards",
+                        "scope": scope,
+                        "chat_id": chat_id,
+                        "source_message_id": source_message_id,
+                        "cards": cards,
                     })
                 }
             }
@@ -446,8 +519,8 @@ impl CoreRuntime {
             .await
             .is_ok(),
             MessageReplyMode::Card => {
-                let card = self
-                    .conversation_card(ConversationCardContext {
+                let cards = self
+                    .conversation_cards(ConversationCardContext {
                         profile: &profile,
                         view,
                         format: CardFormat::Rich,
@@ -457,7 +530,7 @@ impl CoreRuntime {
                         paused: false,
                     })
                     .await;
-                reply::send_card(&*self.transport, scope, chat_id, source_message_id, &card)
+                reply::send_cards(&*self.transport, scope, chat_id, source_message_id, &cards)
                     .await
                     .is_ok()
             }

@@ -634,6 +634,8 @@ pub fn default_id_for(profile: &ProfileConfig) -> ProviderId {
     default_id_with(&effective.entries, profile)
 }
 
+const LEGACY_DEFAULT_ENABLED: [&str; 5] = ["claude", "codex", "opencode", "pi", "omp"];
+
 fn enabled_ids_with(
     entries: &BTreeMap<ProviderId, ProviderDefinition>,
     profile: &ProfileConfig,
@@ -654,12 +656,47 @@ fn enabled_ids_with(
         .as_ref()
         .and_then(|agents| agents.enabled.as_ref())
     {
+        // Profiles created before presets became default-enabled persisted the
+        // old auto-generated default list. Treat that legacy prefix as
+        // "all current defaults" so newly added built-ins are picked up,
+        // while a custom explicit list keeps its exact meaning.
+        let legacy_default_prefix = enabled.len() >= LEGACY_DEFAULT_ENABLED.len()
+            && enabled
+                .iter()
+                .zip(LEGACY_DEFAULT_ENABLED.iter())
+                .all(|(raw, legacy)| raw.as_str() == *legacy);
+        if legacy_default_prefix {
+            for raw in BUILTIN_ORDER {
+                let id = ProviderId::new(*raw);
+                let Some(definition) = entries.get(&id) else {
+                    continue;
+                };
+                if definition.origin == ProviderOrigin::Builtin
+                    && definition.default_enabled
+                    && !is_disabled(&id)
+                    && !out.contains(&id)
+                {
+                    out.push(id);
+                }
+            }
+        }
         for raw in enabled {
             let Some(id) = canonical_provider_id(raw.as_str()) else {
                 continue;
             };
             if entries.contains_key(&id) && !is_disabled(&id) && !out.contains(&id) {
                 out.push(id);
+            }
+        }
+        // Custom providers added to an existing profile are enabled by
+        // default unless explicitly disabled, even when `agents.enabled`
+        // lists the built-ins.
+        for definition in entries.values() {
+            if definition.origin != ProviderOrigin::Custom {
+                continue;
+            }
+            if !is_disabled(&definition.id) && !out.contains(&definition.id) {
+                out.push(definition.id);
             }
         }
         return out;
@@ -984,7 +1021,7 @@ fn preset(spec: PresetSpec<'_>) -> ProviderDefinition {
         HistorySource::AcpSessionList,
     );
     definition.default_args = strings(spec.args);
-    definition.default_enabled = false;
+    definition.default_enabled = true;
     definition.aliases = strings(spec.aliases);
     definition.env_allowlist = strings(spec.env_allowlist);
     definition.env_prefix_allowlist = strings(spec.env_prefix_allowlist);
@@ -1338,18 +1375,9 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn builtin_catalog_has_five_defaults_and_seven_acp_presets() {
+    fn builtin_catalog_enables_all_twelve_providers_by_default() {
         assert_eq!(builtin_ids().len(), 12);
-        assert_eq!(
-            default_enabled_ids(),
-            vec![
-                ProviderId::new("claude"),
-                ProviderId::new("codex"),
-                ProviderId::new("opencode"),
-                ProviderId::new("pi"),
-                ProviderId::new("omp"),
-            ]
-        );
+        assert_eq!(default_enabled_ids(), builtin_ids());
         let catalog = ProviderCatalog::builtin();
         let antigravity = catalog
             .get(&ProviderId::new("antigravity"))
@@ -1359,7 +1387,7 @@ mod tests {
             antigravity.default_args,
             vec!["acp", "--process-per-session"]
         );
-        assert!(!antigravity.default_enabled);
+        assert!(antigravity.default_enabled);
         assert_eq!(antigravity.transport, AgentTransport::AcpStdio);
         assert_eq!(
             catalog
@@ -1471,13 +1499,27 @@ mod tests {
             Some(true)
         );
 
-        // Custom providers are enabled implicitly; default-disabled presets
-        // need an explicit enable in the profile.
+        // Built-in presets and custom providers are enabled by default;
+        // explicitly disabled providers stay off.
         let enabled = profile.enabled_agents();
         assert!(enabled.contains(&ProviderId::new("demo-acp")));
         assert!(enabled.contains(&ProviderId::new("qwen")));
-        assert!(!enabled.contains(&ProviderId::new("cursor")));
+        assert!(enabled.contains(&ProviderId::new("cursor")));
         assert!(catalog.unknown_references(&profile).is_empty());
+
+        let disabled: ProfileConfig = serde_json::from_value(json!({
+            "agents": {
+                "providers": {
+                    "cursor": { "enabled": false }
+                }
+            }
+        }))
+        .unwrap();
+        assert!(
+            !disabled
+                .enabled_agents()
+                .contains(&ProviderId::new("cursor"))
+        );
     }
 
     #[test]
@@ -1525,6 +1567,34 @@ mod tests {
         let enabled = disabled.enabled_agents();
         assert!(!enabled.contains(&ProviderId::new("claude")));
         assert!(enabled.contains(&ProviderId::new("qwen")));
+    }
+
+    #[test]
+    fn legacy_generated_enabled_prefix_picks_up_new_default_agents() {
+        let profile: ProfileConfig = serde_json::from_value(json!({
+            "agentKind": "claude",
+            "agents": {
+                "enabled": ["claude", "codex", "opencode", "pi", "omp"],
+                "providers": {
+                    "demo-acp": { "binary": "/bin/demo" },
+                    "cursor": { "enabled": false }
+                }
+            }
+        }))
+        .unwrap();
+        let enabled = profile.enabled_agents();
+        assert!(enabled.contains(&ProviderId::new("qwen")));
+        assert!(enabled.contains(&ProviderId::new("demo-acp")));
+        assert!(!enabled.contains(&ProviderId::new("cursor")));
+
+        let custom_list: ProfileConfig = serde_json::from_value(json!({
+            "agents": { "enabled": ["claude", "opencode"] }
+        }))
+        .unwrap();
+        assert_eq!(
+            custom_list.enabled_agents(),
+            vec![ProviderId::new("claude"), ProviderId::new("opencode")]
+        );
     }
 
     #[test]

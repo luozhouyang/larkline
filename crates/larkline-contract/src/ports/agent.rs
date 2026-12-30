@@ -113,6 +113,10 @@ pub struct HeadlessAgentOutcome {
 pub trait AgentRuntime: Send + Sync {
     fn is_enabled(&self, kind: ProviderId) -> bool;
 
+    /// Apply a refreshed live profile so newly added providers and enablement
+    /// changes become visible without restarting the bridge.
+    fn refresh_profile(&self, _profile: &larkline_kernel::config::ProfileConfig) {}
+
     /// Snapshot of managed provider runtimes for diagnostics.
     fn runtime_health(&self) -> Vec<RuntimeHealth> {
         Vec::new()

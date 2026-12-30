@@ -17,9 +17,9 @@ larkline 是一个单个静态 Rust 二进制，用来把飞书 / Lark 聊天和
 
 ## 核心特性
 
-- **统一驱动模型，内置与自定义 agent 皆可。** Claude Code、Codex、OpenCode（ACP）、Pi Coding Agent（JSONL RPC）、Oh My Pi（ACP）以及七个默认关闭的 ACP 预设（Antigravity CLI、GitHub Copilot CLI、Qwen Code、Cursor CLI、Kimi Code CLI、Kiro CLI、Goose）共享同一套事件与交互管线；其它 ACP agent 可直接在 `config.json` 的 `agents.providers.<id>` 中定义，无需重编译。可以在 profile 中启用，也可以按会话切换。
+- **统一驱动模型，内置与自定义 agent 皆可。** Claude Code、Codex、OpenCode（ACP）、Pi Coding Agent（JSONL RPC）、Oh My Pi（ACP）以及七个内置 ACP 预设（Antigravity CLI、GitHub Copilot CLI、Qwen Code、Cursor CLI、Kimi Code CLI、Kiro CLI、Goose）共享同一套事件与交互管线；所有内置 agent 和新添加的自定义 provider 默认启用。其它 ACP agent 可直接在 `config.json` 的 `agents.providers.<id>` 中定义，无需重编译。可以按需禁用，也可以按会话切换。
 - **会话即群聊。** `/new` 创建新的群聊并绑定会话，独立保存项目/工作目录、agent、模型和思考强度；`/session` 查看或修改设置，`/cd`、`/pwd`、`/ws` 管理目录和项目别名。
-- **流式卡片与长任务接续。** 答案和紧凑工具摘要持续更新在同一张卡片上，运行中的卡片带停止按钮。飞书约 10 分钟后会停止接受流式卡片更新，larkline 在约 8.5 分钟时自动接续到新卡片。
+- **流式卡片与长任务接续。** 答案和紧凑工具摘要持续更新在同一张卡片上，运行中的卡片带停止按钮。飞书约 10 分钟后会停止接受流式卡片更新，larkline 在约 8.5 分钟时自动接续到新卡片。过长的最终回答会拆成连续的后续卡片，而不是被截断。
 - **授权与提问卡片。** Agent 权限请求、Claude/Codex/Pi 工具审批、用户选择题和 ACP 表单都会变成带按钮或输入框的飞书卡片。只有本轮发起人可以操作；超时或失败会 fail-closed 拒绝/取消。
 - **持久化运行时与恢复。** Turn、事件、交互、会话和 outbox 持久化到 `runtime.sqlite3`。启动恢复处理中断和未知结果，不自动重放 prompt；outbox 重试最终回复；`larkline db` 提供校验、清理、outbox、交互和未知 turn 运维命令。
 - **任务编排与开发工作流。** `/task` 把目标拆成子任务并通过同一套 runtime 执行，可选独立 Git worktree 隔离及应用/丢弃结果。`/diff`、`/project`、`/test`、`/build`、`/lint`、`/pr`、`/ci` 可以在聊天里操作当前项目。
@@ -35,7 +35,7 @@ larkline 是一个单个静态 Rust 二进制，用来把飞书 / Lark 聊天和
   - OpenCode：`opencode`，必须支持 ACP（`opencode acp --help`）；在终端执行 `opencode auth login` 登录 provider
   - Pi Coding Agent：`pi`
   - Oh My Pi：`omp`
-- 可选的 ACP 内置预设（默认关闭；通过 `agents.providers.<id>.enabled` 或 `agents.enabled` 显式启用）：
+- 内置 ACP 预设（默认启用；可通过 `agents.providers.<id>.enabled: false` 禁用某个 provider，或在 `agents.enabled` 中只保留子集）：
   - Antigravity CLI：`agy`（`--process-per-session`）
   - GitHub Copilot CLI：`copilot`
   - Qwen Code：`qwen`

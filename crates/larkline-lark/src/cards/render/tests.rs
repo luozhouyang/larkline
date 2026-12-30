@@ -8,6 +8,23 @@ fn elements(card: &Value) -> &Vec<Value> {
         .expect("card body elements")
 }
 
+fn all_elements(card: &Value) -> Vec<&Value> {
+    fn walk<'a>(items: &'a [Value], out: &mut Vec<&'a Value>) {
+        for item in items {
+            out.push(item);
+            if let Some(children) = item.get("elements").and_then(Value::as_array) {
+                walk(children, out);
+            }
+            if let Some(columns) = item.get("columns").and_then(Value::as_array) {
+                walk(columns, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(elements(card), &mut out);
+    out
+}
+
 fn permission_options() -> Vec<PermissionCardOption> {
     vec![
         PermissionCardOption {
@@ -385,8 +402,8 @@ fn step1_card_carries_signed_actions_forms_and_disabled_agents() {
     assert_eq!(submit["name"], "new_session_next");
     assert_eq!(submit["form_action_type"], "submit");
     assert!(submit.get("behaviors").is_none(), "{submit}");
-    let callbacks: Vec<&Value> = elements(&card)
-        .iter()
+    let callbacks: Vec<&Value> = all_elements(&card)
+        .into_iter()
         .filter_map(|element| element.pointer("/behaviors/0/value"))
         .collect();
     assert!(callbacks.iter().all(|value| {
@@ -430,17 +447,69 @@ fn step1_card_marks_the_selected_agent_from_input() {
     });
     let text = serde_json::to_string(&card).unwrap();
     assert!(!text.contains('\u{2705}'), "{text}");
-    let codex = elements(&card)
-        .iter()
+    let codex = all_elements(&card)
+        .into_iter()
         .find(|element| element["tag"] == "button" && element["text"]["content"] == "Codex")
         .expect("selected Codex button");
     assert_eq!(codex["type"], "primary");
     assert_eq!(codex["icon"]["token"], "check_outlined");
-    let claude = elements(&card)
-        .iter()
+    let claude = all_elements(&card)
+        .into_iter()
         .find(|element| element["tag"] == "button" && element["text"]["content"] == "Claude Code")
         .expect("unselected Claude button");
     assert!(claude.get("icon").is_none());
+}
+
+#[test]
+fn step1_card_lays_out_agents_two_per_row() {
+    let agents: Vec<NewSessionCardButton> = ["Claude Code", "Codex", "OpenCode"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, label)| {
+            button(
+                label,
+                &format!("new_session:select_agent:ns1:agent-{index}"),
+                index == 0,
+                false,
+            )
+        })
+        .collect();
+    let card = new_session_step1_card(&NewSessionStep1CardInput {
+        locale: larkline_i18n::Localizer::zh(),
+        scope: "oc_1",
+        operator: "ou_1",
+        request_id: "ns1",
+        group_name: "",
+        group_name_placeholder: "repo-claude",
+        selected_project: Some("repo"),
+        selected_cwd: Some("/work/repo"),
+        projects: &[],
+        agents: &agents,
+        next_action: "new_session:next:ns1",
+        next_token: "tok-next",
+        cancel_action: "new_session:cancel:ns1",
+        cancel_token: "tok-cancel",
+        error: None,
+    });
+    let rows: Vec<&Value> = elements(&card)
+        .iter()
+        .filter(|element| element["tag"] == "column_set")
+        .collect();
+    assert_eq!(rows.len(), 2, "{card}");
+    assert_eq!(rows[0]["columns"].as_array().unwrap().len(), 2);
+    assert_eq!(rows[1]["columns"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        rows[0]["columns"][0]["elements"][0]["text"]["content"],
+        "Claude Code"
+    );
+    assert_eq!(
+        rows[0]["columns"][1]["elements"][0]["text"]["content"],
+        "Codex"
+    );
+    assert_eq!(
+        rows[1]["columns"][0]["elements"][0]["text"]["content"],
+        "OpenCode"
+    );
 }
 
 #[test]
@@ -727,6 +796,45 @@ fn command_card_formats_command_header_and_bullet_lists() {
         "已停止当前任务。",
         "single-line replies should stay concise"
     );
+}
+
+#[test]
+fn long_command_cards_split_into_sequential_cards() {
+    use larkline_contract::presentation::CARD_MAX_BYTES;
+    use larkline_contract::presentation::cards::CommandCardInput;
+
+    let body = (0..1200)
+        .map(|index| format!("line-{index:04} {}", "x".repeat(40)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let cards = command_cards(&CommandCardInput {
+        locale: larkline_i18n::Localizer::zh(),
+        command: "/long",
+        title: "长输出",
+        body: &body,
+        icon_token: "command_outlined",
+    });
+    assert!(cards.len() > 1, "expected continuation cards");
+    let mut combined = String::new();
+    for card in &cards {
+        let text = serde_json::to_string(card).unwrap();
+        assert!(text.len() <= CARD_MAX_BYTES, "{} bytes", text.len());
+        assert!(!text.contains("内容过长"), "{text}");
+        for element in elements(card) {
+            if element["tag"] == "markdown"
+                && element.get("text_size").is_none()
+                && let Some(content) = element["content"].as_str()
+            {
+                combined.push_str(content);
+            }
+        }
+    }
+    for index in [0, 599, 1199] {
+        assert!(
+            combined.contains(&format!("line-{index:04}")),
+            "missing line {index}"
+        );
+    }
 }
 
 #[test]

@@ -11,7 +11,7 @@ mod launch;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 use async_trait::async_trait;
 
@@ -28,13 +28,18 @@ use larkline_kernel::domain::{
 };
 use larkline_kernel::provider_catalog::ProviderCatalog;
 
-/// Runtime catalog backed by the unified driver registry.
-pub struct DriverAgentRuntime {
+/// Mutable profile-derived state, replaceable when the live profile reloads.
+pub(super) struct DriverState {
     pub(super) profile: ProfileConfig,
-    pub(super) profile_id: ProfileId,
     pub(super) catalog: ProviderCatalog,
     pub(super) enabled: Vec<ProviderId>,
     pub(super) binary_overrides: BTreeMap<ProviderId, PathBuf>,
+}
+
+/// Runtime catalog backed by the unified driver registry.
+pub struct DriverAgentRuntime {
+    state: RwLock<DriverState>,
+    pub(super) profile_id: ProfileId,
     pub(super) registry: Arc<DriverRegistry>,
 }
 
@@ -52,13 +57,21 @@ impl DriverAgentRuntime {
         let catalog = ProviderCatalog::effective(&profile);
         let enabled = catalog.enabled_ids(&profile);
         Self {
-            profile,
+            state: RwLock::new(DriverState {
+                profile,
+                catalog,
+                enabled,
+                binary_overrides,
+            }),
             profile_id: ProfileId::new("default"),
-            catalog,
-            enabled,
-            binary_overrides,
             registry,
         }
+    }
+
+    pub(super) fn state(&self) -> RwLockReadGuard<'_, DriverState> {
+        self.state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Set the profile identity used in runtime keys (CLI passes the active
@@ -79,12 +92,12 @@ impl DriverAgentRuntime {
         )
     }
 
-    pub fn profile(&self) -> &ProfileConfig {
-        &self.profile
+    pub fn profile(&self) -> ProfileConfig {
+        self.state().profile.clone()
     }
 
-    pub fn catalog(&self) -> &ProviderCatalog {
-        &self.catalog
+    pub fn catalog(&self) -> ProviderCatalog {
+        self.state().catalog.clone()
     }
 
     pub fn registry(&self) -> &Arc<DriverRegistry> {
@@ -92,7 +105,8 @@ impl DriverAgentRuntime {
     }
 
     pub(super) fn display_name(&self, provider: ProviderId) -> String {
-        self.catalog
+        self.state()
+            .catalog
             .get(&provider)
             .map(|definition| definition.display_name.clone())
             .unwrap_or_else(|| provider.as_str().to_string())
@@ -105,14 +119,44 @@ impl DriverAgentRuntime {
     }
 
     pub(super) fn is_enabled(&self, provider: ProviderId) -> bool {
-        self.enabled.contains(&provider)
+        self.state().enabled.contains(&provider)
     }
 }
 
 #[async_trait]
 impl AgentRuntime for DriverAgentRuntime {
     fn is_enabled(&self, provider: ProviderId) -> bool {
-        self.enabled.contains(&provider)
+        self.state().enabled.contains(&provider)
+    }
+
+    fn refresh_profile(&self, profile: &ProfileConfig) {
+        let existing = self.state().binary_overrides.clone();
+        let catalog = ProviderCatalog::effective(profile);
+        let enabled = catalog.enabled_ids(profile);
+        let mut binary_overrides: BTreeMap<ProviderId, PathBuf> = profile
+            .agents
+            .as_ref()
+            .and_then(|agents| agents.binaries.as_ref())
+            .map(|binaries| {
+                binaries
+                    .iter()
+                    .map(|(kind, path)| (*kind, PathBuf::from(path)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (kind, path) in existing {
+            binary_overrides.entry(kind).or_insert(path);
+        }
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *state = DriverState {
+            profile: profile.clone(),
+            catalog,
+            enabled,
+            binary_overrides,
+        };
     }
 
     fn driver_runtime_key(
@@ -144,11 +188,13 @@ impl AgentRuntime for DriverAgentRuntime {
     ) -> AgentCapabilities {
         let availability = self.availability(provider).await;
         if !availability.available {
-            return self
-                .catalog
-                .capabilities_from_availability(&provider, &availability, locale);
+            return self.state().catalog.capabilities_from_availability(
+                &provider,
+                &availability,
+                locale,
+            );
         }
-        self.catalog.static_capabilities(&provider, locale)
+        self.state().catalog.static_capabilities(&provider, locale)
     }
 
     async fn probe_runtime_details(
@@ -275,11 +321,12 @@ impl AgentRuntime for DriverAgentRuntime {
 
 impl std::fmt::Debug for DriverAgentRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.state();
         f.debug_struct("DriverAgentRuntime")
-            .field("profile_provider", &self.profile.agent_kind)
+            .field("profile_provider", &state.profile.agent_kind)
             .field(
                 "binary_overrides",
-                &self.binary_overrides.keys().collect::<Vec<_>>(),
+                &state.binary_overrides.keys().collect::<Vec<_>>(),
             )
             .field("profile_id", &self.profile_id)
             .field("registry", &self.registry)

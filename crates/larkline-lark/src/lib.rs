@@ -7,6 +7,7 @@
 
 pub mod callback;
 pub mod callback_store;
+mod card_split;
 pub mod cards;
 pub mod chat_provisioner;
 pub mod client;

@@ -3,10 +3,10 @@
 use larkline_contract::model::view_model::{
     ConversationView, MessagePart, TimelineEntry, ToolView,
 };
-use larkline_contract::presentation::{CardRenderOptions, MAX_CARD_TEXT_CHARS};
+use larkline_contract::presentation::CardRenderOptions;
 use serde_json::Value;
 
-use super::elements::{collapsible_panel, markdown, truncate_chars, truncate_section, with_role};
+use super::elements::{collapsible_panel, markdown, truncate_section, with_role};
 use super::sections::content_block_text;
 use super::tool::render_tool;
 use super::{CardPolicy, ToolsMode};
@@ -67,7 +67,7 @@ fn flush_timeline_block(
             } else {
                 format!("**{}**\n{joined}", locale.t("card.answer", &[]))
             };
-            elements.push(markdown(truncate_chars(&content, MAX_CARD_TEXT_CHARS)));
+            elements.push(markdown(content));
             *last_answer_index = Some(elements.len() - 1);
         }
         TimelineRenderBlock::Notices(notices) => {

@@ -1278,8 +1278,26 @@ impl CardRenderer for TestCards {
     ) -> CoreRenderedCard {
         empty_card()
     }
-    fn new_session_step1_card(&self, _input: &NewSessionStep1CardInput<'_>) -> CoreRenderedCard {
-        empty_card()
+    fn new_session_step1_card(&self, input: &NewSessionStep1CardInput<'_>) -> CoreRenderedCard {
+        let elements: Vec<serde_json::Value> = input
+            .agents
+            .iter()
+            .map(|button| {
+                json!({
+                    "tag": "button",
+                    "text": { "tag": "plain_text", "content": button.label },
+                    "disabled": button.disabled,
+                    "selected": button.selected,
+                    "action": button.action,
+                })
+            })
+            .collect();
+        CoreRenderedCard::from_value(json!({
+            "schema": "2.0",
+            "config": { "update_multi": true, "streaming_mode": false },
+            "body": { "elements": elements },
+        }))
+        .expect("valid step1 test card")
     }
     fn new_session_step2_card(&self, _input: &NewSessionStep2CardInput<'_>) -> CoreRenderedCard {
         empty_card()
@@ -1449,7 +1467,7 @@ pub trait TestAgentAdapter: Send + Sync {
 }
 
 pub struct FakeAgentRuntime {
-    profile: ProfileConfig,
+    profile: StdMutex<ProfileConfig>,
     default_binary: PathBuf,
     overrides: StdMutex<BTreeMap<ProviderId, Arc<dyn TestAgentAdapter>>>,
 }
@@ -1457,10 +1475,17 @@ pub struct FakeAgentRuntime {
 impl FakeAgentRuntime {
     pub fn new(profile: ProfileConfig, default_binary: PathBuf) -> Self {
         Self {
-            profile,
+            profile: StdMutex::new(profile),
             default_binary,
             overrides: StdMutex::new(BTreeMap::new()),
         }
+    }
+
+    fn profile_snapshot(&self) -> ProfileConfig {
+        self.profile
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     pub fn register(&self, adapter: Arc<dyn TestAgentAdapter>) {
@@ -1475,8 +1500,8 @@ impl FakeAgentRuntime {
     }
 
     fn binary_for(&self, kind: ProviderId) -> Option<PathBuf> {
-        if let Some(binaries) = self
-            .profile
+        let profile = self.profile_snapshot();
+        if let Some(binaries) = profile
             .agents
             .as_ref()
             .and_then(|agents| agents.binaries.as_ref())
@@ -1484,7 +1509,7 @@ impl FakeAgentRuntime {
         {
             return Some(PathBuf::from(path));
         }
-        if kind == self.profile.default_agent() {
+        if kind == profile.default_agent() {
             return Some(self.default_binary.clone());
         }
         None
@@ -1494,7 +1519,14 @@ impl FakeAgentRuntime {
 #[async_trait]
 impl AgentRuntime for FakeAgentRuntime {
     fn is_enabled(&self, kind: ProviderId) -> bool {
-        self.profile.enabled_agents().contains(&kind)
+        self.profile_snapshot().enabled_agents().contains(&kind)
+    }
+
+    fn refresh_profile(&self, profile: &ProfileConfig) {
+        *self
+            .profile
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = profile.clone();
     }
 
     async fn availability(&self, kind: ProviderId) -> AgentAvailability {

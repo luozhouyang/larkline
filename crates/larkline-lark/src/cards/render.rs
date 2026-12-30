@@ -6,6 +6,7 @@
 //! cards.
 
 use larkline_contract::model::view_model::ConversationView;
+use larkline_contract::presentation::CARD_MAX_BYTES;
 use larkline_contract::presentation::cards::{
     CardRenderOptions, CommandCardInput, HelpCardInput, NewSessionCardButton,
     NewSessionErrorCardInput, NewSessionStep1CardInput, NewSessionStep2CardInput,
@@ -476,6 +477,30 @@ fn new_session_button(
     value
 }
 
+fn new_session_button_column(
+    button: &NewSessionCardButton,
+    scope: &str,
+    operator: &str,
+    request_id: &str,
+) -> Value {
+    let mut elements = vec![new_session_button(button, scope, operator, request_id)];
+    if let Some(note) = button
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|note| !note.is_empty())
+    {
+        elements.push(notation(mask_sensitive(note)));
+    }
+    json!({
+        "tag": "column",
+        "width": "weighted",
+        "weight": 1,
+        "vertical_align": "top",
+        "elements": elements,
+    })
+}
+
 fn push_new_session_buttons(
     elements: &mut Vec<Value>,
     buttons: &[NewSessionCardButton],
@@ -493,6 +518,31 @@ fn push_new_session_buttons(
         {
             elements.push(notation(mask_sensitive(note)));
         }
+    }
+}
+
+/// Lay out buttons in equal-width columns so long option lists stay compact.
+/// Each row is its own `column_set`; the final odd button keeps its column
+/// width instead of stretching across the full card.
+fn push_new_session_button_grid(
+    elements: &mut Vec<Value>,
+    buttons: &[NewSessionCardButton],
+    columns: usize,
+    scope: &str,
+    operator: &str,
+    request_id: &str,
+) {
+    let columns = columns.max(1);
+    for row in buttons.chunks(columns) {
+        let columns: Vec<Value> = row
+            .iter()
+            .map(|button| new_session_button_column(button, scope, operator, request_id))
+            .collect();
+        elements.push(json!({
+            "tag": "column_set",
+            "flex_mode": "none",
+            "columns": columns,
+        }));
     }
 }
 
@@ -574,9 +624,10 @@ pub fn new_session_step1_card(input: &NewSessionStep1CardInput<'_>) -> Value {
         "tag": "markdown",
         "content": "**Agent**",
     }));
-    push_new_session_buttons(
+    push_new_session_button_grid(
         &mut elements,
         input.agents,
+        2,
         input.scope,
         input.operator,
         input.request_id,
@@ -1016,20 +1067,11 @@ pub fn command_card(input: &CommandCardInput<'_>) -> Value {
         mask_sensitive(input.title.trim())
     };
     let body = command_body_markdown(&mask_sensitive(input.body));
-    let truncated = body.chars().count() > 12_000;
-    let body = if truncated {
-        format!("{}…", body.chars().take(12_000).collect::<String>())
-    } else {
-        body
-    };
     let mut elements = vec![notation(format!("Larkline · `{command}`"))];
     elements.push(json!({
         "tag": "markdown",
         "content": body
     }));
-    if truncated {
-        elements.push(notation(input.locale.t("card.truncated", &[])));
-    }
     let icon_token = input.icon_token.trim();
     let icon_token = if icon_token.is_empty() {
         "command_outlined"
@@ -1038,6 +1080,13 @@ pub fn command_card(input: &CommandCardInput<'_>) -> Value {
     };
     let header = crate::icons::header(title.clone(), icon_token, "blue", "wathet");
     card_with_header(title, header, elements)
+}
+
+/// Split a command result into sequential cards when it exceeds the card
+/// budget. The command label appears on the first card; continuation cards
+/// carry the remaining body in order.
+pub fn command_cards(input: &CommandCardInput<'_>) -> Vec<Value> {
+    crate::card_split::split_or_keep(command_card(input), CARD_MAX_BYTES)
 }
 
 /// `/help` command reference: compact grouped entries inside collapsible
@@ -1107,7 +1156,7 @@ pub fn help_card(input: &HelpCardInput) -> Value {
 }
 
 pub fn panel_card(input: &PanelCardInput<'_>) -> Value {
-    let content = truncate_chars(&mask_sensitive(input.markdown), 12_000);
+    let content = mask_sensitive(input.markdown);
     let mut elements = vec![json!({
         "tag": "markdown",
         "content": content,
@@ -1132,6 +1181,12 @@ pub fn panel_card(input: &PanelCardInput<'_>) -> Value {
     card_with_header(summary, header, elements)
 }
 
+/// Split a panel into sequential cards when its markdown exceeds the card
+/// budget.
+pub fn panel_cards(input: &PanelCardInput<'_>) -> Vec<Value> {
+    crate::card_split::split_or_keep(panel_card(input), CARD_MAX_BYTES)
+}
+
 /// CardKit JSON renderer adapter implementing the core `CardRenderer` port.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LarkCardRenderer;
@@ -1151,6 +1206,22 @@ impl larkline_contract::ports::cards::CardRenderer for LarkCardRenderer {
         options: &CardRenderOptions,
     ) -> RenderedCard {
         crate::view_model::render_markdown_card(view, options)
+    }
+
+    fn render_conversation_cards(
+        &self,
+        view: &ConversationView,
+        options: &CardRenderOptions,
+    ) -> Vec<RenderedCard> {
+        crate::view_model::render_conversation_cards(view, options)
+    }
+
+    fn render_markdown_cards(
+        &self,
+        view: &ConversationView,
+        options: &CardRenderOptions,
+    ) -> Vec<RenderedCard> {
+        crate::view_model::render_markdown_cards(view, options)
     }
 
     fn permission_card(&self, input: &PermissionCardInput<'_>) -> RenderedCard {
@@ -1215,8 +1286,22 @@ impl larkline_contract::ports::cards::CardRenderer for LarkCardRenderer {
         into_rendered_card(panel_card(input))
     }
 
+    fn split_card(&self, card: &RenderedCard) -> Vec<RenderedCard> {
+        crate::card_split::split_or_keep(card.as_value().clone(), CARD_MAX_BYTES)
+            .into_iter()
+            .map(into_rendered_card)
+            .collect()
+    }
+
     fn command_card(&self, input: &CommandCardInput<'_>) -> RenderedCard {
         into_rendered_card(command_card(input))
+    }
+
+    fn command_cards(&self, input: &CommandCardInput<'_>) -> Vec<RenderedCard> {
+        command_cards(input)
+            .into_iter()
+            .map(into_rendered_card)
+            .collect()
     }
 
     fn help_card(&self, input: &HelpCardInput) -> RenderedCard {

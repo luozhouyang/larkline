@@ -494,6 +494,10 @@ impl AgentRuntime for ManagedAgentRuntime {
         self.inner.is_enabled(kind)
     }
 
+    fn refresh_profile(&self, profile: &larkline_kernel::config::ProfileConfig) {
+        self.inner.refresh_profile(profile);
+    }
+
     fn runtime_health(&self) -> Vec<larkline_kernel::domain::RuntimeHealth> {
         self.manager.health_snapshots()
     }

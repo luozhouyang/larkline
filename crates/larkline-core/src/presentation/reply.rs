@@ -111,6 +111,24 @@ pub async fn send_card(
     }
 }
 
+/// Send several cards consecutively in order, returning the first message id.
+pub async fn send_cards(
+    transport: &dyn PlatformPort,
+    scope: &str,
+    chat_id: &str,
+    source_message_id: Option<&str>,
+    cards: &[RenderedCard],
+) -> Result<Option<MessageId>, PlatformError> {
+    let mut first = None;
+    for card in cards {
+        let id = send_card(transport, scope, chat_id, source_message_id, card).await?;
+        if first.is_none() {
+            first = Some(id);
+        }
+    }
+    Ok(first)
+}
+
 pub async fn start_streaming_card(
     transport: &dyn PlatformPort,
     scope: &str,

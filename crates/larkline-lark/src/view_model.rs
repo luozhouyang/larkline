@@ -92,6 +92,15 @@ pub fn render_conversation_card(
     render_adaptive_card(view, options, false)
 }
 
+/// Render the conversation as one card, or multiple adjacent continuation
+/// cards when the content exceeds the serialized card budget.
+pub fn render_conversation_cards(
+    view: &ConversationView,
+    options: &CardRenderOptions,
+) -> Vec<RenderedCard> {
+    render_adaptive_cards(view, options, false)
+}
+
 fn render_adaptive_card(
     view: &ConversationView,
     options: &CardRenderOptions,
@@ -131,6 +140,51 @@ pub fn render_markdown_card(view: &ConversationView, options: &CardRenderOptions
         ..options.clone()
     };
     render_adaptive_card(view, &options, true)
+}
+
+/// Render a markdown-style conversation reply as one or more cards.
+pub fn render_markdown_cards(
+    view: &ConversationView,
+    options: &CardRenderOptions,
+) -> Vec<RenderedCard> {
+    let options = CardRenderOptions {
+        trailing_note: None,
+        ..options.clone()
+    };
+    render_adaptive_cards(view, &options, true)
+}
+
+fn render_adaptive_cards(
+    view: &ConversationView,
+    options: &CardRenderOptions,
+    markdown_mode: bool,
+) -> Vec<RenderedCard> {
+    let cap = if options.max_bytes == 0 {
+        CARD_MAX_BYTES
+    } else {
+        options.max_bytes
+    };
+    let locale = options.locale;
+    let title = conversation_title(view, locale);
+    let summary = options.summary_override.as_deref().unwrap_or(&title);
+
+    let mut last = Value::Null;
+    for policy in CardPolicy::ALL {
+        let mut card = build_card(view, options, policy, summary, markdown_mode);
+        mask_card_sensitive(&mut card);
+        if json_len(&card) <= cap {
+            return vec![into_rendered_card(card)];
+        }
+        if let Some(cards) = crate::card_split::split_card_value(card.clone(), cap) {
+            return cards.into_iter().map(into_rendered_card).collect();
+        }
+        last = card;
+    }
+    vec![into_rendered_card(trim_answer_text(
+        last,
+        cap,
+        options.locale,
+    ))]
 }
 
 fn build_card(

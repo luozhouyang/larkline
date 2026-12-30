@@ -22,6 +22,26 @@ pub trait CardRenderer: Send + Sync {
         view: &ConversationView,
         options: &CardRenderOptions,
     ) -> RenderedCard;
+
+    /// Render a conversation reply as one or more cards. Adapters that can
+    /// split oversized answers override this; simple test doubles fall back to
+    /// a single card.
+    fn render_conversation_cards(
+        &self,
+        view: &ConversationView,
+        options: &CardRenderOptions,
+    ) -> Vec<RenderedCard> {
+        vec![self.render_conversation_card(view, options)]
+    }
+
+    /// Render a markdown-style conversation reply as one or more cards.
+    fn render_markdown_cards(
+        &self,
+        view: &ConversationView,
+        options: &CardRenderOptions,
+    ) -> Vec<RenderedCard> {
+        vec![self.render_markdown_card(view, options)]
+    }
     fn permission_card(&self, input: &PermissionCardInput<'_>) -> RenderedCard;
     fn permission_decided_card(&self, locale: Localizer, title: &str, status: &str)
     -> RenderedCard;
@@ -45,6 +65,12 @@ pub trait CardRenderer: Send + Sync {
     fn new_session_cancelled_card(&self, locale: Localizer, message: &str) -> RenderedCard;
     fn panel_card(&self, input: &PanelCardInput<'_>) -> RenderedCard;
 
+    /// Render an already-built card as one or more cards, splitting oversized
+    /// markdown into sequential continuation cards.
+    fn split_card(&self, card: &RenderedCard) -> Vec<RenderedCard> {
+        vec![card.clone()]
+    }
+
     /// Render an ordinary command reply as a consistent result card.
     fn command_card(&self, input: &CommandCardInput<'_>) -> RenderedCard {
         let title = if input.title.trim().is_empty() {
@@ -60,6 +86,11 @@ pub trait CardRenderer: Send + Sync {
             markdown: &markdown,
             buttons: &[],
         })
+    }
+
+    /// Render an ordinary command reply as one or more cards.
+    fn command_cards(&self, input: &CommandCardInput<'_>) -> Vec<RenderedCard> {
+        vec![self.command_card(input)]
     }
 
     /// Render the `/help` card. The default keeps the port usable by simple

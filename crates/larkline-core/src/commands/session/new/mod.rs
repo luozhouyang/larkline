@@ -272,6 +272,7 @@ impl CoreRuntime {
         if operator.is_empty() || scope.is_empty() || chat_id.is_empty() {
             return Err(locale.t("commands.session.new.missing_context_wizard", &[]));
         }
+        self.refresh_profile_for_agent_list(locale);
         let defaults = self.effective_defaults(&scope).await;
         let default_project = self
             .resolve_default_project(locale, defaults.project_name.as_deref(), &defaults.cwd)
@@ -404,6 +405,7 @@ impl CoreRuntime {
         if scope.is_empty() || operator.is_empty() || request_id.is_empty() {
             return Some(locale.t("commands.session.new.action_invalid", &[]));
         }
+        self.refresh_profile_for_agent_list(locale);
         if !self.callback_tokens().verify(scope, action_name, token) {
             tracing::warn!(
                 scope,
@@ -502,6 +504,7 @@ impl CoreRuntime {
                     .unwrap_or_default(),
             )
             .await;
+        self.refresh_profile_for_agent_list(locale);
         let Some(context) = card_context else {
             return Some(locale.t("commands.session.new.action_invalid", &[]));
         };
@@ -565,6 +568,7 @@ impl CoreRuntime {
             .new_session_broker()
             .find_pending_by_card(message_id, operator, chat_id)?;
         let locale = self.localizer_for_scope(&snapshot.scope).await;
+        self.refresh_profile_for_agent_list(locale);
         match snapshot.step {
             WizardStep::Step1 => self
                 .render_wizard_step1_card(&snapshot, None, locale)

@@ -37,6 +37,7 @@ impl DriverAgentRuntime {
                 .await;
         }
         let session_ops = self
+            .state()
             .catalog
             .get(&provider)
             .map(|definition| definition.session_ops)
@@ -68,6 +69,7 @@ impl DriverAgentRuntime {
             return Err(self.disabled_reason(provider));
         }
         let history = self
+            .state()
             .catalog
             .get(&provider)
             .map(|definition| definition.history)

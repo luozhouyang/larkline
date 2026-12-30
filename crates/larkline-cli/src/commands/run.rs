@@ -459,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn run_agent_override_enables_default_disabled_preset() {
+    fn run_agent_override_selects_default_preset() {
         let mut profile = ProfileConfig {
             agent_kind: ProviderId::new("claude"),
             ..ProfileConfig::default()

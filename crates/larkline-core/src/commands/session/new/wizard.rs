@@ -11,6 +11,18 @@ pub(super) struct WizardActionContext<'a> {
 }
 
 impl CoreRuntime {
+    /// Reload the profile from disk before rendering/acting on the wizard so a
+    /// newly added agent appears in the card list without a bridge restart.
+    /// Failures keep the last known profile.
+    pub(super) fn refresh_profile_for_agent_list(&self, locale: larkline_i18n::Localizer) {
+        if let Err(error) = self.reload_profile_with_locale(locale) {
+            tracing::warn!(
+                error = %error,
+                "cannot reload profile for new-session agent list; keeping last known profile"
+            );
+        }
+    }
+
     pub(super) fn wizard_button(
         &self,
         wizard: &PendingWizard,

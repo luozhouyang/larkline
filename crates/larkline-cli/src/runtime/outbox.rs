@@ -95,6 +95,42 @@ impl OutboxTransport for PlatformOutboxTransport {
                     .await
                     .map(|_| ())
             }
+            "cards" => {
+                let raw_cards = payload
+                    .get("cards")
+                    .and_then(Value::as_array)
+                    .filter(|cards| !cards.is_empty())
+                    .ok_or_else(|| {
+                        OutboxTransportError::permanent("cards payload missing `cards`")
+                    })?;
+                let cards: Vec<RenderedCard> = raw_cards
+                    .iter()
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .collect::<Result<_, _>>()
+                    .map_err(|error| {
+                        OutboxTransportError::permanent(format!("invalid card: {error}"))
+                    })?;
+                if let Some(message_id) = optional_string(payload, "message_id") {
+                    self.transport
+                        .update_card_message(message_id, &cards[0])
+                        .await
+                        .map_err(|error| OutboxTransportError::retryable(error.to_string()))?;
+                    reply::send_cards(
+                        &*self.transport,
+                        scope,
+                        chat_id,
+                        source_message_id,
+                        &cards[1..],
+                    )
+                    .await
+                    .map(|_| ())
+                } else {
+                    reply::send_cards(&*self.transport, scope, chat_id, source_message_id, &cards)
+                        .await
+                        .map(|_| ())
+                }
+            }
             other => {
                 return Err(OutboxTransportError::permanent(format!(
                     "unknown outbox effect kind `{other}`"
@@ -107,5 +143,204 @@ impl OutboxTransport for PlatformOutboxTransport {
             // mistakes above fail permanently before reaching the network.
             OutboxTransportError::retryable(error.to_string())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    use async_trait::async_trait;
+    use chrono::Utc;
+    use larkline_contract::model::durable::{OutboxEntry, OutboxStatus};
+    use larkline_contract::ports::platform::{
+        PlatformError, PlatformPort, PlatformStream, StreamTarget,
+    };
+    use larkline_kernel::domain::card::RenderedCard;
+    use larkline_kernel::domain::ids::{MessageId, ProfileId};
+    use serde_json::json;
+
+    #[derive(Default)]
+    struct RecordingPlatform {
+        ops: StdMutex<Vec<String>>,
+    }
+
+    impl RecordingPlatform {
+        fn ops(&self) -> Vec<String> {
+            self.ops.lock().unwrap().clone()
+        }
+
+        fn record(&self, op: impl Into<String>) {
+            self.ops.lock().unwrap().push(op.into());
+        }
+    }
+
+    fn card_summary(card: &RenderedCard) -> String {
+        card.as_value()
+            .pointer("/config/summary/content")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn card(summary: &str) -> RenderedCard {
+        RenderedCard::from_value(json!({
+            "schema": "2.0",
+            "config": {
+                "update_multi": true,
+                "summary": { "content": summary },
+            },
+            "body": { "elements": [
+                { "tag": "markdown", "content": summary },
+            ] },
+        }))
+        .expect("valid card")
+    }
+
+    fn entry(payload: Value) -> OutboxEntry {
+        OutboxEntry {
+            id: "outbox-cards".to_string(),
+            profile_id: ProfileId::new("bot"),
+            conversation_id: None,
+            aggregate_id: "turn-1".to_string(),
+            aggregate_version: 1,
+            destination: "oc_chat".to_string(),
+            payload,
+            status: OutboxStatus::Pending,
+            attempts: 0,
+            next_attempt_at: None,
+            last_error: None,
+            created_at: Utc::now(),
+            sent_at: None,
+        }
+    }
+
+    #[async_trait]
+    impl PlatformPort for RecordingPlatform {
+        async fn send_text(&self, _: &str, _: String) -> Result<MessageId, PlatformError> {
+            Err(PlatformError::other("unexpected send_text"))
+        }
+        async fn send_dm_text(&self, _: &str, _: String) -> Result<MessageId, PlatformError> {
+            Err(PlatformError::other("unexpected send_dm_text"))
+        }
+        async fn send_markdown(&self, _: &str, _: String) -> Result<MessageId, PlatformError> {
+            Err(PlatformError::other("unexpected send_markdown"))
+        }
+        async fn send_card(
+            &self,
+            _: &str,
+            card: &RenderedCard,
+        ) -> Result<MessageId, PlatformError> {
+            self.record(format!("send:{}", card_summary(card)));
+            Ok(MessageId("om_sent".to_string()))
+        }
+        async fn reply_text(&self, _: &MessageId, _: String) -> Result<MessageId, PlatformError> {
+            Err(PlatformError::other("unexpected reply_text"))
+        }
+        async fn reply_markdown(
+            &self,
+            _: &MessageId,
+            _: String,
+        ) -> Result<MessageId, PlatformError> {
+            Err(PlatformError::other("unexpected reply_markdown"))
+        }
+        async fn reply_card(
+            &self,
+            parent: &MessageId,
+            card: &RenderedCard,
+        ) -> Result<MessageId, PlatformError> {
+            self.record(format!("reply:{}:{}", parent.0, card_summary(card)));
+            Ok(MessageId("om_reply".to_string()))
+        }
+        async fn send_card_reference(&self, _: &str, _: &str) -> Result<MessageId, PlatformError> {
+            Err(PlatformError::other("unexpected send_card_reference"))
+        }
+        async fn reply_card_reference(
+            &self,
+            _: &MessageId,
+            _: &str,
+        ) -> Result<MessageId, PlatformError> {
+            Err(PlatformError::other("unexpected reply_card_reference"))
+        }
+        async fn update_card_message(
+            &self,
+            message_id: &str,
+            card: &RenderedCard,
+        ) -> Result<(), PlatformError> {
+            self.record(format!("update:{message_id}:{}", card_summary(card)));
+            Ok(())
+        }
+        async fn create_card_entity(&self, _: &RenderedCard) -> Result<String, PlatformError> {
+            Err(PlatformError::other("unexpected create_card_entity"))
+        }
+        async fn start_stream(
+            &self,
+            _: StreamTarget<'_>,
+            _: RenderedCard,
+            _: &str,
+        ) -> Result<Box<dyn PlatformStream>, PlatformError> {
+            Err(PlatformError::other("unexpected start_stream"))
+        }
+    }
+
+    #[tokio::test]
+    async fn cards_payload_updates_first_card_then_sends_continuations_in_order() {
+        let platform = Arc::new(RecordingPlatform::default());
+        let transport = PlatformOutboxTransport::new(platform.clone());
+        let payload = json!({
+            "kind": "cards",
+            "scope": "oc_chat",
+            "chat_id": "oc_chat",
+            "source_message_id": "om_src",
+            "message_id": "om_stream",
+            "cards": [card("first"), card("second"), card("third")],
+        });
+        transport
+            .deliver(&entry(payload), "idem-1")
+            .await
+            .expect("cards deliver");
+        assert_eq!(
+            platform.ops(),
+            vec!["update:om_stream:first", "send:second", "send:third",]
+        );
+    }
+
+    #[tokio::test]
+    async fn cards_payload_without_update_target_replies_every_card_in_order() {
+        let platform = Arc::new(RecordingPlatform::default());
+        let transport = PlatformOutboxTransport::new(platform.clone());
+        let payload = json!({
+            "kind": "cards",
+            "scope": "oc_chat:omt_topic",
+            "chat_id": "oc_chat",
+            "source_message_id": "om_src",
+            "cards": [card("first"), card("second")],
+        });
+        transport
+            .deliver(&entry(payload), "idem-2")
+            .await
+            .expect("threaded cards deliver");
+        assert_eq!(
+            platform.ops(),
+            vec!["reply:om_src:first", "reply:om_src:second"]
+        );
+    }
+
+    #[tokio::test]
+    async fn cards_payload_without_cards_is_permanent_error() {
+        let platform = Arc::new(RecordingPlatform::default());
+        let transport = PlatformOutboxTransport::new(platform);
+        let payload = json!({
+            "kind": "cards",
+            "scope": "oc_chat",
+            "chat_id": "oc_chat",
+            "cards": [],
+        });
+        let error = transport
+            .deliver(&entry(payload), "idem-3")
+            .await
+            .expect_err("empty cards must fail");
+        assert!(!error.retryable, "{error:?}");
     }
 }

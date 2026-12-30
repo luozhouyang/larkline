@@ -9,39 +9,56 @@ use crate::driver::{
 };
 use larkline_kernel::domain::{AgentError, ProviderId, WorkspaceId};
 
-use super::DriverAgentRuntime;
+use super::{DriverAgentRuntime, DriverState};
+
+fn display_name_for_state(state: &DriverState, provider: ProviderId) -> String {
+    state
+        .catalog
+        .get(&provider)
+        .map(|definition| definition.display_name.clone())
+        .unwrap_or_else(|| provider.as_str().to_string())
+}
+
+fn resolve_binary_for_state(
+    state: &DriverState,
+    provider: ProviderId,
+) -> Result<PathBuf, AgentError> {
+    let command = if let Some(path) = state.binary_overrides.get(&provider) {
+        path.to_string_lossy().into_owned()
+    } else {
+        let definition = state.catalog.get(&provider);
+        binary_command_for(&state.profile, provider, definition, &|name| {
+            std::env::var(name).ok()
+        })
+    };
+    resolve_executable(&command)
+        .map(|resolved| resolved.path)
+        .map_err(|error| {
+            AgentError::provider_unavailable(format!(
+                "{} binary `{command}` unavailable: {error}",
+                display_name_for_state(state, provider)
+            ))
+        })
+}
 
 impl DriverAgentRuntime {
     /// Resolve the configured executable without spawning it.
     pub(super) fn resolve_binary(&self, provider: ProviderId) -> Result<PathBuf, AgentError> {
-        let command = if let Some(path) = self.binary_overrides.get(&provider) {
-            path.to_string_lossy().into_owned()
-        } else {
-            let definition = self.catalog.get(&provider);
-            binary_command_for(&self.profile, provider, definition, &|name| {
-                std::env::var(name).ok()
-            })
-        };
-        resolve_executable(&command)
-            .map(|resolved| resolved.path)
-            .map_err(|error| {
-                AgentError::provider_unavailable(format!(
-                    "{} binary `{command}` unavailable: {error}",
-                    self.display_name(provider)
-                ))
-            })
+        let state = self.state();
+        resolve_binary_for_state(&state, provider)
     }
 
     pub(super) fn resolve_selection(
         &self,
         provider: ProviderId,
     ) -> Result<ProviderSelection, AgentError> {
-        let definition = self.catalog.get(&provider).cloned().ok_or_else(|| {
+        let state = self.state();
+        let definition = state.catalog.get(&provider).cloned().ok_or_else(|| {
             AgentError::provider_unavailable(format!("unknown provider `{provider}`"))
         })?;
-        let config = provider_config(&self.profile, provider).cloned();
-        let transport = select_provider_transport_for(&self.profile, provider, &definition)?;
-        let binary = self.resolve_binary(provider)?;
+        let config = provider_config(&state.profile, provider).cloned();
+        let transport = select_provider_transport_for(&state.profile, provider, &definition)?;
+        let binary = resolve_binary_for_state(&state, provider)?;
         let launch_args = config
             .as_ref()
             .and_then(|config| config.args.clone())
@@ -58,7 +75,7 @@ impl DriverAgentRuntime {
             transport,
             binary,
             launch_args,
-            enabled: self.is_enabled(provider),
+            enabled: state.enabled.contains(&provider),
             provider_config: config,
         })
     }

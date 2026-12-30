@@ -279,6 +279,126 @@ async fn new_session_wizard_agent_callback_switches_agent_and_returns_updated_ca
 }
 
 #[tokio::test]
+async fn new_session_wizard_refreshes_agent_list_when_new_agent_added() {
+    use larkline_contract::model::action::{
+        CardActionContext, CardActionEvent, CardActionOperator, CardActionPayload,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let late_binary = root.path().join("late-agent-fake");
+    fake_executable(&late_binary);
+    let bridge = test_bridge(root.path(), plain_profile());
+    let mentioned = with_mentions(group("@Larkline /new"), &[("ou_bot", "Larkline", true)]);
+    let scope = crate::chat::scope_key(&mentioned);
+    let context = crate::commands::session::new::new_session_context_from_message(&mentioned);
+    let opened = bridge
+        .core
+        .open_new_session_wizard(context)
+        .await
+        .expect("wizard opens");
+
+    bridge
+        .core
+        .profile_repo
+        .with_config_lock(&mut |root| {
+            let profile = root.profiles.get_mut("test").expect("test profile");
+            let agents = profile.agents.get_or_insert_with(Default::default);
+            agents
+                .providers
+                .get_or_insert_with(Default::default)
+                .insert(
+                    ProviderId::new("late-agent"),
+                    crate::config::ProviderConfig {
+                        display_name: Some("Late Agent".into()),
+                        binary: Some(late_binary.to_string_lossy().to_string()),
+                        ..Default::default()
+                    },
+                );
+            agents.binaries.get_or_insert_with(Default::default).insert(
+                ProviderId::new("late-agent"),
+                late_binary.to_string_lossy().to_string(),
+            );
+            Ok(())
+        })
+        .expect("profile updated");
+
+    let action_name = crate::commands::session::new::WizardAction::SelectAgent {
+        request_id: opened.request_id.clone(),
+        value: "claude".into(),
+    }
+    .encode();
+    let token = bridge.callback_token_for(&scope, &action_name);
+    let action = CardActionEvent {
+        operator: CardActionOperator {
+            open_id: Some("ou_admin".into()),
+            ..CardActionOperator::default()
+        },
+        action: CardActionPayload {
+            value: json!({
+                "__bridge_cb": true,
+                "action": action_name,
+                "scope": scope,
+                "operator": "ou_admin",
+                "request_id": opened.request_id,
+                "token": token,
+            }),
+            form_value: None,
+            raw: json!({}),
+        },
+        card_context: Some(CardActionContext {
+            open_chat_id: Some("oc_1".into()),
+            open_message_id: Some(opened.message_id.clone()),
+            ..CardActionContext::default()
+        }),
+        raw: json!({}),
+    };
+    let card = bridge
+        .core
+        .followup_card_for_wizard_callback(&action)
+        .await
+        .expect("refreshed card");
+    let text = serde_json::to_string(card.as_value()).unwrap();
+    assert!(text.contains("Late Agent"), "{text}");
+
+    let select_name = crate::commands::session::new::WizardAction::SelectAgent {
+        request_id: opened.request_id.clone(),
+        value: "late-agent".into(),
+    }
+    .encode();
+    let select_token = bridge.callback_token_for(&scope, &select_name);
+    let select_action = CardActionEvent {
+        operator: action.operator.clone(),
+        action: CardActionPayload {
+            value: json!({
+                "__bridge_cb": true,
+                "action": select_name,
+                "scope": scope,
+                "operator": "ou_admin",
+                "request_id": opened.request_id,
+                "token": select_token,
+            }),
+            form_value: None,
+            raw: json!({}),
+        },
+        card_context: action.card_context.clone(),
+        raw: json!({}),
+    };
+    let status = bridge.core.handle_card_action(&select_action).await;
+    assert!(
+        status
+            .as_deref()
+            .is_some_and(|text| !text.contains("不可用") && !text.contains("未启用")),
+        "unexpected status: {status:?}"
+    );
+    let wizard = bridge
+        .core
+        .new_session_broker()
+        .get(&opened.request_id)
+        .expect("wizard remains tracked");
+    assert_eq!(wizard.selected_agent, ProviderId::new("late-agent"));
+}
+
+#[tokio::test]
 async fn at_bot_slash_command_is_dispatched_instead_of_agent_prompt() {
     let root = tempfile::tempdir().unwrap();
     let bridge = test_bridge(root.path(), plain_profile());

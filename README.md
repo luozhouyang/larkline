@@ -17,9 +17,9 @@ larkline is a single static Rust binary that connects Feishu / Lark chats with l
 
 ## Core features
 
-- **One driver model, built-in and custom agents.** Claude Code, Codex, OpenCode (ACP), Pi Coding Agent (JSONL RPC), Oh My Pi (ACP), and seven optional ACP presets (Antigravity CLI, GitHub Copilot CLI, Qwen Code, Cursor CLI, Kimi Code CLI, Kiro CLI, Goose) share one event and interaction pipeline. Any other ACP agent can be added from `config.json` under `agents.providers.<id>` without recompiling. Enable providers globally or switch per session.
+- **One driver model, built-in and custom agents.** Claude Code, Codex, OpenCode (ACP), Pi Coding Agent (JSONL RPC), Oh My Pi (ACP), and seven built-in ACP presets (Antigravity CLI, GitHub Copilot CLI, Qwen Code, Cursor CLI, Kimi Code CLI, Kiro CLI, Goose) share one event and interaction pipeline; all built-in providers and newly added custom providers are enabled by default. Any other ACP agent can be added from `config.json` under `agents.providers.<id>` without recompiling. Disable providers or switch per session.
 - **Sessions as group chats.** `/new` creates a new group chat and binds a session to it, with its own project/working directory, agent, model, and reasoning effort. `/session` shows or changes those settings; `/cd`, `/pwd`, and `/ws` manage projects and directories.
-- **Streaming cards with stop and rollover.** The answer and a compact tool summary update on one card while the agent works, with a stop button. When Feishu's ten-minute streaming-card limit approaches, larkline rolls progress over to a fresh card at about 8.5 minutes.
+- **Streaming cards with stop and rollover.** The answer and a compact tool summary update on one card while the agent works, with a stop button. When Feishu's ten-minute streaming-card limit approaches, larkline rolls progress over to a fresh card at about 8.5 minutes. Oversized final answers are split across consecutive continuation cards instead of being truncated.
 - **Approvals and questions as cards.** Agent permission requests, Codex/Claude/Pi tool approvals, user questions, and ACP forms become Feishu cards with buttons or inputs. Only the run's initiator can answer; timeouts and failures deny or cancel fail-closed.
 - **Durable runtime and recovery.** Turns, events, interactions, sessions, and outbox entries are persisted to `runtime.sqlite3`. Startup recovery handles interrupted turns and unknown outcomes without replaying prompts; the outbox retries final replies; `larkline db` exposes verification, cleanup, outbox, interaction, and unknown-turn operations.
 - **Task orchestration and dev workflows.** `/task` plans a goal into subtasks and runs them through the same runtime, optionally in isolated Git worktrees with apply/revert actions. `/diff`, `/project`, `/test`, `/build`, `/lint`, `/pr`, and `/ci` operate on the current project from chat.
@@ -35,7 +35,7 @@ larkline is a single static Rust binary that connects Feishu / Lark chats with l
   - OpenCode: `opencode` with ACP support (`opencode acp --help`); log in with `opencode auth login`
   - Pi Coding Agent: `pi`
   - Oh My Pi: `omp`
-- Optional built-in ACP presets (disabled by default; enable under `agents.providers.<id>.enabled` or list them in `agents.enabled`):
+- Built-in ACP presets (enabled by default; disable a provider with `agents.providers.<id>.enabled: false` or a subset in `agents.enabled`):
   - Antigravity CLI: `agy` (`--process-per-session`)
   - GitHub Copilot CLI: `copilot`
   - Qwen Code: `qwen`

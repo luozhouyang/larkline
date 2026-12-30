@@ -197,8 +197,8 @@ fn validated_snapshot(
     }
     let mode_ok = match origin.reply_mode.to_ascii_lowercase().as_str() {
         "text" => kind == "text",
-        "markdown" => matches!(kind, "markdown" | "card_update"),
-        "card" => matches!(kind, "card" | "card_update"),
+        "markdown" => matches!(kind, "markdown" | "card_update" | "cards"),
+        "card" => matches!(kind, "card" | "card_update" | "cards"),
         _ => false,
     };
     if !mode_ok {
@@ -220,6 +220,14 @@ fn validated_snapshot(
                     .get("message_id")
                     .and_then(serde_json::Value::as_str)
                     .is_some()
+        }
+        "cards" => {
+            obj.get("cards")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|cards| {
+                    !cards.is_empty() && cards.iter().all(serde_json::Value::is_object)
+                })
+                && obj.get("message_id").is_none_or(|id| id.is_string())
         }
         _ => false,
     };
@@ -1479,5 +1487,78 @@ mod tests {
             state.turn(&TurnId::new("turn-1")).status,
             TurnStatus::Unknown
         );
+    }
+}
+
+#[cfg(test)]
+mod cards_snapshot_tests {
+    use super::*;
+    use larkline_contract::model::durable::TurnOrigin;
+    use larkline_kernel::domain::ids::ProfileId;
+    use serde_json::json;
+
+    fn origin(reply_mode: &str) -> TurnOrigin {
+        TurnOrigin {
+            profile_id: ProfileId::new("claude"),
+            scope: "oc_chat".into(),
+            chat_id: "oc_chat".into(),
+            source_message_id: "om_src".into(),
+            reply_mode: reply_mode.into(),
+        }
+    }
+
+    #[test]
+    fn validated_snapshot_accepts_cards_batches_for_card_and_markdown_modes() {
+        for mode in ["card", "markdown"] {
+            let snapshot = json!({
+                "kind": "cards",
+                "scope": "oc_chat",
+                "chat_id": "oc_chat",
+                "source_message_id": "om_src",
+                "message_id": "om_stream",
+                "cards": [
+                    { "schema": "2.0", "body": { "elements": [] } },
+                    { "schema": "2.0", "body": { "elements": [] } }
+                ],
+            });
+            assert_eq!(
+                validated_snapshot(&snapshot, &origin(mode)),
+                Some(snapshot.clone()),
+                "mode={mode}"
+            );
+            let mut fresh = snapshot.clone();
+            fresh.as_object_mut().unwrap().remove("message_id");
+            assert_eq!(
+                validated_snapshot(&fresh, &origin(mode)),
+                Some(fresh),
+                "mode={mode} fresh send"
+            );
+        }
+    }
+
+    #[test]
+    fn validated_snapshot_rejects_malformed_cards_batches() {
+        let base = json!({
+            "kind": "cards",
+            "scope": "oc_chat",
+            "chat_id": "oc_chat",
+            "source_message_id": "om_src",
+            "cards": [{ "schema": "2.0", "body": { "elements": [] } }],
+        });
+        assert!(validated_snapshot(&base, &origin("card")).is_some());
+
+        let mut empty = base.clone();
+        empty["cards"] = json!([]);
+        assert_eq!(validated_snapshot(&empty, &origin("card")), None);
+
+        let mut non_object = base.clone();
+        non_object["cards"] = json!(["not-a-card"]);
+        assert_eq!(validated_snapshot(&non_object, &origin("card")), None);
+
+        let mut bad_message_id = base.clone();
+        bad_message_id["message_id"] = json!(42);
+        assert_eq!(validated_snapshot(&bad_message_id, &origin("card")), None);
+
+        assert_eq!(validated_snapshot(&base, &origin("text")), None);
     }
 }

@@ -232,6 +232,42 @@ fn process_panels_are_collapsible_and_collapse_when_terminal() {
 }
 
 #[test]
+fn long_answers_split_into_sequential_cards_without_truncation() {
+    let mut view = rich_view();
+    view.status = ConversationStatus::Completed;
+    let answer = "长".repeat(20_000);
+    view.messages[0].parts.push(MessagePart::Text {
+        text: answer.clone(),
+    });
+    let options = CardRenderOptions::default();
+    let cards = render_conversation_cards(&view, &options);
+    assert!(cards.len() > 1, "expected continuation cards");
+    let mut combined = String::new();
+    for card in &cards {
+        let value = card.as_value();
+        let text = serde_json::to_string(value).unwrap();
+        assert!(
+            text.len() <= larkline_contract::presentation::CARD_MAX_BYTES,
+            "card exceeds budget: {} bytes",
+            text.len()
+        );
+        assert!(!text.contains("内容过长，卡片已截断"), "{text}");
+        for element in value["body"]["elements"].as_array().unwrap() {
+            if element["tag"] == "markdown"
+                && let Some(content) = element["content"].as_str()
+            {
+                combined.push_str(content);
+            }
+        }
+    }
+    assert!(combined.contains(&answer), "split lost answer content");
+    assert!(
+        combined.contains("final answer"),
+        "split lost earlier answer"
+    );
+}
+
+#[test]
 fn max_bytes_degrades_and_truncates_answers() {
     let mut view = rich_view();
     view.messages[0].parts.push(MessagePart::Text {
