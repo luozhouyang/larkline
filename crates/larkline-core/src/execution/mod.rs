@@ -570,7 +570,7 @@ impl CoreRuntime {
                                     scope: &scope,
                                     started,
                                     stop,
-                                    paused: false,
+                                    paused: true,
                                 })
                                 .await;
                             let _ = reply::send_card(

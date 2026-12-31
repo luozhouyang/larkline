@@ -292,109 +292,70 @@ impl CoreRuntime {
             paused,
         } = context;
         let locale = self.localizer_for_scope(scope).await;
-        match reply_mode {
-            MessageReplyMode::Text => serde_json::json!({
+        if let MessageReplyMode::Text = reply_mode {
+            return serde_json::json!({
                 "kind": "text",
                 "scope": scope,
                 "chat_id": chat_id,
                 "source_message_id": source_message_id,
                 "text": text_final_body(profile, view, locale),
-            }),
-            MessageReplyMode::Markdown => {
-                if !paused && message_id.is_some() {
-                    let cards = self
-                        .conversation_cards(ConversationCardContext {
-                            profile,
-                            view,
-                            format: CardFormat::Markdown,
-                            scope,
-                            started,
-                            stop: None,
-                            paused: false,
-                        })
-                        .await;
-                    if cards.len() <= 1 {
-                        let card = cards.into_iter().next().map(Some).unwrap_or_default();
-                        serde_json::json!({
-                            "kind": "card_update",
-                            "scope": scope,
-                            "chat_id": chat_id,
-                            "source_message_id": source_message_id,
-                            "message_id": message_id.unwrap_or_default(),
-                            "card": card,
-                        })
-                    } else {
-                        serde_json::json!({
-                            "kind": "cards",
-                            "scope": scope,
-                            "chat_id": chat_id,
-                            "source_message_id": source_message_id,
-                            "message_id": message_id.unwrap_or_default(),
-                            "cards": cards,
-                        })
-                    }
-                } else {
-                    serde_json::json!({
-                        "kind": "markdown",
-                        "scope": scope,
-                        "chat_id": chat_id,
-                        "source_message_id": source_message_id,
-                        "markdown": markdown_final_body(profile, view, locale),
-                    })
-                }
+            });
+        }
+        let format = match reply_mode {
+            MessageReplyMode::Card => CardFormat::Rich,
+            _ => CardFormat::Markdown,
+        };
+        let cards = self
+            .conversation_cards(ConversationCardContext {
+                profile,
+                view,
+                format,
+                scope,
+                started,
+                stop: None,
+                paused: false,
+            })
+            .await;
+        // A paused progress card can no longer be edited, so the final answer
+        // always goes out as fresh cards; only a live card is updated in place.
+        if let Some(message_id) = (!paused).then_some(message_id).flatten() {
+            if cards.len() <= 1 {
+                let card = cards.into_iter().next().map(Some).unwrap_or_default();
+                serde_json::json!({
+                    "kind": "card_update",
+                    "scope": scope,
+                    "chat_id": chat_id,
+                    "source_message_id": source_message_id,
+                    "message_id": message_id,
+                    "card": card,
+                })
+            } else {
+                serde_json::json!({
+                    "kind": "cards",
+                    "scope": scope,
+                    "chat_id": chat_id,
+                    "source_message_id": source_message_id,
+                    "message_id": message_id,
+                    "cards": cards,
+                })
             }
-            MessageReplyMode::Card => {
-                let cards = self
-                    .conversation_cards(ConversationCardContext {
-                        profile,
-                        view,
-                        format: CardFormat::Rich,
-                        scope,
-                        started,
-                        stop: None,
-                        paused: false,
-                    })
-                    .await;
-                if !paused && message_id.is_some() {
-                    if cards.len() <= 1 {
-                        let card = cards.into_iter().next().map(Some).unwrap_or_default();
-                        serde_json::json!({
-                            "kind": "card_update",
-                            "scope": scope,
-                            "chat_id": chat_id,
-                            "source_message_id": source_message_id,
-                            "message_id": message_id.unwrap_or_default(),
-                            "card": card,
-                        })
-                    } else {
-                        serde_json::json!({
-                            "kind": "cards",
-                            "scope": scope,
-                            "chat_id": chat_id,
-                            "source_message_id": source_message_id,
-                            "message_id": message_id.unwrap_or_default(),
-                            "cards": cards,
-                        })
-                    }
-                } else if cards.len() <= 1 {
-                    let card = cards.into_iter().next().map(Some).unwrap_or_default();
-                    serde_json::json!({
-                        "kind": "card",
-                        "scope": scope,
-                        "chat_id": chat_id,
-                        "source_message_id": source_message_id,
-                        "card": card,
-                    })
-                } else {
-                    serde_json::json!({
-                        "kind": "cards",
-                        "scope": scope,
-                        "chat_id": chat_id,
-                        "source_message_id": source_message_id,
-                        "cards": cards,
-                    })
-                }
-            }
+        } else if cards.len() <= 1 {
+            let card = cards.into_iter().next().map(Some).unwrap_or_default();
+            serde_json::json!({
+                "kind": "card",
+                "scope": scope,
+                "chat_id": chat_id,
+                "source_message_id": source_message_id,
+                "card": card,
+            })
+        } else {
+            serde_json::json!({
+                "kind": "cards",
+                "scope": scope,
+                "chat_id": chat_id,
+                "source_message_id": source_message_id,
+                "cards": cards,
+            })
         }
     }
 
@@ -509,21 +470,17 @@ impl CoreRuntime {
             )
             .await
             .is_ok(),
-            MessageReplyMode::Markdown => reply::send_markdown(
-                &*self.transport,
-                scope,
-                chat_id,
-                source_message_id,
-                markdown_final_body(&profile, view, locale),
-            )
-            .await
-            .is_ok(),
-            MessageReplyMode::Card => {
+            MessageReplyMode::Markdown | MessageReplyMode::Card => {
+                let format = if reply_mode == MessageReplyMode::Card {
+                    CardFormat::Rich
+                } else {
+                    CardFormat::Markdown
+                };
                 let cards = self
                     .conversation_cards(ConversationCardContext {
                         profile: &profile,
                         view,
-                        format: CardFormat::Rich,
+                        format,
                         scope,
                         started,
                         stop: None,

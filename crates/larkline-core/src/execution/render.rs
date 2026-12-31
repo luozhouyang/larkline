@@ -55,38 +55,12 @@ pub(crate) fn text_render_options(
     }
 }
 
-pub(crate) fn markdown_render_options(
-    profile: &ProfileConfig,
-    locale: larkline_i18n::Localizer,
-) -> TextRenderOptions {
-    TextRenderOptions {
-        format: TextFormat::Markdown,
-        show_tool_calls: profile.show_tool_calls(),
-        reasoning: profile.reasoning_display() == ReasoningDisplay::Inline,
-        locale,
-        ..TextRenderOptions::default()
-    }
-}
-
 pub(crate) fn text_final_body(
     profile: &ProfileConfig,
     view: &ConversationView,
     locale: larkline_i18n::Localizer,
 ) -> String {
     let body = render_conversation_text(view, &text_render_options(profile, locale));
-    if body.trim().is_empty() {
-        locale.t("execution.render.no_output", &[])
-    } else {
-        body
-    }
-}
-
-pub(crate) fn markdown_final_body(
-    profile: &ProfileConfig,
-    view: &ConversationView,
-    locale: larkline_i18n::Localizer,
-) -> String {
-    let body = render_conversation_text(view, &markdown_render_options(profile, locale));
     if body.trim().is_empty() {
         locale.t("execution.render.no_output", &[])
     } else {

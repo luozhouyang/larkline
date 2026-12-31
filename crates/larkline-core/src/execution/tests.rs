@@ -1444,3 +1444,64 @@ fn english_card_metadata_note_is_localized() {
         "{note}"
     );
 }
+
+#[tokio::test]
+async fn paused_markdown_final_reply_is_delivered_as_card() {
+    use larkline_contract::model::view_model::{
+        ConversationStatus, ConversationView, MessagePart, MessageStatus, MessageView,
+        TimelineEntry,
+    };
+    use larkline_kernel::config::MessageReplyMode;
+
+    let root = tempfile::tempdir().unwrap();
+    let profile = ProfileConfig::new(
+        ProviderId::new("claude"),
+        "cli_test_app",
+        larkline_kernel::config::SecretInput::Plain("secret".into()),
+        larkline_kernel::config::TenantBrand::Feishu,
+    );
+    let bridge = TestBridge::new(root.path(), profile.clone());
+    let started = std::time::Instant::now();
+    let build_view = |text: String, session: &str| {
+        let mut view = ConversationView::new(
+            SessionId::new(session),
+            AgentSessionRecordId::new(format!("agent-{session}")),
+        );
+        view.status = ConversationStatus::Completed;
+        view.messages.push(MessageView {
+            id: "m1".into(),
+            role: MessageRole::Assistant,
+            parts: vec![MessagePart::Text { text }],
+            status: MessageStatus::Completed,
+            created_at: None,
+            completed_at: None,
+        });
+        view.timeline = vec![TimelineEntry::MessagePart {
+            message_index: 0,
+            part_index: 0,
+        }];
+        view
+    };
+
+    // A short answer after the 8.5-minute pause still goes out as a card, not
+    // as a bare markdown message.
+    let short = build_view("short answer".into(), "paused-short");
+    let payload = bridge
+        .core
+        .build_final_reply_payload(FinalReplyPayload {
+            profile: &profile,
+            scope: "oc_chat",
+            chat_id: "oc_chat",
+            source_message_id: "om_src",
+            message_id: Some("om_stream"),
+            view: &short,
+            reply_mode: MessageReplyMode::Markdown,
+            started,
+            paused: true,
+        })
+        .await;
+    assert_eq!(payload["kind"], "card", "{payload}");
+
+    assert!(payload.get("markdown").is_none());
+    assert_eq!(payload["card"]["schema"], "2.0");
+}
