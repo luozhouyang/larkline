@@ -7,7 +7,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use base64::Engine as _;
@@ -89,7 +88,6 @@ struct DriverState {
     /// process after a local `end_session` (which is per-turn, not close).
     loaded_sessions: StdMutex<HashMap<String, Value>>,
     pending: StdMutex<HashMap<String, PendingInteraction>>,
-    next_interaction_id: AtomicU64,
     version: StdMutex<Option<String>>,
 }
 
@@ -230,7 +228,6 @@ impl AcpDriver {
             sessions: StdMutex::new(SessionRegistry::default()),
             loaded_sessions: StdMutex::new(HashMap::new()),
             pending: StdMutex::new(HashMap::new()),
-            next_interaction_id: AtomicU64::new(0),
             version: StdMutex::new(None),
         });
         Self {
@@ -1901,13 +1898,11 @@ struct DriverRequestHandler {
 }
 
 impl DriverRequestHandler {
-    fn next_request_id(&self, prefix: &str) -> String {
-        let sequence = self
-            .state
-            .next_interaction_id
-            .fetch_add(1, Ordering::SeqCst)
-            + 1;
-        format!("acp-{prefix}-{sequence}")
+    // Interaction ids are persisted in the durable store, which outlives any
+    // single driver instance (and process). A per-driver counter would restart
+    // at 1 after a reconnect and collide with historical rows.
+    fn next_request_id(prefix: &str) -> String {
+        format!("acp-{prefix}-{}", uuid::Uuid::new_v4())
     }
 }
 
@@ -1931,7 +1926,7 @@ impl AcpServerRequestHandler for DriverRequestHandler {
         if let Some(outcome) = automatic_permission_outcome(&entry, &request) {
             return outcome;
         }
-        let request_id = self.next_request_id("perm");
+        let request_id = Self::next_request_id("perm");
         let request_value = serde_json::to_value(&request).unwrap_or(Value::Null);
         let unified =
             unified_permission_request(request, &entry, turn_id.clone(), request_id.clone());
@@ -2010,7 +2005,7 @@ impl AcpServerRequestHandler for DriverRequestHandler {
         let Some(turn_id) = lock(&entry.state).active_turn.clone() else {
             return ElicitationAction::Cancel;
         };
-        let request_id = self.next_request_id("question");
+        let request_id = Self::next_request_id("question");
         let questions = questions_from_schema(&schema, &message);
         let unified = QuestionRequest {
             id: InteractionId::new(request_id.clone()),

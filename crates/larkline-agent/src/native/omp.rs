@@ -336,15 +336,11 @@ pub struct OmpParsedEvent {
 #[derive(Debug, Default)]
 pub struct OmpEventParser {
     finished: bool,
-    synthetic_id: u64,
 }
 
 impl OmpEventParser {
     pub fn new() -> Self {
-        Self {
-            finished: false,
-            synthetic_id: 0,
-        }
+        Self { finished: false }
     }
 
     pub fn is_finished(&self) -> bool {
@@ -615,9 +611,10 @@ impl OmpEventParser {
         out
     }
 
+    // Interaction ids land in the durable store, which outlives the parser
+    // and process; a per-parser counter would collide across restarts.
     fn next_synthetic_id(&mut self, prefix: &str) -> String {
-        self.synthetic_id += 1;
-        format!("{prefix}-{}", self.synthetic_id)
+        format!("{prefix}-{}", uuid::Uuid::new_v4())
     }
 
     fn request_id(&mut self, payload: &Value, outer: &Value) -> String {
