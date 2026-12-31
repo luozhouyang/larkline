@@ -209,6 +209,8 @@ impl CoreRuntime {
                 format,
                 started,
                 stop: None,
+                content_only: false,
+                tracker: None,
             })
             .await;
         }

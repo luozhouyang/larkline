@@ -1445,6 +1445,199 @@ fn english_card_metadata_note_is_localized() {
     );
 }
 
+#[derive(Default)]
+struct StreamCalls {
+    content: Mutex<Vec<String>>,
+    cards: Mutex<Vec<serde_json::Value>>,
+}
+
+struct RecordingStream(Arc<StreamCalls>);
+
+use larkline_contract::ports::platform::PlatformError;
+
+#[async_trait]
+impl PlatformStream for RecordingStream {
+    fn message_id(&self) -> &str {
+        "om_stream"
+    }
+    fn is_live(&self) -> bool {
+        true
+    }
+    async fn set_content(&mut self, content: &str) -> Result<bool, PlatformError> {
+        self.0.content.lock().unwrap().push(content.to_string());
+        Ok(true)
+    }
+    async fn set_card(&mut self, card: &RenderedCard) -> Result<bool, PlatformError> {
+        self.0.cards.lock().unwrap().push(card.as_value().clone());
+        Ok(true)
+    }
+    async fn finish(&mut self, _content: &str) -> Result<bool, PlatformError> {
+        Ok(true)
+    }
+}
+
+fn stream_text_view(text: &str) -> ConversationView {
+    use larkline_contract::model::view_model::{
+        ConversationStatus, MessagePart, MessageStatus, MessageView, TimelineEntry,
+    };
+    let mut view = ConversationView::new(
+        SessionId::new("stream-session"),
+        AgentSessionRecordId::new("stream-agent"),
+    );
+    view.status = ConversationStatus::Running;
+    view.messages.push(MessageView {
+        id: "m1".into(),
+        role: MessageRole::Assistant,
+        parts: vec![MessagePart::Text { text: text.into() }],
+        status: MessageStatus::Streaming,
+        created_at: None,
+        completed_at: None,
+    });
+    view.timeline.push(TimelineEntry::MessagePart {
+        message_index: 0,
+        part_index: 0,
+    });
+    view
+}
+
+#[tokio::test]
+async fn text_delta_streaming_updates_only_the_answer_element() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = ProfileConfig::new(
+        ProviderId::new("claude"),
+        "cli_test_app",
+        larkline_kernel::config::SecretInput::Plain("secret".into()),
+        larkline_kernel::config::TenantBrand::Feishu,
+    );
+    let bridge = TestBridge::new(root.path(), profile.clone());
+    let calls = Arc::new(StreamCalls::default());
+    let mut streaming: Option<Box<dyn PlatformStream>> =
+        Some(Box::new(RecordingStream(Arc::clone(&calls))));
+    let mut tracker = StreamingAnswerTracker::new();
+    let started = std::time::Instant::now();
+    let view = stream_text_view("hello");
+    bridge
+        .core
+        .refresh_conversation_card(RefreshConversationCard {
+            scope: "oc_chat",
+            streaming: &mut streaming,
+            message_id: Some("om_stream"),
+            profile: &profile,
+            view: &view,
+            format: CardFormat::Markdown,
+            started,
+            stop: None,
+            content_only: false,
+            tracker: Some(&mut tracker),
+        })
+        .await;
+    assert_eq!(calls.cards.lock().unwrap().len(), 1);
+    assert!(calls.content.lock().unwrap().is_empty());
+    assert!(!tracker.full_refresh_needed());
+
+    tracker.observe_event(
+        &view,
+        &Event::TextDelta {
+            message_id: Some("m1".into()),
+            text: " world".into(),
+        },
+    );
+    assert!(
+        !tracker.full_refresh_needed(),
+        "plain text continuation stays element-only"
+    );
+    let updated = stream_text_view("hello world");
+    bridge
+        .core
+        .refresh_conversation_card(RefreshConversationCard {
+            scope: "oc_chat",
+            streaming: &mut streaming,
+            message_id: Some("om_stream"),
+            profile: &profile,
+            view: &updated,
+            format: CardFormat::Markdown,
+            started,
+            stop: None,
+            content_only: !tracker.full_refresh_needed(),
+            tracker: Some(&mut tracker),
+        })
+        .await;
+    assert_eq!(calls.cards.lock().unwrap().len(), 1, "no full card rewrite");
+    assert_eq!(
+        calls.content.lock().unwrap().as_slice(),
+        ["hello world".to_string()]
+    );
+
+    // Thinking/tool structure changes still schedule a full card update so the
+    // new sections render as collapsible panels.
+    tracker.observe_event(
+        &updated,
+        &Event::ThinkingDelta {
+            message_id: Some("m1".into()),
+            text: "thinking".into(),
+        },
+    );
+    assert!(tracker.full_refresh_needed());
+
+    // A new text part after a tool starts a new timeline block, not an append
+    // to the streamed element.
+    use larkline_contract::model::view_model::TimelineEntry;
+    let mut tool_view = updated.clone();
+    tool_view.timeline.push(TimelineEntry::Tool {
+        tool_call_id: "tool-1".into(),
+    });
+    let saved_card = RenderedCard::from_value(calls.cards.lock().unwrap()[0].clone())
+        .expect("recording stream stores valid cards");
+    tracker.record_full(&updated, &saved_card);
+    tracker.observe_event(
+        &tool_view,
+        &Event::TextDelta {
+            message_id: Some("m1".into()),
+            text: "next".into(),
+        },
+    );
+    assert!(tracker.full_refresh_needed());
+}
+
+#[test]
+fn streaming_content_update_falls_back_when_panel_structure_changes() {
+    let view = stream_text_view("hello");
+    let card = |content: &str, note: &str, with_panel: bool| {
+        let mut elements = vec![
+            serde_json::json!({
+                "tag": "markdown",
+                "element_id": "stream_md",
+                "content": content,
+            }),
+            serde_json::json!({
+                "tag": "markdown",
+                "text_size": "notation",
+                "content": note,
+            }),
+        ];
+        if with_panel {
+            elements.push(serde_json::json!({
+                "tag": "collapsible_panel",
+                "expanded": false,
+                "header": { "title": { "tag": "plain_text", "content": "工具调用" } },
+                "elements": [{ "tag": "markdown", "content": "tool" }],
+            }));
+        }
+        RenderedCard::from_value(serde_json::json!({
+            "schema": "2.0",
+            "body": { "elements": elements },
+        }))
+        .expect("valid card")
+    };
+    let mut tracker = StreamingAnswerTracker::new();
+    tracker.record_full(&view, &card("hello", "Claude · 运行中 · 0.1s", true));
+
+    // Same panels/footers with new answer text and elapsed time stay eligible.
+    assert!(tracker.structure_matches(&card("hello world", "Claude · 运行中 · 0.2s", true)));
+    // A size-policy change that drops the tools panel requires a full update.
+    assert!(!tracker.structure_matches(&card("hello world", "Claude · 运行中 · 0.2s", false)));
+}
+
 #[tokio::test]
 async fn paused_markdown_final_reply_is_delivered_as_card() {
     use larkline_contract::model::view_model::{

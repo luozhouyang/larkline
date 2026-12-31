@@ -52,6 +52,7 @@ mod cards;
 
 use cards::{
     ConversationCardContext, FinalReplyPayload, FinalizeConversation, RefreshConversationCard,
+    StreamingAnswerTracker,
 };
 pub mod cot;
 mod headless;
@@ -218,6 +219,7 @@ impl CoreRuntime {
         let mut streaming: Option<Box<dyn PlatformStream>> = None;
         let mut message_id: Option<String> = None;
         let mut paused = false;
+        let mut stream_tracker = StreamingAnswerTracker::new();
         let pause_deadline =
             card_format.map(|_| tokio::time::Instant::from_std(started + self.card_safe_age));
         if let Some(format) = card_format {
@@ -599,6 +601,7 @@ impl CoreRuntime {
                     if envelope.agent_session_id != session.agent_session_id {
                         continue;
                     }
+                    stream_tracker.observe_event(&view, &envelope.event);
                     let deferred_terminal = matches!(
                         &envelope.event,
                         AgentEvent::TurnCompleted
@@ -725,6 +728,8 @@ impl CoreRuntime {
                             format,
                             started,
                             stop: Some((&scope, &self.tokens.sign(&scope, "stop"))),
+                            content_only: !stream_tracker.full_refresh_needed(),
+                            tracker: Some(&mut stream_tracker),
                         })
                         .await;
                         last_update = Instant::now();

@@ -1241,20 +1241,43 @@ fn empty_card() -> CoreRenderedCard {
     .expect("valid empty card")
 }
 
+fn test_streaming_card(
+    view: &larkline_contract::model::view_model::ConversationView,
+    options: &CardRenderOptions,
+) -> CoreRenderedCard {
+    let mut elements = Vec::new();
+    if let Some(element_id) = options.answer_element_id.as_deref() {
+        let answer = view.best_answer();
+        if !answer.is_empty() {
+            elements.push(json!({
+                "tag": "markdown",
+                "element_id": element_id,
+                "content": answer,
+            }));
+        }
+    }
+    CoreRenderedCard::from_value(json!({
+        "schema": "2.0",
+        "config": { "update_multi": true, "streaming_mode": true },
+        "body": { "elements": elements },
+    }))
+    .expect("valid test card")
+}
+
 impl CardRenderer for TestCards {
     fn render_conversation_card(
         &self,
-        _view: &larkline_contract::model::view_model::ConversationView,
-        _options: &CardRenderOptions,
+        view: &larkline_contract::model::view_model::ConversationView,
+        options: &CardRenderOptions,
     ) -> CoreRenderedCard {
-        empty_card()
+        test_streaming_card(view, options)
     }
     fn render_markdown_card(
         &self,
-        _view: &larkline_contract::model::view_model::ConversationView,
-        _options: &CardRenderOptions,
+        view: &larkline_contract::model::view_model::ConversationView,
+        options: &CardRenderOptions,
     ) -> CoreRenderedCard {
-        empty_card()
+        test_streaming_card(view, options)
     }
     fn permission_card(&self, _input: &PermissionCardInput<'_>) -> CoreRenderedCard {
         empty_card()
