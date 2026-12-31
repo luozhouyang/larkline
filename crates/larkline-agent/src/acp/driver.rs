@@ -2099,6 +2099,25 @@ mod tests {
     use crate::acp::runtime::{AcpLaunchSpec, AcpRuntimeConnector};
     use crate::acp_client::{AcpError, AcpServerRequestHandler};
 
+    #[test]
+    fn interaction_request_ids_are_uuid_unique_across_handlers() {
+        let first = DriverRequestHandler::next_request_id("perm");
+        let second = DriverRequestHandler::next_request_id("perm");
+        let question = DriverRequestHandler::next_request_id("question");
+        assert_ne!(first, second);
+        assert_ne!(first, question);
+        for (id, prefix) in [
+            (&first, "acp-perm-"),
+            (&second, "acp-perm-"),
+            (&question, "acp-question-"),
+        ] {
+            let suffix = id
+                .strip_prefix(prefix)
+                .unwrap_or_else(|| panic!("unexpected request id: {id}"));
+            uuid::Uuid::parse_str(suffix).expect("request id suffix is a UUID");
+        }
+    }
+
     #[derive(Default)]
     struct RecordingSink {
         events: StdMutex<Vec<AgentEventEnvelope>>,

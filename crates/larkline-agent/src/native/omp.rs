@@ -2251,6 +2251,46 @@ mod tests {
     }
 
     #[test]
+    fn omp_synthetic_interaction_ids_are_unique_across_parsers() {
+        fn permission_id(parser: &mut OmpEventParser, context: &EventContext) -> String {
+            let parsed = parser.parse_value(
+                &json!({
+                    "type": "permission_request",
+                    "tool_name": "bash",
+                    "command": "ls"
+                }),
+                context,
+            );
+            let UnifiedEvent::PermissionRequested { request } = &parsed.events[0].event else {
+                panic!(
+                    "expected permission request, got {:?}",
+                    parsed.events[0].event
+                );
+            };
+            request.id.as_str().to_string()
+        }
+
+        let context = context();
+        let mut first_parser = OmpEventParser::new();
+        let first = permission_id(&mut first_parser, &context);
+        let second = permission_id(&mut first_parser, &context);
+        let mut restarted_parser = OmpEventParser::new();
+        let after_restart = permission_id(&mut restarted_parser, &context);
+
+        assert_ne!(first, second, "ids must not repeat within one parser");
+        assert_ne!(
+            first, after_restart,
+            "a new parser must not collide with durable historical ids"
+        );
+        for id in [&first, &second, &after_restart] {
+            let suffix = id
+                .strip_prefix("request-")
+                .unwrap_or_else(|| panic!("unexpected synthetic id: {id}"));
+            uuid::Uuid::parse_str(suffix).expect("synthetic id suffix is a UUID");
+        }
+    }
+
+    #[test]
     fn omp_parser_maps_permission_and_question_requests() {
         let mut parser = OmpEventParser::new();
         let context = context();
