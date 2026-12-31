@@ -76,48 +76,48 @@ fn map_resource(value: lark_channel::media::ResourceDescriptor) -> ResourceDescr
     }
 }
 
-pub fn inbound_message(value: &NormalizedMessage) -> InboundMessage {
+pub fn inbound_message(value: NormalizedMessage) -> InboundMessage {
     InboundMessage {
-        message_id: MessageId(value.message_id.clone()),
-        chat_id: ChatId(value.chat_id.clone()),
+        message_id: MessageId(value.message_id),
+        chat_id: ChatId(value.chat_id),
         chat_type: map_chat_type(value.chat_type),
-        sender_id: OpenId(value.sender_id.clone()),
-        sender: map_sender(value.sender.clone()),
-        message_type: value.message_type.clone(),
-        text: value.text.clone(),
-        raw_content: value.raw_content.clone(),
-        content: value.content.clone(),
-        root_id: value.root_id.clone(),
-        parent_id: value.parent_id.clone(),
-        thread_id: value.thread_id.clone(),
-        mentions: value.mentions.iter().cloned().map(map_mention).collect(),
-        resources: value.resources.iter().cloned().map(map_resource).collect(),
-        raw: value.raw.clone(),
+        sender_id: OpenId(value.sender_id),
+        sender: map_sender(value.sender),
+        message_type: value.message_type,
+        text: value.text,
+        raw_content: value.raw_content,
+        content: value.content,
+        root_id: value.root_id,
+        parent_id: value.parent_id,
+        thread_id: value.thread_id,
+        mentions: value.mentions.into_iter().map(map_mention).collect(),
+        resources: value.resources.into_iter().map(map_resource).collect(),
+        raw: value.raw,
     }
 }
 
-pub fn card_action(value: &LarkCardActionEvent) -> CardActionEvent {
-    let operator: &CardActionOperator = &value.operator;
-    let action: &CardActionPayload = &value.action;
+pub fn card_action(value: LarkCardActionEvent) -> CardActionEvent {
+    let operator: CardActionOperator = value.operator;
+    let action: CardActionPayload = value.action;
     CardActionEvent {
         operator: CoreOperator {
-            tenant_key: operator.tenant_key.clone(),
-            user_id: operator.user_id.clone(),
-            open_id: operator.open_id.clone(),
-            union_id: operator.union_id.clone(),
+            tenant_key: operator.tenant_key,
+            user_id: operator.user_id,
+            open_id: operator.open_id,
+            union_id: operator.union_id,
         },
         action: CorePayload {
-            value: action.value.clone(),
-            form_value: action.form_value.clone(),
-            raw: action.raw.clone(),
+            value: action.value,
+            form_value: action.form_value,
+            raw: action.raw,
         },
-        card_context: value.card_context.as_ref().map(|ctx| CardActionContext {
-            url: ctx.url.clone(),
-            preview_token: ctx.preview_token.clone(),
-            open_message_id: ctx.open_message_id.clone(),
-            open_chat_id: ctx.open_chat_id.clone(),
-            raw: ctx.raw.clone(),
+        card_context: value.card_context.map(|ctx| CardActionContext {
+            url: ctx.url,
+            preview_token: ctx.preview_token,
+            open_message_id: ctx.open_message_id,
+            open_chat_id: ctx.open_chat_id,
+            raw: ctx.raw,
         }),
-        raw: value.raw.clone(),
+        raw: value.raw,
     }
 }

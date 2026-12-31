@@ -10,17 +10,17 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 
 use larkline_contract::model::durable::{
     OUTBOX_SENDING_TIMEOUT_SECS, OutboxEntry, RecoverableTurn, StoredEvent,
 };
 use larkline_contract::ports::durable::{
-    AgentSessionRepository, ConversationRepository, DurableTransactionPort, EventRepository,
-    EventWriteResult, InteractionRepository, InteractionWriteResult, OutboxRepository,
-    TurnFinalizeResult, TurnReconciliation, TurnRepository, TurnTransition,
-    WorkspaceRecordRepository,
+    AgentSessionRepository, BeginTurnRequest, BeginTurnResult, ConversationRepository,
+    DurableTransactionPort, EventRepository, EventWriteResult, InteractionRepository,
+    InteractionWriteResult, OutboxRepository, TurnFinalizeResult, TurnReconciliation,
+    TurnRepository, TurnTransition, WorkspaceRecordRepository,
 };
 use larkline_contract::ports::repositories::RepositoryError;
 

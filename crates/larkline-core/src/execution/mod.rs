@@ -103,9 +103,18 @@ impl CoreRuntime {
             .ok()
             .flatten();
 
-        let attachments = self.resolve_attachments(&batch, &profile).await;
+        let attachments = tokio::select! {
+            biased;
+            _ = interrupt.wait() => return Ok(()),
+            attachments = self.resolve_attachments(&batch, &profile) => attachments,
+        };
+        if interrupt.is_requested() {
+            return Ok(());
+        }
         let plan_mode = effective.plan_mode || self.plan_mode_enabled(&scope);
+        let escaped_literal = batch[0].raw_content == "__larkline_escaped_literal__";
         let raw_provider_command = batch.len() == 1
+            && !escaped_literal
             && batch[0].text.trim().starts_with('/')
             && !batch[0].text.trim().starts_with("//");
         let mut prompt = if raw_provider_command {
@@ -125,17 +134,39 @@ impl CoreRuntime {
         // Durable turn/session creation. Duplicate message idempotency keys
         // never execute the prompt again.
         let idempotency_key = format!("message:{last_message_id}");
-        let descriptor = self
-            .agent_registry
-            .driver(agent, Some(&cwd))
-            .await
-            .map_err(|error| {
-                anyhow::anyhow!("{} driver unavailable: {error}", agent.display_name())
-            })?;
-        let described = descriptor
-            .describe()
-            .await
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let descriptor = match self.agent_registry.driver(agent, Some(&cwd)).await {
+            Ok(descriptor) => descriptor,
+            Err(error) => {
+                let message = format!("{} driver unavailable: {error}", agent.display_name());
+                let _ = reply::send_text(
+                    &*self.transport,
+                    &scope,
+                    &chat_id,
+                    Some(&last_message_id),
+                    message.clone(),
+                )
+                .await;
+                return Err(anyhow::anyhow!(message));
+            }
+        };
+        let described = match descriptor.describe().await {
+            Ok(described) => described,
+            Err(error) => {
+                let message = format!("{error}");
+                let _ = reply::send_text(
+                    &*self.transport,
+                    &scope,
+                    &chat_id,
+                    Some(&last_message_id),
+                    message.clone(),
+                )
+                .await;
+                return Err(anyhow::anyhow!(message));
+            }
+        };
+        if interrupt.is_requested() {
+            return Ok(());
+        }
         let origin = larkline_contract::model::durable::TurnOrigin {
             profile_id: ProfileId::new(&self.profile_name),
             scope: scope.clone(),
@@ -154,23 +185,45 @@ impl CoreRuntime {
                 interaction_timeout: self.approval_timeout,
                 origin: Some(origin),
             })
-            .await?
+            .await
         {
-            BeginRun::Duplicate(turn) => {
+            Ok(BeginRun::Duplicate(turn)) => {
                 tracing::info!(scope = %scope, turn = %turn.id, "duplicate run idempotency key; skipping");
                 return Ok(());
             }
-            BeginRun::Active(run) => run,
+            Ok(BeginRun::Active(run)) => run,
+            Err(error) => {
+                let message = format!("failed to start durable turn: {error}");
+                let _ = reply::send_text(
+                    &*self.transport,
+                    &scope,
+                    &chat_id,
+                    Some(&last_message_id),
+                    message.clone(),
+                )
+                .await;
+                return Err(anyhow::anyhow!(message));
+            }
         };
         self.metrics.run_started();
 
-        let _workspace_lease = self
-            .workspace_leases
-            .acquire(
-                &cwd,
-                crate::execution::workspace_policy::WorkspaceAccess::Write,
-            )
-            .await;
+        let lease_access = if plan_mode {
+            crate::execution::workspace_policy::WorkspaceAccess::Read
+        } else {
+            crate::execution::workspace_policy::WorkspaceAccess::Write
+        };
+        let _workspace_lease = tokio::select! {
+            biased;
+            _ = interrupt.wait() => {
+                durable_run.finish(TurnStatus::Cancelled, None).await;
+                return Ok(());
+            }
+            lease = self.workspace_leases.acquire(&cwd, lease_access) => lease,
+        };
+        if interrupt.is_requested() {
+            durable_run.finish(TurnStatus::Cancelled, None).await;
+            return Ok(());
+        }
 
         // COT process bubble (optional).
         let mut cot = CotRun::prepare(
@@ -329,6 +382,14 @@ impl CoreRuntime {
                     {
                         Ok(session) => session,
                         Err(error) => {
+                            if let Some(run) = cot.take() {
+                                let _ = run
+                                    .finish(
+                                        crate::execution::cot::CotTermination::Failed,
+                                        Some(error.message.as_str()),
+                                    )
+                                    .await;
+                            }
                             self.finish_failed_run(
                                 &mut durable_run,
                                 &mut view,
@@ -397,6 +458,14 @@ impl CoreRuntime {
             {
                 Ok(session) => session,
                 Err(error) => {
+                    if let Some(run) = cot.take() {
+                        let _ = run
+                            .finish(
+                                crate::execution::cot::CotTermination::Failed,
+                                Some(error.message.as_str()),
+                            )
+                            .await;
+                    }
                     self.finish_failed_run(
                         &mut durable_run,
                         &mut view,
@@ -427,6 +496,40 @@ impl CoreRuntime {
             }
         };
 
+        // Release the local sink handle immediately so that if the driver
+        // crashes and drops its clone, `event_rx.recv()` returns `None` and
+        // `RunTick::Closed` fires instead of hanging indefinitely.
+        drop(sink);
+
+        if interrupt.is_requested() {
+            descriptor.end_session(&session).await.ok();
+            if let Some(run) = cot.take() {
+                let _ = run
+                    .finish(crate::execution::cot::CotTermination::Interrupted, None)
+                    .await;
+            }
+            view.status = larkline_contract::model::view_model::ConversationStatus::Cancelled;
+            view.push_notice(locale.t("execution.notice.interrupted", &[]));
+            let _ = self
+                .finalize_conversation(FinalizeConversation {
+                    scope: &scope,
+                    chat_id: &chat_id,
+                    streaming: &mut streaming,
+                    message_id: message_id.as_deref(),
+                    source_message_id: Some(&last_message_id),
+                    view: &view,
+                    reply_mode,
+                    started,
+                    paused,
+                    agent,
+                    durable_run: Some(&mut durable_run),
+                    terminal_status: TurnStatus::Cancelled,
+                    terminal_error: None,
+                })
+                .await;
+            return Ok(());
+        }
+
         let content = {
             let mut blocks = vec![ContentBlock::text(prompt)];
             for path in &images {
@@ -453,6 +556,14 @@ impl CoreRuntime {
             .await
         {
             descriptor.end_session(&session).await.ok();
+            if let Some(run) = cot.take() {
+                let _ = run
+                    .finish(
+                        crate::execution::cot::CotTermination::Failed,
+                        Some(error.message.as_str()),
+                    )
+                    .await;
+            }
             self.finish_failed_run(&mut durable_run, &mut view, error.clone(), agent, locale)
                 .await;
             let _ = self
@@ -479,6 +590,7 @@ impl CoreRuntime {
         let deadline = wall_clock_deadline(idle_minutes, now);
         let mut watchdog = IdleWatchdog::new(idle_minutes, self.idle_timeout_unit, now);
         let mut last_update = Instant::now();
+        let mut pending_flush: Option<tokio::time::Instant> = None;
         let mut interrupted = false;
         let mut timed_out = false;
         let mut final_status = TurnStatus::Running;
@@ -493,6 +605,7 @@ impl CoreRuntime {
                 _ = wait_until_optional(idle_deadline) => RunTick::IdleTimeout,
                 _ = wait_until_optional(pause_at) => RunTick::PauseElapsed,
                 _ = wait_until_optional(deadline) => RunTick::TimedOut,
+                _ = wait_until_optional(pending_flush) => RunTick::FlushCard,
                 event = event_rx.recv() => match event {
                     Some(event) => RunTick::Event(Box::new(event)),
                     None => RunTick::Closed,
@@ -558,7 +671,30 @@ impl CoreRuntime {
                     ));
                     break;
                 }
+                RunTick::FlushCard => {
+                    pending_flush = None;
+                    if let Some(format) = card_format
+                        && !paused
+                        && !view.status.is_terminal()
+                    {
+                        self.refresh_conversation_card(RefreshConversationCard {
+                            scope: &scope,
+                            streaming: &mut streaming,
+                            message_id: message_id.as_deref(),
+                            profile: &profile,
+                            view: &view,
+                            format,
+                            started,
+                            stop: Some((&scope, &self.tokens.sign(&scope, "stop"))),
+                            content_only: !stream_tracker.full_refresh_needed(),
+                            tracker: Some(&mut stream_tracker),
+                        })
+                        .await;
+                        last_update = Instant::now();
+                    }
+                }
                 RunTick::PauseElapsed => {
+                    pending_flush = None;
                     if let Some(format) = card_format {
                         if !view.is_empty() {
                             let stop_token = self.tokens.sign(&scope, "stop");
@@ -575,14 +711,36 @@ impl CoreRuntime {
                                     paused: true,
                                 })
                                 .await;
-                            let _ = reply::send_card(
-                                &*self.transport,
-                                &scope,
-                                &chat_id,
-                                Some(&last_message_id),
-                                &card,
-                            )
-                            .await;
+                            // Update and close the existing progress card in
+                            // place rather than posting a duplicate card while
+                            // leaving the original streaming card open.
+                            let mut updated = false;
+                            if let Some(handle) = streaming.as_mut()
+                                && handle.is_live()
+                            {
+                                if handle.set_card(&card).await.is_ok_and(|ok| ok) {
+                                    updated = true;
+                                }
+                                let _ = handle.finish("").await;
+                            }
+                            if !updated
+                                && let Some(id) = message_id.as_deref()
+                                && self.transport.update_card_message(id, &card).await.is_ok()
+                            {
+                                updated = true;
+                            }
+                            if !updated {
+                                let _ = reply::send_card(
+                                    &*self.transport,
+                                    &scope,
+                                    &chat_id,
+                                    Some(&last_message_id),
+                                    &card,
+                                )
+                                .await;
+                            }
+                        } else if let Some(handle) = streaming.as_mut() {
+                            let _ = handle.finish("").await;
                         }
                         paused = true;
                     }
@@ -610,6 +768,11 @@ impl CoreRuntime {
                     );
                     let record_result = if deferred_terminal {
                         let _ = view.apply(&envelope);
+                        let snapshot_view = if cot_path {
+                            answer_only_view(&view)
+                        } else {
+                            view.clone()
+                        };
                         let snapshot = self
                             .build_final_reply_payload(FinalReplyPayload {
                                 profile: &profile,
@@ -617,7 +780,7 @@ impl CoreRuntime {
                                 chat_id: &chat_id,
                                 source_message_id: &last_message_id,
                                 message_id: message_id.as_deref(),
-                                view: &view,
+                                view: &snapshot_view,
                                 reply_mode,
                                 started,
                                 paused,
@@ -642,6 +805,7 @@ impl CoreRuntime {
                     }
                     match &envelope.event {
                         AgentEvent::PermissionRequested { request } => {
+                            let stop_token = self.tokens.sign(&scope, "stop");
                             if let Err(error) = self
                                 .handle_unified_permission(
                                     interactions::PermissionInteraction {
@@ -659,6 +823,9 @@ impl CoreRuntime {
                                         cwd: &cwd_str,
                                         started,
                                         streaming: &mut streaming,
+                                        conversation_message_id: message_id.as_deref(),
+                                        stop: Some((scope.as_str(), stop_token.as_str())),
+                                        tracker: Some(&mut stream_tracker),
                                     },
                                     interactions::InteractionState {
                                         rx: &mut interaction_rx,
@@ -716,23 +883,32 @@ impl CoreRuntime {
                     }
                     if let Some(format) = card_format
                         && !paused
-                        && last_update.elapsed() >= CARD_UPDATE_INTERVAL
                         && !view.status.is_terminal()
                     {
-                        self.refresh_conversation_card(RefreshConversationCard {
-                            scope: &scope,
-                            streaming: &mut streaming,
-                            message_id: message_id.as_deref(),
-                            profile: &profile,
-                            view: &view,
-                            format,
-                            started,
-                            stop: Some((&scope, &self.tokens.sign(&scope, "stop"))),
-                            content_only: !stream_tracker.full_refresh_needed(),
-                            tracker: Some(&mut stream_tracker),
-                        })
-                        .await;
-                        last_update = Instant::now();
+                        if last_update.elapsed() >= CARD_UPDATE_INTERVAL {
+                            self.refresh_conversation_card(RefreshConversationCard {
+                                scope: &scope,
+                                streaming: &mut streaming,
+                                message_id: message_id.as_deref(),
+                                profile: &profile,
+                                view: &view,
+                                format,
+                                started,
+                                stop: Some((&scope, &self.tokens.sign(&scope, "stop"))),
+                                content_only: !stream_tracker.full_refresh_needed(),
+                                tracker: Some(&mut stream_tracker),
+                            })
+                            .await;
+                            last_update = Instant::now();
+                            pending_flush = None;
+                        } else if pending_flush.is_none() {
+                            // Schedule a trailing flush so streaming bursts
+                            // followed by a tool/thinking pause still appear
+                            // promptly on the card.
+                            let remaining =
+                                CARD_UPDATE_INTERVAL.saturating_sub(last_update.elapsed());
+                            pending_flush = Some(tokio::time::Instant::now() + remaining);
+                        }
                     }
                 }
             }
@@ -938,7 +1114,7 @@ impl CoreRuntime {
             sender_id: first.sender_id.0.clone(),
             sender_name: None,
             sender_type: Some(sender_type.to_string()),
-            bot_open_id: self.bot_open_id.clone(),
+            bot_open_id: self.bot_open_id(),
             mentions: (!mentions.is_empty()).then_some(mentions),
             thread_id: first.thread_id.clone(),
             message_ids: Some(
@@ -970,6 +1146,7 @@ enum RunTick {
     Closed,
     Interrupted,
     PauseElapsed,
+    FlushCard,
     IdleTimeout,
     TimedOut,
 }

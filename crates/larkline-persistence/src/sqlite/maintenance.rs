@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 use larkline_contract::ports::durable::CleanupReport;
 use larkline_contract::ports::repositories::RepositoryError;
@@ -319,7 +319,7 @@ fn delete_orphan_rows(tx: &rusqlite::Transaction<'_>) -> Result<usize, Repositor
 }
 
 pub(crate) fn cleanup_before(
-    conn: &Connection,
+    conn: &mut Connection,
     session_cutoff: Option<DateTime<Utc>>,
     outbox_cutoff: Option<DateTime<Utc>>,
     inbound_cutoff: Option<DateTime<Utc>>,
@@ -327,69 +327,63 @@ pub(crate) fn cleanup_before(
     delete_audit: bool,
     dry_run: bool,
 ) -> Result<CleanupReport, RepositoryError> {
-    let candidates = match session_cutoff {
-        Some(cutoff) => candidate_sessions(conn, cutoff)?,
-        None => Vec::new(),
-    };
-    let logical_sessions = fully_removed_logical_sessions(conn, &candidates)?;
-    let top_sessions = match session_cutoff {
-        Some(cutoff) => top_level_session_ids(conn, &logical_sessions, cutoff)?,
-        None => Vec::new(),
-    };
-    let skipped_sessions = if delete_audit && session_cutoff.is_some() {
-        0
-    } else {
-        candidates.len() + top_sessions.len()
-    };
-    let target_sessions: HashSet<String> = logical_sessions
-        .iter()
-        .chain(top_sessions.iter())
-        .cloned()
-        .collect();
-    let projected_turns = if delete_audit {
-        audit_counts_for_sessions(conn, &candidates)?.0
-    } else {
-        0
-    };
-    let (projected_events, projected_interactions) = if delete_audit {
-        let (_, events, interactions) = audit_counts_for_sessions(conn, &candidates)?;
-        (events, interactions)
-    } else {
-        (0, 0)
-    };
-    let projected_messages = if delete_audit {
-        messages_count(conn, &target_sessions.iter().cloned().collect::<Vec<_>>())?
-    } else {
-        0
-    };
-    let (projected_turn_origins, projected_turn_reconciliations, projected_turn_final_replies) =
-        if delete_audit {
-            turn_child_counts_for_sessions(conn, &candidates)?
+    if dry_run {
+        let candidates = match session_cutoff {
+            Some(cutoff) => candidate_sessions(conn, cutoff)?,
+            None => Vec::new(),
+        };
+        let logical_sessions = fully_removed_logical_sessions(conn, &candidates)?;
+        let top_sessions = match session_cutoff {
+            Some(cutoff) => top_level_session_ids(conn, &logical_sessions, cutoff)?,
+            None => Vec::new(),
+        };
+        let skipped_sessions = if delete_audit && session_cutoff.is_some() {
+            0
+        } else {
+            candidates.len() + top_sessions.len()
+        };
+        let target_sessions: HashSet<String> = logical_sessions
+            .iter()
+            .chain(top_sessions.iter())
+            .cloned()
+            .collect();
+        let (projected_turns, projected_events, projected_interactions) = if delete_audit {
+            audit_counts_for_sessions(conn, &candidates)?
         } else {
             (0, 0, 0)
         };
-    let projected_orphans = if delete_audit {
-        orphan_counts(conn)?
-    } else {
-        0
-    };
-    let projected_outbox = match outbox_cutoff {
-        Some(cutoff) => settled_outbox_count(conn, cutoff)?,
-        None => 0,
-    };
-    let projected_outbox_operations = match operations_cutoff {
-        Some(cutoff) => outbox_operations_count(conn, cutoff)?,
-        None => 0,
-    };
-    let projected_interaction_operations = match operations_cutoff {
-        Some(cutoff) => interaction_operations_count(conn, cutoff)?,
-        None => 0,
-    };
-    let projected_inbound = match inbound_cutoff {
-        Some(cutoff) => inbound_count(conn, cutoff)?,
-        None => 0,
-    };
-    if dry_run {
+        let projected_messages = if delete_audit {
+            messages_count(conn, &target_sessions.iter().cloned().collect::<Vec<_>>())?
+        } else {
+            0
+        };
+        let (projected_turn_origins, projected_turn_reconciliations, projected_turn_final_replies) =
+            if delete_audit {
+                turn_child_counts_for_sessions(conn, &candidates)?
+            } else {
+                (0, 0, 0)
+            };
+        let projected_orphans = if delete_audit {
+            orphan_counts(conn)?
+        } else {
+            0
+        };
+        let projected_outbox = match outbox_cutoff {
+            Some(cutoff) => settled_outbox_count(conn, cutoff)?,
+            None => 0,
+        };
+        let projected_outbox_operations = match operations_cutoff {
+            Some(cutoff) => outbox_operations_count(conn, cutoff)?,
+            None => 0,
+        };
+        let projected_interaction_operations = match operations_cutoff {
+            Some(cutoff) => interaction_operations_count(conn, cutoff)?,
+            None => 0,
+        };
+        let projected_inbound = match inbound_cutoff {
+            Some(cutoff) => inbound_count(conn, cutoff)?,
+            None => 0,
+        };
         return Ok(CleanupReport {
             dry_run: true,
             audit_deleted: delete_audit,
@@ -411,9 +405,31 @@ pub(crate) fn cleanup_before(
         });
     }
 
+    // Acquire write lock upfront (BEGIN IMMEDIATE) before identifying cleanup
+    // candidates so no concurrent writer can start a new turn on a candidate
+    // session between SELECT and DELETE (eliminates TOCTOU race).
     let tx = conn
-        .unchecked_transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| RepositoryError::new(format!("cleanup transaction: {err}")))?;
+    let candidates = match session_cutoff {
+        Some(cutoff) => candidate_sessions(&tx, cutoff)?,
+        None => Vec::new(),
+    };
+    let logical_sessions = fully_removed_logical_sessions(&tx, &candidates)?;
+    let top_sessions = match session_cutoff {
+        Some(cutoff) => top_level_session_ids(&tx, &logical_sessions, cutoff)?,
+        None => Vec::new(),
+    };
+    let skipped_sessions = if delete_audit && session_cutoff.is_some() {
+        0
+    } else {
+        candidates.len() + top_sessions.len()
+    };
+    let target_sessions: HashSet<String> = logical_sessions
+        .iter()
+        .chain(top_sessions.iter())
+        .cloned()
+        .collect();
     let mut deleted_turns = 0;
     let mut deleted_events = 0;
     let mut deleted_messages = 0;
@@ -658,7 +674,11 @@ const ORPHAN_DELETE_ORDER: [&str; 8] = [
     "DELETE FROM messages WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = messages.session_id) AND NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.session_id = messages.session_id)",
     "DELETE FROM events WHERE NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.id = events.agent_session_id) OR (turn_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = events.turn_id))",
     "DELETE FROM turns WHERE NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.id = turns.agent_session_id)",
-    "DELETE FROM agent_sessions WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = agent_sessions.session_id)",
+    // Only remove orphan agent_sessions that have neither a parent logical
+    // session row nor any remaining turn/event children (databases created
+    // prior to logical session upserts may still have valid agent_sessions
+    // referenced by turns).
+    "DELETE FROM agent_sessions WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = agent_sessions.session_id) AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.agent_session_id = agent_sessions.id) AND NOT EXISTS (SELECT 1 FROM events e WHERE e.agent_session_id = agent_sessions.id)",
 ];
 
 fn count_orphan_rows(conn: &Connection) -> Result<usize, RepositoryError> {
@@ -674,7 +694,10 @@ fn count_orphan_rows(conn: &Connection) -> Result<usize, RepositoryError> {
 }
 
 /// Delete orphan rows referenced nowhere, then refresh query planner stats.
-pub fn repair_integrity(conn: &Connection, dry_run: bool) -> Result<RepairReport, RepositoryError> {
+pub fn repair_integrity(
+    conn: &mut Connection,
+    dry_run: bool,
+) -> Result<RepairReport, RepositoryError> {
     let missing_indexes = super::schema::validate(conn)
         .map_err(RepositoryError::new)?
         .missing_indexes
@@ -688,7 +711,9 @@ pub fn repair_integrity(conn: &Connection, dry_run: bool) -> Result<RepairReport
         });
     }
     let indexes_restored = super::schema::ensure_indexes(conn).map_err(RepositoryError::new)?;
-    let tx = conn.unchecked_transaction().map_err(sql_err)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql_err)?;
     let mut removed = 0usize;
     for sql in ORPHAN_DELETE_ORDER {
         removed += tx.execute(sql, []).map_err(sql_err)?;

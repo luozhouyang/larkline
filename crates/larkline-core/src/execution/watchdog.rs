@@ -35,15 +35,24 @@ pub(crate) fn idle_timeout_duration(minutes: Option<u64>, unit: Duration) -> Opt
     minutes.map(|minutes| unit.saturating_mul(u32::try_from(minutes).unwrap_or(u32::MAX)))
 }
 
-/// The wall-clock deadline for a run.
+/// The wall-clock safety deadline for a run.
 ///
-/// TS has no wall clock, so the 30-minute cap is armed only when the idle
-/// watchdog is disabled; otherwise the idle deadline governs the run.
+/// Always armed as an upper-bound backstop (at least `RUN_TIMEOUT`, or 2x the
+/// configured idle timeout when larger) so a wedged tool or missing
+/// `ToolCompleted` event that pauses the idle watchdog can never hang a run
+/// indefinitely.
 pub(crate) fn wall_clock_deadline(
     idle_minutes: Option<u64>,
     now: tokio::time::Instant,
 ) -> Option<tokio::time::Instant> {
-    idle_minutes.is_none().then(|| now + RUN_TIMEOUT)
+    let cap = match idle_minutes {
+        None => RUN_TIMEOUT,
+        Some(minutes) => {
+            let idle_dur = Duration::from_secs(minutes.saturating_mul(60));
+            RUN_TIMEOUT.max(idle_dur.saturating_mul(2))
+        }
+    };
+    now.checked_add(cap)
 }
 
 /// Per-run idle watchdog (port of the `armOrPauseIdle` closure in TS

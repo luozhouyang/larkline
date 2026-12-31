@@ -129,20 +129,25 @@ pub(crate) fn strip_callback_markers(
 }
 
 /// Synthetic user message carrying a verified card click into the run flow.
+///
+/// Each click receives a unique synthetic `message_id` (derived from the
+/// verified callback nonce when available, or a fresh UUID) so clicking
+/// multiple buttons on the same card never collides on the turn idempotency
+/// key (`message:{last_message_id}`).
 pub(crate) fn card_click_message(
     action: &CardActionEvent,
     chat_id: &str,
+    thread_id: Option<String>,
     operator: &str,
+    nonce: Option<&str>,
     text: String,
 ) -> InboundMessage {
+    let click_id = match nonce.filter(|n| !n.trim().is_empty()) {
+        Some(nonce) => format!("card-click:{nonce}"),
+        None => format!("card-click:{}", uuid::Uuid::new_v4()),
+    };
     InboundMessage {
-        message_id: larkline_kernel::domain::ids::MessageId(
-            action
-                .card_context
-                .as_ref()
-                .and_then(|context| context.open_message_id.clone())
-                .unwrap_or_default(),
-        ),
+        message_id: larkline_kernel::domain::ids::MessageId(click_id),
         chat_id: larkline_kernel::domain::ids::ChatId(chat_id.to_string()),
         // Card action events carry no chat mode; the run prompt reports
         // "unknown" rather than guessing p2p/group.
@@ -159,8 +164,11 @@ pub(crate) fn card_click_message(
         raw_content: String::new(),
         content: None,
         root_id: None,
-        parent_id: None,
-        thread_id: None,
+        parent_id: action
+            .card_context
+            .as_ref()
+            .and_then(|context| context.open_message_id.clone()),
+        thread_id,
         mentions: Vec::new(),
         resources: Vec::new(),
         raw: Value::Null,

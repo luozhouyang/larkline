@@ -2,6 +2,7 @@
 //! worktree isolation.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -77,11 +78,50 @@ impl TaskPlanner for SequentialTaskPlanner {
     }
 }
 
+struct TaskCancel {
+    requested: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl TaskCancel {
+    fn new() -> Self {
+        Self {
+            requested: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn request(&self) {
+        self.requested.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    fn is_requested(&self) -> bool {
+        self.requested.load(Ordering::SeqCst)
+    }
+
+    async fn wait(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_requested() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 struct TaskRecord {
     state: AgentTaskState,
-    cancel: Option<Arc<tokio::sync::Notify>>,
+    cancel: Option<Arc<TaskCancel>>,
     abort: Option<tokio::task::AbortHandle>,
+    done: Arc<tokio::sync::Notify>,
+    finished: bool,
 }
+
+const MAX_RETAINED_TASKS: usize = 256;
 
 #[derive(Default)]
 struct TaskTable {
@@ -114,6 +154,13 @@ impl DriverTaskExecutor {
         }
     }
 
+    /// Share the runtime's [`WorkspaceLeaseManager`] so non-worktree subagent
+    /// tasks serialize against live IM runs on the same workspace.
+    pub fn with_workspace_leases(mut self, leases: WorkspaceLeaseManager) -> Self {
+        self.leases = Arc::new(leases);
+        self
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, TaskTable> {
         self.tasks
             .lock()
@@ -138,10 +185,19 @@ impl AgentTaskRunner for DriverTaskExecutor {
         if spec.prompt.trim().is_empty() {
             return Err(AgentTaskError::Failed("task prompt is empty".to_string()));
         }
-        let (id, state) = {
+        let (id, state, task_cancel, task_done) = {
             let mut table = self.lock();
+            if table.records.len() >= MAX_RETAINED_TASKS {
+                table
+                    .records
+                    .retain(|_, record| !record.state.status.is_terminal());
+            }
             table.next_id += 1;
-            let id = larkline_contract::ports::task::TaskId(format!("task-{}", table.next_id));
+            let short_uuid = &uuid::Uuid::new_v4().simple().to_string()[..8];
+            let id = larkline_contract::ports::task::TaskId(format!(
+                "task-{}-{short_uuid}",
+                table.next_id
+            ));
             let state = AgentTaskState {
                 id: id.clone(),
                 parent_session_id: spec.parent_session_id.clone(),
@@ -152,17 +208,19 @@ impl AgentTaskRunner for DriverTaskExecutor {
                 result_summary: None,
                 error: None,
             };
-            let cancel = Arc::new(tokio::sync::Notify::new());
-            let abort = None;
+            let cancel = Arc::new(TaskCancel::new());
+            let done = Arc::new(tokio::sync::Notify::new());
             table.records.insert(
                 id.clone(),
                 TaskRecord {
                     state: state.clone(),
                     cancel: Some(Arc::clone(&cancel)),
-                    abort,
+                    abort: None,
+                    done: Arc::clone(&done),
+                    finished: false,
                 },
             );
-            (id, state)
+            (id, state, cancel, done)
         };
         let runtime = Arc::clone(&self.runtime);
         let worktrees = Arc::clone(&self.worktrees);
@@ -170,11 +228,31 @@ impl AgentTaskRunner for DriverTaskExecutor {
         let tasks = Arc::clone(&self.tasks);
         let leases = Arc::clone(&self.leases);
         let task_id = id.clone();
-        let task_cancel = cancel_for(&self.tasks, &id).expect("cancel token exists");
         let handle = tokio::spawn(async move {
-            update_task(&tasks, &task_id, |record| {
-                record.state.status = AgentTaskStatus::Running;
-            });
+            let cancelled_before_start = {
+                let mut table = tasks
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(record) = table.records.get_mut(&task_id) {
+                    if record.state.status == AgentTaskStatus::Cancelled
+                        || task_cancel.is_requested()
+                    {
+                        record.state.status = AgentTaskStatus::Cancelled;
+                        record.cancel = None;
+                        record.finished = true;
+                        true
+                    } else {
+                        record.state.status = AgentTaskStatus::Running;
+                        false
+                    }
+                } else {
+                    true
+                }
+            };
+            if cancelled_before_start {
+                task_done.notify_waiters();
+                return;
+            }
             let outcome = run_task(RunTaskContext {
                 runtime: &runtime,
                 worktrees: &worktrees,
@@ -188,6 +266,12 @@ impl AgentTaskRunner for DriverTaskExecutor {
             .await;
             update_task(&tasks, &task_id, |record| {
                 record.cancel = None;
+                record.finished = true;
+                // Preserve an explicit cancellation rather than letting a late
+                // completion/failure overwrite `Cancelled`.
+                if record.state.status == AgentTaskStatus::Cancelled {
+                    return;
+                }
                 match outcome {
                     Ok((agent_session_id, summary)) => {
                         record.state.agent_session_id = Some(agent_session_id);
@@ -203,6 +287,7 @@ impl AgentTaskRunner for DriverTaskExecutor {
                     }
                 }
             });
+            task_done.notify_waiters();
         });
         self.update(&id, |record| record.abort = Some(handle.abort_handle()));
         Ok(state)
@@ -223,18 +308,38 @@ impl AgentTaskRunner for DriverTaskExecutor {
         &self,
         id: &larkline_contract::ports::task::TaskId,
     ) -> Result<AgentTaskState, AgentTaskError> {
+        let done = {
+            let table = self.lock();
+            let record = table
+                .records
+                .get(id)
+                .ok_or_else(|| AgentTaskError::NotFound(id.clone()))?;
+            if record.finished
+                || (record.state.status.is_terminal()
+                    && record.abort.as_ref().is_some_and(|h| h.is_finished()))
+            {
+                return Ok(record.state.clone());
+            }
+            Arc::clone(&record.done)
+        };
         loop {
+            let notified = done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let table = self.lock();
                 let record = table
                     .records
                     .get(id)
                     .ok_or_else(|| AgentTaskError::NotFound(id.clone()))?;
-                if record.state.status.is_terminal() {
+                if record.finished
+                    || (record.state.status.is_terminal()
+                        && record.abort.as_ref().is_some_and(|h| h.is_finished()))
+                {
                     return Ok(record.state.clone());
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            notified.await;
         }
     }
 
@@ -242,39 +347,49 @@ impl AgentTaskRunner for DriverTaskExecutor {
         &self,
         id: &larkline_contract::ports::task::TaskId,
     ) -> Result<AgentTaskState, AgentTaskError> {
-        let (state, cancel) = {
-            let table = self.lock();
+        let (state, cancel, abort, done) = {
+            let mut table = self.lock();
             let record = table
                 .records
-                .get(id)
+                .get_mut(id)
                 .ok_or_else(|| AgentTaskError::NotFound(id.clone()))?;
-            (record.state.clone(), record.cancel.clone())
-        };
-        if state.status.is_terminal() {
-            return Ok(state);
-        }
-        if let Some(cancel) = cancel {
-            cancel.notify_waiters();
-        }
-        self.update(id, |record| {
-            if !record.state.status.is_terminal() {
-                record.state.status = AgentTaskStatus::Cancelled;
+            if record.state.status.is_terminal() {
+                return Ok(record.state.clone());
             }
-        });
-        self.status(id).await
+            record.state.status = AgentTaskStatus::Cancelled;
+            (
+                record.state.clone(),
+                record.cancel.clone(),
+                record.abort.clone(),
+                Arc::clone(&record.done),
+            )
+        };
+        if let Some(cancel) = cancel {
+            cancel.request();
+        }
+        // Give the task a short grace window to unwind and clean up its
+        // session/worktree before escalating to hard abort if it stays wedged.
+        if let Some(abort) = abort {
+            let tasks = Arc::clone(&self.tasks);
+            let task_id = id.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                if !abort.is_finished() {
+                    abort.abort();
+                }
+                update_task(&tasks, &task_id, |record| {
+                    record.finished = true;
+                });
+                done.notify_waiters();
+            });
+        } else {
+            self.update(id, |record| {
+                record.finished = true;
+            });
+            done.notify_waiters();
+        }
+        Ok(state)
     }
-}
-
-fn cancel_for(
-    tasks: &Arc<Mutex<TaskTable>>,
-    id: &larkline_contract::ports::task::TaskId,
-) -> Option<Arc<tokio::sync::Notify>> {
-    tasks
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .records
-        .get(id)
-        .and_then(|record| record.cancel.clone())
 }
 
 fn update_task<F: FnOnce(&mut TaskRecord)>(
@@ -317,7 +432,7 @@ struct RunTaskContext<'a> {
     leases: &'a Arc<WorkspaceLeaseManager>,
     profile_id: &'a ProfileId,
     spec: &'a AgentTaskSpec,
-    cancel: &'a Arc<tokio::sync::Notify>,
+    cancel: &'a Arc<TaskCancel>,
     tasks: &'a Arc<Mutex<TaskTable>>,
     task_id: &'a larkline_contract::ports::task::TaskId,
 }
@@ -335,6 +450,9 @@ async fn run_task(
         tasks,
         task_id,
     } = context;
+    if cancel.is_requested() {
+        return Err(TaskFailure::Cancelled);
+    }
     let kind = spec.provider_id;
     let workspace = if spec.worktree_isolated {
         let worktree = spec
@@ -357,14 +475,43 @@ async fn run_task(
     } else {
         spec.workspace.clone()
     };
+    let cleanup_worktree = |result: &Result<(AgentSessionRecordId, String), TaskFailure>| {
+        spec.worktree_isolated && result.is_err()
+    };
+    if cancel.is_requested() {
+        if spec.worktree_isolated {
+            let _ = worktrees.remove(&workspace).await;
+        }
+        return Err(TaskFailure::Cancelled);
+    }
     update_task(tasks, task_id, |record| {
         record.state.workspace = workspace.clone();
     });
-    let _lease = leases.acquire(&workspace, WorkspaceAccess::Write).await;
-    let driver = runtime
-        .driver(kind, Some(&workspace))
-        .await
-        .map_err(|error| TaskFailure::Failed(error.message.clone()))?;
+    let _lease = tokio::select! {
+        biased;
+        _ = cancel.wait() => {
+            if spec.worktree_isolated {
+                let _ = worktrees.remove(&workspace).await;
+            }
+            return Err(TaskFailure::Cancelled);
+        }
+        lease = leases.acquire(&workspace, WorkspaceAccess::Write) => lease,
+    };
+    let driver = match runtime.driver(kind, Some(&workspace)).await {
+        Ok(driver) => driver,
+        Err(error) => {
+            if spec.worktree_isolated {
+                let _ = worktrees.remove(&workspace).await;
+            }
+            return Err(TaskFailure::Failed(error.message));
+        }
+    };
+    if cancel.is_requested() {
+        if spec.worktree_isolated {
+            let _ = worktrees.remove(&workspace).await;
+        }
+        return Err(TaskFailure::Cancelled);
+    }
     let (tx, mut rx) = mpsc::unbounded_channel();
     let sink: Arc<dyn AgentEventSink> = Arc::new(ChannelSink { tx });
     let task_suffix = uuid::Uuid::new_v4();
@@ -378,8 +525,15 @@ async fn run_task(
         cwd: workspace.clone(),
         display_locale: spec.display_locale,
     };
-    let session = driver
-        .start_session(
+    let session = tokio::select! {
+        biased;
+        _ = cancel.wait() => {
+            if spec.worktree_isolated {
+                let _ = worktrees.remove(&workspace).await;
+            }
+            return Err(TaskFailure::Cancelled);
+        }
+        result = driver.start_session(
             larkline_contract::ports::agent_driver::StartSessionRequest {
                 context,
                 agent_session_id: agent_session_id.clone(),
@@ -389,15 +543,37 @@ async fn run_task(
                 permissions: spec.permissions,
                 event_sink: Arc::clone(&sink),
             },
-        )
-        .await
-        .map_err(|error| TaskFailure::Failed(error.message.clone()))?;
+        ) => match result {
+            Ok(session) => session,
+            Err(error) => {
+                if spec.worktree_isolated {
+                    let _ = worktrees.remove(&workspace).await;
+                }
+                return Err(TaskFailure::Failed(error.message));
+            }
+        }
+    };
     update_task(tasks, task_id, |record| {
         record.state.agent_session_id = Some(agent_session_id.clone());
     });
+    if cancel.is_requested() {
+        driver.end_session(&session).await.ok();
+        if spec.worktree_isolated {
+            let _ = worktrees.remove(&workspace).await;
+        }
+        return Err(TaskFailure::Cancelled);
+    }
     let turn_id = TurnId::new(format!("task-turn:{}", uuid::Uuid::new_v4()));
-    if let Err(error) = driver
-        .send_message(
+    tokio::select! {
+        biased;
+        _ = cancel.wait() => {
+            driver.end_session(&session).await.ok();
+            if spec.worktree_isolated {
+                let _ = worktrees.remove(&workspace).await;
+            }
+            return Err(TaskFailure::Cancelled);
+        }
+        result = driver.send_message(
             &session,
             SendMessageRequest {
                 turn_id: turn_id.clone(),
@@ -405,11 +581,15 @@ async fn run_task(
                 idempotency_key: task_id.0.clone(),
                 content: vec![ContentBlock::text(spec.prompt.clone())],
             },
-        )
-        .await
-    {
-        driver.end_session(&session).await.ok();
-        return Err(TaskFailure::Failed(error.message));
+        ) => {
+            if let Err(error) = result {
+                driver.end_session(&session).await.ok();
+                if spec.worktree_isolated {
+                    let _ = worktrees.remove(&workspace).await;
+                }
+                return Err(TaskFailure::Failed(error.message));
+            }
+        }
     }
     drop(sink);
     let mut view = ConversationView::new(session_id, agent_session_id.clone());
@@ -419,7 +599,7 @@ async fn run_task(
     loop {
         tokio::select! {
             biased;
-            _ = cancel.notified() => {
+            _ = cancel.wait() => {
                 let _ = driver
                     .cancel_turn(
                         &session,
@@ -479,11 +659,8 @@ async fn run_task(
         }
     }
     driver.end_session(&session).await.ok();
-    if let Err(TaskFailure::Failed(_)) = &result {
-        let worktree = workspace.clone();
-        if spec.worktree_isolated {
-            let _ = worktrees.remove(&worktree).await;
-        }
+    if cleanup_worktree(&result) {
+        let _ = worktrees.remove(&workspace).await;
     }
     result
 }
@@ -784,5 +961,159 @@ mod tests {
             );
         }
         assert_eq!(worktrees.created.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelling_task_during_execution_preserves_cancelled_status_and_cleans_worktree() {
+        struct HangingDriver;
+
+        #[async_trait]
+        impl larkline_contract::ports::agent_driver::AgentDriver for HangingDriver {
+            async fn describe(&self) -> Result<ProviderDescriptor, AgentError> {
+                Ok(ProviderDescriptor {
+                    id: ProviderId::new(ProviderId::CLAUDE),
+                    display_name: "Claude".into(),
+                    version: None,
+                    transport: larkline_kernel::domain::AgentTransport::NativeStdio,
+                    binary: PathBuf::from("/bin/true"),
+                })
+            }
+            async fn capabilities(
+                &self,
+                _c: &DriverContext,
+            ) -> Result<AgentCapabilities, AgentError> {
+                Ok(Caps::from_availability(
+                    ProviderId::new("claude"),
+                    &AgentAvailability::available(PathBuf::from("/bin/true")),
+                    larkline_i18n::Localizer::default(),
+                ))
+            }
+            async fn start_session(
+                &self,
+                request: larkline_contract::ports::agent_driver::StartSessionRequest,
+            ) -> Result<AgentSessionHandle, AgentError> {
+                Ok(AgentSessionHandle {
+                    session_id: request.context.session_id,
+                    agent_session_id: request.agent_session_id,
+                    provider_id: ProviderId::new(ProviderId::CLAUDE),
+                    transport: larkline_kernel::domain::AgentTransport::NativeStdio,
+                    native_session_id: None,
+                })
+            }
+            async fn resume_session(
+                &self,
+                _r: larkline_contract::ports::agent_driver::ResumeSessionRequest,
+            ) -> Result<AgentSessionHandle, AgentError> {
+                Err(AgentError::unsupported("no resume"))
+            }
+            async fn send_message(
+                &self,
+                _session: &AgentSessionHandle,
+                _request: SendMessageRequest,
+            ) -> Result<larkline_contract::ports::agent_driver::TurnHandle, AgentError>
+            {
+                // Simulate a stuck driver that never completes.
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+            async fn cancel_turn(
+                &self,
+                _s: &AgentSessionHandle,
+                _t: &larkline_contract::ports::agent_driver::TurnHandle,
+            ) -> Result<(), AgentError> {
+                Ok(())
+            }
+            async fn set_config(
+                &self,
+                _s: &AgentSessionHandle,
+                _r: larkline_contract::ports::agent_driver::SetConfigRequest,
+            ) -> Result<larkline_contract::ports::agent_driver::ConfigSnapshot, AgentError>
+            {
+                Ok(larkline_contract::ports::agent_driver::ConfigSnapshot {
+                    options: Vec::new(),
+                })
+            }
+            async fn shutdown(&self) -> Result<(), AgentError> {
+                Ok(())
+            }
+        }
+
+        struct HangingAdapter(Arc<HangingDriver>);
+        #[async_trait]
+        impl TestAgentAdapter for HangingAdapter {
+            fn kind(&self) -> ProviderId {
+                ProviderId::new("claude")
+            }
+            async fn availability(&self) -> AgentAvailability {
+                AgentAvailability::available(PathBuf::from("/bin/true"))
+            }
+            async fn capabilities(
+                &self,
+                _p: Option<&Path>,
+                locale: larkline_i18n::Localizer,
+            ) -> AgentCapabilities {
+                Caps::from_availability(
+                    ProviderId::new("claude"),
+                    &AgentAvailability::available(PathBuf::from("/bin/true")),
+                    locale,
+                )
+            }
+            async fn list_sessions(
+                &self,
+                _c: &Path,
+            ) -> Result<Vec<AgentSessionSummary>, AgentError> {
+                Ok(Vec::new())
+            }
+            fn runtime_snapshot(
+                &self,
+                _p: Option<&Path>,
+                _s: Option<&str>,
+            ) -> AgentRuntimeSnapshot {
+                AgentRuntimeSnapshot::default()
+            }
+            fn driver(
+                &self,
+            ) -> Option<Arc<dyn larkline_contract::ports::agent_driver::AgentDriver>> {
+                Some(self.0.clone())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = ProfileConfig {
+            agent_kind: ProviderId::new("claude"),
+            ..ProfileConfig::default()
+        };
+        let runtime = Arc::new(FakeAgentRuntime::new(profile, PathBuf::from("/bin/true")));
+        runtime.register(Arc::new(HangingAdapter(Arc::new(HangingDriver))));
+        let worktrees = Arc::new(FakeWorktrees::default());
+        let executor = Arc::new(DriverTaskExecutor::new(runtime, worktrees.clone(), "test"));
+        let spec = AgentTaskSpec {
+            parent_session_id: SessionId::new("parent"),
+            parent_turn_id: None,
+            provider_id: ProviderId::new("claude"),
+            workspace: dir.path().to_path_buf(),
+            prompt: "hang forever".into(),
+            worktree_isolated: true,
+            display_locale: Default::default(),
+            permissions: Default::default(),
+        };
+
+        let submitted = executor.submit(spec).await.unwrap();
+        let task_id = submitted.id;
+        // Let the task create its worktree and enter send_message.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        executor.cancel(&task_id).await.unwrap();
+
+        let state =
+            tokio::time::timeout(std::time::Duration::from_secs(2), executor.wait(&task_id))
+                .await
+                .expect("cancelled task must terminate promptly")
+                .unwrap();
+        assert_eq!(state.status, AgentTaskStatus::Cancelled);
+        assert_eq!(
+            worktrees.removed.lock().unwrap().len(),
+            1,
+            "worktree must be cleaned up when a task is cancelled"
+        );
     }
 }

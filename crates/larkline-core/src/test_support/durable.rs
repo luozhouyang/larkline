@@ -498,6 +498,68 @@ impl OutboxRepository for TestDurableStore {
         }
         Ok(())
     }
+    async fn mark_sent_if_claimed(
+        &self,
+        id: &str,
+        claimed_at: Option<chrono::DateTime<chrono::Utc>>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, RepositoryError> {
+        let mut data = self.lock();
+        let Some(entry) = data.outbox.iter_mut().find(|entry| entry.id == id) else {
+            return Ok(false);
+        };
+        if entry.status != OutboxStatus::Sending
+            || claimed_at.is_some_and(|ts| entry.next_attempt_at != Some(ts))
+        {
+            return Ok(false);
+        }
+        entry.status = OutboxStatus::Sent;
+        entry.sent_at = Some(now);
+        entry.last_error = None;
+        Ok(true)
+    }
+    async fn mark_retry_if_claimed(
+        &self,
+        id: &str,
+        claimed_at: Option<chrono::DateTime<chrono::Utc>>,
+        attempts: u32,
+        next: chrono::DateTime<chrono::Utc>,
+        error: &str,
+    ) -> Result<bool, RepositoryError> {
+        let mut data = self.lock();
+        let Some(entry) = data.outbox.iter_mut().find(|entry| entry.id == id) else {
+            return Ok(false);
+        };
+        if entry.status != OutboxStatus::Sending
+            || claimed_at.is_some_and(|ts| entry.next_attempt_at != Some(ts))
+        {
+            return Ok(false);
+        }
+        entry.status = OutboxStatus::Retry;
+        entry.attempts = attempts;
+        entry.next_attempt_at = Some(next);
+        entry.last_error = Some(error.to_string());
+        Ok(true)
+    }
+    async fn mark_dead_letter_if_claimed(
+        &self,
+        id: &str,
+        claimed_at: Option<chrono::DateTime<chrono::Utc>>,
+        error: &str,
+    ) -> Result<bool, RepositoryError> {
+        let mut data = self.lock();
+        let Some(entry) = data.outbox.iter_mut().find(|entry| entry.id == id) else {
+            return Ok(false);
+        };
+        if entry.status != OutboxStatus::Sending
+            || claimed_at.is_some_and(|ts| entry.next_attempt_at != Some(ts))
+        {
+            return Ok(false);
+        }
+        entry.status = OutboxStatus::DeadLetter;
+        entry.last_error = Some(error.to_string());
+        Ok(true)
+    }
     async fn pending_count(&self) -> Result<usize, RepositoryError> {
         Ok(self
             .lock()
@@ -605,6 +667,50 @@ impl AgentSessionRepository for TestDurableStore {
 
 #[async_trait]
 impl DurableTransactionPort for TestDurableStore {
+    async fn begin_turn_atomic(
+        &self,
+        request: &larkline_contract::ports::durable::BeginTurnRequest,
+    ) -> Result<larkline_contract::ports::durable::BeginTurnResult, RepositoryError> {
+        let mut data = self.lock();
+        if let Some(existing) = data
+            .turns
+            .iter()
+            .find(|turn| turn.idempotency_key == request.idempotency_key)
+            .cloned()
+        {
+            return Ok(larkline_contract::ports::durable::BeginTurnResult::Duplicate(existing));
+        }
+        data.agent_sessions
+            .entry(request.agent_session.id.clone())
+            .or_insert_with(|| request.agent_session.clone());
+        let sequence = data
+            .turns
+            .iter()
+            .filter(|turn| turn.session_id == request.session_id)
+            .map(|turn| turn.sequence)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let turn = Turn {
+            id: request.turn_id.clone(),
+            session_id: request.session_id.clone(),
+            agent_session_id: request.agent_session.id.clone(),
+            sequence,
+            status: TurnStatus::Running,
+            idempotency_key: request.idempotency_key.clone(),
+            started_at: Some(request.started_at),
+            completed_at: None,
+            error: None,
+        };
+        data.turns.push(turn.clone());
+        if let Some(origin) = request.origin.as_ref() {
+            data.turn_origins.insert(turn.id.clone(), origin.clone());
+        }
+        Ok(larkline_contract::ports::durable::BeginTurnResult::Created(
+            turn,
+        ))
+    }
+
     async fn append_event_with_turn_transition(
         &self,
         event: &AgentEventEnvelope,

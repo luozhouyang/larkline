@@ -59,11 +59,19 @@ impl EventOwnership {
 
     /// Registers an agent session as owned by a Larkline session.
     pub fn register_session(&self, session_id: SessionId, agent_session_id: AgentSessionRecordId) {
-        self.inner
-            .write()
-            .expect("ownership lock poisoned")
-            .agents
-            .insert(agent_session_id, session_id);
+        const MAX_AGENT_SESSIONS: usize = 512;
+        let mut state = self.inner.write().expect("ownership lock poisoned");
+        if state.agents.len() >= MAX_AGENT_SESSIONS && !state.agents.contains_key(&agent_session_id)
+        {
+            // Evict agent sessions that currently have no live turns.
+            let active_agents: std::collections::HashSet<AgentSessionRecordId> = state
+                .turns
+                .values()
+                .map(|owner| owner.agent_session_id.clone())
+                .collect();
+            state.agents.retain(|id, _| active_agents.contains(id));
+        }
+        state.agents.insert(agent_session_id, session_id);
     }
 
     /// Registers a turn owned by a previously registered session/agent pair.

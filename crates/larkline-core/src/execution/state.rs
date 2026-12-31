@@ -69,11 +69,15 @@ impl RunInterrupt {
 
     /// Resolve once an interrupt was requested (including before this call).
     pub(crate) async fn wait(&self) {
-        let notified = self.notify.notified();
-        if self.is_requested() {
-            return;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_requested() {
+                return;
+            }
+            notified.await;
         }
-        notified.await;
     }
 }
 

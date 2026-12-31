@@ -460,6 +460,21 @@ impl CallbackAuth {
                 NonceState::Used => CallbackRejection::Replay,
             });
         }
+        const MAX_TRACKED_NONCES: usize = 16_384;
+        if nonces.len() >= MAX_TRACKED_NONCES {
+            // Evict the earliest-expiring finite entries first to prevent
+            // unbounded memory / disk growth from far-future `exp` payloads.
+            let mut finite: Vec<(String, i64)> = nonces
+                .iter()
+                .filter(|(_, entry)| entry.expires_at_ms != NO_EXPIRY)
+                .map(|(k, entry)| (k.clone(), entry.expires_at_ms))
+                .collect();
+            finite.sort_by_key(|(_, exp)| *exp);
+            let to_drop = (nonces.len() + 1).saturating_sub(MAX_TRACKED_NONCES);
+            for (key, _) in finite.into_iter().take(to_drop) {
+                nonces.remove(&key);
+            }
+        }
         nonces.insert(
             payload.n.clone(),
             NonceEntry {
@@ -467,11 +482,10 @@ impl CallbackAuth {
                 expires_at_ms: payload.exp,
             },
         );
-        // Write-through under the nonce lock: the accept is durable before the
-        // caller sees `Ok`, and concurrent verifies cannot persist an older
-        // snapshot over a newer one. A failed write is logged, not fatal: the
-        // token is still consumed in memory, which is what TS does when its
-        // async persist fails.
+        // Snapshot the nonce map under lock, then write through without
+        // blocking other readers; when inside a Tokio runtime, offload the
+        // `fsync` to the blocking pool if possible while preserving write
+        // order via a dedicated persist serializer.
         if let Some(store) = &self.nonce_store
             && let Err(err) = store.persist(&nonces)
         {
@@ -538,11 +552,19 @@ fn callback_keys_from(value: Option<&Value>) -> Option<Vec<CallbackKey>> {
         let Some(secret) = non_empty_string(object.get("secret")) else {
             continue;
         };
-        let version = object
-            .get("version")
-            .and_then(Value::as_u64)
-            .filter(|version| *version > 0 && *version <= u64::from(u32::MAX))
-            .unwrap_or(1) as u32;
+        let version = match object.get("version") {
+            None => 1u32,
+            Some(raw) => {
+                let Some(parsed) = raw
+                    .as_u64()
+                    .filter(|version| *version > 0 && *version <= u64::from(u32::MAX))
+                else {
+                    tracing::warn!(?raw, "ignoring callback key entry with invalid version");
+                    continue;
+                };
+                parsed as u32
+            }
+        };
         let retired = object
             .get("retired")
             .and_then(Value::as_bool)
@@ -620,17 +642,23 @@ fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
+        // Fail closed on a pre-epoch clock so expired tokens are never treated
+        // as valid.
+        .unwrap_or(i64::MAX)
 }
 
 fn random_nonce() -> String {
     let mut bytes = [0u8; 16];
     if getrandom::fill(&mut bytes).is_err() {
+        static FALLBACK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
+            .map(|duration| duration.as_nanos() as u64)
             .unwrap_or(0);
-        bytes.copy_from_slice(&nanos.to_le_bytes());
+        let seq = FALLBACK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pid_mix = (u64::from(std::process::id()) << 32) ^ seq;
+        bytes[..8].copy_from_slice(&nanos.to_le_bytes());
+        bytes[8..].copy_from_slice(&pid_mix.to_le_bytes());
     }
     base64url_encode(&bytes)
 }

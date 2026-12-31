@@ -284,3 +284,76 @@ fn diagnostics_reports_schema_counts_without_async() {
     assert_eq!(diagnostics.unknown_turn_ids, vec!["turn-unknown-diag"]);
     assert_eq!(diagnostics.dead_letter_recent, vec!["o-dead-diag: boom"]);
 }
+
+#[tokio::test]
+async fn outbox_lease_guarded_finalization_blocks_stale_worker_after_reclaim() {
+    use larkline_contract::ports::durable::OutboxRepository;
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    let entry = outbox_entry(
+        "outbox-lease-1",
+        "feishu:chat-1",
+        "turn-lease:final",
+        1,
+        OutboxStatus::Pending,
+        None,
+    );
+    assert!(OutboxRepository::enqueue(&store, &entry).await.unwrap());
+
+    // Worker 1 claims the entry.
+    let claim1_at = ts(100);
+    let claimed1 = OutboxRepository::claim(&store, "outbox-lease-1", claim1_at)
+        .await
+        .unwrap()
+        .expect("worker 1 must claim entry");
+    let lease1 = claimed1
+        .next_attempt_at
+        .expect("claimed entry must carry claim timestamp");
+
+    // Stale timeout (300s) expires; worker 2 reclaims the entry and succeeds.
+    let claim2_at = ts(500);
+    let claimed2 = OutboxRepository::claim(&store, "outbox-lease-1", claim2_at)
+        .await
+        .unwrap()
+        .expect("worker 2 must reclaim stale entry");
+    let lease2 = claimed2
+        .next_attempt_at
+        .expect("reclaimed entry must carry refreshed claim timestamp");
+    assert_ne!(lease1, lease2);
+
+    assert!(
+        OutboxRepository::mark_sent_if_claimed(&store, "outbox-lease-1", Some(lease2), ts(505))
+            .await
+            .unwrap()
+    );
+
+    // Slow worker 1 wakes up later and tries to mark Retry or DeadLetter with its
+    // stale lease token — both must be rejected and leave status as Sent.
+    assert!(
+        !OutboxRepository::mark_retry_if_claimed(
+            &store,
+            "outbox-lease-1",
+            Some(lease1),
+            1,
+            ts(210),
+            "stale timeout",
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        !OutboxRepository::mark_dead_letter_if_claimed(
+            &store,
+            "outbox-lease-1",
+            Some(lease1),
+            "stale permanent",
+        )
+        .await
+        .unwrap()
+    );
+    let final_row = OutboxRepository::get(&store, "outbox-lease-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(final_row.status, OutboxStatus::Sent);
+}

@@ -33,6 +33,17 @@ impl CoreRuntime {
             }
             BeginRun::Active(run) => run,
         };
+        let access = if request.permissions.default_access
+            == larkline_kernel::domain::permission::AccessMode::ReadOnly
+            && request.permissions.max_access
+                == larkline_kernel::domain::permission::AccessMode::ReadOnly
+        {
+            crate::execution::workspace_policy::WorkspaceAccess::Read
+        } else {
+            crate::execution::workspace_policy::WorkspaceAccess::Write
+        };
+        let _workspace_lease = self.workspace_leases.acquire(&request.cwd, access).await;
+
         let context = DriverContext {
             profile_id: request.profile_id.clone(),
             conversation_id: ConversationScopeId::new(request.scope.clone()),
@@ -66,7 +77,7 @@ impl CoreRuntime {
                 Ok(session) => session,
                 Err(resume_error) => {
                     let unsupported = resume_error.kind == Some(AgentErrorKind::Unsupported);
-                    let session = driver
+                    let session = match driver
                         .start_session(
                             larkline_contract::ports::agent_driver::StartSessionRequest {
                                 context,
@@ -78,7 +89,15 @@ impl CoreRuntime {
                                 event_sink: Arc::clone(&sink),
                             },
                         )
-                        .await?;
+                        .await
+                    {
+                        Ok(session) => session,
+                        Err(error) => {
+                            let status = crate::durable::failure_turn_status(&error);
+                            durable_run.finish(status, Some(&error)).await;
+                            return Err(error);
+                        }
+                    };
                     if !unsupported {
                         tracing::warn!(
                             scope = %request.scope,
@@ -101,7 +120,7 @@ impl CoreRuntime {
                 }
             }
         } else {
-            driver
+            match driver
                 .start_session(
                     larkline_contract::ports::agent_driver::StartSessionRequest {
                         context,
@@ -113,7 +132,15 @@ impl CoreRuntime {
                         event_sink: Arc::clone(&sink),
                     },
                 )
-                .await?
+                .await
+            {
+                Ok(session) => session,
+                Err(error) => {
+                    let status = crate::durable::failure_turn_status(&error);
+                    durable_run.finish(status, Some(&error)).await;
+                    return Err(error);
+                }
+            }
         };
         let mut content = vec![ContentBlock::text(request.prompt.clone())];
         for path in &request.images {
@@ -222,6 +249,15 @@ impl CoreRuntime {
             .await;
         durable_run.finish(status, error.as_ref()).await;
         driver.end_session(&session).await.ok();
+        if status != TurnStatus::Completed {
+            return Err(error.unwrap_or_else(|| {
+                if status == TurnStatus::Cancelled {
+                    AgentError::with_kind(AgentErrorKind::Cancelled, "headless run cancelled")
+                } else {
+                    AgentError::new(format!("headless run ended with status {status:?}"))
+                }
+            }));
+        }
         Ok(larkline_contract::ports::agent::HeadlessAgentOutcome {
             answer: view.best_answer(),
             native_session_id,

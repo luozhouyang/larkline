@@ -197,7 +197,7 @@ fn validated_snapshot(
     }
     let mode_ok = match origin.reply_mode.to_ascii_lowercase().as_str() {
         "text" => kind == "text",
-        "markdown" => matches!(kind, "markdown" | "card_update" | "cards"),
+        "markdown" => matches!(kind, "markdown" | "card" | "card_update" | "cards"),
         "card" => matches!(kind, "card" | "card_update" | "cards"),
         _ => false,
     };
@@ -1560,5 +1560,24 @@ mod cards_snapshot_tests {
         assert_eq!(validated_snapshot(&bad_message_id, &origin("card")), None);
 
         assert_eq!(validated_snapshot(&base, &origin("text")), None);
+    }
+
+    #[test]
+    fn validated_snapshot_accepts_single_card_for_markdown_mode() {
+        let snapshot = json!({
+            "kind": "card",
+            "scope": "oc_chat",
+            "chat_id": "oc_chat",
+            "source_message_id": "om_src",
+            "card": { "schema": "2.0", "body": { "elements": [] } },
+        });
+        assert_eq!(
+            validated_snapshot(&snapshot, &origin("markdown")),
+            Some(snapshot.clone())
+        );
+        assert_eq!(
+            validated_snapshot(&snapshot, &origin("card")),
+            Some(snapshot)
+        );
     }
 }

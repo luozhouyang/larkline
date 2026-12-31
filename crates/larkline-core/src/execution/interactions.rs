@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use super::cards::RefreshConversationCard;
 use super::*;
 
@@ -29,6 +31,22 @@ pub(super) struct PermissionInteraction<'a> {
     pub cwd: &'a str,
     pub started: Instant,
     pub streaming: &'a mut Option<Box<dyn PlatformStream>>,
+    pub conversation_message_id: Option<&'a str>,
+    pub stop: Option<(&'a str, &'a str)>,
+    pub tracker: Option<&'a mut super::cards::StreamingAnswerTracker>,
+}
+
+fn effective_interaction_deadline(
+    approval_timeout: Duration,
+    provider_expires_at: Option<chrono::DateTime<Utc>>,
+) -> tokio::time::Instant {
+    let now_mono = tokio::time::Instant::now();
+    let local_deadline = now_mono + approval_timeout;
+    let Some(expires_at) = provider_expires_at else {
+        return local_deadline;
+    };
+    let remaining = (expires_at - Utc::now()).to_std().unwrap_or(Duration::ZERO);
+    now_mono + remaining.min(approval_timeout)
 }
 
 impl CoreRuntime {
@@ -44,6 +62,9 @@ impl CoreRuntime {
             cwd,
             started,
             streaming,
+            conversation_message_id,
+            stop,
+            tracker,
         } = interaction;
         let InteractionContext {
             scope,
@@ -76,6 +97,12 @@ impl CoreRuntime {
             .await
         {
             self.metrics.transaction_failure();
+            // Always unblock the driver and clear the watchdog so a DB error
+            // never permanently freezes the run.
+            let _ = driver
+                .respond_permission_request(session, &request, PermissionDecision::DenyOnce)
+                .await;
+            watchdog.interaction_resolved(&request_id, tokio::time::Instant::now());
             return Err(anyhow::anyhow!("{error}"));
         }
         durable_run.set_tracked_status(TurnStatus::WaitingForPermission);
@@ -146,23 +173,35 @@ impl CoreRuntime {
             }
         };
 
-        let deadline = tokio::time::Instant::now() + self.approval_timeout;
-        let result = loop {
+        let deadline = effective_interaction_deadline(self.approval_timeout, request.expires_at);
+        let (result, outcome_status) = loop {
+            // Check `rx.recv()` BEFORE `sleep_until(deadline)` so an
+            // already-committed DB approval arriving at the timeout boundary
+            // is honored rather than creating DB-vs-agent split-brain.
             tokio::select! {
                 biased;
-                _ = interrupt.wait() => break PermissionDecision::DenyOnce,
+                _ = interrupt.wait() => break (
+                    PermissionDecision::DenyOnce,
+                    larkline_kernel::domain::InteractionStatus::Cancelled,
+                ),
+                decision = rx.recv() => {
+                    match decision {
+                        None => break (
+                            PermissionDecision::DenyOnce,
+                            larkline_kernel::domain::InteractionStatus::Cancelled,
+                        ),
+                        Some(InteractionDecision::Permission { request_id: id, decision, .. }) if id == request_id => {
+                            break (decision, larkline_kernel::domain::InteractionStatus::Responded);
+                        }
+                        Some(_) => continue,
+                    }
+                }
                 _ = tokio::time::sleep_until(deadline) => {
                     let _ = self.permissions.expire_due().await;
-                    break PermissionDecision::DenyOnce;
-                }
-                decision = rx.recv() => {
-                    let Some(InteractionDecision::Permission { request_id: id, decision, .. }) = decision else {
-                        continue;
-                    };
-                    if id != request_id {
-                        continue;
-                    }
-                    break decision;
+                    break (
+                        PermissionDecision::DenyOnce,
+                        larkline_kernel::domain::InteractionStatus::Expired,
+                    );
                 }
             }
         };
@@ -191,11 +230,7 @@ impl CoreRuntime {
             &larkline_i18n::tr!(locale, "execution.permission.selected", label = label),
         );
         let _ = self.transport.update_card_message(&message_id, &card).await;
-        let _ = view.resolve_interaction(
-            &request.id,
-            larkline_kernel::domain::InteractionStatus::Responded,
-            Utc::now(),
-        );
+        let _ = view.resolve_interaction(&request.id, outcome_status, Utc::now());
         watchdog.interaction_resolved(&request_id, tokio::time::Instant::now());
         if let Some(format) = CardFormat::for_reply_mode(profile.message_reply())
             && !view.status.is_terminal()
@@ -203,14 +238,14 @@ impl CoreRuntime {
             self.refresh_conversation_card(RefreshConversationCard {
                 scope,
                 streaming,
-                message_id: Some(message_id.as_str()),
+                message_id: conversation_message_id,
                 profile,
                 view,
                 format,
                 started,
-                stop: None,
+                stop,
                 content_only: false,
-                tracker: None,
+                tracker,
             })
             .await;
         }
@@ -251,6 +286,10 @@ impl CoreRuntime {
             .await
         {
             self.metrics.transaction_failure();
+            // Always unblock the driver and clear the watchdog so a DB error
+            // never permanently freezes the run.
+            let _ = driver.decline_interaction(session, &request_id).await;
+            watchdog.interaction_resolved(&request_id, tokio::time::Instant::now());
             return Err(anyhow::anyhow!("{error}"));
         }
         durable_run.set_tracked_status(TurnStatus::WaitingForUserInput);
@@ -290,8 +329,15 @@ impl CoreRuntime {
         );
         let submit_token = self.tokens.sign(scope, &submit_action);
         let mut message_id: Option<String> = None;
-        let deadline = tokio::time::Instant::now() + self.approval_timeout;
+        let deadline = effective_interaction_deadline(self.approval_timeout, request.expires_at);
         let mut answered = false;
+        let mut outcome_status = larkline_kernel::domain::InteractionStatus::Cancelled;
+        enum QuestionWait {
+            Interrupted,
+            TimedOut,
+            Closed,
+            Decision(InteractionDecision),
+        }
         while !answered {
             let card = self.cards.question_card(&QuestionCardInput {
                 locale,
@@ -332,30 +378,51 @@ impl CoreRuntime {
                     }
                 },
             };
-            let decision = tokio::select! {
+            let wait = tokio::select! {
                 biased;
-                _ = interrupt.wait() => None,
-                _ = tokio::time::sleep_until(deadline) => None,
-                decision = rx.recv() => decision,
+                _ = interrupt.wait() => QuestionWait::Interrupted,
+                decision = rx.recv() => match decision {
+                    Some(decision) => QuestionWait::Decision(decision),
+                    None => QuestionWait::Closed,
+                },
+                _ = tokio::time::sleep_until(deadline) => QuestionWait::TimedOut,
             };
-            let Some(InteractionDecision::Question {
-                request_id: id,
-                question_index,
-                option_index,
-                submit,
-                texts,
-                by,
-            }) = decision
-            else {
-                let _ = self.permissions.expire_due().await;
-                let _ = driver.decline_interaction(session, &request_id).await;
-                let decided = self.cards.question_decided_card(
-                    locale,
-                    &locale.t("execution.question.timed_out", &[]),
-                    &[],
-                );
-                let _ = self.transport.update_card_message(&card_id, &decided).await;
-                break;
+            let (id, question_index, option_index, submit, texts, by) = match wait {
+                QuestionWait::Interrupted | QuestionWait::Closed => {
+                    outcome_status = larkline_kernel::domain::InteractionStatus::Cancelled;
+                    let _ = driver.decline_interaction(session, &request_id).await;
+                    let decided = self.cards.question_decided_card(
+                        locale,
+                        &locale.t("execution.notice.interrupted", &[]),
+                        &[],
+                    );
+                    let _ = self.transport.update_card_message(&card_id, &decided).await;
+                    break;
+                }
+                QuestionWait::TimedOut => {
+                    outcome_status = larkline_kernel::domain::InteractionStatus::Expired;
+                    let _ = self.permissions.expire_due().await;
+                    let _ = driver.decline_interaction(session, &request_id).await;
+                    let decided = self.cards.question_decided_card(
+                        locale,
+                        &locale.t("execution.question.timed_out", &[]),
+                        &[],
+                    );
+                    let _ = self.transport.update_card_message(&card_id, &decided).await;
+                    break;
+                }
+                QuestionWait::Decision(InteractionDecision::Question {
+                    request_id: id,
+                    question_index,
+                    option_index,
+                    submit,
+                    texts,
+                    by,
+                }) => (id, question_index, option_index, submit, texts, by),
+                QuestionWait::Decision(InteractionDecision::Permission { .. }) => {
+                    // Ignore stale permission events queued before this question.
+                    continue;
+                }
             };
             if id != request_id {
                 continue;
@@ -416,24 +483,39 @@ impl CoreRuntime {
                 .permissions
                 .resolve_question(&request.id, &by, response.clone())
                 .await;
-            if resolution.is_ok_and(|resolution| resolution.applied) {
-                let _ = driver.respond_question(session, response.clone()).await;
-                let separator = locale.t("execution.question.answer_separator", &[]);
-                let pairs: Vec<(String, String)> = request
-                    .questions
-                    .iter()
-                    .zip(response.answers.iter())
-                    .map(|(question, answer)| {
-                        (question.question.clone(), answer.answers.join(&separator))
-                    })
-                    .collect();
-                let decided = self.cards.question_decided_card(
-                    locale,
-                    &locale.t("execution.question.answered", &[]),
-                    &pairs,
-                );
-                let _ = self.transport.update_card_message(&card_id, &decided).await;
-                answered = true;
+            match resolution {
+                Ok(res) if res.applied => {
+                    let _ = driver.respond_question(session, response.clone()).await;
+                    let separator = locale.t("execution.question.answer_separator", &[]);
+                    let pairs: Vec<(String, String)> = request
+                        .questions
+                        .iter()
+                        .zip(response.answers.iter())
+                        .map(|(question, answer)| {
+                            (question.question.clone(), answer.answers.join(&separator))
+                        })
+                        .collect();
+                    let decided = self.cards.question_decided_card(
+                        locale,
+                        &locale.t("execution.question.answered", &[]),
+                        &pairs,
+                    );
+                    let _ = self.transport.update_card_message(&card_id, &decided).await;
+                    outcome_status = larkline_kernel::domain::InteractionStatus::Responded;
+                    answered = true;
+                }
+                Ok(res) if res.status == larkline_kernel::domain::InteractionStatus::Expired => {
+                    outcome_status = larkline_kernel::domain::InteractionStatus::Expired;
+                    let _ = driver.decline_interaction(session, &request_id).await;
+                    let decided = self.cards.question_decided_card(
+                        locale,
+                        &locale.t("execution.question.timed_out", &[]),
+                        &[],
+                    );
+                    let _ = self.transport.update_card_message(&card_id, &decided).await;
+                    break;
+                }
+                _ => {}
             }
         }
         if !answered {
@@ -447,11 +529,7 @@ impl CoreRuntime {
                 .await;
         }
         durable_run.set_tracked_status(TurnStatus::Running);
-        let _ = view.resolve_interaction(
-            &request.id,
-            larkline_kernel::domain::InteractionStatus::Responded,
-            Utc::now(),
-        );
+        let _ = view.resolve_interaction(&request.id, outcome_status, Utc::now());
         watchdog.interaction_resolved(&request_id, tokio::time::Instant::now());
         Ok(())
     }

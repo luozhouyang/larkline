@@ -204,6 +204,9 @@ pub struct CoreRuntime {
     pub agent_binary: PathBuf,
     pub bot_open_id: Option<String>,
     pub bot_name: Option<String>,
+    /// Dynamically resolved bot identity (updated once `/open-apis/bot/v3/info`
+    /// succeeds at startup). Falls back to static `bot_open_id`/`bot_name`.
+    pub(crate) bot_identity: StdMutex<(Option<String>, Option<String>)>,
     pub(crate) profile_repo: Arc<dyn larkline_contract::ports::repositories::ProfileRepository>,
     pub(crate) profile_name: String,
     pub(crate) default_workspace_dir: PathBuf,
@@ -270,6 +273,10 @@ pub struct CoreRuntime {
     /// Durable copy of the pending queue.
     pub(crate) pending_store:
         Arc<dyn larkline_contract::ports::repositories::PendingRepository<InboundMessage>>,
+    /// Serializes disk writes to `pending.json` and rejects stale snapshots.
+    pub(crate) pending_persist_lock: Arc<StdMutex<()>>,
+    pub(crate) pending_persist_seq: Arc<AtomicU64>,
+    pub(crate) pending_persisted_seq: Arc<AtomicU64>,
     /// Messages restored from pending.json at startup.
     pub(crate) restored_pending: AtomicUsize,
     /// How long one permission prompt waits for a user decision.

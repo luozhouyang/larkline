@@ -18,8 +18,7 @@ pub(crate) async fn handle_account(
                 .map(|app| tenant_label(app.tenant).to_string())
                 .unwrap_or(not_configured);
             let bot = bridge
-                .bot_name
-                .clone()
+                .bot_name()
                 .unwrap_or_else(|| locale.t("commands.settings.unknown_bot", &[]));
             CommandOutcome::reply(larkline_i18n::tr!(
                 locale,

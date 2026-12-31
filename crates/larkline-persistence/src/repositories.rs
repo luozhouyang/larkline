@@ -2,11 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::sync::Mutex;
 
 use larkline_contract::model::pending::LoadedPending;
 use larkline_contract::model::project::ProjectEntry;
@@ -31,9 +31,24 @@ fn repo_error(error: CoreError) -> RepositoryError {
     RepositoryError(error.to_string())
 }
 
+async fn run_store_blocking<S, T, F>(store: &Arc<Mutex<S>>, op: F) -> Result<T, RepositoryError>
+where
+    S: Send + 'static,
+    T: Send + 'static,
+    F: FnOnce(&mut S) -> Result<T, RepositoryError> + Send + 'static,
+{
+    let store = Arc::clone(store);
+    tokio::task::spawn_blocking(move || {
+        let mut guard = store.lock().unwrap_or_else(|poison| poison.into_inner());
+        op(&mut guard)
+    })
+    .await
+    .map_err(|err| RepositoryError(format!("file repository blocking task failed: {err}")))?
+}
+
 pub struct FileSessionRepository {
     path: PathBuf,
-    store: Mutex<SessionStore>,
+    store: Arc<Mutex<SessionStore>>,
 }
 
 impl FileSessionRepository {
@@ -42,7 +57,7 @@ impl FileSessionRepository {
         let store = SessionStore::load(path.clone())?;
         Ok(Self {
             path,
-            store: Mutex::new(store),
+            store: Arc::new(Mutex::new(store)),
         })
     }
 
@@ -50,7 +65,7 @@ impl FileSessionRepository {
         let path = store.path().to_path_buf();
         Self {
             path,
-            store: Mutex::new(store),
+            store: Arc::new(Mutex::new(store)),
         }
     }
 }
@@ -58,7 +73,12 @@ impl FileSessionRepository {
 #[async_trait]
 impl SessionRepository for FileSessionRepository {
     async fn raw(&self, scope: &str) -> Result<Option<SessionEntry>, RepositoryError> {
-        Ok(self.store.lock().await.raw(scope).cloned())
+        Ok(self
+            .store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .raw(scope)
+            .cloned())
     }
 
     async fn resume_for_agent(
@@ -70,21 +90,28 @@ impl SessionRepository for FileSessionRepository {
         Ok(self
             .store
             .lock()
-            .await
+            .unwrap_or_else(|p| p.into_inner())
             .resume_for_agent(scope, agent, cwd)
             .map(str::to_string))
     }
 
     async fn entries(&self) -> Result<BTreeMap<String, SessionEntry>, RepositoryError> {
-        Ok(self.store.lock().await.entries().clone())
+        Ok(self
+            .store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entries()
+            .clone())
     }
 
     async fn set(&self, scope: &str, session_id: &str, cwd: &str) -> Result<(), RepositoryError> {
-        self.store
-            .lock()
-            .await
-            .set(scope, session_id, cwd)
-            .map_err(repo_error)
+        let scope = scope.to_string();
+        let session_id = session_id.to_string();
+        let cwd = cwd.to_string();
+        run_store_blocking(&self.store, move |store| {
+            store.set(&scope, &session_id, &cwd).map_err(repo_error)
+        })
+        .await
     }
 
     async fn set_agent(
@@ -94,43 +121,58 @@ impl SessionRepository for FileSessionRepository {
         session_id: &str,
         cwd: &str,
     ) -> Result<(), RepositoryError> {
-        self.store
-            .lock()
-            .await
-            .set_agent(scope, agent, session_id, cwd)
-            .map_err(repo_error)
+        let scope = scope.to_string();
+        let session_id = session_id.to_string();
+        let cwd = cwd.to_string();
+        run_store_blocking(&self.store, move |store| {
+            store
+                .set_agent(&scope, agent, &session_id, &cwd)
+                .map_err(repo_error)
+        })
+        .await
     }
 
     async fn clear(&self, scope: &str) -> Result<(), RepositoryError> {
-        self.store.lock().await.clear(scope).map_err(repo_error)
+        let scope = scope.to_string();
+        run_store_blocking(&self.store, move |store| {
+            store.clear(&scope).map_err(repo_error)
+        })
+        .await
     }
 
     async fn clear_agent(&self, scope: &str, agent: ProviderId) -> Result<(), RepositoryError> {
-        self.store
-            .lock()
-            .await
-            .clear_agent(scope, agent)
-            .map_err(repo_error)
+        let scope = scope.to_string();
+        run_store_blocking(&self.store, move |store| {
+            store.clear_agent(&scope, agent).map_err(repo_error)
+        })
+        .await
     }
 
     async fn set_title(&self, scope: &str, title: Option<&str>) -> Result<(), RepositoryError> {
-        self.store
-            .lock()
-            .await
-            .set_title(scope, title)
-            .map_err(repo_error)
+        let scope = scope.to_string();
+        let title = title.map(str::to_string);
+        run_store_blocking(&self.store, move |store| {
+            store
+                .set_title(&scope, title.as_deref())
+                .map_err(repo_error)
+        })
+        .await
     }
 
     async fn clear_all_sessions(&self, scope: &str) -> Result<(), RepositoryError> {
-        self.store
-            .lock()
-            .await
-            .clear_all_sessions(scope)
-            .map_err(repo_error)
+        let scope = scope.to_string();
+        run_store_blocking(&self.store, move |store| {
+            store.clear_all_sessions(&scope).map_err(repo_error)
+        })
+        .await
     }
 
     async fn idle_timeout_minutes(&self, scope: &str) -> Result<Option<u64>, RepositoryError> {
-        Ok(self.store.lock().await.idle_timeout_minutes(scope))
+        Ok(self
+            .store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .idle_timeout_minutes(scope))
     }
 
     async fn set_idle_timeout_minutes(
@@ -138,40 +180,45 @@ impl SessionRepository for FileSessionRepository {
         scope: &str,
         minutes: u64,
     ) -> Result<(), RepositoryError> {
-        self.store
-            .lock()
-            .await
-            .set_idle_timeout_minutes(scope, minutes)
-            .map_err(repo_error)
+        let scope = scope.to_string();
+        run_store_blocking(&self.store, move |store| {
+            store
+                .set_idle_timeout_minutes(&scope, minutes)
+                .map_err(repo_error)
+        })
+        .await
     }
 
     async fn clear_idle_timeout_override(&self, scope: &str) -> Result<bool, RepositoryError> {
-        self.store
-            .lock()
-            .await
-            .clear_idle_timeout_override(scope)
-            .map_err(repo_error)
+        let scope = scope.to_string();
+        run_store_blocking(&self.store, move |store| {
+            store
+                .clear_idle_timeout_override(&scope)
+                .map_err(repo_error)
+        })
+        .await
     }
 
     async fn fill_legacy_agent(&self, fallback: ProviderId) -> Result<usize, RepositoryError> {
-        let mut store = self.store.lock().await;
-        let filled = store.fill_legacy_agent(fallback);
-        if filled > 0 {
-            store.save().map_err(repo_error)?;
-        }
-        Ok(filled)
+        run_store_blocking(&self.store, move |store| {
+            let filled = store.fill_legacy_agent(fallback);
+            if filled > 0 {
+                store.save().map_err(repo_error)?;
+            }
+            Ok(filled)
+        })
+        .await
     }
 
     async fn migrate_legacy_agent(&self, fallback: ProviderId) -> Result<usize, RepositoryError> {
-        self.store
-            .lock()
-            .await
-            .migrate_legacy_agent(fallback)
-            .map_err(repo_error)
+        run_store_blocking(&self.store, move |store| {
+            store.migrate_legacy_agent(fallback).map_err(repo_error)
+        })
+        .await
     }
 
     async fn save(&self) -> Result<(), RepositoryError> {
-        self.store.lock().await.save().map_err(repo_error)
+        run_store_blocking(&self.store, |store| store.save().map_err(repo_error)).await
     }
 
     fn path(&self) -> Option<&Path> {
@@ -180,7 +227,7 @@ impl SessionRepository for FileSessionRepository {
 }
 
 pub struct FileWorkspaceRepository {
-    store: Mutex<WorkspaceStore>,
+    store: Arc<Mutex<WorkspaceStore>>,
 }
 
 impl FileWorkspaceRepository {
@@ -189,13 +236,16 @@ impl FileWorkspaceRepository {
         default_dir: impl AsRef<Path>,
     ) -> Result<Self, CoreError> {
         Ok(Self {
-            store: Mutex::new(WorkspaceStore::load_with_default(path, default_dir)?),
+            store: Arc::new(Mutex::new(WorkspaceStore::load_with_default(
+                path,
+                default_dir,
+            )?)),
         })
     }
 
     pub fn from_store(store: WorkspaceStore) -> Self {
         Self {
-            store: Mutex::new(store),
+            store: Arc::new(Mutex::new(store)),
         }
     }
 }
@@ -203,79 +253,109 @@ impl FileWorkspaceRepository {
 #[async_trait]
 impl WorkspaceRepository for FileWorkspaceRepository {
     async fn default_dir(&self) -> Option<String> {
-        self.store.lock().await.default_dir().map(str::to_string)
+        self.store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .default_dir()
+            .map(str::to_string)
     }
 
     async fn set_default_dir(&self, dir: &str) -> Result<(), RepositoryError> {
         self.store
             .lock()
-            .await
+            .unwrap_or_else(|p| p.into_inner())
             .set_default_dir(dir)
             .map_err(repo_error)
     }
 
     async fn cwd_for(&self, scope: &str) -> Option<String> {
-        self.store.lock().await.cwd_for(scope).map(str::to_string)
+        self.store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cwd_for(scope)
+            .map(str::to_string)
     }
 
     async fn set(&self, scope: &str, path: &str) -> Result<(), RepositoryError> {
-        self.store.lock().await.set(scope, path).map_err(repo_error)
+        let scope = scope.to_string();
+        let path = path.to_string();
+        run_store_blocking(&self.store, move |store| {
+            store.set(&scope, &path).map_err(repo_error)
+        })
+        .await
     }
 
     async fn clear(&self, scope: &str) -> Result<bool, RepositoryError> {
-        self.store.lock().await.clear(scope).map_err(repo_error)
+        let scope = scope.to_string();
+        run_store_blocking(&self.store, move |store| {
+            store.clear(&scope).map_err(repo_error)
+        })
+        .await
     }
 
     async fn list_cwds(
         &self,
         prefix: Option<&str>,
     ) -> Result<BTreeMap<String, String>, RepositoryError> {
-        Ok(self.store.lock().await.list_cwds(prefix))
+        Ok(self
+            .store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .list_cwds(prefix))
     }
 
     async fn list_named(&self) -> Result<BTreeMap<String, String>, RepositoryError> {
-        Ok(self.store.lock().await.list_named())
+        Ok(self
+            .store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .list_named())
     }
 
     async fn get_named(&self, name: &str) -> Option<String> {
-        self.store.lock().await.get_named(name).map(str::to_string)
+        self.store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_named(name)
+            .map(str::to_string)
     }
 
     async fn save_named(&self, name: &str, path: &str) -> Result<(), RepositoryError> {
-        self.store
-            .lock()
-            .await
-            .save_named(name, path)
-            .map_err(repo_error)
+        let name = name.to_string();
+        let path = path.to_string();
+        run_store_blocking(&self.store, move |store| {
+            store.save_named(&name, &path).map_err(repo_error)
+        })
+        .await
     }
 
     async fn remove_named(&self, name: &str) -> Result<bool, RepositoryError> {
-        self.store
-            .lock()
-            .await
-            .remove_named(name)
-            .map_err(repo_error)
+        let name = name.to_string();
+        run_store_blocking(&self.store, move |store| {
+            store.remove_named(&name).map_err(repo_error)
+        })
+        .await
     }
 
     async fn flush(&self) -> Result<(), RepositoryError> {
-        self.store.lock().await.flush().map_err(repo_error)
+        run_store_blocking(&self.store, |store| store.flush().map_err(repo_error)).await
     }
 }
 
 pub struct FileProjectRepository {
-    store: Mutex<ProjectStore>,
+    store: Arc<Mutex<ProjectStore>>,
 }
 
 impl FileProjectRepository {
     pub fn load(path: impl Into<PathBuf>) -> Result<Self, CoreError> {
         Ok(Self {
-            store: Mutex::new(ProjectStore::load(path)?),
+            store: Arc::new(Mutex::new(ProjectStore::load(path)?)),
         })
     }
 
     pub fn from_store(store: ProjectStore) -> Self {
         Self {
-            store: Mutex::new(store),
+            store: Arc::new(Mutex::new(store)),
         }
     }
 }
@@ -283,14 +363,19 @@ impl FileProjectRepository {
 #[async_trait]
 impl ProjectRepository for FileProjectRepository {
     async fn get(&self, name: &str) -> Result<Option<ProjectEntry>, RepositoryError> {
-        Ok(self.store.lock().await.get(name).cloned())
+        Ok(self
+            .store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(name)
+            .cloned())
     }
 
     async fn list(&self) -> Result<Vec<ProjectEntry>, RepositoryError> {
         Ok(self
             .store
             .lock()
-            .await
+            .unwrap_or_else(|p| p.into_inner())
             .list()
             .into_iter()
             .cloned()
@@ -304,39 +389,48 @@ impl ProjectRepository for FileProjectRepository {
         realpath: &str,
         now_ms: u64,
     ) -> Result<ProjectEntry, RepositoryError> {
-        let mut store = self.store.lock().await;
-        store
-            .upsert(name, path, realpath, now_ms)
-            .map_err(repo_error)?;
-        Ok(store
-            .get(name)
-            .cloned()
-            .expect("upserted project entry exists"))
+        let name = name.to_string();
+        let path = path.to_string();
+        let realpath = realpath.to_string();
+        run_store_blocking(&self.store, move |store| {
+            store
+                .upsert(&name, &path, &realpath, now_ms)
+                .map_err(repo_error)?;
+            Ok(store
+                .get(&name)
+                .cloned()
+                .expect("upserted project entry exists"))
+        })
+        .await
     }
 
     async fn remove(&self, name: &str) -> Result<bool, RepositoryError> {
-        self.store.lock().await.remove(name).map_err(repo_error)
+        let name = name.to_string();
+        run_store_blocking(&self.store, move |store| {
+            store.remove(&name).map_err(repo_error)
+        })
+        .await
     }
 
     async fn save(&self) -> Result<(), RepositoryError> {
-        self.store.lock().await.save().map_err(repo_error)
+        run_store_blocking(&self.store, |store| store.save().map_err(repo_error)).await
     }
 }
 
 pub struct FileScopeSettingsRepository {
-    store: Mutex<ScopeSettingsStore>,
+    store: Arc<Mutex<ScopeSettingsStore>>,
 }
 
 impl FileScopeSettingsRepository {
     pub fn load(path: impl Into<PathBuf>) -> Result<Self, CoreError> {
         Ok(Self {
-            store: Mutex::new(ScopeSettingsStore::load(path)?),
+            store: Arc::new(Mutex::new(ScopeSettingsStore::load(path)?)),
         })
     }
 
     pub fn from_store(store: ScopeSettingsStore) -> Self {
         Self {
-            store: Mutex::new(store),
+            store: Arc::new(Mutex::new(store)),
         }
     }
 }
@@ -344,27 +438,41 @@ impl FileScopeSettingsRepository {
 #[async_trait]
 impl ScopeSettingsRepository for FileScopeSettingsRepository {
     async fn get(&self, scope: &str) -> Result<Option<ScopeSettings>, RepositoryError> {
-        Ok(self.store.lock().await.get(scope).cloned())
+        Ok(self
+            .store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(scope)
+            .cloned())
     }
 
     async fn entries(&self) -> Result<BTreeMap<String, ScopeSettings>, RepositoryError> {
-        Ok(self.store.lock().await.entries().clone())
+        Ok(self
+            .store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entries()
+            .clone())
     }
 
     async fn set(&self, scope: &str, settings: ScopeSettings) -> Result<(), RepositoryError> {
-        self.store
-            .lock()
-            .await
-            .set(scope, settings)
-            .map_err(repo_error)
+        let scope = scope.to_string();
+        run_store_blocking(&self.store, move |store| {
+            store.set(&scope, settings).map_err(repo_error)
+        })
+        .await
     }
 
     async fn remove(&self, scope: &str) -> Result<bool, RepositoryError> {
-        self.store.lock().await.remove(scope).map_err(repo_error)
+        let scope = scope.to_string();
+        run_store_blocking(&self.store, move |store| {
+            store.remove(&scope).map_err(repo_error)
+        })
+        .await
     }
 
     async fn save(&self) -> Result<(), RepositoryError> {
-        self.store.lock().await.save().map_err(repo_error)
+        run_store_blocking(&self.store, |store| store.save().map_err(repo_error)).await
     }
 }
 

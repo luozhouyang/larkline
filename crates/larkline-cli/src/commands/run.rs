@@ -6,6 +6,7 @@
 //! loop needs without connecting.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::runtime::keepalive::start_keepalive;
 use anyhow::{Context as _, bail};
@@ -15,7 +16,6 @@ use lark_channel::event::{
 };
 use lark_channel::lark_openapi::{TokioTungsteniteWebSocketTransport, WebSocketEventAck};
 use larkline_core::{ProfileConfig, ProviderId};
-use larkline_lark::Channel;
 
 use crate::cli::{Cli, RunArgs};
 use crate::context::AppContext;
@@ -100,7 +100,6 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let channel = Channel::new(app.id.clone(), secret.clone(), app.tenant);
     let tracker = Arc::new(ConnectionTracker::new());
     let runtime = Arc::new(build_runtime(
         &ctx,
@@ -110,6 +109,32 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
         &secret,
         Some(persisted_default_agent),
     )?);
+    let startup_bot_name = match tokio::time::timeout(
+        Duration::from_secs(3),
+        runtime.channel.rest().fetch_bot_info(),
+    )
+    .await
+    {
+        Ok(Ok((open_id, app_name))) => {
+            runtime
+                .core
+                .set_bot_identity(open_id.clone(), app_name.clone());
+            tracing::info!(
+                bot_open_id = ?open_id,
+                bot_name = ?app_name,
+                "fetched bot identity"
+            );
+            app_name
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "failed to fetch bot identity at startup");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("timed out fetching bot identity at startup");
+            None
+        }
+    };
     println!(
         "sessions: {}",
         runtime
@@ -207,6 +232,11 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
             version: larkline_core::VERSION.to_string(),
         },
     )?;
+    if let Some(bot_name) = startup_bot_name.as_deref()
+        && let Err(err) = registration.update_bot_name(bot_name)
+    {
+        tracing::warn!(error = %err, "failed to update bot name in process registry");
+    }
     println!(
         "process: {} (pid {})",
         registration.id(),
@@ -226,18 +256,21 @@ pub async fn execute(cli: &Cli, args: &RunArgs) -> anyhow::Result<()> {
 
     let connector = TrackedConnector::new(
         OpenApiWebSocketEventConnector::new(
-            channel.openapi().clone(),
+            runtime.channel.openapi().clone(),
             TokioTungsteniteWebSocketTransport::new(),
         ),
         Arc::clone(&tracker),
     );
     let mut event_loop = EventLoop::with_options(
         connector,
-        EventLoopOptions::default().with_unlimited_reconnects(),
+        EventLoopOptions::default()
+            .with_unlimited_reconnects()
+            .with_server_reconnect_config(true)
+            .with_heartbeat_timeout(Some(Duration::from_secs(90))),
     );
     let keepalive = start_keepalive(Arc::new(RunKeepaliveHost::new(
         Arc::clone(&tracker),
-        channel.rest().base_url().to_string(),
+        runtime.channel.rest().base_url().to_string(),
     )));
 
     let connecting = larkline_i18n::Localizer::new(locale).t("cli.connecting", &[]);
@@ -282,13 +315,15 @@ async fn dispatch_channel_event(
                 sender = %message.sender_id,
                 "inbound message"
             );
-            let message = crate::runtime::channel::inbound_message(&message);
-            runtime.handle_inbound_message(message).await;
+            let message = crate::runtime::channel::inbound_message(*message);
+            // Offload message processing to a per-scope FIFO worker so slow
+            // commands or HTTP calls never block WebSocket ACKs/heartbeats.
+            runtime.dispatch_inbound_message(message);
             WebSocketEventAck::ok()
         }
         ChannelEvent::CardAction(action) => {
-            let action = crate::runtime::channel::card_action(&action);
-            let status = runtime.handle_card_action_event(action.clone()).await;
+            let action = crate::runtime::channel::card_action(*action);
+            let status = runtime.handle_card_action_event(&action).await;
             if let Some(status) = status.as_deref() {
                 tracing::info!(%status, "card action handled");
             }

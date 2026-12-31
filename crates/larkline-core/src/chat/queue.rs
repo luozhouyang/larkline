@@ -30,7 +30,18 @@ impl CoreRuntime {
     /// see them immediately) but does not spawn a task in a constructor. The
     /// CLI calls this once the bridge is inside its runtime.
     pub fn resume_pending(self: &Arc<Self>) {
-        let scopes = lock(&self.pending).queued_scopes();
+        let scopes: Vec<(String, usize, Option<String>)> = {
+            let pending = lock(&self.pending);
+            pending
+                .snapshot()
+                .into_iter()
+                .filter(|(_, msgs)| !msgs.is_empty())
+                .map(|(scope, msgs)| {
+                    let source_id = msgs.first().map(|m| m.message_id.0.clone());
+                    (scope, msgs.len(), source_id)
+                })
+                .collect()
+        };
         if scopes.is_empty() {
             return;
         }
@@ -39,12 +50,18 @@ impl CoreRuntime {
         if tokio::runtime::Handle::try_current().is_ok() {
             let bridge = Arc::clone(self);
             tokio::spawn(async move {
-                for (scope, count) in scopes {
+                for (scope, count, source_id) in scopes {
                     let chat_id = scope.split(':').next().unwrap_or(scope.as_str());
                     let locale = bridge.localizer_for_scope(&scope).await;
                     let text = larkline_i18n::tr!(locale, "chat.queue.restored", count = count);
-                    if let Err(err) =
-                        reply::send_text(&*bridge.transport, &scope, chat_id, None, text).await
+                    if let Err(err) = reply::send_text(
+                        &*bridge.transport,
+                        &scope,
+                        chat_id,
+                        source_id.as_deref(),
+                        text,
+                    )
+                    .await
                     {
                         tracing::warn!(
                             error = %err,
@@ -68,17 +85,28 @@ impl CoreRuntime {
         self.restored_pending.load(Ordering::Relaxed)
     }
 
-    /// Write the in-memory queue through to disk.
+    /// Write the in-memory queue through to disk in strict snapshot order.
     ///
-    /// Best effort: a failed write is logged and must never fail the run or
-    /// the inbound message that triggered it.
+    /// A sequence number is assigned while holding `self.pending`, and disk
+    /// writes are serialized under `pending_persist_lock` so an earlier
+    /// snapshot can never overwrite a newer one on disk.
     pub fn persist_pending(&self) {
-        let snapshot = lock(&self.pending).snapshot();
+        let (seq, snapshot) = {
+            let pending = lock(&self.pending);
+            let seq = self.pending_persist_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            (seq, pending.snapshot())
+        };
+        let _write_guard = lock(&self.pending_persist_lock);
+        if seq <= self.pending_persisted_seq.load(Ordering::SeqCst) {
+            return;
+        }
         if let Err(err) = self
             .pending_store
             .save(&snapshot, chrono::Utc::now().timestamp_millis())
         {
             tracing::warn!(error = %err, "cannot persist the pending queue");
+        } else {
+            self.pending_persisted_seq.store(seq, Ordering::SeqCst);
         }
     }
 

@@ -71,18 +71,28 @@ impl OutboxTransport for PlatformOutboxTransport {
         let result = match kind {
             "text" => {
                 let text = string(payload, "text")?;
-                reply::send_text(&*self.transport, scope, chat_id, source_message_id, text)
-                    .await
-                    .map(|_| ())
+                let key = card_idempotency_key(idempotency_key, 0);
+                reply::send_text_keyed(
+                    &*self.transport,
+                    scope,
+                    chat_id,
+                    source_message_id,
+                    text,
+                    &key,
+                )
+                .await
+                .map(|_| ())
             }
             "markdown" => {
                 let markdown = string(payload, "markdown")?;
-                reply::send_markdown(
+                let key = card_idempotency_key(idempotency_key, 0);
+                reply::send_markdown_keyed(
                     &*self.transport,
                     scope,
                     chat_id,
                     source_message_id,
                     markdown,
+                    &key,
                 )
                 .await
                 .map(|_| ())
@@ -116,10 +126,31 @@ impl OutboxTransport for PlatformOutboxTransport {
                     .map_err(|error| {
                         OutboxTransportError::permanent(format!("invalid card: {error}"))
                     })?;
-                self.transport
-                    .update_card_message(message_id, &card)
-                    .await
-                    .map(|_| ())
+                match self.transport.update_card_message(message_id, &card).await {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.is_target_unavailable() => {
+                        // Card expired past its edit window or was deleted:
+                        // deliver the final answer as a fresh keyed card
+                        // instead of dead-lettering it.
+                        tracing::warn!(
+                            %error,
+                            message_id,
+                            "card_update target unavailable; falling back to fresh keyed card"
+                        );
+                        let key = card_idempotency_key(idempotency_key, 0);
+                        reply::send_card_keyed(
+                            &*self.transport,
+                            scope,
+                            chat_id,
+                            source_message_id,
+                            &card,
+                            &key,
+                        )
+                        .await
+                        .map(|_| ())
+                    }
+                    Err(error) => Err(error),
+                }
             }
             "cards" => {
                 let raw_cards = payload
@@ -138,20 +169,40 @@ impl OutboxTransport for PlatformOutboxTransport {
                         OutboxTransportError::permanent(format!("invalid card: {error}"))
                     })?;
                 if let Some(message_id) = optional_string(payload, "message_id") {
-                    self.transport
+                    match self
+                        .transport
                         .update_card_message(message_id, &cards[0])
                         .await
-                        .map_err(|error| OutboxTransportError::retryable(error.to_string()))?;
-                    reply::send_cards_keyed(
-                        &*self.transport,
-                        scope,
-                        chat_id,
-                        source_message_id,
-                        &cards[1..],
-                        |index| card_idempotency_key(idempotency_key, index + 1),
-                    )
-                    .await
-                    .map(|_| ())
+                    {
+                        Ok(()) => reply::send_cards_keyed(
+                            &*self.transport,
+                            scope,
+                            chat_id,
+                            source_message_id,
+                            &cards[1..],
+                            |index| card_idempotency_key(idempotency_key, index + 1),
+                        )
+                        .await
+                        .map(|_| ()),
+                        Err(error) if error.is_target_unavailable() => {
+                            tracing::warn!(
+                                %error,
+                                message_id,
+                                "cards update target unavailable; falling back to fresh keyed cards"
+                            );
+                            reply::send_cards_keyed(
+                                &*self.transport,
+                                scope,
+                                chat_id,
+                                source_message_id,
+                                &cards,
+                                |index| card_idempotency_key(idempotency_key, index),
+                            )
+                            .await
+                            .map(|_| ())
+                        }
+                        Err(error) => Err(error),
+                    }
                 } else {
                     reply::send_cards_keyed(
                         &*self.transport,
@@ -173,9 +224,11 @@ impl OutboxTransport for PlatformOutboxTransport {
         };
 
         result.map_err(|error| {
-            // Transport failures are retried with backoff; configuration
-            // mistakes above fail permanently before reaching the network.
-            OutboxTransportError::retryable(error.to_string())
+            if error.is_permanent() {
+                OutboxTransportError::permanent(error.to_string())
+            } else {
+                OutboxTransportError::retryable(error.to_string())
+            }
         })
     }
 }
@@ -295,6 +348,46 @@ mod tests {
         ) -> Result<MessageId, PlatformError> {
             self.record(format!("reply:{}:{}", parent.0, card_summary(card)));
             Ok(MessageId("om_reply".to_string()))
+        }
+        async fn send_text_keyed(
+            &self,
+            _: &str,
+            text: String,
+            idempotency_key: &str,
+        ) -> Result<MessageId, PlatformError> {
+            self.record(format!("send_text:{text}"));
+            self.record_key(idempotency_key);
+            Ok(MessageId("om_text".to_string()))
+        }
+        async fn reply_text_keyed(
+            &self,
+            parent: &MessageId,
+            text: String,
+            idempotency_key: &str,
+        ) -> Result<MessageId, PlatformError> {
+            self.record(format!("reply_text:{}:{text}", parent.0));
+            self.record_key(idempotency_key);
+            Ok(MessageId("om_reply_text".to_string()))
+        }
+        async fn send_markdown_keyed(
+            &self,
+            _: &str,
+            markdown: String,
+            idempotency_key: &str,
+        ) -> Result<MessageId, PlatformError> {
+            self.record(format!("send_markdown:{markdown}"));
+            self.record_key(idempotency_key);
+            Ok(MessageId("om_md".to_string()))
+        }
+        async fn reply_markdown_keyed(
+            &self,
+            parent: &MessageId,
+            markdown: String,
+            idempotency_key: &str,
+        ) -> Result<MessageId, PlatformError> {
+            self.record(format!("reply_markdown:{}:{markdown}", parent.0));
+            self.record_key(idempotency_key);
+            Ok(MessageId("om_reply_md".to_string()))
         }
         async fn send_card_keyed(
             &self,
@@ -477,5 +570,173 @@ mod tests {
             .await
             .expect_err("empty cards must fail");
         assert!(!error.retryable, "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn text_and_markdown_deliveries_use_deterministic_idempotency_keys() {
+        let platform = Arc::new(RecordingPlatform::default());
+        let transport = PlatformOutboxTransport::new(platform.clone());
+
+        let text_payload = json!({
+            "kind": "text",
+            "scope": "oc_chat",
+            "chat_id": "oc_chat",
+            "text": "hello world",
+        });
+        transport
+            .deliver(&entry(text_payload), "idem-text-1")
+            .await
+            .expect("text delivers with key");
+
+        let md_payload = json!({
+            "kind": "markdown",
+            "scope": "oc_chat:omt_topic",
+            "chat_id": "oc_chat",
+            "source_message_id": "om_src",
+            "markdown": "**bold**",
+        });
+        transport
+            .deliver(&entry(md_payload), "idem-md-1")
+            .await
+            .expect("markdown delivers with key");
+
+        assert_eq!(
+            platform.ops(),
+            vec!["send_text:hello world", "reply_markdown:om_src:**bold**"]
+        );
+        let keys = platform.keys();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0], card_idempotency_key("idem-text-1", 0));
+        assert_eq!(keys[1], card_idempotency_key("idem-md-1", 0));
+    }
+
+    #[tokio::test]
+    async fn card_update_falls_back_to_fresh_keyed_card_when_target_unavailable() {
+        struct MissingUpdatePlatform {
+            sent: StdMutex<Vec<String>>,
+            keys: StdMutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl PlatformPort for MissingUpdatePlatform {
+            async fn send_text(&self, _: &str, _: String) -> Result<MessageId, PlatformError> {
+                Err(PlatformError::other("unexpected"))
+            }
+            async fn send_dm_text(&self, _: &str, _: String) -> Result<MessageId, PlatformError> {
+                Err(PlatformError::other("unexpected"))
+            }
+            async fn send_markdown(&self, _: &str, _: String) -> Result<MessageId, PlatformError> {
+                Err(PlatformError::other("unexpected"))
+            }
+            async fn send_card(
+                &self,
+                _: &str,
+                _: &RenderedCard,
+            ) -> Result<MessageId, PlatformError> {
+                Err(PlatformError::other("unexpected"))
+            }
+            async fn reply_text(
+                &self,
+                _: &MessageId,
+                _: String,
+            ) -> Result<MessageId, PlatformError> {
+                Err(PlatformError::other("unexpected"))
+            }
+            async fn reply_markdown(
+                &self,
+                _: &MessageId,
+                _: String,
+            ) -> Result<MessageId, PlatformError> {
+                Err(PlatformError::other("unexpected"))
+            }
+            async fn reply_card(
+                &self,
+                _: &MessageId,
+                _: &RenderedCard,
+            ) -> Result<MessageId, PlatformError> {
+                Err(PlatformError::other("unexpected"))
+            }
+            async fn send_card_keyed(
+                &self,
+                chat_id: &str,
+                card: &RenderedCard,
+                idempotency_key: &str,
+            ) -> Result<MessageId, PlatformError> {
+                self.sent
+                    .lock()
+                    .unwrap()
+                    .push(format!("{chat_id}:{}", card_summary(card)));
+                self.keys.lock().unwrap().push(idempotency_key.to_string());
+                Ok(MessageId("om_fallback".to_string()))
+            }
+            async fn send_card_reference(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<MessageId, PlatformError> {
+                Err(PlatformError::other("unexpected"))
+            }
+            async fn reply_card_reference(
+                &self,
+                _: &MessageId,
+                _: &str,
+            ) -> Result<MessageId, PlatformError> {
+                Err(PlatformError::other("unexpected"))
+            }
+            async fn update_card_message(
+                &self,
+                message_id: &str,
+                _: &RenderedCard,
+            ) -> Result<(), PlatformError> {
+                Err(PlatformError::NotFound(format!(
+                    "message {message_id} recalled"
+                )))
+            }
+            async fn create_card_entity(&self, _: &RenderedCard) -> Result<String, PlatformError> {
+                Err(PlatformError::other("unexpected"))
+            }
+            async fn start_stream(
+                &self,
+                _: StreamTarget<'_>,
+                _: RenderedCard,
+                _: &str,
+            ) -> Result<Box<dyn PlatformStream>, PlatformError> {
+                Err(PlatformError::other("unexpected"))
+            }
+        }
+
+        let platform = Arc::new(MissingUpdatePlatform {
+            sent: StdMutex::new(Vec::new()),
+            keys: StdMutex::new(Vec::new()),
+        });
+        let transport = PlatformOutboxTransport::new(platform.clone());
+        let payload = json!({
+            "kind": "card_update",
+            "scope": "oc_chat",
+            "chat_id": "oc_chat",
+            "message_id": "om_deleted",
+            "card": card("final answer"),
+        });
+        transport
+            .deliver(&entry(payload), "idem-fallback-1")
+            .await
+            .expect("unavailable update target must fall back to fresh keyed card");
+        assert_eq!(
+            platform.sent.lock().unwrap().as_slice(),
+            &["oc_chat:final answer"]
+        );
+        assert_eq!(
+            platform.keys.lock().unwrap().as_slice(),
+            &[card_idempotency_key("idem-fallback-1", 0)]
+        );
+    }
+
+    #[test]
+    fn platform_error_classification_separates_permanent_from_retryable() {
+        assert!(PlatformError::BadRequest("bad".into()).is_permanent());
+        assert!(PlatformError::NotFound("missing".into()).is_permanent());
+        assert!(PlatformError::PermissionDenied("denied".into()).is_permanent());
+        assert!(!PlatformError::RateLimited("429".into()).is_permanent());
+        assert!(!PlatformError::Other("timeout".into()).is_permanent());
     }
 }

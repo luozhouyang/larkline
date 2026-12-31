@@ -100,10 +100,21 @@ impl WorkspaceLeaseManager {
     }
 
     fn gate(&self, workspace: &Path) -> Arc<WorkspaceGate> {
+        const MAX_CACHED_GATES: usize = 256;
         let key = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-        self.gates
+        let mut gates = self
+            .gates
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = gates.get(&key) {
+            return Arc::clone(existing);
+        }
+        if gates.len() >= MAX_CACHED_GATES {
+            // Evict unreferenced gates (no active lease or waiter) to prevent
+            // unbounded memory growth across ephemeral worktrees.
+            gates.retain(|_, gate| Arc::strong_count(gate) > 1);
+        }
+        gates
             .entry(key)
             .or_insert_with(|| Arc::new(WorkspaceGate::new()))
             .clone()
@@ -124,7 +135,12 @@ impl WorkspaceLeaseManager {
         }
         let gate = self.gate(workspace.as_ref());
         loop {
+            // Pin and register on `Notify` BEFORE checking the lock so a
+            // concurrent `WorkspaceLease::drop -> notify_waiters()` cannot be
+            // lost between releasing the lock and polling `notified.await`.
             let notified = gate.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let mut state = gate.lock();
                 let allowed = match (self.policy, access) {
@@ -206,5 +222,36 @@ mod tests {
             .unwrap()
             .unwrap();
         drop(lease);
+    }
+
+    #[tokio::test]
+    async fn concurrent_readers_and_writers_never_lose_wakeup() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            WorkspaceLeaseManager::new(WorkspaceConcurrencyPolicy::ReadParallelWriteExclusive);
+        let mut handles = Vec::new();
+        for idx in 0..24usize {
+            let manager = manager.clone();
+            let path = dir.path().to_path_buf();
+            let access = if idx % 3 == 0 {
+                WorkspaceAccess::Write
+            } else {
+                WorkspaceAccess::Read
+            };
+            handles.push(tokio::spawn(async move {
+                for _ in 0..5 {
+                    let lease = manager.acquire(&path, access).await;
+                    tokio::task::yield_now().await;
+                    drop(lease);
+                }
+            }));
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for handle in handles {
+                handle.await.unwrap();
+            }
+        })
+        .await
+        .expect("workspace lease waiters must never deadlock due to lost wakeups");
     }
 }

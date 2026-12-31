@@ -7,11 +7,11 @@
 //! Current target schema matches plan section 15.2.
 
 use chrono::Utc;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 use super::codec::fmt_ts;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 8;
+pub const CURRENT_SCHEMA_VERSION: i64 = 9;
 
 pub const REQUIRED_TABLES: [&str; 20] = [
     "schema_migrations",
@@ -39,13 +39,14 @@ pub const REQUIRED_TABLES: [&str; 20] = [
 /// Indexes created by migrations. They are checked separately from tables so
 /// accidental drops or partial manual schema edits are detectable and
 /// repairable without rerunning table migrations.
-pub const REQUIRED_INDEXES: [&str; 14] = [
+pub const REQUIRED_INDEXES: [&str; 15] = [
     "idx_conversations_scope_unique",
     "idx_agent_sessions_session",
     "idx_turns_status",
     "idx_messages_session",
     "idx_events_turn",
     "idx_events_session",
+    "idx_events_persisted_at",
     "idx_interactions_pending",
     "idx_outbox_pending",
     "idx_inbound_messages_received",
@@ -56,7 +57,7 @@ pub const REQUIRED_INDEXES: [&str; 14] = [
     "idx_chat_task_states_group",
 ];
 
-const REQUIRED_INDEX_DDL: [(&str, &str); 14] = [
+const REQUIRED_INDEX_DDL: [(&str, &str); 15] = [
     (
         "idx_conversations_scope_unique",
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_scope_unique \
@@ -86,6 +87,11 @@ const REQUIRED_INDEX_DDL: [(&str, &str); 14] = [
         "idx_events_session",
         "CREATE INDEX IF NOT EXISTS idx_events_session \
          ON events(session_id, sequence)",
+    ),
+    (
+        "idx_events_persisted_at",
+        "CREATE INDEX IF NOT EXISTS idx_events_persisted_at \
+         ON events(persisted_at)",
     ),
     (
         "idx_interactions_pending",
@@ -120,7 +126,7 @@ const REQUIRED_INDEX_DDL: [(&str, &str); 14] = [
     (
         "idx_chat_task_groups_scope",
         "CREATE INDEX IF NOT EXISTS idx_chat_task_groups_scope \
-         ON chat_task_groups(scope, created_at)",
+         ON chat_task_groups(scope)",
     ),
     (
         "idx_chat_task_states_group",
@@ -176,7 +182,17 @@ const MIGRATIONS: &[Migration] = &[
         description: "chat task group persistence",
         sql: V8_CHAT_TASKS,
     },
+    Migration {
+        version: 9,
+        description: "index events by persisted_at for retention pruning",
+        sql: V9_EVENTS_PERSISTED_INDEX,
+    },
 ];
+
+const V9_EVENTS_PERSISTED_INDEX: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_events_persisted_at
+ON events(persisted_at);
+"#;
 
 const V8_CHAT_TASKS: &str = r#"
 CREATE TABLE IF NOT EXISTS chat_task_groups (
@@ -440,7 +456,7 @@ ON outbox(status, next_attempt_at, created_at);
 "#;
 
 /// Apply every pending migration. Returns the resulting schema version.
-pub fn migrate(conn: &Connection) -> Result<i64, String> {
+pub fn migrate(conn: &mut Connection) -> Result<i64, String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
             version INTEGER PRIMARY KEY,
@@ -468,7 +484,9 @@ pub fn migrate(conn: &Connection) -> Result<i64, String> {
         if migration.version <= current {
             continue;
         }
-        let tx = conn.unchecked_transaction().map_err(sqlite_err)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_err)?;
         tx.execute_batch(migration.sql).map_err(sqlite_err)?;
         tx.execute(
             "INSERT INTO schema_migrations (version, description, applied_at) VALUES (?1, ?2, ?3)",
@@ -590,6 +608,7 @@ pub fn recreate_missing_tables(conn: &Connection) -> Result<usize, String> {
         V3_TURN_RECONCILIATIONS,
         V4_TURN_ORIGINS,
         V6_INTERACTION_OPERATIONS,
+        V8_CHAT_TASKS,
     ] {
         conn.execute_batch(sql).map_err(sqlite_err)?;
     }

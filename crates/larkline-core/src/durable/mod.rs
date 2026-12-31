@@ -31,9 +31,9 @@ use crate::durable::events::{
 use larkline_contract::model::durable::OutboxEntry;
 use larkline_contract::model::view_model::ConversationView;
 use larkline_contract::ports::durable::{
-    AgentSessionRepository, DurableMaintenancePort, DurableTransactionPort, EventRepository,
-    InboundMessageRepository, InteractionRepository, OutboxRepository, TurnRepository,
-    TurnTransition,
+    AgentSessionRepository, BeginTurnRequest, BeginTurnResult, DurableMaintenancePort,
+    DurableTransactionPort, EventRepository, InboundMessageRepository, InteractionRepository,
+    OutboxRepository, TurnRepository, TurnTransition,
 };
 use larkline_contract::ports::repositories::RepositoryError;
 
@@ -365,29 +365,73 @@ impl DurableRuntime {
             interaction_timeout,
             origin,
         } = request;
-        if let Some(existing) = self.turns.find_by_idempotency_key(idempotency_key).await? {
-            return Ok(BeginRun::Duplicate(existing));
-        }
         let provider_id = provider;
         let session_id = SessionId::new(format!("session:{scope}"));
         let agent_session_id =
             AgentSessionRecordId::new(format!("agent-session:{scope}:{}", provider_id));
         let turn_id = TurnId::new(format!("turn:{}", uuid::Uuid::new_v4()));
+        let started_at = Utc::now();
+        let agent_session = AgentSession {
+            id: agent_session_id.clone(),
+            session_id: session_id.clone(),
+            provider_id,
+            transport,
+            native_session_id: None,
+            runtime_id: None,
+            cwd_at_creation: cwd.clone(),
+            resumability: Resumability::Unknown,
+            status: AgentSessionStatus::Active,
+            metadata: json!({}),
+        };
 
-        if self.agent_sessions.get(&agent_session_id).await?.is_none() {
-            let session = AgentSession {
-                id: agent_session_id.clone(),
+        if let Some(transactions) = self.transactions.as_ref() {
+            let tx_req = BeginTurnRequest {
                 session_id: session_id.clone(),
-                provider_id,
-                transport,
-                native_session_id: None,
-                runtime_id: None,
-                cwd_at_creation: cwd,
-                resumability: Resumability::Unknown,
-                status: AgentSessionStatus::Active,
-                metadata: json!({}),
+                conversation_id: larkline_kernel::domain::ConversationScopeId::new(scope),
+                workspace_id: larkline_kernel::domain::WorkspaceId::new(format!(
+                    "workspace:{}",
+                    cwd.display()
+                )),
+                agent_session,
+                turn_id: turn_id.clone(),
+                idempotency_key: idempotency_key.to_string(),
+                started_at,
+                origin,
             };
-            self.agent_sessions.upsert(&session).await?;
+            match transactions.begin_turn_atomic(&tx_req).await? {
+                BeginTurnResult::Duplicate(existing) => return Ok(BeginRun::Duplicate(existing)),
+                BeginTurnResult::Created(_) => {}
+            }
+        } else {
+            if let Some(existing) = self.turns.find_by_idempotency_key(idempotency_key).await? {
+                return Ok(BeginRun::Duplicate(existing));
+            }
+            if self.agent_sessions.get(&agent_session_id).await?.is_none() {
+                self.agent_sessions.upsert(&agent_session).await?;
+            }
+            let sequence = self.turns.next_sequence(&session_id).await?;
+            let turn = Turn {
+                id: turn_id.clone(),
+                session_id: session_id.clone(),
+                agent_session_id: agent_session_id.clone(),
+                sequence,
+                status: TurnStatus::Running,
+                idempotency_key: idempotency_key.to_string(),
+                started_at: Some(started_at),
+                completed_at: None,
+                error: None,
+            };
+            self.turns.insert(&turn).await?;
+            // Verify we actually own the persisted turn for this idempotency key
+            // in case a concurrent writer won a non-transactional race.
+            if let Some(persisted) = self.turns.find_by_idempotency_key(idempotency_key).await?
+                && persisted.id != turn_id
+            {
+                return Ok(BeginRun::Duplicate(persisted));
+            }
+            if let Some(origin) = origin.as_ref() {
+                self.turns.save_origin(&turn_id, origin).await?;
+            }
         }
 
         self.ownership
@@ -399,23 +443,6 @@ impl DurableRuntime {
                 agent_session_id.clone(),
             )
             .map_err(|error| RepositoryError::new(error.to_string()))?;
-
-        let sequence = self.turns.next_sequence(&session_id).await?;
-        let turn = Turn {
-            id: turn_id.clone(),
-            session_id: session_id.clone(),
-            agent_session_id: agent_session_id.clone(),
-            sequence,
-            status: TurnStatus::Running,
-            idempotency_key: idempotency_key.to_string(),
-            started_at: Some(Utc::now()),
-            completed_at: None,
-            error: None,
-        };
-        self.turns.insert(&turn).await?;
-        if let Some(origin) = origin.as_ref() {
-            self.turns.save_origin(&turn_id, origin).await?;
-        }
 
         Ok(BeginRun::Active(Box::new(DurableRun {
             runtime: self.clone(),
@@ -445,6 +472,14 @@ pub struct DurableRun {
     provider_id: ProviderId,
     interaction_timeout: Duration,
     status: TurnStatus,
+}
+
+impl Drop for DurableRun {
+    fn drop(&mut self) {
+        // Ensure early returns, panics or task aborts never leak turn
+        // ownership entries in memory.
+        self.runtime.ownership.remove_turn(&self.turn_id);
+    }
 }
 
 impl DurableRun {

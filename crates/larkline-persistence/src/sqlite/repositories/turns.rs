@@ -146,13 +146,9 @@ pub(crate) fn update_turn_status(
     next: TurnStatus,
     error: Option<&AgentError>,
 ) -> Result<bool, RepositoryError> {
-    if !expected.can_transition_to(next) {
-        if next == TurnStatus::Cancelled && expected.can_transition_to(TurnStatus::Cancelling) {
-            if !update_turn_status(conn, id, expected, TurnStatus::Cancelling, error)? {
-                return Ok(false);
-            }
-            return update_turn_status(conn, id, TurnStatus::Cancelling, next, error);
-        }
+    let allowed = expected.can_transition_to(next)
+        || (next == TurnStatus::Cancelled && expected.can_transition_to(TurnStatus::Cancelling));
+    if !allowed {
         return Ok(false);
     }
     let error_json = codec::error_json(error)?;
@@ -363,18 +359,20 @@ pub(crate) fn list_recoverable_turns(
 #[async_trait]
 impl TurnRepository for SqliteStore {
     async fn insert(&self, turn: &Turn) -> Result<(), RepositoryError> {
-        let conn = self.lock_conn();
-        insert_turn(&conn, turn)
+        let turn = turn.clone();
+        self.run_blocking(move |conn| insert_turn(conn, &turn))
+            .await
     }
 
     async fn get(&self, id: &TurnId) -> Result<Option<Turn>, RepositoryError> {
-        let conn = self.lock_conn();
-        get_turn(&conn, id)
+        let id = id.clone();
+        self.run_blocking(move |conn| get_turn(conn, &id)).await
     }
 
     async fn find_by_idempotency_key(&self, key: &str) -> Result<Option<Turn>, RepositoryError> {
-        let conn = self.lock_conn();
-        find_turn_by_idempotency_key(&conn, key)
+        let key = key.to_string();
+        self.run_blocking(move |conn| find_turn_by_idempotency_key(conn, &key))
+            .await
     }
 
     async fn update_status(
@@ -384,75 +382,84 @@ impl TurnRepository for SqliteStore {
         next: TurnStatus,
         error: Option<&AgentError>,
     ) -> Result<bool, RepositoryError> {
-        let conn = self.lock_conn();
-        update_turn_status(&conn, id, expected, next, error)
+        let id = id.clone();
+        let error = error.cloned();
+        self.run_blocking(move |conn| update_turn_status(conn, &id, expected, next, error.as_ref()))
+            .await
     }
 
     async fn list_by_session(&self, session_id: &SessionId) -> Result<Vec<Turn>, RepositoryError> {
-        let conn = self.lock_conn();
-        list_turns_by_session(&conn, session_id)
+        let session_id = session_id.clone();
+        self.run_blocking(move |conn| list_turns_by_session(conn, &session_id))
+            .await
     }
 
     async fn next_sequence(&self, session_id: &SessionId) -> Result<u64, RepositoryError> {
-        let conn = self.lock_conn();
-        next_turn_sequence(&conn, session_id)
+        let session_id = session_id.clone();
+        self.run_blocking(move |conn| next_turn_sequence(conn, &session_id))
+            .await
     }
 
     async fn list_recoverable(&self) -> Result<Vec<RecoverableTurn>, RepositoryError> {
-        let conn = self.lock_conn();
-        list_recoverable_turns(&conn)
+        self.run_blocking(|conn| list_recoverable_turns(conn)).await
     }
 
     async fn count_unknown(&self) -> Result<usize, RepositoryError> {
-        let conn = self.lock_conn();
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM turns WHERE status = 'unknown'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(repo_err)?;
-        Ok(count.max(0) as usize)
+        self.run_blocking(|conn| {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM turns WHERE status = 'unknown'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(repo_err)?;
+            Ok(count.max(0) as usize)
+        })
+        .await
     }
 
     async fn unknown_ids(&self, limit: usize) -> Result<Vec<TurnId>, RepositoryError> {
-        let conn = self.lock_conn();
-        let mut stmt = conn
-            .prepare(
-                "SELECT id FROM turns WHERE status = 'unknown' ORDER BY created_at ASC LIMIT ?1",
-            )
-            .map_err(repo_err)?;
-        let rows = stmt
-            .query_map(params![limit as i64], |row| row.get::<_, String>(0))
-            .map_err(repo_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(repo_err)?;
-        Ok(rows.into_iter().map(TurnId::new).collect())
+        self.run_blocking(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id FROM turns WHERE status = 'unknown' ORDER BY created_at ASC LIMIT ?1",
+                )
+                .map_err(repo_err)?;
+            let rows = stmt
+                .query_map(params![limit as i64], |row| row.get::<_, String>(0))
+                .map_err(repo_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(repo_err)?;
+            Ok(rows.into_iter().map(TurnId::new).collect())
+        })
+        .await
     }
 
     async fn unknown_reasons(
         &self,
         limit: usize,
     ) -> Result<Vec<(TurnId, String)>, RepositoryError> {
-        let conn = self.lock_conn();
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, unknown_reason FROM turns \
-                 WHERE status = 'unknown' AND unknown_reason IS NOT NULL \
-                 ORDER BY created_at ASC LIMIT ?1",
-            )
-            .map_err(repo_err)?;
-        let rows = stmt
-            .query_map(params![limit as i64], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(repo_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(repo_err)?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, reason)| (TurnId::new(id), reason))
-            .collect())
+        self.run_blocking(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, unknown_reason FROM turns \
+                     WHERE status = 'unknown' AND unknown_reason IS NOT NULL \
+                     ORDER BY created_at ASC LIMIT ?1",
+                )
+                .map_err(repo_err)?;
+            let rows = stmt
+                .query_map(params![limit as i64], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(repo_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(repo_err)?;
+            Ok(rows
+                .into_iter()
+                .map(|(id, reason)| (TurnId::new(id), reason))
+                .collect())
+        })
+        .await
     }
 
     async fn update_status_with_reason(
@@ -463,25 +470,32 @@ impl TurnRepository for SqliteStore {
         error: Option<&AgentError>,
         unknown_reason: Option<&str>,
     ) -> Result<bool, RepositoryError> {
-        let conn = self.lock_conn();
-        let tx = conn.unchecked_transaction().map_err(repo_err)?;
-        let changed = update_turn_status(&tx, id, expected, next, error)?;
-        if changed {
-            tx.execute(
-                "UPDATE turns SET unknown_reason = ?1 WHERE id = ?2",
-                params![
-                    if next == TurnStatus::Unknown {
-                        unknown_reason
-                    } else {
-                        None
-                    },
-                    id.as_str()
-                ],
-            )
-            .map_err(repo_err)?;
-        }
-        tx.commit().map_err(repo_err)?;
-        Ok(changed)
+        let id = id.clone();
+        let error = error.cloned();
+        let unknown_reason = unknown_reason.map(str::to_string);
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(repo_err)?;
+            let changed = update_turn_status(&tx, &id, expected, next, error.as_ref())?;
+            if changed {
+                tx.execute(
+                    "UPDATE turns SET unknown_reason = ?1 WHERE id = ?2",
+                    params![
+                        if next == TurnStatus::Unknown {
+                            unknown_reason.as_deref()
+                        } else {
+                            None
+                        },
+                        id.as_str()
+                    ],
+                )
+                .map_err(repo_err)?;
+            }
+            tx.commit().map_err(repo_err)?;
+            Ok(changed)
+        })
+        .await
     }
 
     async fn save_final_reply(
@@ -489,36 +503,42 @@ impl TurnRepository for SqliteStore {
         id: &TurnId,
         payload: &serde_json::Value,
     ) -> Result<(), RepositoryError> {
-        let conn = self.lock_conn();
+        let id = id.clone();
         let raw = serde_json::to_string(payload)
             .map_err(|err| RepositoryError::new(format!("encode final reply: {err}")))?;
-        conn.execute(
-            "INSERT INTO turn_final_replies (turn_id, payload_json, created_at) \
-             VALUES (?1, ?2, ?3) \
-             ON CONFLICT(turn_id) DO UPDATE SET payload_json = excluded.payload_json, \
-                 created_at = excluded.created_at",
-            params![id.as_str(), raw, codec::fmt_ts(Utc::now())],
-        )
-        .map_err(repo_err)?;
-        Ok(())
+        self.run_blocking(move |conn| {
+            conn.execute(
+                "INSERT INTO turn_final_replies (turn_id, payload_json, created_at) \
+                 VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(turn_id) DO UPDATE SET payload_json = excluded.payload_json, \
+                     created_at = excluded.created_at",
+                params![id.as_str(), raw, codec::fmt_ts(Utc::now())],
+            )
+            .map_err(repo_err)?;
+            Ok(())
+        })
+        .await
     }
 
     async fn final_reply(&self, id: &TurnId) -> Result<Option<serde_json::Value>, RepositoryError> {
-        let conn = self.lock_conn();
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT payload_json FROM turn_final_replies WHERE turn_id = ?1",
-                params![id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(repo_err)?;
-        raw.as_deref()
-            .map(|value| {
-                serde_json::from_str(value)
-                    .map_err(|err| RepositoryError::new(format!("decode final reply: {err}")))
-            })
-            .transpose()
+        let id = id.clone();
+        self.run_blocking(move |conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT payload_json FROM turn_final_replies WHERE turn_id = ?1",
+                    params![id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(repo_err)?;
+            raw.as_deref()
+                .map(|value| {
+                    serde_json::from_str(value)
+                        .map_err(|err| RepositoryError::new(format!("decode final reply: {err}")))
+                })
+                .transpose()
+        })
+        .await
     }
 
     async fn list_by_status(
@@ -526,33 +546,35 @@ impl TurnRepository for SqliteStore {
         status: TurnStatus,
         limit: usize,
     ) -> Result<Vec<Turn>, RepositoryError> {
-        let conn = self.lock_conn();
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT {TURN_COLUMNS} FROM turns WHERE status = ?1 ORDER BY created_at ASC LIMIT ?2"
-            ))
-            .map_err(repo_err)?;
-        let rows = stmt
-            .query_map(
-                params![codec::turn_status_str(status), limit as i64],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                        row.get(7)?,
-                        row.get(8)?,
-                    ))
-                },
-            )
-            .map_err(repo_err)?
-            .collect::<Result<Vec<TurnRow>, _>>()
-            .map_err(repo_err)?;
-        rows.into_iter().map(parse_turn).collect()
+        self.run_blocking(move |conn| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {TURN_COLUMNS} FROM turns WHERE status = ?1 ORDER BY created_at ASC LIMIT ?2"
+                ))
+                .map_err(repo_err)?;
+            let rows = stmt
+                .query_map(
+                    params![codec::turn_status_str(status), limit as i64],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                            row.get(7)?,
+                            row.get(8)?,
+                        ))
+                    },
+                )
+                .map_err(repo_err)?
+                .collect::<Result<Vec<TurnRow>, _>>()
+                .map_err(repo_err)?;
+            rows.into_iter().map(parse_turn).collect()
+        })
+        .await
     }
 
     async fn resolve_unknown(
@@ -574,117 +596,129 @@ impl TurnRepository for SqliteStore {
                 "turn reconciliation requires non-empty operator and reason",
             ));
         }
-        let conn = self.lock_conn();
-        let tx = conn.unchecked_transaction().map_err(repo_err)?;
-        let row: Option<(String, String)> = tx
-            .query_row(
-                "SELECT agent_session_id, status FROM turns WHERE id = ?1",
-                params![id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(repo_err)?;
-        let Some((agent_session_id, current_status)) = row else {
-            return Ok(false);
-        };
-        if current_status != "unknown" {
-            return Ok(false);
-        }
-        if next == TurnStatus::Completed {
-            let final_id = format!("outbox-final-{}", id.as_str());
-            let aggregate_id = format!("{}:final", id.as_str());
-            let has_final_reply: i64 = tx
+        let id = id.clone();
+        let error = error.cloned();
+        let operator = operator.trim().to_string();
+        let reason = reason.trim().to_string();
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(repo_err)?;
+            let row: Option<(String, String)> = tx
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM outbox WHERE id = ?1 OR aggregate_id = ?2)",
-                    params![final_id, aggregate_id],
-                    |row| row.get(0),
+                    "SELECT agent_session_id, status FROM turns WHERE id = ?1",
+                    params![id.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(repo_err)?;
+            let Some((agent_session_id, current_status)) = row else {
+                return Ok(false);
+            };
+            if current_status != "unknown" {
+                return Ok(false);
+            }
+            if next == TurnStatus::Completed {
+                let final_id = format!("outbox-final-{}", id.as_str());
+                let aggregate_id = format!("{}:final", id.as_str());
+                let has_final_reply: i64 = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM outbox WHERE id = ?1 OR aggregate_id = ?2)",
+                        params![final_id, aggregate_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(repo_err)?;
+                if has_final_reply == 0 {
+                    return Err(RepositoryError::new(
+                        "cannot reconcile Unknown turn as Completed without a final reply outbox entry",
+                    ));
+                }
+            }
+            let error_json = codec::error_json(error.as_ref())?;
+            let now = codec::fmt_ts(Utc::now());
+            let changed = tx
+                .execute(
+                    "UPDATE turns SET status = ?1, error_json = ?2, completed_at = COALESCE(completed_at, ?3), unknown_reason = NULL WHERE id = ?4 AND status = 'unknown'",
+                    params![codec::turn_status_str(next), error_json, now, id.as_str()],
                 )
                 .map_err(repo_err)?;
-            if has_final_reply == 0 {
-                return Err(RepositoryError::new(
-                    "cannot reconcile Unknown turn as Completed without a final reply outbox entry",
-                ));
+            if changed != 1 {
+                return Ok(false);
             }
-        }
-        let error_json = codec::error_json(error)?;
-        let now = codec::fmt_ts(Utc::now());
-        let changed = tx
-            .execute(
-                "UPDATE turns SET status = ?1, error_json = ?2, completed_at = COALESCE(completed_at, ?3), unknown_reason = NULL WHERE id = ?4 AND status = 'unknown'",
-                params![codec::turn_status_str(next), error_json, now, id.as_str()],
+            let session_status = match next {
+                TurnStatus::Failed => AgentSessionStatus::Failed,
+                TurnStatus::Cancelled | TurnStatus::Completed => AgentSessionStatus::Closed,
+                _ => unreachable!("validated terminal target"),
+            };
+            tx.execute(
+                "UPDATE agent_sessions SET status = ?1, updated_at = ?2 WHERE id = ?3",
+                params![
+                    codec::agent_session_status_str(session_status),
+                    now,
+                    agent_session_id
+                ],
             )
             .map_err(repo_err)?;
-        if changed != 1 {
-            return Ok(false);
-        }
-        let session_status = match next {
-            TurnStatus::Failed => AgentSessionStatus::Failed,
-            TurnStatus::Cancelled | TurnStatus::Completed => AgentSessionStatus::Closed,
-            _ => unreachable!("validated terminal target"),
-        };
-        tx.execute(
-            "UPDATE agent_sessions SET status = ?1, updated_at = ?2 WHERE id = ?3",
-            params![
-                codec::agent_session_status_str(session_status),
-                now,
-                agent_session_id
-            ],
-        )
-        .map_err(repo_err)?;
-        tx.execute(
-            "INSERT INTO turn_reconciliations (turn_id, old_status, new_status, operator, reason, created_at)              VALUES (?1, 'unknown', ?2, ?3, ?4, ?5)",
-            params![
-                id.as_str(),
-                codec::turn_status_str(next),
-                operator.trim(),
-                reason.trim(),
-                now
-            ],
-        )
-        .map_err(repo_err)?;
-        tx.commit().map_err(repo_err)?;
-        Ok(true)
+            tx.execute(
+                "INSERT INTO turn_reconciliations (turn_id, old_status, new_status, operator, reason, created_at) \
+                 VALUES (?1, 'unknown', ?2, ?3, ?4, ?5)",
+                params![
+                    id.as_str(),
+                    codec::turn_status_str(next),
+                    operator,
+                    reason,
+                    now
+                ],
+            )
+            .map_err(repo_err)?;
+            tx.commit().map_err(repo_err)?;
+            Ok(true)
+        })
+        .await
     }
 
     async fn reconciliations(
         &self,
         id: &TurnId,
     ) -> Result<Vec<TurnReconciliation>, RepositoryError> {
-        let conn = self.lock_conn();
-        let mut stmt = conn
-            .prepare(
-                "SELECT turn_id, old_status, new_status, operator, reason, created_at \
-                 FROM turn_reconciliations WHERE turn_id = ?1 ORDER BY id ASC",
-            )
-            .map_err(repo_err)?;
-        let rows = stmt
-            .query_map(params![id.as_str()], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                ))
-            })
-            .map_err(repo_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(repo_err)?;
-        rows.into_iter()
-            .map(
-                |(turn_id, old_status, new_status, operator, reason, created_at)| {
-                    Ok(TurnReconciliation {
-                        turn_id: TurnId::new(turn_id),
-                        old_status: codec::parse_turn_status(&old_status)?,
-                        new_status: codec::parse_turn_status(&new_status)?,
-                        operator,
-                        reason,
-                        created_at: codec::parse_ts(&created_at)?,
-                    })
-                },
-            )
-            .collect()
+        let id = id.clone();
+        self.run_blocking(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT turn_id, old_status, new_status, operator, reason, created_at \
+                     FROM turn_reconciliations WHERE turn_id = ?1 ORDER BY id ASC",
+                )
+                .map_err(repo_err)?;
+            let rows = stmt
+                .query_map(params![id.as_str()], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                })
+                .map_err(repo_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(repo_err)?;
+            rows.into_iter()
+                .map(
+                    |(turn_id, old_status, new_status, operator, reason, created_at)| {
+                        Ok(TurnReconciliation {
+                            turn_id: TurnId::new(turn_id),
+                            old_status: codec::parse_turn_status(&old_status)?,
+                            new_status: codec::parse_turn_status(&new_status)?,
+                            operator,
+                            reason,
+                            created_at: codec::parse_ts(&created_at)?,
+                        })
+                    },
+                )
+                .collect()
+        })
+        .await
     }
 
     async fn save_origin(
@@ -692,59 +726,66 @@ impl TurnRepository for SqliteStore {
         id: &TurnId,
         origin: &larkline_contract::model::durable::TurnOrigin,
     ) -> Result<(), RepositoryError> {
-        let conn = self.lock_conn();
-        conn.execute(
-            "INSERT INTO turn_origins (turn_id, profile_id, scope, chat_id, source_message_id, reply_mode, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
-             ON CONFLICT(turn_id) DO UPDATE SET profile_id = excluded.profile_id, \
-                 scope = excluded.scope, chat_id = excluded.chat_id, \
-                 source_message_id = excluded.source_message_id, reply_mode = excluded.reply_mode",
-            params![
-                id.as_str(),
-                origin.profile_id.as_str(),
-                origin.scope,
-                origin.chat_id,
-                origin.source_message_id,
-                origin.reply_mode,
-                codec::fmt_ts(Utc::now())
-            ],
-        )
-        .map_err(repo_err)?;
-        Ok(())
+        let id = id.clone();
+        let origin = origin.clone();
+        self.run_blocking(move |conn| {
+            conn.execute(
+                "INSERT INTO turn_origins (turn_id, profile_id, scope, chat_id, source_message_id, reply_mode, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                 ON CONFLICT(turn_id) DO UPDATE SET profile_id = excluded.profile_id, \
+                     scope = excluded.scope, chat_id = excluded.chat_id, \
+                     source_message_id = excluded.source_message_id, reply_mode = excluded.reply_mode",
+                params![
+                    id.as_str(),
+                    origin.profile_id.as_str(),
+                    origin.scope,
+                    origin.chat_id,
+                    origin.source_message_id,
+                    origin.reply_mode,
+                    codec::fmt_ts(Utc::now())
+                ],
+            )
+            .map_err(repo_err)?;
+            Ok(())
+        })
+        .await
     }
 
     async fn origin(
         &self,
         id: &TurnId,
     ) -> Result<Option<larkline_contract::model::durable::TurnOrigin>, RepositoryError> {
-        let conn = self.lock_conn();
-        let row: Option<(String, String, String, String, String)> = conn
-            .query_row(
-                "SELECT profile_id, scope, chat_id, source_message_id, reply_mode \
-                 FROM turn_origins WHERE turn_id = ?1",
-                params![id.as_str()],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
+        let id = id.clone();
+        self.run_blocking(move |conn| {
+            let row: Option<(String, String, String, String, String)> = conn
+                .query_row(
+                    "SELECT profile_id, scope, chat_id, source_message_id, reply_mode \
+                     FROM turn_origins WHERE turn_id = ?1",
+                    params![id.as_str()],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(repo_err)?;
+            Ok(row.map(
+                |(profile_id, scope, chat_id, source_message_id, reply_mode)| {
+                    larkline_contract::model::durable::TurnOrigin {
+                        profile_id: ProfileId::new(profile_id),
+                        scope,
+                        chat_id,
+                        source_message_id,
+                        reply_mode,
+                    }
                 },
-            )
-            .optional()
-            .map_err(repo_err)?;
-        Ok(row.map(
-            |(profile_id, scope, chat_id, source_message_id, reply_mode)| {
-                larkline_contract::model::durable::TurnOrigin {
-                    profile_id: ProfileId::new(profile_id),
-                    scope,
-                    chat_id,
-                    source_message_id,
-                    reply_mode,
-                }
-            },
-        ))
+            ))
+        })
+        .await
     }
 }

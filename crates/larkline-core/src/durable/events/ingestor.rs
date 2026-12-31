@@ -291,10 +291,41 @@ impl EventIngestor {
             }
         };
         if !appended {
-            // The exact event already existed (idempotent append).
-            cursor.next = Some(sequence.saturating_add(1));
-            BackpressureMetrics::inc(&self.metrics.duplicates);
-            return Ok((IngestOutcome::Duplicate { sequence, critical }, false));
+            // Confirm whether the exact event already existed (idempotent
+            // append) vs an external sequence collision. Never silently drop a
+            // brand-new event.
+            match self.repository.get(&event_id).await {
+                Ok(Some(existing)) => {
+                    cursor.next = Some(
+                        cursor
+                            .next
+                            .unwrap_or(sequence)
+                            .max(existing.envelope.sequence.saturating_add(1)),
+                    );
+                    BackpressureMetrics::inc(&self.metrics.duplicates);
+                    return Ok((
+                        IngestOutcome::Duplicate {
+                            sequence: existing.envelope.sequence,
+                            critical,
+                        },
+                        false,
+                    ));
+                }
+                Ok(None) => {
+                    // Refresh sequence cursor from storage and surface the
+                    // conflict so the caller knows this event was not persisted.
+                    cursor.next = None;
+                    return Err(self.persistence_error(
+                        &event_id,
+                        critical,
+                        format!(
+                            "event append returned false for unpersisted event {} at sequence {sequence}",
+                            event_id
+                        ),
+                    ));
+                }
+                Err(error) => return Err(self.persistence_error(&event_id, critical, error)),
+            }
         }
         cursor.next = Some(sequence.saturating_add(1));
         BackpressureMetrics::inc(&self.metrics.persisted);
@@ -334,11 +365,29 @@ impl EventIngestor {
         ))
     }
 
+    /// Drop a cached sequence cursor (for example when an agent session closes).
+    pub async fn remove_cursor(&self, agent_session_id: &AgentSessionRecordId) {
+        self.cursors.lock().await.remove(agent_session_id);
+    }
+
     async fn cursor_for(
         &self,
         agent_session_id: &AgentSessionRecordId,
     ) -> Arc<Mutex<SequenceCursor>> {
+        const MAX_CURSORS: usize = 512;
         let mut cursors = self.cursors.lock().await;
+        if let Some(existing) = cursors.get(agent_session_id) {
+            return Arc::clone(existing);
+        }
+        if cursors.len() >= MAX_CURSORS {
+            // Evict cursors that are not currently locked by an active ingest.
+            cursors.retain(|_, cursor| Arc::strong_count(cursor) > 1);
+            if cursors.len() >= MAX_CURSORS
+                && let Some(key) = cursors.keys().next().cloned()
+            {
+                cursors.remove(&key);
+            }
+        }
         cursors
             .entry(agent_session_id.clone())
             .or_insert_with(|| Arc::new(Mutex::new(SequenceCursor::default())))

@@ -513,45 +513,51 @@ pub(crate) fn get_session(
 #[async_trait]
 impl ConversationRepository for SqliteStore {
     async fn upsert(&self, conversation: &Conversation) -> Result<(), RepositoryError> {
-        let conn = self.lock_conn();
-        upsert_conversation(&conn, conversation)
+        let conversation = conversation.clone();
+        self.run_blocking(move |conn| upsert_conversation(conn, &conversation))
+            .await
     }
 
     async fn get(&self, id: &ConversationScopeId) -> Result<Option<Conversation>, RepositoryError> {
-        let conn = self.lock_conn();
-        get_conversation(&conn, id)
+        let id = id.clone();
+        self.run_blocking(move |conn| get_conversation(conn, &id))
+            .await
     }
 
     async fn list_by_profile(
         &self,
         profile_id: &ProfileId,
     ) -> Result<Vec<Conversation>, RepositoryError> {
-        let conn = self.lock_conn();
-        list_conversations_by_profile(&conn, profile_id)
+        let profile_id = profile_id.clone();
+        self.run_blocking(move |conn| list_conversations_by_profile(conn, &profile_id))
+            .await
     }
 }
 
 #[async_trait]
 impl AgentSessionRepository for SqliteStore {
     async fn upsert(&self, session: &AgentSession) -> Result<(), RepositoryError> {
-        let conn = self.lock_conn();
-        upsert_agent_session(&conn, session)
+        let session = session.clone();
+        self.run_blocking(move |conn| upsert_agent_session(conn, &session))
+            .await
     }
 
     async fn get(
         &self,
         id: &AgentSessionRecordId,
     ) -> Result<Option<AgentSession>, RepositoryError> {
-        let conn = self.lock_conn();
-        get_agent_session(&conn, id)
+        let id = id.clone();
+        self.run_blocking(move |conn| get_agent_session(conn, &id))
+            .await
     }
 
     async fn list_by_session(
         &self,
         session_id: &SessionId,
     ) -> Result<Vec<AgentSession>, RepositoryError> {
-        let conn = self.lock_conn();
-        list_agent_sessions_by_session(&conn, session_id)
+        let session_id = session_id.clone();
+        self.run_blocking(move |conn| list_agent_sessions_by_session(conn, &session_id))
+            .await
     }
 
     async fn find_resumable(
@@ -559,8 +565,10 @@ impl AgentSessionRepository for SqliteStore {
         session_id: &SessionId,
         provider_id: &ProviderId,
     ) -> Result<Option<AgentSession>, RepositoryError> {
-        let conn = self.lock_conn();
-        find_resumable_agent_session(&conn, session_id, provider_id)
+        let session_id = session_id.clone();
+        let provider_id = *provider_id;
+        self.run_blocking(move |conn| find_resumable_agent_session(conn, &session_id, &provider_id))
+            .await
     }
 }
 
@@ -572,36 +580,43 @@ impl larkline_contract::ports::durable::InboundMessageRepository for SqliteStore
         scope: &str,
         received_at: DateTime<Utc>,
     ) -> Result<bool, RepositoryError> {
-        let conn = self.lock_conn();
-        let inserted = conn
-            .execute(
-                "INSERT OR IGNORE INTO inbound_messages(message_id, scope, received_at) \
-                 VALUES (?1, ?2, ?3)",
-                rusqlite::params![message_id, scope, codec::fmt_ts(received_at)],
-            )
-            .map_err(|error| RepositoryError::new(error.to_string()))?;
-        Ok(inserted > 0)
+        let message_id = message_id.to_string();
+        let scope = scope.to_string();
+        self.run_blocking(move |conn| {
+            let inserted = conn
+                .execute(
+                    "INSERT OR IGNORE INTO inbound_messages(message_id, scope, received_at) \
+                     VALUES (?1, ?2, ?3)",
+                    rusqlite::params![message_id, scope, codec::fmt_ts(received_at)],
+                )
+                .map_err(|error| RepositoryError::new(error.to_string()))?;
+            Ok(inserted > 0)
+        })
+        .await
     }
 }
 
 #[async_trait]
 impl WorkspaceRecordRepository for SqliteStore {
     async fn upsert(&self, workspace: &Workspace) -> Result<(), RepositoryError> {
-        let conn = self.lock_conn();
-        upsert_workspace(&conn, workspace)
+        let workspace = workspace.clone();
+        self.run_blocking(move |conn| upsert_workspace(conn, &workspace))
+            .await
     }
 
     async fn get(&self, id: &WorkspaceId) -> Result<Option<Workspace>, RepositoryError> {
-        let conn = self.lock_conn();
-        get_workspace(&conn, id)
+        let id = id.clone();
+        self.run_blocking(move |conn| get_workspace(conn, &id))
+            .await
     }
 
     async fn list_by_profile(
         &self,
         profile_id: &ProfileId,
     ) -> Result<Vec<Workspace>, RepositoryError> {
-        let conn = self.lock_conn();
-        list_workspaces_by_profile(&conn, profile_id)
+        let profile_id = profile_id.clone();
+        self.run_blocking(move |conn| list_workspaces_by_profile(conn, &profile_id))
+            .await
     }
 }
 

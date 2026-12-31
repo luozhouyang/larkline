@@ -7,10 +7,11 @@ impl CoreRuntime {
         if !self.message_allowed(&message) {
             return;
         }
-        if message.text.trim().is_empty() {
+        if message.text.trim().is_empty() && message.resources.is_empty() {
             return;
         }
-        let text = policy::strip_bot_mentions(&message.text, &message, self.bot_open_id.as_deref());
+        let bot_open_id = self.bot_open_id();
+        let text = policy::strip_bot_mentions(&message.text, &message, bot_open_id.as_deref());
         // Resolve once for command side effects; `scope_key` is pure, so the
         // command handlers can resolve the same scope from the same message.
         let scope = scope_key(&message);
@@ -34,24 +35,40 @@ impl CoreRuntime {
             }
         }
 
+        let command = text.split_whitespace().next().unwrap_or_default();
+        let args = text.get(command.len()..).unwrap_or_default().trim();
+        let is_known_command = crate::commands::router::is_owned_command(command);
+        let is_admin_only = crate::commands::router::is_admin_command(command)
+            || (command == "/config" && !args.is_empty());
+        let sender = message_sender_id(&message);
+        // For interrupting/context-resetting commands issued by an authorized
+        // caller, discard queued messages BEFORE awaiting command I/O so the
+        // pending driver cannot launch a stale batch mid-command; unauthorized
+        // users cannot wipe another user's pending queue.
+        let discarded_early = if is_known_command
+            && !crate::commands::preserves_pending(command, args)
+            && !matches!(command, "/raw" | "/meeting")
+            && (!is_admin_only || self.can_run_admin_command(sender).await)
+        {
+            self.discard_pending(&scope);
+            true
+        } else {
+            false
+        };
+
         if let Some(outcome) = self.handle_command(&message, &text).await {
             let locale = self.localizer_for_scope(&scope).await;
             // Command handlers already return localized reply strings.
             let localized_reply = outcome.reply;
-            // Boundary/location commands bypass the debounce queue and drop
-            // anything waiting for this scope (TS: `pending.cancel(scope)`).
-            // Non-interrupting `/session show|model|effort` keep queued
-            // messages because they neither interrupt the run nor reset its
-            // context.
-            let command = text.split_whitespace().next().unwrap_or_default();
-            let args = text.get(command.len()..).unwrap_or_default().trim();
             if crate::commands::preserves_pending(command, args) {
                 tracing::debug!(
                     command,
                     scope = %scope,
                     "keeping pending queue for non-interrupting command"
                 );
-            } else {
+            } else if !discarded_early
+                && (!is_admin_only || self.can_run_admin_command(sender).await)
+            {
                 self.discard_pending(&scope);
             }
             // A command that already sent its own output (the no-argument
@@ -136,7 +153,12 @@ impl CoreRuntime {
                 .await;
                 return;
             }
+            // Keep a marker in `raw_content` so `run_batch` knows this message
+            // was explicitly escaped via `//` or `/raw` and must NOT be
+            // misclassified as a `raw_provider_command` (which skips prompt
+            // context, attachments, and `/plan` instructions).
             message.text = literal;
+            message.raw_content = "__larkline_escaped_literal__".to_string();
             self.enqueue(message);
             return;
         }

@@ -212,61 +212,183 @@ impl OutboxDispatcher {
 
     /// Fetch up to `batch_size` due entries and attempt each once.
     ///
-    /// Returns the counts for this pass. Repository errors abort the pass and
-    /// propagate; entries already marked `sent` stay sent.
+    /// Entries targeting the same destination are delivered sequentially to
+    /// preserve chat ordering, while distinct destinations run concurrently
+    /// (bounded) to avoid cross-chat head-of-line blocking. Each entry samples
+    /// a fresh clock timestamp and uses lease-guarded state transitions so a
+    /// slow worker can never overwrite an entry already reclaimed and settled
+    /// by another worker.
     pub async fn dispatch_due(&self) -> Result<DispatchReport, RepositoryError> {
-        let now = clock_now(self.clock.as_ref());
-        let entries = self.repository.due(now, self.config.batch_size).await?;
+        let fetch_now = clock_now(self.clock.as_ref());
+        let entries = self
+            .repository
+            .due(fetch_now, self.config.batch_size)
+            .await?;
         let mut report = DispatchReport {
             due: entries.len(),
             ..DispatchReport::default()
         };
+        if entries.is_empty() {
+            return Ok(report);
+        }
+
+        // Group by destination preserving FIFO order within each destination.
+        let mut groups: Vec<(String, Vec<OutboxEntry>)> = Vec::new();
+        for entry in entries {
+            if let Some((_, bucket)) = groups
+                .iter_mut()
+                .find(|(dest, _)| dest == &entry.destination)
+            {
+                bucket.push(entry);
+            } else {
+                groups.push((entry.destination.clone(), vec![entry]));
+            }
+        }
+
+        if groups.len() == 1 {
+            let bucket = groups.into_iter().next().unwrap().1;
+            let partial = self.dispatch_destination_bucket(bucket).await?;
+            report.sent += partial.sent;
+            report.retried += partial.retried;
+            report.dead_lettered += partial.dead_lettered;
+            report.skipped += partial.skipped;
+            return Ok(report);
+        }
+
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(8));
+        let mut join_set = tokio::task::JoinSet::new();
+        for (_, bucket) in groups {
+            let sem = Arc::clone(&semaphore);
+            let repository = Arc::clone(&self.repository);
+            let transport = Arc::clone(&self.transport);
+            let clock = Arc::clone(&self.clock);
+            let config = self.config.clone();
+            let metrics = self.metrics.clone();
+            join_set.spawn(async move {
+                let _permit = sem.acquire_owned().await;
+                let worker = OutboxDispatcher {
+                    repository,
+                    transport,
+                    clock,
+                    config,
+                    metrics,
+                };
+                worker.dispatch_destination_bucket(bucket).await
+            });
+        }
+
+        let mut first_error: Option<RepositoryError> = None;
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(Ok(partial)) => {
+                    report.sent += partial.sent;
+                    report.retried += partial.retried;
+                    report.dead_lettered += partial.dead_lettered;
+                    report.skipped += partial.skipped;
+                }
+                Ok(Err(error)) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+                Err(join_err) => {
+                    if first_error.is_none() {
+                        first_error = Some(RepositoryError::new(format!(
+                            "outbox worker join error: {join_err}"
+                        )));
+                    }
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(report)
+    }
+
+    async fn dispatch_destination_bucket(
+        &self,
+        entries: Vec<OutboxEntry>,
+    ) -> Result<DispatchReport, RepositoryError> {
+        let mut report = DispatchReport::default();
 
         for entry in entries {
-            let Some(claimed) = self.repository.claim(&entry.id, now).await? else {
+            let claim_now = clock_now(self.clock.as_ref());
+            let Some(claimed) = self.repository.claim(&entry.id, claim_now).await? else {
                 report.skipped += 1;
                 continue;
             };
+            let claimed_at = claimed.next_attempt_at;
 
             if claimed.attempts >= self.config.max_attempts {
-                self.repository
-                    .mark_dead_letter(&claimed.id, "max attempts exceeded")
+                let updated = self
+                    .repository
+                    .mark_dead_letter_if_claimed(&claimed.id, claimed_at, "max attempts exceeded")
                     .await?;
-                if let Some(metrics) = &self.metrics {
-                    metrics.outbox_dead_letter();
+                if updated {
+                    if let Some(metrics) = &self.metrics {
+                        metrics.outbox_dead_letter();
+                    }
+                    report.dead_lettered += 1;
+                } else {
+                    report.skipped += 1;
                 }
-                report.dead_lettered += 1;
                 continue;
             }
 
             let key = outbox_idempotency_key(&claimed);
             match self.transport.deliver(&claimed, &key).await {
                 Ok(()) => {
-                    self.repository.mark_sent(&claimed.id, now).await?;
-                    report.sent += 1;
+                    let done_now = clock_now(self.clock.as_ref());
+                    let updated = self
+                        .repository
+                        .mark_sent_if_claimed(&claimed.id, claimed_at, done_now)
+                        .await?;
+                    if updated {
+                        report.sent += 1;
+                    } else {
+                        report.skipped += 1;
+                    }
                 }
                 Err(error) => {
+                    let done_now = clock_now(self.clock.as_ref());
                     if let Some(metrics) = &self.metrics {
                         metrics.outbox_dispatch_failure();
                     }
                     let attempts = claimed.attempts.saturating_add(1);
                     if !error.retryable || attempts >= self.config.max_attempts {
-                        self.repository
-                            .mark_dead_letter(&claimed.id, &error.message)
+                        let updated = self
+                            .repository
+                            .mark_dead_letter_if_claimed(&claimed.id, claimed_at, &error.message)
                             .await?;
-                        if let Some(metrics) = &self.metrics {
-                            metrics.outbox_dead_letter();
+                        if updated {
+                            if let Some(metrics) = &self.metrics {
+                                metrics.outbox_dead_letter();
+                            }
+                            report.dead_lettered += 1;
+                        } else {
+                            report.skipped += 1;
                         }
-                        report.dead_lettered += 1;
                     } else {
                         let delay = self.config.retry_delay(attempts);
-                        let next_attempt_at = now
+                        let next_attempt_at = done_now
                             + ChronoDuration::from_std(delay)
                                 .unwrap_or_else(|_| ChronoDuration::zero());
-                        self.repository
-                            .mark_retry(&claimed.id, attempts, next_attempt_at, &error.message)
+                        let updated = self
+                            .repository
+                            .mark_retry_if_claimed(
+                                &claimed.id,
+                                claimed_at,
+                                attempts,
+                                next_attempt_at,
+                                &error.message,
+                            )
                             .await?;
-                        report.retried += 1;
+                        if updated {
+                            report.retried += 1;
+                        } else {
+                            report.skipped += 1;
+                        }
                     }
                 }
             }
@@ -479,6 +601,71 @@ mod tests {
             entry.status = OutboxStatus::DeadLetter;
             entry.last_error = Some(error.to_string());
             Ok(())
+        }
+
+        async fn mark_sent_if_claimed(
+            &self,
+            id: &str,
+            claimed_at: Option<DateTime<Utc>>,
+            now: DateTime<Utc>,
+        ) -> Result<bool, RepositoryError> {
+            let mut entries = self.entries.lock().unwrap();
+            let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) else {
+                return Ok(false);
+            };
+            if entry.status != OutboxStatus::Sending
+                || claimed_at.is_some_and(|ts| entry.next_attempt_at != Some(ts))
+            {
+                return Ok(false);
+            }
+            entry.status = OutboxStatus::Sent;
+            entry.sent_at = Some(now);
+            entry.last_error = None;
+            Ok(true)
+        }
+
+        async fn mark_retry_if_claimed(
+            &self,
+            id: &str,
+            claimed_at: Option<DateTime<Utc>>,
+            attempts: u32,
+            next_attempt_at: DateTime<Utc>,
+            error: &str,
+        ) -> Result<bool, RepositoryError> {
+            let mut entries = self.entries.lock().unwrap();
+            let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) else {
+                return Ok(false);
+            };
+            if entry.status != OutboxStatus::Sending
+                || claimed_at.is_some_and(|ts| entry.next_attempt_at != Some(ts))
+            {
+                return Ok(false);
+            }
+            entry.status = OutboxStatus::Retry;
+            entry.attempts = attempts;
+            entry.next_attempt_at = Some(next_attempt_at);
+            entry.last_error = Some(error.to_string());
+            Ok(true)
+        }
+
+        async fn mark_dead_letter_if_claimed(
+            &self,
+            id: &str,
+            claimed_at: Option<DateTime<Utc>>,
+            error: &str,
+        ) -> Result<bool, RepositoryError> {
+            let mut entries = self.entries.lock().unwrap();
+            let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) else {
+                return Ok(false);
+            };
+            if entry.status != OutboxStatus::Sending
+                || claimed_at.is_some_and(|ts| entry.next_attempt_at != Some(ts))
+            {
+                return Ok(false);
+            }
+            entry.status = OutboxStatus::DeadLetter;
+            entry.last_error = Some(error.to_string());
+            Ok(true)
         }
 
         async fn pending_count(&self) -> Result<usize, RepositoryError> {

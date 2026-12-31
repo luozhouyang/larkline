@@ -1698,3 +1698,262 @@ async fn paused_markdown_final_reply_is_delivered_as_card() {
     assert!(payload.get("markdown").is_none());
     assert_eq!(payload["card"]["schema"], "2.0");
 }
+
+#[tokio::test]
+async fn silent_driver_sink_drop_marks_turn_unknown_without_hanging() {
+    use larkline_contract::ports::{AgentDriver, ResumeSessionRequest};
+
+    struct SilentDropDriver;
+
+    #[async_trait]
+    impl AgentDriver for SilentDropDriver {
+        async fn describe(&self) -> Result<ProviderDescriptor, AgentError> {
+            Ok(ProviderDescriptor {
+                id: ProviderId::new(ProviderId::CLAUDE),
+                display_name: "Claude".into(),
+                version: None,
+                transport: AgentTransport::NativeStdio,
+                binary: PathBuf::from("/bin/true"),
+            })
+        }
+        async fn capabilities(
+            &self,
+            _ctx: &DriverContext,
+        ) -> Result<AgentCapabilities, AgentError> {
+            Ok(AgentCapabilities::from_availability(
+                ProviderId::new("claude"),
+                &AgentAvailability::available(PathBuf::from("/bin/true")),
+                larkline_i18n::Localizer::default(),
+            ))
+        }
+        async fn start_session(
+            &self,
+            request: StartSessionRequest,
+        ) -> Result<AgentSessionHandle, AgentError> {
+            // Drop request.event_sink immediately without storing or publishing
+            // any terminal event.
+            let session_id = request.context.session_id;
+            let agent_session_id = request.agent_session_id;
+            drop(request.event_sink);
+            Ok(AgentSessionHandle {
+                session_id,
+                agent_session_id,
+                provider_id: ProviderId::new(ProviderId::CLAUDE),
+                transport: AgentTransport::NativeStdio,
+                native_session_id: None,
+            })
+        }
+        async fn resume_session(
+            &self,
+            _request: ResumeSessionRequest,
+        ) -> Result<AgentSessionHandle, AgentError> {
+            Err(AgentError::unsupported("no resume"))
+        }
+        async fn send_message(
+            &self,
+            session: &AgentSessionHandle,
+            request: SendMessageRequest,
+        ) -> Result<larkline_contract::ports::agent_driver::TurnHandle, AgentError> {
+            Ok(larkline_contract::ports::agent_driver::TurnHandle {
+                turn_id: request.turn_id,
+                session_id: session.session_id.clone(),
+                agent_session_id: session.agent_session_id.clone(),
+            })
+        }
+        async fn cancel_turn(
+            &self,
+            _session: &AgentSessionHandle,
+            _turn: &larkline_contract::ports::agent_driver::TurnHandle,
+        ) -> Result<(), AgentError> {
+            Ok(())
+        }
+        async fn set_config(
+            &self,
+            _session: &AgentSessionHandle,
+            _request: SetConfigRequest,
+        ) -> Result<ConfigSnapshot, AgentError> {
+            Ok(ConfigSnapshot {
+                options: Vec::new(),
+            })
+        }
+        async fn shutdown(&self) -> Result<(), AgentError> {
+            Ok(())
+        }
+    }
+
+    struct SilentDropAdapter(Arc<SilentDropDriver>);
+    #[async_trait]
+    impl TestAgentAdapter for SilentDropAdapter {
+        fn kind(&self) -> ProviderId {
+            ProviderId::new("claude")
+        }
+        async fn availability(&self) -> AgentAvailability {
+            AgentAvailability::available(PathBuf::from("/bin/true"))
+        }
+        async fn capabilities(
+            &self,
+            _project: Option<&Path>,
+            locale: larkline_i18n::Localizer,
+        ) -> AgentCapabilities {
+            AgentCapabilities::from_availability(
+                ProviderId::new("claude"),
+                &AgentAvailability::available(PathBuf::from("/bin/true")),
+                locale,
+            )
+        }
+        async fn list_sessions(
+            &self,
+            _cwd: &Path,
+        ) -> Result<Vec<larkline_contract::ports::agent::AgentSessionSummary>, AgentError> {
+            Ok(Vec::new())
+        }
+        fn runtime_snapshot(
+            &self,
+            _project: Option<&Path>,
+            _session_id: Option<&str>,
+        ) -> larkline_contract::ports::agent::AgentRuntimeSnapshot {
+            larkline_contract::ports::agent::AgentRuntimeSnapshot::default()
+        }
+        fn driver(&self) -> Option<Arc<dyn AgentDriver>> {
+            Some(self.0.clone())
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let mut profile = ProfileConfig::new(
+        ProviderId::new("claude"),
+        "cli_test_app",
+        larkline_kernel::config::SecretInput::Plain("secret".into()),
+        larkline_kernel::config::TenantBrand::Feishu,
+    );
+    profile.preferences = Some(Preferences {
+        message_reply: Some(larkline_kernel::config::MessageReplyMode::Text),
+        message_reply_migrated: Some(true),
+        ..Default::default()
+    });
+    let bridge = TestBridge::new(root.path(), profile);
+    bridge
+        .agent_registry()
+        .register(Arc::new(SilentDropAdapter(Arc::new(SilentDropDriver))));
+    let message: InboundMessage = serde_json::from_value(json!({
+        "message_id": "om_silent_drop",
+        "chat_id": "oc_silent_drop",
+        "chat_type": "p2p",
+        "sender_id": "ou_user",
+        "sender": { "open_id": "ou_user", "sender_type": "user" },
+        "text": "hello",
+    }))
+    .unwrap();
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let interrupt = Arc::new(crate::execution::state::RunInterrupt::default());
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        bridge.core.clone().run_batch(
+            vec![message],
+            interrupt,
+            bridge.core.scope_generation("oc_silent_drop"),
+            1,
+            "ou_user".into(),
+            rx,
+        ),
+    )
+    .await
+    .expect("run_batch must terminate promptly via RunTick::Closed instead of hanging")
+    .unwrap();
+
+    assert_eq!(bridge.durable.turn_statuses(), vec![TurnStatus::Unknown]);
+}
+
+#[test]
+fn card_click_message_generates_unique_ids_per_click_and_preserves_thread_id() {
+    use larkline_contract::model::action::{
+        CardActionContext, CardActionEvent, CardActionOperator, CardActionPayload,
+    };
+
+    let action = CardActionEvent {
+        operator: CardActionOperator {
+            tenant_key: None,
+            user_id: Some("u_1".into()),
+            open_id: Some("ou_user".into()),
+            union_id: None,
+        },
+        action: CardActionPayload {
+            value: serde_json::json!({}),
+            form_value: None,
+            raw: serde_json::json!({}),
+        },
+        card_context: Some(CardActionContext {
+            url: None,
+            preview_token: None,
+            open_message_id: Some("om_card".into()),
+            open_chat_id: Some("oc_chat".into()),
+            raw: serde_json::json!({}),
+        }),
+        raw: serde_json::json!({}),
+    };
+    let first = crate::execution::render::card_click_message(
+        &action,
+        "oc_chat",
+        Some("omt_thread_1".into()),
+        "ou_user",
+        Some("nonce-1"),
+        "click 1".into(),
+    );
+    let second = crate::execution::render::card_click_message(
+        &action,
+        "oc_chat",
+        Some("omt_thread_1".into()),
+        "ou_user",
+        Some("nonce-2"),
+        "click 2".into(),
+    );
+    assert_ne!(
+        first.message_id, second.message_id,
+        "distinct card clicks on the same card must produce unique message_ids"
+    );
+    assert_eq!(first.thread_id.as_deref(), Some("omt_thread_1"));
+    assert_eq!(second.thread_id.as_deref(), Some("omt_thread_1"));
+    assert_eq!(first.parent_id.as_deref(), Some("om_card"));
+}
+
+#[tokio::test]
+async fn run_headless_returns_error_on_turn_failed() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = ProfileConfig::new(
+        ProviderId::new("claude"),
+        "cli_test_app",
+        larkline_kernel::config::SecretInput::Plain("secret".into()),
+        larkline_kernel::config::TenantBrand::Feishu,
+    );
+    let bridge = TestBridge::new(root.path(), profile);
+    let driver = Arc::new(EchoDriver::crashing(AgentError::protocol(
+        "provider crashed",
+    )));
+    bridge
+        .agent_registry()
+        .register(Arc::new(EchoAdapter(driver)));
+
+    let err = bridge
+        .core
+        .run_headless(larkline_contract::ports::agent::HeadlessAgentRequest {
+            profile_id: larkline_kernel::domain::ids::ProfileId::new("default"),
+            scope: "meeting:m1".into(),
+            idempotency_key: "headless-fail-1".into(),
+            kind: ProviderId::new("claude"),
+            cwd: root.path().to_path_buf(),
+            prompt: "boom".into(),
+            native_session_id: None,
+            model: None,
+            effort: None,
+            permissions: Default::default(),
+            images: Vec::new(),
+            display_locale: Default::default(),
+        })
+        .await
+        .expect_err("TurnFailed in run_headless must return Err, not Ok");
+    assert!(
+        err.to_string().contains("provider crashed"),
+        "unexpected error: {err}"
+    );
+}

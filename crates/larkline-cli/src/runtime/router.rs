@@ -18,20 +18,53 @@ impl Runtime {
         if !self.core.message_allowed(&message) {
             return;
         }
-        let text = message.text.trim();
-        if text.is_empty() {
+        // Allow media-only messages (image/file/audio/video) whose normalized
+        // text is empty but `resources` is non-empty.
+        if message.text.trim().is_empty() && message.resources.is_empty() {
             return;
         }
+        // Strip leading `@Bot` mentions before matching `/meeting` so group
+        // invocations like `@Bot /meeting join ...` route properly.
+        let bot_open_id = self.core.bot_open_id();
+        let stripped = larkline_core::policy::strip_bot_mentions(
+            &message.text,
+            &message,
+            bot_open_id.as_deref(),
+        );
+        let text = stripped.trim();
         let command = text.split_whitespace().next().unwrap_or_default();
         if command == "/meeting" {
             let scope = larkline_core::chat::scope_key(&message);
-            self.core.discard_pending(&scope);
+            // Deduplicate WebSocket redeliveries before executing `/meeting`.
+            match self
+                .core
+                .mark_inbound_seen(&message.message_id.0, &scope)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::info!(
+                        message_id = %message.message_id.0,
+                        scope = %scope,
+                        "duplicate inbound /meeting message ignored"
+                    );
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "cannot record inbound /meeting idempotency key");
+                }
+            }
+            let args = text
+                .get(command.len()..)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
             // `/meeting join|ask|notes` can perform REST calls or run the
-            // agent for up to `RUN_TIMEOUT`; detach it so the WebSocket event
-            // loop keeps acknowledging frames and heartbeats.
+            // agent for up to `RUN_TIMEOUT`; track the detached task so
+            // shutdown aborts/drains it cleanly.
             let runtime = Arc::clone(self);
-            tokio::spawn(async move {
-                let reply = runtime.handle_meeting_command(&message).await;
+            let handle = tokio::spawn(async move {
+                let reply = runtime.handle_meeting_command(&message, &args).await;
                 if reply.is_empty() {
                     return;
                 }
@@ -46,12 +79,17 @@ impl Runtime {
                     )
                     .await;
             });
+            self.track_detached_task(handle.abort_handle());
             return;
         }
         self.core.handle_message(message).await;
     }
 
-    async fn handle_meeting_command(self: &Arc<Self>, message: &InboundMessage) -> String {
+    async fn handle_meeting_command(
+        self: &Arc<Self>,
+        message: &InboundMessage,
+        args: &str,
+    ) -> String {
         let profile = self.core.live_profile();
         let config = larkline_meeting::domain::config_from_profile(&profile);
         let scope = larkline_core::chat::scope_key(message);
@@ -68,12 +106,12 @@ impl Runtime {
             tracing::info!(command = "/meeting", "admin-deny");
             return locale.t(MEETING_DENIED_KEY, &[]);
         }
+        // Only discard the scope's pending queue after verifying meetings are
+        // enabled and the sender is authorized.
+        self.core.discard_pending(&scope);
         if !self.start_meeting() {
             return locale.t(MEETING_NOT_READY_KEY, &[]);
         }
-        let text = message.text.trim();
-        let command = text.split_whitespace().next().unwrap_or_default();
-        let args = text.get(command.len()..).unwrap_or_default().trim();
         self.meeting
             .handle_command_with_reply(
                 args,
@@ -87,8 +125,8 @@ impl Runtime {
             .await
     }
 
-    pub async fn handle_card_action_event(&self, action: CardActionEvent) -> Option<String> {
-        self.core.handle_card_action(&action).await
+    pub async fn handle_card_action_event(&self, action: &CardActionEvent) -> Option<String> {
+        self.core.handle_card_action(action).await
     }
 
     pub async fn handle_unknown_raw(self: &Arc<Self>, raw: &Value) {
@@ -96,9 +134,10 @@ impl Runtime {
             tracing::info!("inbound file-comment event");
             let comments = Arc::clone(&self.comments);
             let raw = raw.clone();
-            tokio::spawn(async move {
+            let handle = tokio::spawn(async move {
                 comments.handle_comment_mention(&raw).await;
             });
+            self.track_detached_task(handle.abort_handle());
         } else if self.meeting_is_started() && self.meeting.handle_push(raw) {
             tracing::debug!("routed meeting event");
         } else {

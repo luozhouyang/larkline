@@ -72,7 +72,7 @@ impl CoreRuntime {
             return Ok(None);
         };
         let started = std::time::Instant::now();
-        let lease_owner = format!("runtime-{}", std::process::id());
+        let lease_owner = format!("runtime-{}-{}", std::process::id(), uuid::Uuid::new_v4());
         if !dry_run
             && !maintenance
                 .acquire_maintenance_lease(&lease_owner, 300)
@@ -334,6 +334,7 @@ impl CoreRuntime {
                 event_sink: Arc::clone(&sink),
             })
             .await?;
+        drop(sink);
         let turn_id = larkline_kernel::domain::TurnId::new(format!("doctor-echo-turn:{suffix}"));
         let probe = async {
             driver

@@ -68,10 +68,25 @@ pub fn reply_route<'a>(scope: &str, source_message_id: Option<&'a str>) -> Reply
     }
 }
 
+fn is_reply_target_unavailable(error: &lark_channel::Error) -> bool {
+    crate::platform_port::map_channel_error(match error {
+        lark_channel::Error::HttpStatus { status } => {
+            lark_channel::Error::HttpStatus { status: *status }
+        }
+        lark_channel::Error::Api { code, message } => lark_channel::Error::Api {
+            code: *code,
+            message: message.clone(),
+        },
+        other => lark_channel::Error::Transport(other.to_string()),
+    })
+    .is_target_unavailable()
+}
+
 /// Send a plain-text reply through the route selected by [`reply_route`].
 ///
-/// A threaded reply that the API rejects falls back to a top-level chat
-/// message so the user still gets the answer; the failure is logged.
+/// Only falls back to a top-level chat message when the parent message/thread
+/// is unavailable (deleted/withdrawn/not found), never on transient timeouts
+/// or rate limits.
 pub async fn send_text(
     transport: &dyn BridgeTransport,
     scope: &str,
@@ -86,15 +101,16 @@ pub async fn send_text(
             let parent = MessageId(parent_message_id.to_owned());
             match transport.reply_text(&parent, text.clone()).await {
                 Ok(id) => Ok(id),
-                Err(error) => {
+                Err(error) if is_reply_target_unavailable(&error) => {
                     tracing::warn!(
                         error = %error,
                         chat = %chat_id,
                         parent = %parent_message_id,
-                        "thread reply failed; falling back to a top-level message"
+                        "thread reply target unavailable; falling back to a top-level message"
                     );
                     transport.send_text(chat_id, text).await
                 }
+                Err(error) => Err(error),
             }
         }
     }
@@ -102,10 +118,6 @@ pub async fn send_text(
 
 /// Send a native markdown (`post`) reply through the route selected by
 /// [`reply_route`].
-///
-/// `MessageReplyMode::Markdown` uses this for its final answer; a threaded
-/// reply that the API rejects falls back to a top-level chat message, mirroring
-/// [`send_text`].
 pub async fn send_markdown(
     transport: &dyn BridgeTransport,
     scope: &str,
@@ -120,23 +132,23 @@ pub async fn send_markdown(
             let parent = MessageId(parent_message_id.to_owned());
             match transport.reply_markdown(&parent, markdown.clone()).await {
                 Ok(id) => Ok(id),
-                Err(error) => {
+                Err(error) if is_reply_target_unavailable(&error) => {
                     tracing::warn!(
                         error = %error,
                         chat = %chat_id,
                         parent = %parent_message_id,
-                        "thread markdown reply failed; falling back to a top-level message"
+                        "thread markdown reply target unavailable; falling back to a top-level message"
                     );
                     transport.send_markdown(chat_id, markdown).await
                 }
+                Err(error) => Err(error),
             }
         }
     }
 }
 
 /// Send a non-streaming run card through the route selected by
-/// [`reply_route`]. A threaded card that the API rejects falls back to a
-/// top-level card, mirroring [`send_text`].
+/// [`reply_route`].
 pub async fn send_card(
     transport: &dyn BridgeTransport,
     scope: &str,
@@ -150,15 +162,16 @@ pub async fn send_card(
             let parent = MessageId(parent_message_id.to_owned());
             match transport.reply_card(&parent, card).await {
                 Ok(id) => Ok(id),
-                Err(error) => {
+                Err(error) if is_reply_target_unavailable(&error) => {
                     tracing::warn!(
                         error = %error,
                         chat = %chat_id,
                         parent = %parent_message_id,
-                        "thread card reply failed; falling back to a top-level card"
+                        "thread card reply target unavailable; falling back to a top-level card"
                     );
                     transport.send_card(chat_id, card).await
                 }
+                Err(error) => Err(error),
             }
         }
     }

@@ -353,11 +353,97 @@ pub(crate) fn purge_dead_letters_outbox(
     Ok(changed)
 }
 
+pub(crate) fn mark_outbox_sent_if_claimed(
+    conn: &Connection,
+    id: &str,
+    claimed_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Result<bool, RepositoryError> {
+    let changed = match claimed_at {
+        Some(ts) => conn
+            .execute(
+                "UPDATE outbox SET status = 'sent', sent_at = ?1, last_error = NULL \
+                 WHERE id = ?2 AND status = 'sending' AND next_attempt_at = ?3",
+                params![codec::fmt_ts(now), id, codec::fmt_ts(ts)],
+            )
+            .map_err(repo_err)?,
+        None => conn
+            .execute(
+                "UPDATE outbox SET status = 'sent', sent_at = ?1, last_error = NULL \
+                 WHERE id = ?2 AND status = 'sending'",
+                params![codec::fmt_ts(now), id],
+            )
+            .map_err(repo_err)?,
+    };
+    Ok(changed == 1)
+}
+
+pub(crate) fn mark_outbox_retry_if_claimed(
+    conn: &Connection,
+    id: &str,
+    claimed_at: Option<DateTime<Utc>>,
+    attempts: u32,
+    next_attempt_at: DateTime<Utc>,
+    error: &str,
+) -> Result<bool, RepositoryError> {
+    let changed = match claimed_at {
+        Some(ts) => conn
+            .execute(
+                "UPDATE outbox \
+                 SET status = 'retry', attempts = ?1, next_attempt_at = ?2, last_error = ?3 \
+                 WHERE id = ?4 AND status = 'sending' AND next_attempt_at = ?5",
+                params![
+                    attempts as i64,
+                    codec::fmt_ts(next_attempt_at),
+                    error,
+                    id,
+                    codec::fmt_ts(ts),
+                ],
+            )
+            .map_err(repo_err)?,
+        None => conn
+            .execute(
+                "UPDATE outbox \
+                 SET status = 'retry', attempts = ?1, next_attempt_at = ?2, last_error = ?3 \
+                 WHERE id = ?4 AND status = 'sending'",
+                params![attempts as i64, codec::fmt_ts(next_attempt_at), error, id],
+            )
+            .map_err(repo_err)?,
+    };
+    Ok(changed == 1)
+}
+
+pub(crate) fn mark_outbox_dead_letter_if_claimed(
+    conn: &Connection,
+    id: &str,
+    claimed_at: Option<DateTime<Utc>>,
+    error: &str,
+) -> Result<bool, RepositoryError> {
+    let changed = match claimed_at {
+        Some(ts) => conn
+            .execute(
+                "UPDATE outbox SET status = 'dead_letter', last_error = ?1 \
+                 WHERE id = ?2 AND status = 'sending' AND next_attempt_at = ?3",
+                params![error, id, codec::fmt_ts(ts)],
+            )
+            .map_err(repo_err)?,
+        None => conn
+            .execute(
+                "UPDATE outbox SET status = 'dead_letter', last_error = ?1 \
+                 WHERE id = ?2 AND status = 'sending'",
+                params![error, id],
+            )
+            .map_err(repo_err)?,
+    };
+    Ok(changed == 1)
+}
+
 #[async_trait]
 impl OutboxRepository for SqliteStore {
     async fn enqueue(&self, entry: &OutboxEntry) -> Result<bool, RepositoryError> {
-        let conn = self.lock_conn();
-        enqueue_outbox(&conn, entry)
+        let entry = entry.clone();
+        self.run_blocking(move |conn| enqueue_outbox(conn, &entry))
+            .await
     }
 
     async fn recent(
@@ -365,25 +451,28 @@ impl OutboxRepository for SqliteStore {
         status: Option<larkline_contract::model::durable::OutboxStatus>,
         limit: usize,
     ) -> Result<Vec<OutboxEntry>, RepositoryError> {
-        let conn = self.lock_conn();
-        recent_outbox(&conn, status, limit)
+        self.run_blocking(move |conn| recent_outbox(conn, status, limit))
+            .await
     }
 
     async fn oldest_active_created_at(&self) -> Result<Option<DateTime<Utc>>, RepositoryError> {
-        let conn = self.lock_conn();
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT MIN(created_at) FROM outbox                  WHERE status IN ('pending','retry','sending','dead_letter')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(repo_err)?;
-        raw.as_deref().map(codec::parse_ts).transpose()
+        self.run_blocking(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT MIN(created_at) FROM outbox \
+                     WHERE status IN ('pending','retry','sending','dead_letter')",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(repo_err)?;
+            raw.as_deref().map(codec::parse_ts).transpose()
+        })
+        .await
     }
 
     async fn get(&self, id: &str) -> Result<Option<OutboxEntry>, RepositoryError> {
-        let conn = self.lock_conn();
-        get_outbox(&conn, id)
+        let id = id.to_string();
+        self.run_blocking(move |conn| get_outbox(conn, &id)).await
     }
 
     async fn due(
@@ -391,8 +480,8 @@ impl OutboxRepository for SqliteStore {
         now: DateTime<Utc>,
         limit: usize,
     ) -> Result<Vec<OutboxEntry>, RepositoryError> {
-        let conn = self.lock_conn();
-        due_outbox(&conn, now, limit)
+        self.run_blocking(move |conn| due_outbox(conn, now, limit))
+            .await
     }
 
     async fn claim(
@@ -400,13 +489,15 @@ impl OutboxRepository for SqliteStore {
         id: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<OutboxEntry>, RepositoryError> {
-        let conn = self.lock_conn();
-        claim_outbox(&conn, id, now)
+        let id = id.to_string();
+        self.run_blocking(move |conn| claim_outbox(conn, &id, now))
+            .await
     }
 
     async fn mark_sent(&self, id: &str, now: DateTime<Utc>) -> Result<(), RepositoryError> {
-        let conn = self.lock_conn();
-        mark_outbox_sent(&conn, id, now)
+        let id = id.to_string();
+        self.run_blocking(move |conn| mark_outbox_sent(conn, &id, now))
+            .await
     }
 
     async fn mark_retry(
@@ -416,28 +507,74 @@ impl OutboxRepository for SqliteStore {
         next_attempt_at: DateTime<Utc>,
         error: &str,
     ) -> Result<(), RepositoryError> {
-        let conn = self.lock_conn();
-        mark_outbox_retry(&conn, id, attempts, next_attempt_at, error)
+        let id = id.to_string();
+        let error = error.to_string();
+        self.run_blocking(move |conn| {
+            mark_outbox_retry(conn, &id, attempts, next_attempt_at, &error)
+        })
+        .await
     }
 
     async fn mark_dead_letter(&self, id: &str, error: &str) -> Result<(), RepositoryError> {
-        let conn = self.lock_conn();
-        mark_outbox_dead_letter(&conn, id, error)
+        let id = id.to_string();
+        let error = error.to_string();
+        self.run_blocking(move |conn| mark_outbox_dead_letter(conn, &id, &error))
+            .await
+    }
+
+    async fn mark_sent_if_claimed(
+        &self,
+        id: &str,
+        claimed_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, RepositoryError> {
+        let id = id.to_string();
+        self.run_blocking(move |conn| mark_outbox_sent_if_claimed(conn, &id, claimed_at, now))
+            .await
+    }
+
+    async fn mark_retry_if_claimed(
+        &self,
+        id: &str,
+        claimed_at: Option<DateTime<Utc>>,
+        attempts: u32,
+        next_attempt_at: DateTime<Utc>,
+        error: &str,
+    ) -> Result<bool, RepositoryError> {
+        let id = id.to_string();
+        let error = error.to_string();
+        self.run_blocking(move |conn| {
+            mark_outbox_retry_if_claimed(conn, &id, claimed_at, attempts, next_attempt_at, &error)
+        })
+        .await
+    }
+
+    async fn mark_dead_letter_if_claimed(
+        &self,
+        id: &str,
+        claimed_at: Option<DateTime<Utc>>,
+        error: &str,
+    ) -> Result<bool, RepositoryError> {
+        let id = id.to_string();
+        let error = error.to_string();
+        self.run_blocking(move |conn| {
+            mark_outbox_dead_letter_if_claimed(conn, &id, claimed_at, &error)
+        })
+        .await
     }
 
     async fn pending_count(&self) -> Result<usize, RepositoryError> {
-        let conn = self.lock_conn();
-        outbox_pending_count(&conn)
+        self.run_blocking(|conn| outbox_pending_count(conn)).await
     }
 
     async fn dead_letters(&self, limit: usize) -> Result<Vec<OutboxEntry>, RepositoryError> {
-        let conn = self.lock_conn();
-        dead_letter_outbox(&conn, limit)
+        self.run_blocking(move |conn| dead_letter_outbox(conn, limit))
+            .await
     }
 
     async fn dead_letter_count(&self) -> Result<usize, RepositoryError> {
-        let conn = self.lock_conn();
-        outbox_dead_letter_count(&conn)
+        self.run_blocking(|conn| outbox_dead_letter_count(conn))
+            .await
     }
 
     async fn requeue_dead_letter(
@@ -445,12 +582,14 @@ impl OutboxRepository for SqliteStore {
         id: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, RepositoryError> {
-        let conn = self.lock_conn();
-        requeue_dead_letter_outbox(&conn, id, now)
+        let id = id.to_string();
+        self.run_blocking(move |conn| requeue_dead_letter_outbox(conn, &id, now))
+            .await
     }
 
     async fn purge_dead_letters(&self, id: Option<&str>) -> Result<usize, RepositoryError> {
-        let conn = self.lock_conn();
-        purge_dead_letters_outbox(&conn, id)
+        let id = id.map(str::to_string);
+        self.run_blocking(move |conn| purge_dead_letters_outbox(conn, id.as_deref()))
+            .await
     }
 }

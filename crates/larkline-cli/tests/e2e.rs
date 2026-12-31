@@ -147,7 +147,23 @@ fn task_command_isolates_subagent_in_real_git_worktree() {
     );
     assert!(stdout.contains("status=Completed"), "stdout:\n{stdout}");
     assert!(stdout.contains("worktree answer"), "stdout:\n{stdout}");
-    let worktree = repo.join(".larkline/worktrees/task-1");
+    let worktrees_root = repo.join(".larkline/worktrees");
+    let entries: Vec<_> = fs::read_dir(&worktrees_root)
+        .expect("read worktrees dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("task-1"))
+        })
+        .collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "expected one task-1 worktree in {entries:?}"
+    );
+    let worktree = &entries[0];
     assert!(
         worktree.join("README.md").exists(),
         "worktree={}",

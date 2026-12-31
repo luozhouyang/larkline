@@ -240,6 +240,49 @@ pub trait OutboxRepository: Send + Sync {
         error: &str,
     ) -> Result<(), RepositoryError>;
     async fn mark_dead_letter(&self, id: &str, error: &str) -> Result<(), RepositoryError>;
+
+    /// Lease-guarded completion: only marks `sent` when the row is still in
+    /// `sending` with the matching claim timestamp. Returns `false` if another
+    /// worker reclaimed or settled the entry first.
+    async fn mark_sent_if_claimed(
+        &self,
+        id: &str,
+        claimed_at: Option<chrono::DateTime<chrono::Utc>>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, RepositoryError> {
+        let _ = claimed_at;
+        self.mark_sent(id, now).await?;
+        Ok(true)
+    }
+
+    /// Lease-guarded retry: only transitions to `retry` when the row is still
+    /// in `sending` with the matching claim timestamp.
+    async fn mark_retry_if_claimed(
+        &self,
+        id: &str,
+        claimed_at: Option<chrono::DateTime<chrono::Utc>>,
+        attempts: u32,
+        next_attempt_at: chrono::DateTime<chrono::Utc>,
+        error: &str,
+    ) -> Result<bool, RepositoryError> {
+        let _ = claimed_at;
+        self.mark_retry(id, attempts, next_attempt_at, error)
+            .await?;
+        Ok(true)
+    }
+
+    /// Lease-guarded dead-letter: only transitions to `dead_letter` when the
+    /// row is still in `sending` with the matching claim timestamp.
+    async fn mark_dead_letter_if_claimed(
+        &self,
+        id: &str,
+        claimed_at: Option<chrono::DateTime<chrono::Utc>>,
+        error: &str,
+    ) -> Result<bool, RepositoryError> {
+        let _ = claimed_at;
+        self.mark_dead_letter(id, error).await?;
+        Ok(true)
+    }
     async fn pending_count(&self) -> Result<usize, RepositoryError>;
 
     /// List dead-letter entries, oldest first.
@@ -371,6 +414,27 @@ pub struct TurnFinalizeResult {
     pub outbox_enqueued: bool,
 }
 
+/// Request to atomically create a turn (plus logical session / agent session /
+/// optional origin) if no turn with the same `idempotency_key` already exists.
+#[derive(Debug, Clone)]
+pub struct BeginTurnRequest {
+    pub session_id: SessionId,
+    pub conversation_id: ConversationScopeId,
+    pub workspace_id: WorkspaceId,
+    pub agent_session: AgentSession,
+    pub turn_id: TurnId,
+    pub idempotency_key: String,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    pub origin: Option<crate::model::durable::TurnOrigin>,
+}
+
+/// Outcome of [`DurableTransactionPort::begin_turn_atomic`].
+#[derive(Debug, Clone)]
+pub enum BeginTurnResult {
+    Created(Turn),
+    Duplicate(Turn),
+}
+
 /// Transactional subset of durable repositories for composite writes.
 ///
 /// Implementations must execute both writes in one database transaction. When
@@ -378,6 +442,16 @@ pub struct TurnFinalizeResult {
 /// update is committed together with the event.
 #[async_trait]
 pub trait DurableTransactionPort: Send + Sync {
+    async fn begin_turn_atomic(
+        &self,
+        request: &BeginTurnRequest,
+    ) -> Result<BeginTurnResult, RepositoryError> {
+        let _ = request;
+        Err(RepositoryError::new(
+            "begin_turn_atomic is not implemented by this transaction port",
+        ))
+    }
+
     async fn append_event_with_turn_transition(
         &self,
         event: &larkline_kernel::domain::AgentEventEnvelope,

@@ -1,9 +1,11 @@
 //! CLI composition root: wire core runtime, persistence, lark and agent adapters.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -31,7 +33,6 @@ use larkline_core::durable::outbox::OutboxTransport;
 use larkline_kernel::config::{ProfileConfig, ProviderId};
 use larkline_kernel::domain::message::InboundMessage;
 use larkline_kernel::domain::permission::RunPermissions;
-use larkline_lark::RestClient;
 use larkline_lark::callback::{CallbackAuth, CallbackTokens};
 use larkline_lark::chat_provisioner::RestChatProvisioner;
 use larkline_lark::cot::CotClient;
@@ -52,6 +53,7 @@ use crate::context::AppContext;
 
 pub struct Runtime {
     pub core: Arc<CoreRuntime>,
+    pub channel: Channel,
     pub comments: Arc<CommentService>,
     pub meeting: Arc<MeetingService>,
     pub meeting_enabled: bool,
@@ -61,9 +63,12 @@ pub struct Runtime {
     pub drivers: Arc<DriverRegistry>,
     /// Runtime process/session manager shared by new driver integrations.
     pub runtime_manager: AgentRuntimeManager,
-    outbox_handle: StdMutex<Option<tokio::task::AbortHandle>>,
+    outbox_task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+    outbox_stop: StdMutex<Option<tokio::sync::watch::Sender<bool>>>,
     maintenance_handle: StdMutex<Option<tokio::task::AbortHandle>>,
     meeting_handle: StdMutex<Option<MeetingHandle>>,
+    detached_tasks: StdMutex<Vec<tokio::task::AbortHandle>>,
+    scope_workers: StdMutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<InboundMessage>>>,
 }
 
 impl Runtime {
@@ -120,50 +125,197 @@ impl Runtime {
         }
     }
 
+    /// Track a background task spawned by the runtime so `shutdown()` aborts
+    /// any remaining tasks cleanly and finished handles are pruned eagerly.
+    pub(crate) fn track_detached_task(&self, handle: tokio::task::AbortHandle) {
+        let mut tasks = self
+            .detached_tasks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        tasks.retain(|existing| !existing.is_finished());
+        tasks.push(handle);
+    }
+
+    /// Dispatch an inbound message onto a per-scope FIFO worker task so slow
+    /// commands or outbound HTTP calls never head-of-line block the WebSocket
+    /// event loop while preserving strict message order within each scope.
+    pub fn dispatch_inbound_message(self: &Arc<Self>, message: InboundMessage) {
+        let scope = larkline_core::chat::scope_key(&message);
+        let mut workers = self
+            .scope_workers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(tx) = workers.get(&scope)
+            && tx.send(message.clone()).is_ok()
+        {
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = tx.send(message);
+        workers.insert(scope.clone(), tx);
+        drop(workers);
+
+        let runtime = Arc::clone(self);
+        let worker_scope = scope;
+        let handle = tokio::spawn(async move {
+            const IDLE_TTL: Duration = Duration::from_secs(60);
+            loop {
+                match tokio::time::timeout(IDLE_TTL, rx.recv()).await {
+                    Ok(Some(msg)) => {
+                        runtime.handle_inbound_message(msg).await;
+                    }
+                    Ok(None) => {
+                        let mut workers = runtime
+                            .scope_workers
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        workers.remove(&worker_scope);
+                        break;
+                    }
+                    Err(_) => {
+                        let mut workers = runtime
+                            .scope_workers
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        match rx.try_recv() {
+                            Ok(msg) => {
+                                drop(workers);
+                                runtime.handle_inbound_message(msg).await;
+                            }
+                            Err(_) => {
+                                workers.remove(&worker_scope);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        self.track_detached_task(handle.abort_handle());
+    }
+
+    fn abort_detached_tasks(&self) {
+        {
+            let mut workers = self
+                .scope_workers
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            workers.clear();
+        }
+        let handles = {
+            let mut tasks = self
+                .detached_tasks
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            std::mem::take(&mut *tasks)
+        };
+        for handle in handles {
+            handle.abort();
+        }
+    }
+
     /// Start the durable outbox drain loop (idempotent).
     pub fn start_outbox_dispatcher(&self) -> bool {
         let mut slot = self
-            .outbox_handle
+            .outbox_task
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if slot.is_some() {
+        if slot.as_ref().is_some_and(|handle| !handle.is_finished()) {
             return true;
         }
         if tokio::runtime::Handle::try_current().is_err() {
             return false;
         }
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
         let core = Arc::clone(&self.core);
         let handle = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+            let mut interval = tokio::time::interval(Duration::from_millis(500));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                interval.tick().await;
-                match core.dispatch_outbox_due().await {
-                    Ok(report) if report.due > 0 => tracing::info!(
-                        due = report.due,
-                        sent = report.sent,
-                        retried = report.retried,
-                        dead_lettered = report.dead_lettered,
-                        skipped = report.skipped,
-                        "durable outbox dispatch pass"
-                    ),
-                    Ok(_) => {}
-                    Err(error) => tracing::warn!(%error, "durable outbox dispatch failed"),
+                tokio::select! {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        match core.dispatch_outbox_due().await {
+                            Ok(report) if report.due > 0 => tracing::info!(
+                                due = report.due,
+                                sent = report.sent,
+                                retried = report.retried,
+                                dead_lettered = report.dead_lettered,
+                                skipped = report.skipped,
+                                "durable outbox dispatch pass"
+                            ),
+                            Ok(_) => {}
+                            Err(error) => tracing::warn!(%error, "durable outbox dispatch failed"),
+                        }
+                    }
                 }
             }
         });
-        *slot = Some(handle.abort_handle());
+        *self
+            .outbox_stop
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(stop_tx);
+        *slot = Some(handle);
         true
     }
 
     pub fn stop_outbox_dispatcher(&self) {
+        if let Some(stop_tx) = self
+            .outbox_stop
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            let _ = stop_tx.send(true);
+        }
         if let Some(handle) = self
-            .outbox_handle
+            .outbox_task
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take()
         {
             handle.abort();
+        }
+    }
+
+    async fn drain_outbox_dispatcher(&self) {
+        if let Some(stop_tx) = self
+            .outbox_stop
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            let _ = stop_tx.send(true);
+        }
+        let handle = self
+            .outbox_task
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(mut handle) = handle
+            && tokio::time::timeout(Duration::from_secs(5), &mut handle)
+                .await
+                .is_err()
+        {
+            tracing::warn!("timed out waiting for outbox dispatcher to stop; aborting");
+            handle.abort();
+        }
+        match tokio::time::timeout(Duration::from_secs(5), self.core.dispatch_outbox_due()).await {
+            Ok(Ok(report)) if report.due > 0 => tracing::info!(
+                due = report.due,
+                sent = report.sent,
+                retried = report.retried,
+                dead_lettered = report.dead_lettered,
+                skipped = report.skipped,
+                "final durable outbox flush on shutdown"
+            ),
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "final durable outbox flush failed"),
+            Err(_) => tracing::warn!("timed out flushing durable outbox on shutdown"),
         }
     }
 
@@ -194,7 +346,7 @@ impl Runtime {
             .maintenance_handle
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if slot.is_some() {
+        if slot.as_ref().is_some_and(|handle| !handle.is_finished()) {
             return true;
         }
         if tokio::runtime::Handle::try_current().is_err() {
@@ -304,11 +456,11 @@ impl Runtime {
     }
 
     pub async fn shutdown(&self) {
-        self.stop_outbox_dispatcher();
         self.stop_maintenance_handle();
         self.stop_meeting_handle();
+        self.abort_detached_tasks();
         self.meeting.interrupt_all();
-        if tokio::time::timeout(std::time::Duration::from_secs(5), self.meeting.leave_all())
+        if tokio::time::timeout(Duration::from_secs(5), self.meeting.leave_all())
             .await
             .is_err()
         {
@@ -316,6 +468,10 @@ impl Runtime {
         }
         self.core.shutdown_agents().await;
         let _ = self.runtime_manager.shutdown_all().await;
+        // Stop the periodic outbox loop cleanly and perform one bounded final
+        // flush so replies enqueued while shutting down agents are not dropped
+        // mid-flight.
+        self.drain_outbox_dispatcher().await;
     }
 }
 
@@ -400,8 +556,6 @@ impl MeetingHost for CoreMeetingHost {
 struct CoreCommentHost {
     runtime: Arc<CoreRuntime>,
     run_limit: Arc<RunLimiter>,
-    bot_open_id: Option<String>,
-    bot_name: Option<String>,
 }
 
 #[async_trait]
@@ -419,11 +573,11 @@ impl CommentHost for CoreCommentHost {
     }
 
     fn bot_open_id(&self) -> Option<String> {
-        self.bot_open_id.clone()
+        self.runtime.bot_open_id()
     }
 
     fn bot_name(&self) -> Option<String> {
-        self.bot_name.clone()
+        self.runtime.bot_name()
     }
 
     async fn headless_settings(&self, scope: &str) -> EffectiveSessionSettings {
@@ -540,7 +694,7 @@ pub fn build_runtime(
     );
 
     let channel = Channel::new(app.id.clone(), secret.to_string(), app.tenant);
-    let rest = RestClient::new(app.tenant, app.id.clone(), secret.to_string());
+    let rest = channel.rest().clone();
     let transport: Arc<dyn PlatformPort> = Arc::new(channel.clone());
     let cards: Arc<dyn CardRenderer> = Arc::new(LarkCardRenderer);
     let reaction_transport: Arc<dyn ReactionPort> = Arc::new(rest.clone());
@@ -676,8 +830,6 @@ pub fn build_runtime(
     let comment_host: Arc<dyn CommentHost> = Arc::new(CoreCommentHost {
         runtime: Arc::clone(&core),
         run_limit: Arc::clone(&run_limit),
-        bot_open_id: None,
-        bot_name: None,
     });
     let comment_gateway: Arc<dyn CommentGateway> = Arc::new(LarkCommentGateway::new(rest.clone()));
     let comments = Arc::new(CommentService::new(comment_gateway, comment_host));
@@ -705,14 +857,18 @@ pub fn build_runtime(
 
     Ok(Runtime {
         core,
+        channel,
         comments,
         meeting,
         meeting_enabled,
         durable: durable_store,
         drivers,
         runtime_manager,
-        outbox_handle: StdMutex::new(None),
+        outbox_task: StdMutex::new(None),
+        outbox_stop: StdMutex::new(None),
         maintenance_handle: StdMutex::new(None),
         meeting_handle: StdMutex::new(None),
+        detached_tasks: StdMutex::new(Vec::new()),
+        scope_workers: StdMutex::new(HashMap::new()),
     })
 }

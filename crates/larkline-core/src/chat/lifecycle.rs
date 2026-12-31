@@ -89,11 +89,15 @@ impl CoreRuntime {
                 "pending queue restored"
             );
         }
-        let task_executor = Arc::new(crate::execution::task::DriverTaskExecutor::new(
-            Arc::clone(&deps.agent_registry),
-            Arc::clone(&deps.worktrees),
-            larkline_kernel::domain::ids::ProfileId::new(&deps.profile_name),
-        ));
+        let workspace_leases = crate::execution::workspace_policy::WorkspaceLeaseManager::default();
+        let task_executor = Arc::new(
+            crate::execution::task::DriverTaskExecutor::new(
+                Arc::clone(&deps.agent_registry),
+                Arc::clone(&deps.worktrees),
+                larkline_kernel::domain::ids::ProfileId::new(&deps.profile_name),
+            )
+            .with_workspace_leases(workspace_leases.clone()),
+        );
         let locale_service =
             crate::chat::locale::LocaleService::new(Arc::clone(&deps.scope_settings));
         let live_profile = deps.profile.clone();
@@ -124,8 +128,9 @@ impl CoreRuntime {
             reaction_transport: deps.reaction_transport,
             profile: deps.profile,
             agent_binary: deps.agent_binary,
-            bot_open_id: deps.bot_open_id,
-            bot_name: deps.bot_name,
+            bot_open_id: deps.bot_open_id.clone(),
+            bot_name: deps.bot_name.clone(),
+            bot_identity: StdMutex::new((deps.bot_open_id, deps.bot_name)),
             profile_repo: deps.profile_repo,
             profile_name: deps.profile_name,
             default_workspace_dir: deps.default_workspace_dir,
@@ -161,9 +166,12 @@ impl CoreRuntime {
             idle_timeout_unit: Duration::from_secs(60),
             card_safe_age: CARD_SAFE_AGE,
             pending_store: deps.pending_store,
+            pending_persist_lock: Arc::new(StdMutex::new(())),
+            pending_persist_seq: Arc::new(AtomicU64::new(0)),
+            pending_persisted_seq: Arc::new(AtomicU64::new(0)),
             durable: deps.durable,
             metrics,
-            workspace_leases: crate::execution::workspace_policy::WorkspaceLeaseManager::default(),
+            workspace_leases,
             restored_pending: AtomicUsize::new(restored_pending),
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
             scope_stop_hook: StdMutex::new(None),
@@ -190,10 +198,18 @@ impl CoreRuntime {
         {
             return;
         }
-        self.scope_usage
+        const MAX_TRACKED_SCOPES: usize = 512;
+        let mut usage_map = self
+            .scope_usage
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(scope.to_string(), usage.clone());
+            .unwrap_or_else(|error| error.into_inner());
+        if usage_map.len() >= MAX_TRACKED_SCOPES
+            && !usage_map.contains_key(scope)
+            && let Some(oldest) = usage_map.keys().next().cloned()
+        {
+            usage_map.remove(&oldest);
+        }
+        usage_map.insert(scope.to_string(), usage.clone());
     }
 
     /// Latest usage snapshot for `/usage` and `/context`.
@@ -290,9 +306,48 @@ impl CoreRuntime {
         hook.is_some_and(|hook| hook.interrupt_scope(scope))
     }
 
+    /// Record an inbound message idempotency key in the durable store.
+    /// Returns `Ok(true)` if newly seen, `Ok(false)` on duplicate delivery.
+    pub async fn mark_inbound_seen(
+        &self,
+        message_id: &str,
+        scope: &str,
+    ) -> Result<bool, larkline_contract::ports::repositories::RepositoryError> {
+        self.durable.mark_inbound_seen(message_id, scope).await
+    }
+
     /// Whether an inbound message passes the live access policy.
+    /// Update the resolved bot identity at runtime (for example after fetching
+    /// `/open-apis/bot/v3/info` on connect).
+    pub fn set_bot_identity(&self, open_id: Option<String>, name: Option<String>) {
+        let mut identity = lock(&self.bot_identity);
+        if open_id.is_some() {
+            identity.0 = open_id;
+        }
+        if name.is_some() {
+            identity.1 = name;
+        }
+    }
+
+    /// Effective bot open_id (runtime-resolved or statically configured).
+    pub fn bot_open_id(&self) -> Option<String> {
+        lock(&self.bot_identity)
+            .0
+            .clone()
+            .or_else(|| self.bot_open_id.clone())
+    }
+
+    /// Effective bot display name (runtime-resolved or statically configured).
+    pub fn bot_name(&self) -> Option<String> {
+        lock(&self.bot_identity)
+            .1
+            .clone()
+            .or_else(|| self.bot_name.clone())
+    }
+
     pub fn message_allowed(&self, message: &InboundMessage) -> bool {
-        policy::allowed(&self.live_profile(), message, self.bot_open_id.as_deref())
+        let bot_open_id = self.bot_open_id();
+        policy::allowed(&self.live_profile(), message, bot_open_id.as_deref())
     }
 
     pub(crate) fn callback_tokens(&self) -> &dyn CallbackTokenPort {

@@ -298,13 +298,14 @@ enum CardMessageTarget<'a> {
 /// [`Channel::update_card_message`]. If a later write fails, `is_live` turns
 /// `false` but [`StreamingCard::message_id`] stays usable, so the caller can
 /// fall back to message-level updates for the same chat message.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct StreamingCard {
     channel: Channel,
     card_id: CardId,
     message_id: MessageId,
     element_id: String,
     state: StreamingState,
+    streaming_disabled: bool,
 }
 
 impl StreamingCard {
@@ -413,6 +414,7 @@ impl StreamingCard {
             message_id,
             element_id: element_id.to_owned(),
             state: StreamingState::new(created_at, safe_age),
+            streaming_disabled: false,
         })
     }
 
@@ -574,6 +576,13 @@ impl StreamingCard {
         let now = Instant::now();
         match self.state.plan_finish(content, now) {
             FinishPlan::Skip { reason } => {
+                // Even when the caller passes empty content (e.g. closing the
+                // streaming session before sending a separate final message or
+                // pausing after 8.5m), still turn off CardKit `streaming_mode`
+                // so the card does not remain stuck in typewriter animation.
+                if reason == SkipReason::Empty && !self.streaming_disabled {
+                    self.disable_streaming("").await;
+                }
                 tracing::debug!(
                     card_id = self.card_id.as_str(),
                     message_id = self.message_id.0.as_str(),
@@ -583,7 +592,9 @@ impl StreamingCard {
                 Ok(false)
             }
             FinishPlan::AlreadyShown => {
-                self.disable_streaming(content).await;
+                if !self.streaming_disabled {
+                    self.disable_streaming(content).await;
+                }
                 Ok(true)
             }
             FinishPlan::Send { sequence } => {
@@ -600,7 +611,9 @@ impl StreamingCard {
                 match result {
                     Ok(()) => {
                         self.state.record_written(content);
-                        self.disable_streaming(content).await;
+                        if !self.streaming_disabled {
+                            self.disable_streaming(content).await;
+                        }
                         Ok(true)
                     }
                     Err(error) => {
@@ -621,6 +634,7 @@ impl StreamingCard {
 
     /// Best-effort finalization: stop the typewriter and freeze the preview.
     async fn disable_streaming(&mut self, content: &str) {
+        self.streaming_disabled = true;
         let sequence = self.state.next_sequence();
         let settings = CardSettings::new()
             .streaming_mode(false)

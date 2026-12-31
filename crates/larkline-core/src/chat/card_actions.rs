@@ -126,6 +126,38 @@ impl CoreRuntime {
             tracing::warn!(scope, action_name, "rejected card callback with bad token");
             return Some(locale.t("chat.action.expired", &[]));
         }
+        // Enforce access policy for bridge-rendered controls (stop, lang,
+        // task, resume) when access lists are configured on a non-Team profile.
+        if !larkline_kernel::domain::interaction::is_permission_action(action_name)
+            && !larkline_kernel::domain::interaction::is_question_action(action_name)
+        {
+            let profile = self.live_profile();
+            let has_access_restrictions = profile.mode != crate::config::ProfileMode::Team
+                && profile.access.as_ref().is_some_and(|access| {
+                    !access.allowed_users.is_empty()
+                        || !access.allowed_chats.is_empty()
+                        || !access.admins.is_empty()
+                });
+            if has_access_restrictions {
+                let clicker = action.operator.open_id.as_deref().unwrap_or_default();
+                let chat_id = scope.split(':').next().unwrap_or(scope);
+                let mut allowed =
+                    !clicker.is_empty() && card_click_allowed(&profile, None, chat_id, clicker);
+                if !allowed && !clicker.is_empty() {
+                    let owner_id = self.runtime_owner_id(&profile).await;
+                    allowed = card_click_allowed(&profile, owner_id.as_deref(), chat_id, clicker);
+                }
+                if !allowed {
+                    tracing::info!(
+                        scope,
+                        action = action_name,
+                        clicker,
+                        "bridge card callback denied by access policy"
+                    );
+                    return Some(locale.t("chat.action.expired", &[]));
+                }
+            }
+        }
         match action_name {
             "stop" => {
                 let (stopped, _dropped) = self.stop_scope(scope);
@@ -310,6 +342,10 @@ impl CoreRuntime {
         } else {
             Vec::new()
         };
+        // Validate that a submission has at least a non-empty typed answer
+        // or was pre-filled via option buttons; note option-button selections
+        // live inside `handle_unified_question`, so only check empty submits
+        // when the form has no typed values and no option choices can exist.
         if broker
             .tx
             .send(InteractionDecision::Question {
@@ -317,7 +353,7 @@ impl CoreRuntime {
                 question_index: parsed.question_index,
                 option_index: parsed.option_index,
                 submit: parsed.submit,
-                texts,
+                texts: texts.clone(),
                 by: clicker.to_string(),
             })
             .is_err()
@@ -367,33 +403,41 @@ impl CoreRuntime {
             return None;
         }
 
+        let requested_scope = value
+            .get("scope")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && scope_belongs_to_chat(s, chat_id))
+            .unwrap_or(chat_id);
         let expected = CallbackExpected {
             // The Rust bridge keeps no TypeScript run ids or policy
             // fingerprints, so it cannot bind those; see the callback docs.
             run_id: None,
-            scope: chat_id.to_string(),
+            scope: requested_scope.to_string(),
             chat_id: chat_id.to_string(),
             operator_open_id: operator.to_string(),
             action: AGENT_CALLBACK_ACTION.to_string(),
             policy_fingerprint: None,
         };
-        match auth.verify(token, &expected) {
-            Ok(payload) => tracing::info!(
-                scope = %payload.s,
-                operator = %operator,
-                run_id = %payload.r,
-                "verified agent card callback"
-            ),
+        let verified_payload = match auth.verify(token, &expected) {
+            Ok(payload) => {
+                tracing::info!(
+                    scope = %payload.s,
+                    operator = %operator,
+                    run_id = %payload.r,
+                    "verified agent card callback"
+                );
+                payload
+            }
             Err(reason) => {
                 tracing::warn!(
-                    scope = chat_id,
+                    scope = requested_scope,
                     operator,
                     reason = reason.as_str(),
                     "rejected agent card callback"
                 );
                 return None;
             }
-        }
+        };
 
         let profile = self.live_profile();
         let mut allowed = card_click_allowed(&profile, None, chat_id, operator);
@@ -403,23 +447,39 @@ impl CoreRuntime {
         }
         if !allowed {
             tracing::info!(
-                scope = chat_id,
+                scope = requested_scope,
                 operator,
                 "card-click denied by access policy"
             );
             return None;
         }
 
+        // Preserve topic thread isolation when the signed callback scope is a
+        // topic scope (`chat_id:thread_id`).
+        let thread_id = verified_payload
+            .s
+            .strip_prefix(chat_id)
+            .and_then(|rest| rest.strip_prefix(':'))
+            .filter(|thread| !thread.is_empty())
+            .map(str::to_string);
+
         // Strip the bridge markers so the agent only sees the fields it set
         // (plus CardKit form values, mirroring the TypeScript forwarder).
         let payload = strip_callback_markers(value, action.action.form_value.as_ref());
         let text = format!("[card-click] {payload}");
         tracing::info!(
-            scope = chat_id,
+            scope = %verified_payload.s,
             chars = text.chars().count(),
             "forwarding card click to the agent"
         );
-        self.enqueue(card_click_message(action, chat_id, operator, text));
+        self.enqueue(card_click_message(
+            action,
+            chat_id,
+            thread_id,
+            operator,
+            Some(&verified_payload.n),
+            text,
+        ));
         None
     }
 }

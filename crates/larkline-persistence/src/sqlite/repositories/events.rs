@@ -109,20 +109,38 @@ pub(crate) fn get_event(
     row.map(parse_event).transpose()
 }
 
-fn sanitize_event(event: &AgentEventEnvelope) -> Result<AgentEventEnvelope, RepositoryError> {
+fn encode_sanitized_event(
+    event: &AgentEventEnvelope,
+) -> Result<(String, Option<String>), RepositoryError> {
     let mut event_value = serde_json::to_value(&event.event)
         .map_err(|err| RepositoryError::new(format!("encode agent event: {err}")))?;
     codec::scrub_payload(&mut event_value);
-    let sanitized_event: AgentEvent = serde_json::from_value(event_value)
-        .map_err(|err| RepositoryError::new(format!("decode scrubbed agent event: {err}")))?;
-    let sanitized_native = event
+    let payload_json = serde_json::to_string(&event_value)
+        .map_err(|err| RepositoryError::new(format!("encode agent event: {err}")))?;
+    let native_json = event
         .native
         .as_ref()
         .map(|native| {
             let mut value = serde_json::to_value(native)
                 .map_err(|err| RepositoryError::new(format!("encode native event: {err}")))?;
             codec::scrub_payload(&mut value);
-            serde_json::from_value::<NativeEventPayload>(value)
+            serde_json::to_string(&value)
+                .map_err(|err| RepositoryError::new(format!("encode native event: {err}")))
+        })
+        .transpose()?;
+    Ok((payload_json, native_json))
+}
+
+fn sanitize_event_for_compare(
+    event: &AgentEventEnvelope,
+    payload_json: &str,
+    native_json: Option<&str>,
+) -> Result<AgentEventEnvelope, RepositoryError> {
+    let sanitized_event: AgentEvent = serde_json::from_str(payload_json)
+        .map_err(|err| RepositoryError::new(format!("decode scrubbed agent event: {err}")))?;
+    let sanitized_native = native_json
+        .map(|raw| {
+            serde_json::from_str::<NativeEventPayload>(raw)
                 .map_err(|err| RepositoryError::new(format!("decode scrubbed native event: {err}")))
         })
         .transpose()?;
@@ -137,26 +155,11 @@ pub(crate) fn append_event(
     event: &AgentEventEnvelope,
     persisted_at: DateTime<Utc>,
 ) -> Result<bool, RepositoryError> {
-    let sanitized = sanitize_event(event)?;
-    if let Some(existing) = find_event_by_sequence(conn, &event.agent_session_id, event.sequence)? {
-        if existing.envelope == sanitized {
-            return Ok(false);
-        }
-        return Err(RepositoryError::new(format!(
-            "event sequence conflict for agent session `{}` at sequence {}",
-            event.agent_session_id, event.sequence
-        )));
-    }
+    let (payload_json, native_json) = encode_sanitized_event(event)?;
 
-    let payload_json = serde_json::to_string(&sanitized.event)
-        .map_err(|err| RepositoryError::new(format!("encode agent event: {err}")))?;
-    let native_json = sanitized
-        .native
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|err| RepositoryError::new(format!("encode native event: {err}")))?;
-
+    // Attempt INSERT directly without a redundant pre-SELECT on the hot path.
+    // Only inspect existing rows when a PRIMARY KEY (event_id) or UNIQUE
+    // (agent_session_id, sequence) constraint triggers.
     let result = conn.execute(
         "INSERT INTO events \
          (event_id, session_id, agent_session_id, turn_id, provider_id, sequence, \
@@ -182,17 +185,20 @@ pub(crate) fn append_event(
             if let Some(existing) =
                 find_event_by_sequence(conn, &event.agent_session_id, event.sequence)?
             {
+                let sanitized =
+                    sanitize_event_for_compare(event, &payload_json, native_json.as_deref())?;
                 if existing.envelope == sanitized {
-                    Ok(false)
-                } else {
-                    Err(RepositoryError::new(format!(
-                        "event sequence conflict for agent session `{}` at sequence {}",
-                        event.agent_session_id, event.sequence
-                    )))
+                    return Ok(false);
                 }
-            } else {
-                Err(repo_err(error))
+                return Err(RepositoryError::new(format!(
+                    "event sequence conflict for agent session `{}` at sequence {}",
+                    event.agent_session_id, event.sequence
+                )));
             }
+            if get_event(conn, &event.event_id)?.is_some() {
+                return Ok(false);
+            }
+            Err(repo_err(error))
         }
         Err(error) => Err(repo_err(error)),
     }
@@ -253,10 +259,12 @@ pub(crate) fn prune_events_before(
     retain_critical: bool,
 ) -> Result<usize, RepositoryError> {
     let sql = if retain_critical {
+        // Must match `larkline_core::durable::events::ingestor::is_critical_event`.
         "DELETE FROM events WHERE persisted_at < ?1 AND event_type NOT IN \
          ('session_started','session_resumed','session_ended','turn_started', \
-          'turn_completed','turn_failed','turn_cancelled','permission_requested', \
-          'question_requested','tool_started','tool_completed','message_completed')"
+          'turn_completed','turn_failed','turn_cancelled','message_started', \
+          'message_completed','tool_started','tool_completed','permission_requested', \
+          'question_requested','plan_updated','diff_updated','notice')"
     } else {
         "DELETE FROM events WHERE persisted_at < ?1"
     };
@@ -271,34 +279,39 @@ impl EventRepository for SqliteStore {
         event: &AgentEventEnvelope,
         persisted_at: DateTime<Utc>,
     ) -> Result<bool, RepositoryError> {
-        let conn = self.lock_conn();
-        append_event(&conn, event, persisted_at)
+        let event = event.clone();
+        self.run_blocking(move |conn| append_event(conn, &event, persisted_at))
+            .await
     }
 
     async fn list_by_session(
         &self,
         session_id: &SessionId,
     ) -> Result<Vec<StoredEvent>, RepositoryError> {
-        let conn = self.lock_conn();
-        list_events_by_session(&conn, session_id)
+        let session_id = session_id.clone();
+        self.run_blocking(move |conn| list_events_by_session(conn, &session_id))
+            .await
     }
 
     async fn list_by_turn(&self, turn_id: &TurnId) -> Result<Vec<StoredEvent>, RepositoryError> {
-        let conn = self.lock_conn();
-        list_events_by_turn(&conn, turn_id)
+        let turn_id = turn_id.clone();
+        self.run_blocking(move |conn| list_events_by_turn(conn, &turn_id))
+            .await
     }
 
     async fn get(&self, event_id: &EventId) -> Result<Option<StoredEvent>, RepositoryError> {
-        let conn = self.lock_conn();
-        get_event(&conn, event_id)
+        let event_id = event_id.clone();
+        self.run_blocking(move |conn| get_event(conn, &event_id))
+            .await
     }
 
     async fn latest_sequence(
         &self,
         agent_session_id: &AgentSessionRecordId,
     ) -> Result<Option<u64>, RepositoryError> {
-        let conn = self.lock_conn();
-        latest_event_sequence(&conn, agent_session_id)
+        let agent_session_id = agent_session_id.clone();
+        self.run_blocking(move |conn| latest_event_sequence(conn, &agent_session_id))
+            .await
     }
 
     async fn prune_before(
@@ -306,7 +319,7 @@ impl EventRepository for SqliteStore {
         cutoff: DateTime<Utc>,
         retain_critical: bool,
     ) -> Result<usize, RepositoryError> {
-        let conn = self.lock_conn();
-        prune_events_before(&conn, cutoff, retain_critical)
+        self.run_blocking(move |conn| prune_events_before(conn, cutoff, retain_critical))
+            .await
     }
 }

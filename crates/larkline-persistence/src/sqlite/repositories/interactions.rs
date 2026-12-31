@@ -244,18 +244,20 @@ pub(crate) fn expire_due_interactions(
 #[async_trait]
 impl InteractionRepository for SqliteStore {
     async fn insert(&self, interaction: &PendingInteraction) -> Result<(), RepositoryError> {
-        let conn = self.lock_conn();
-        insert_interaction(&conn, interaction)
+        let interaction = interaction.clone();
+        self.run_blocking(move |conn| insert_interaction(conn, &interaction))
+            .await
     }
 
     async fn get(&self, id: &InteractionId) -> Result<Option<PendingInteraction>, RepositoryError> {
-        let conn = self.lock_conn();
-        get_interaction(&conn, id)
+        let id = id.clone();
+        self.run_blocking(move |conn| get_interaction(conn, &id))
+            .await
     }
 
     async fn list_pending(&self) -> Result<Vec<PendingInteraction>, RepositoryError> {
-        let conn = self.lock_conn();
-        list_pending_interactions(&conn)
+        self.run_blocking(|conn| list_pending_interactions(conn))
+            .await
     }
 
     async fn list_filtered(
@@ -265,40 +267,45 @@ impl InteractionRepository for SqliteStore {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<PendingInteraction>, RepositoryError> {
-        let conn = self.lock_conn();
-        let mut sql = format!("SELECT {INTERACTION_COLUMNS} FROM pending_interactions WHERE 1=1");
-        let mut values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-        if let Some(status) = status {
-            values.push(Box::new(codec::interaction_status_str(status).to_string()));
-            sql.push_str(&format!(" AND status = ?{}", values.len()));
-        }
-        if let Some(since) = since {
-            values.push(Box::new(codec::fmt_ts(since)));
-            sql.push_str(&format!(" AND requested_at >= ?{}", values.len()));
-        }
-        values.push(Box::new(limit.min(i64::MAX as usize) as i64));
-        let limit_index = values.len();
-        values.push(Box::new(offset.min(i64::MAX as usize) as i64));
-        let offset_index = values.len();
-        sql.push_str(&format!(
-            " ORDER BY requested_at DESC, id DESC LIMIT ?{limit_index} OFFSET ?{offset_index}"
-        ));
-        let refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(|value| value.as_ref()).collect();
-        let mut stmt = conn.prepare(&sql).map_err(repo_err)?;
-        let rows = stmt
-            .query_map(refs.as_slice(), interaction_row_from_query)
-            .map_err(repo_err)?
-            .collect::<Result<Vec<InteractionRow>, _>>()
-            .map_err(repo_err)?;
-        rows.into_iter().map(parse_interaction).collect()
+        self.run_blocking(move |conn| {
+            let mut sql =
+                format!("SELECT {INTERACTION_COLUMNS} FROM pending_interactions WHERE 1=1");
+            let mut values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+            if let Some(status) = status {
+                values.push(Box::new(codec::interaction_status_str(status).to_string()));
+                sql.push_str(&format!(" AND status = ?{}", values.len()));
+            }
+            if let Some(since) = since {
+                values.push(Box::new(codec::fmt_ts(since)));
+                sql.push_str(&format!(" AND requested_at >= ?{}", values.len()));
+            }
+            values.push(Box::new(limit.min(i64::MAX as usize) as i64));
+            let limit_index = values.len();
+            values.push(Box::new(offset.min(i64::MAX as usize) as i64));
+            let offset_index = values.len();
+            sql.push_str(&format!(
+                " ORDER BY requested_at DESC, id DESC LIMIT ?{limit_index} OFFSET ?{offset_index}"
+            ));
+            let refs: Vec<&dyn rusqlite::ToSql> =
+                values.iter().map(|value| value.as_ref()).collect();
+            let mut stmt = conn.prepare(&sql).map_err(repo_err)?;
+            let rows = stmt
+                .query_map(refs.as_slice(), interaction_row_from_query)
+                .map_err(repo_err)?
+                .collect::<Result<Vec<InteractionRow>, _>>()
+                .map_err(repo_err)?;
+            rows.into_iter().map(parse_interaction).collect()
+        })
+        .await
     }
 
     async fn list_by_turn(
         &self,
         turn_id: &TurnId,
     ) -> Result<Vec<PendingInteraction>, RepositoryError> {
-        let conn = self.lock_conn();
-        list_interactions_by_turn(&conn, turn_id)
+        let turn_id = turn_id.clone();
+        self.run_blocking(move |conn| list_interactions_by_turn(conn, &turn_id))
+            .await
     }
 
     async fn resolve(
@@ -309,8 +316,20 @@ impl InteractionRepository for SqliteStore {
         response: Option<&InteractionResponse>,
         responded_at: DateTime<Utc>,
     ) -> Result<bool, RepositoryError> {
-        let conn = self.lock_conn();
-        resolve_interaction(&conn, id, status, responder_user_id, response, responded_at)
+        let id = id.clone();
+        let responder_user_id = responder_user_id.map(str::to_string);
+        let response = response.cloned();
+        self.run_blocking(move |conn| {
+            resolve_interaction(
+                conn,
+                &id,
+                status,
+                responder_user_id.as_deref(),
+                response.as_ref(),
+                responded_at,
+            )
+        })
+        .await
     }
 
     async fn cancel_for_turn(
@@ -318,12 +337,14 @@ impl InteractionRepository for SqliteStore {
         turn_id: &TurnId,
         reason: &str,
     ) -> Result<usize, RepositoryError> {
-        let conn = self.lock_conn();
-        cancel_interactions_for_turn(&conn, turn_id, reason)
+        let turn_id = turn_id.clone();
+        let reason = reason.to_string();
+        self.run_blocking(move |conn| cancel_interactions_for_turn(conn, &turn_id, &reason))
+            .await
     }
 
     async fn expire_due(&self, now: DateTime<Utc>) -> Result<usize, RepositoryError> {
-        let conn = self.lock_conn();
-        expire_due_interactions(&conn, now)
+        self.run_blocking(move |conn| expire_due_interactions(conn, now))
+            .await
     }
 }

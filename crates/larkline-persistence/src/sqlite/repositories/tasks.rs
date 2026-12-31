@@ -45,7 +45,9 @@ impl ChatTaskRepository for SqliteStore {
         states: &[AgentTaskState],
     ) -> Result<(), RepositoryError> {
         let mut conn = self.lock_conn();
-        let tx = conn.transaction().map_err(repo_err)?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(repo_err)?;
         tx.execute(
             "DELETE FROM chat_task_states WHERE group_id = ?1",
             params![group_id],

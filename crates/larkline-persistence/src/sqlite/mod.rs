@@ -108,9 +108,9 @@ impl SqliteStore {
         larkline_contract::ports::durable::CleanupReport,
         larkline_contract::ports::repositories::RepositoryError,
     > {
-        let conn = self.lock_conn();
+        let mut conn = self.lock_conn();
         maintenance::cleanup_before(
-            &conn,
+            &mut conn,
             session_cutoff,
             outbox_cutoff,
             inbound_cutoff,
@@ -122,8 +122,8 @@ impl SqliteStore {
 
     /// Apply any pending schema migrations. Safe to call repeatedly.
     pub fn migrate(&self) -> Result<()> {
-        let conn = self.lock_conn();
-        schema::migrate(&conn).map_err(sqlite_core_err)?;
+        let mut conn = self.lock_conn();
+        schema::migrate(&mut conn).map_err(sqlite_core_err)?;
         Ok(())
     }
 
@@ -172,6 +172,36 @@ impl SqliteStore {
         self.conn
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Execute a blocking SQLite operation on Tokio's blocking thread pool so
+    /// async worker threads never stall on `std::sync::Mutex` contention,
+    /// `busy_timeout`, disk I/O, or maintenance scans.
+    pub(crate) async fn run_blocking<T, F>(
+        &self,
+        op: F,
+    ) -> std::result::Result<T, larkline_contract::ports::repositories::RepositoryError>
+    where
+        T: Send + 'static,
+        F: FnOnce(
+                &mut Connection,
+            ) -> std::result::Result<
+                T,
+                larkline_contract::ports::repositories::RepositoryError,
+            > + Send
+            + 'static,
+    {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            op(&mut guard)
+        })
+        .await
+        .map_err(|err| {
+            larkline_contract::ports::repositories::RepositoryError::new(format!(
+                "sqlite blocking task failed: {err}"
+            ))
+        })?
     }
 }
 

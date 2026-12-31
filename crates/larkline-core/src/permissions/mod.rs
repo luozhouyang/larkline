@@ -19,7 +19,7 @@
 //! * every decision records operator, time, original provider option, result
 //!   and source as a structured audit record.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -95,6 +95,9 @@ struct InteractionAudit<'a> {
     allow_always_scope: Option<String>,
 }
 
+/// Maximum audit events retained in memory (ring buffer).
+const MAX_IN_MEMORY_AUDIT_EVENTS: usize = 2048;
+
 pub struct PermissionManager {
     repository: Arc<dyn InteractionRepository>,
     transactions: Option<Arc<dyn DurableTransactionPort>>,
@@ -102,7 +105,7 @@ pub struct PermissionManager {
     admin_policy: Option<Arc<dyn AdminPolicy>>,
     dm_policy: Option<Arc<dyn DmApprovalPolicy>>,
     audit_sink: Option<Arc<dyn InteractionAuditSink>>,
-    audit_events: Arc<Mutex<Vec<PermissionAuditEvent>>>,
+    audit_events: Arc<Mutex<VecDeque<PermissionAuditEvent>>>,
     contexts: Arc<Mutex<HashMap<InteractionId, StoredContext>>>,
     default_timeout: Duration,
 }
@@ -128,7 +131,7 @@ impl PermissionManager {
             admin_policy: None,
             dm_policy: None,
             audit_sink: None,
-            audit_events: Arc::new(Mutex::new(Vec::new())),
+            audit_events: Arc::new(Mutex::new(VecDeque::new())),
             contexts: Arc::new(Mutex::new(HashMap::new())),
             default_timeout: Duration::seconds(DEFAULT_INTERACTION_TIMEOUT_SECS),
         }
@@ -176,7 +179,7 @@ impl PermissionManager {
     pub fn audit_events(&self) -> Vec<PermissionAuditEvent> {
         self.audit_events
             .lock()
-            .map(|events| events.clone())
+            .map(|events| events.iter().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -1248,7 +1251,23 @@ impl PermissionManager {
         if self.repository.get(&pending.id).await?.is_some() {
             return Err(PermissionError::InteractionExists(pending.id));
         }
-        if let Some(transactions) = &self.transactions {
+        // Register initiator context BEFORE persisting to the repository so a
+        // callback racing right behind the DB commit never observes
+        // `MissingInitiator`. Roll back on insert error.
+        let interaction_id = pending.id.clone();
+        self.contexts
+            .lock()
+            .map(|mut contexts| {
+                contexts.insert(
+                    interaction_id.clone(),
+                    StoredContext {
+                        context,
+                        requires_dm,
+                    },
+                );
+            })
+            .ok();
+        let persist_result = if let Some(transactions) = &self.transactions {
             let transition = TurnTransition {
                 turn_id: pending.turn_id.clone(),
                 expected: TurnStatus::Running,
@@ -1257,22 +1276,18 @@ impl PermissionManager {
             };
             transactions
                 .insert_interaction_with_turn_transition(&pending, Some(&transition))
-                .await?;
+                .await
+                .map(|_| ())
         } else {
-            self.repository.insert(&pending).await?;
+            self.repository.insert(&pending).await
+        };
+        if let Err(error) = persist_result {
+            self.contexts
+                .lock()
+                .map(|mut contexts| contexts.remove(&interaction_id))
+                .ok();
+            return Err(error.into());
         }
-        self.contexts
-            .lock()
-            .map(|mut contexts| {
-                contexts.insert(
-                    pending.id.clone(),
-                    StoredContext {
-                        context,
-                        requires_dm,
-                    },
-                );
-            })
-            .ok();
         Ok(())
     }
 
@@ -1345,7 +1360,10 @@ impl PermissionManager {
 
     fn audit(&self, event: PermissionAuditEvent) {
         if let Ok(mut events) = self.audit_events.lock() {
-            events.push(event.clone());
+            if events.len() >= MAX_IN_MEMORY_AUDIT_EVENTS {
+                events.pop_front();
+            }
+            events.push_back(event.clone());
         }
         if let Some(sink) = self.audit_sink.as_ref() {
             sink.record(&event);

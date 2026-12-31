@@ -42,15 +42,56 @@ pub async fn send_text(
             let parent = MessageId(parent_message_id.to_owned());
             match transport.reply_text(&parent, text.clone()).await {
                 Ok(id) => Ok(id),
-                Err(error) => {
+                Err(error) if error.is_target_unavailable() => {
                     tracing::warn!(
                         error = %error,
                         chat = %chat_id,
                         parent = %parent_message_id,
-                        "thread reply failed; falling back to a top-level message"
+                        "thread reply target unavailable; falling back to a top-level message"
                     );
                     transport.send_text(chat_id, text).await
                 }
+                Err(error) => Err(error),
+            }
+        }
+    }
+}
+
+/// Send a text message with a caller-provided idempotency key.
+pub async fn send_text_keyed(
+    transport: &dyn PlatformPort,
+    scope: &str,
+    chat_id: &str,
+    source_message_id: Option<&str>,
+    text: impl Into<String>,
+    idempotency_key: &str,
+) -> Result<MessageId, PlatformError> {
+    let text = text.into();
+    match reply_route(scope, source_message_id) {
+        ReplyRoute::Chat => {
+            transport
+                .send_text_keyed(chat_id, text, idempotency_key)
+                .await
+        }
+        ReplyRoute::Thread { parent_message_id } => {
+            let parent = MessageId(parent_message_id.to_owned());
+            match transport
+                .reply_text_keyed(&parent, text.clone(), idempotency_key)
+                .await
+            {
+                Ok(id) => Ok(id),
+                Err(error) if error.is_target_unavailable() => {
+                    tracing::warn!(
+                        error = %error,
+                        chat = %chat_id,
+                        parent = %parent_message_id,
+                        "thread text reply target unavailable; falling back to a top-level message"
+                    );
+                    transport
+                        .send_text_keyed(chat_id, text, idempotency_key)
+                        .await
+                }
+                Err(error) => Err(error),
             }
         }
     }
@@ -70,15 +111,56 @@ pub async fn send_markdown(
             let parent = MessageId(parent_message_id.to_owned());
             match transport.reply_markdown(&parent, markdown.clone()).await {
                 Ok(id) => Ok(id),
-                Err(error) => {
+                Err(error) if error.is_target_unavailable() => {
                     tracing::warn!(
                         error = %error,
                         chat = %chat_id,
                         parent = %parent_message_id,
-                        "thread markdown reply failed; falling back to a top-level message"
+                        "thread markdown reply target unavailable; falling back to a top-level message"
                     );
                     transport.send_markdown(chat_id, markdown).await
                 }
+                Err(error) => Err(error),
+            }
+        }
+    }
+}
+
+/// Send a markdown message with a caller-provided idempotency key.
+pub async fn send_markdown_keyed(
+    transport: &dyn PlatformPort,
+    scope: &str,
+    chat_id: &str,
+    source_message_id: Option<&str>,
+    markdown: impl Into<String>,
+    idempotency_key: &str,
+) -> Result<MessageId, PlatformError> {
+    let markdown = markdown.into();
+    match reply_route(scope, source_message_id) {
+        ReplyRoute::Chat => {
+            transport
+                .send_markdown_keyed(chat_id, markdown, idempotency_key)
+                .await
+        }
+        ReplyRoute::Thread { parent_message_id } => {
+            let parent = MessageId(parent_message_id.to_owned());
+            match transport
+                .reply_markdown_keyed(&parent, markdown.clone(), idempotency_key)
+                .await
+            {
+                Ok(id) => Ok(id),
+                Err(error) if error.is_target_unavailable() => {
+                    tracing::warn!(
+                        error = %error,
+                        chat = %chat_id,
+                        parent = %parent_message_id,
+                        "thread markdown reply target unavailable; falling back to a top-level message"
+                    );
+                    transport
+                        .send_markdown_keyed(chat_id, markdown, idempotency_key)
+                        .await
+                }
+                Err(error) => Err(error),
             }
         }
     }
@@ -97,15 +179,16 @@ pub async fn send_card(
             let parent = MessageId(parent_message_id.to_owned());
             match transport.reply_card(&parent, card).await {
                 Ok(id) => Ok(id),
-                Err(error) => {
+                Err(error) if error.is_target_unavailable() => {
                     tracing::warn!(
                         error = %error,
                         chat = %chat_id,
                         parent = %parent_message_id,
-                        "thread card reply failed; falling back to a top-level card"
+                        "thread card reply target unavailable; falling back to a top-level card"
                     );
                     transport.send_card(chat_id, card).await
                 }
+                Err(error) => Err(error),
             }
         }
     }
@@ -151,17 +234,18 @@ pub async fn send_card_keyed(
                 .await
             {
                 Ok(id) => Ok(id),
-                Err(error) => {
+                Err(error) if error.is_target_unavailable() => {
                     tracing::warn!(
                         error = %error,
                         chat = %chat_id,
                         parent = %parent_message_id,
-                        "thread card reply failed; falling back to a top-level card"
+                        "thread card reply target unavailable; falling back to a top-level card"
                     );
                     transport
                         .send_card_keyed(chat_id, card, idempotency_key)
                         .await
                 }
+                Err(error) => Err(error),
             }
         }
     }

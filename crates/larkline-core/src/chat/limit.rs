@@ -186,8 +186,11 @@ impl Drop for RunPermit {
         let mut state = lock(&self.limiter.state);
         state.release();
         drop(state);
-        // Notify after the count is visible: a woken driver must see the
-        // released capacity even if this permit never reached a RunGuard.
+        // Wake all currently registered waiters (so a concurrently cancelling
+        // or timing-out waiter cannot swallow the wakeup for other waiters),
+        // AND store one permit via `notify_one()` so a caller about to enter
+        // `slot_released().await` does not miss the release either.
+        self.limiter.released.notify_waiters();
         self.limiter.released.notify_one();
     }
 }
@@ -360,5 +363,39 @@ mod tests {
         assert!(!limiter.set_cap(5));
         assert!(limiter.set_cap(6));
         assert_eq!(limiter.cap(), 6);
+    }
+
+    #[tokio::test]
+    async fn cancelling_one_waiter_does_not_strand_another_waiter() {
+        let limiter = Arc::new(RunLimiter::new(1));
+        let held = limiter.try_acquire().expect("only slot");
+
+        let limiter_a = Arc::clone(&limiter);
+        let waiter_a = tokio::spawn(async move {
+            limiter_a
+                .acquire_within(std::time::Duration::from_secs(5))
+                .await
+        });
+        let limiter_b = Arc::clone(&limiter);
+        let waiter_b = tokio::spawn(async move {
+            limiter_b
+                .acquire_within(std::time::Duration::from_secs(5))
+                .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        // Abort waiter_a right as the permit is released. Because RunPermit::drop
+        // calls notify_waiters(), waiter_b must still wake up and acquire the slot.
+        waiter_a.abort();
+        drop(held);
+
+        let permit_b = tokio::time::timeout(std::time::Duration::from_secs(1), waiter_b)
+            .await
+            .expect("waiter_b must not be stranded when waiter_a cancels")
+            .expect("waiter_b join")
+            .expect("waiter_b acquires released slot");
+        assert_eq!(limiter.active(), 1);
+        drop(permit_b);
+        assert_eq!(limiter.active(), 0);
     }
 }

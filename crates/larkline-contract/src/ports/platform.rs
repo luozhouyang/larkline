@@ -13,6 +13,8 @@ pub enum PlatformError {
     PermissionDenied(String),
     #[error("platform rate limited: {0}")]
     RateLimited(String),
+    #[error("platform bad request: {0}")]
+    BadRequest(String),
     #[error("platform error: {0}")]
     Other(String),
 }
@@ -20,6 +22,38 @@ pub enum PlatformError {
 impl PlatformError {
     pub fn other(error: impl std::fmt::Display) -> Self {
         Self::Other(error.to_string())
+    }
+
+    /// Errors that will not succeed on blind retry (missing resource, revoked
+    /// permissions, invalid/oversized payload).
+    pub fn is_permanent(&self) -> bool {
+        matches!(
+            self,
+            Self::NotFound(_) | Self::PermissionDenied(_) | Self::BadRequest(_)
+        )
+    }
+
+    /// Errors indicating that a specific parent message or editable card target
+    /// is gone, withdrawn, or past its edit window (safe to fall back to a
+    /// fresh message instead of failing).
+    pub fn is_target_unavailable(&self) -> bool {
+        match self {
+            Self::NotFound(_) => true,
+            Self::BadRequest(msg) | Self::Other(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("withdrawn")
+                    || lower.contains("recalled")
+                    || lower.contains("deleted")
+                    || lower.contains("not found")
+                    || lower.contains("230011")
+                    || lower.contains("230002")
+                    || lower.contains("230072")
+                    || lower.contains("231003")
+                    || lower.contains("cannot be updated")
+                    || lower.contains("expired")
+            }
+            Self::PermissionDenied(_) | Self::RateLimited(_) => false,
+        }
     }
 }
 
@@ -60,6 +94,17 @@ pub trait PlatformStream: Send {
 pub trait PlatformPort: Send + Sync {
     async fn send_text(&self, chat_id: &str, text: String) -> Result<MessageId, PlatformError>;
 
+    /// Send a text message with a caller-provided idempotency key so retries
+    /// do not duplicate the message.
+    async fn send_text_keyed(
+        &self,
+        chat_id: &str,
+        text: String,
+        _idempotency_key: &str,
+    ) -> Result<MessageId, PlatformError> {
+        self.send_text(chat_id, text).await
+    }
+
     async fn send_dm_text(&self, open_id: &str, text: String) -> Result<MessageId, PlatformError>;
 
     async fn send_markdown(
@@ -67,6 +112,16 @@ pub trait PlatformPort: Send + Sync {
         chat_id: &str,
         markdown: String,
     ) -> Result<MessageId, PlatformError>;
+
+    /// Send a markdown (post) message with a caller-provided idempotency key.
+    async fn send_markdown_keyed(
+        &self,
+        chat_id: &str,
+        markdown: String,
+        _idempotency_key: &str,
+    ) -> Result<MessageId, PlatformError> {
+        self.send_markdown(chat_id, markdown).await
+    }
 
     async fn send_card(
         &self,
@@ -92,11 +147,31 @@ pub trait PlatformPort: Send + Sync {
         text: String,
     ) -> Result<MessageId, PlatformError>;
 
+    /// Reply with a text message using a caller-provided idempotency key.
+    async fn reply_text_keyed(
+        &self,
+        parent: &MessageId,
+        text: String,
+        _idempotency_key: &str,
+    ) -> Result<MessageId, PlatformError> {
+        self.reply_text(parent, text).await
+    }
+
     async fn reply_markdown(
         &self,
         parent: &MessageId,
         markdown: String,
     ) -> Result<MessageId, PlatformError>;
+
+    /// Reply with a markdown (post) message using a caller-provided idempotency key.
+    async fn reply_markdown_keyed(
+        &self,
+        parent: &MessageId,
+        markdown: String,
+        _idempotency_key: &str,
+    ) -> Result<MessageId, PlatformError> {
+        self.reply_markdown(parent, markdown).await
+    }
 
     async fn reply_card(
         &self,

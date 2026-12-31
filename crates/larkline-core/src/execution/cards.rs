@@ -486,7 +486,7 @@ impl CoreRuntime {
         }
         if let Some(id) = message_id
             && self.transport.update_card_message(id, &card).await.is_ok()
-            && let Some(tracker) = tracker.as_deref_mut()
+            && let Some(tracker) = tracker
         {
             tracker.record_full(view, &card);
         }
@@ -532,11 +532,20 @@ impl CoreRuntime {
                 paused: false,
             })
             .await;
+        if cards.is_empty() {
+            return serde_json::json!({
+                "kind": "text",
+                "scope": scope,
+                "chat_id": chat_id,
+                "source_message_id": source_message_id,
+                "text": text_final_body(profile, view, locale),
+            });
+        }
         // A paused progress card can no longer be edited, so the final answer
         // always goes out as fresh cards; only a live card is updated in place.
         if let Some(message_id) = (!paused).then_some(message_id).flatten() {
-            if cards.len() <= 1 {
-                let card = cards.into_iter().next().map(Some).unwrap_or_default();
+            if cards.len() == 1 {
+                let card = cards.into_iter().next().expect("checked non-empty");
                 serde_json::json!({
                     "kind": "card_update",
                     "scope": scope,
@@ -555,8 +564,8 @@ impl CoreRuntime {
                     "cards": cards,
                 })
             }
-        } else if cards.len() <= 1 {
-            let card = cards.into_iter().next().map(Some).unwrap_or_default();
+        } else if cards.len() == 1 {
+            let card = cards.into_iter().next().expect("checked non-empty");
             serde_json::json!({
                 "kind": "card",
                 "scope": scope,

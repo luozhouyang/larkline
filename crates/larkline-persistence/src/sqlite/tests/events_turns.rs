@@ -458,3 +458,177 @@ async fn final_turn_and_reply_outbox_commit_atomically_across_failure_and_restar
             .is_some()
     );
 }
+
+#[tokio::test]
+async fn begin_turn_atomic_is_idempotent_under_concurrency_and_creates_logical_session() {
+    use larkline_contract::model::durable::TurnOrigin;
+    use larkline_contract::ports::durable::{
+        AgentSessionRepository, BeginTurnRequest, BeginTurnResult, DurableMaintenancePort,
+        DurableTransactionPort, TurnRepository,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("concurrent-begin.sqlite3");
+    let store = std::sync::Arc::new(SqliteStore::open(&db_path).unwrap());
+
+    let mut handles = Vec::new();
+    for idx in 0..8usize {
+        let store = std::sync::Arc::clone(&store);
+        handles.push(tokio::spawn(async move {
+            let now = ts(100);
+            let turn_id = TurnId::new(format!("turn-race-{idx}"));
+            let mut session = agent_session("agent-race", AgentSessionStatus::Active);
+            session.session_id = SessionId::new("session-race");
+            let req = BeginTurnRequest {
+                session_id: SessionId::new("session-race"),
+                conversation_id: ConversationScopeId::new("oc_race"),
+                workspace_id: WorkspaceId::new("ws_race"),
+                agent_session: session,
+                turn_id,
+                idempotency_key: "shared-idem-key".to_string(),
+                started_at: now,
+                origin: Some(TurnOrigin {
+                    profile_id: ProfileId::new("default"),
+                    scope: "oc_race".to_string(),
+                    chat_id: "oc_race".to_string(),
+                    source_message_id: "om_race".to_string(),
+                    reply_mode: "card".to_string(),
+                }),
+            };
+            store.begin_turn_atomic(&req).await.unwrap()
+        }));
+    }
+
+    let mut created = 0usize;
+    let mut duplicates = 0usize;
+    let mut winner_id = None;
+    for handle in handles {
+        match handle.await.unwrap() {
+            BeginTurnResult::Created(record) => {
+                created += 1;
+                winner_id = Some(record.id);
+                assert_eq!(record.sequence, 1);
+            }
+            BeginTurnResult::Duplicate(record) => {
+                duplicates += 1;
+                assert_eq!(record.sequence, 1);
+            }
+        }
+    }
+    assert_eq!(created, 1, "exactly one caller may create the turn");
+    assert_eq!(duplicates, 7, "all other callers must observe Duplicate");
+    let winner_id = winner_id.unwrap();
+    assert!(
+        TurnRepository::get(store.as_ref(), &winner_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        AgentSessionRepository::get(store.as_ref(), &AgentSessionRecordId::new("agent-race"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let integrity = store.verify_integrity().await.unwrap();
+    assert!(
+        integrity.is_ok(),
+        "must create logical sessions row and leave zero orphans: {integrity:?}"
+    );
+}
+
+#[tokio::test]
+async fn prune_events_before_retains_all_critical_event_types() {
+    use larkline_contract::ports::durable::EventRepository;
+    use larkline_kernel::domain::agent_event::{AgentDiff, AgentPlan, DiffFile, MessageRole};
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    let critical_events = [
+        ("evt-turn-started", 1, AgentEvent::TurnStarted),
+        (
+            "evt-msg-started",
+            2,
+            AgentEvent::MessageStarted {
+                message_id: Some("m1".to_string()),
+                role: MessageRole::Assistant,
+            },
+        ),
+        (
+            "evt-text-delta",
+            3,
+            AgentEvent::TextDelta {
+                message_id: Some("m1".to_string()),
+                text: "ephemeral chunk".to_string(),
+            },
+        ),
+        (
+            "evt-plan",
+            4,
+            AgentEvent::PlanUpdated {
+                plan: AgentPlan { steps: vec![] },
+            },
+        ),
+        (
+            "evt-diff",
+            5,
+            AgentEvent::DiffUpdated {
+                diff: AgentDiff {
+                    files: vec![DiffFile {
+                        path: "a.rs".to_string(),
+                        old_text: None,
+                        new_text: "fn a() {}".to_string(),
+                    }],
+                },
+            },
+        ),
+        (
+            "evt-notice",
+            6,
+            AgentEvent::Notice {
+                message: "important".to_string(),
+            },
+        ),
+        ("evt-turn-done", 7, AgentEvent::TurnCompleted),
+    ];
+
+    for (id, seq, event) in critical_events {
+        let env = AgentEventEnvelope {
+            event_id: EventId::new(id),
+            session_id: SessionId::new("session-prune"),
+            agent_session_id: AgentSessionRecordId::new("agent-prune"),
+            turn_id: Some(TurnId::new("turn-prune")),
+            provider_id: ProviderId::new("claude"),
+            sequence: seq,
+            occurred_at: ts(10),
+            event,
+            native: None,
+        };
+        assert!(store.append(&env, ts(10)).await.unwrap());
+    }
+
+    let pruned = EventRepository::prune_before(&store, ts(1000), true)
+        .await
+        .unwrap();
+    assert_eq!(pruned, 1, "only non-critical text_delta may be pruned");
+    let remaining: Vec<String> = store
+        .list_by_turn(&TurnId::new("turn-prune"))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.envelope.event_id.to_string())
+        .collect();
+    assert!(!remaining.contains(&"evt-text-delta".to_string()));
+    for kept in [
+        "evt-turn-started",
+        "evt-msg-started",
+        "evt-plan",
+        "evt-diff",
+        "evt-notice",
+        "evt-turn-done",
+    ] {
+        assert!(
+            remaining.contains(&kept.to_string()),
+            "critical event {kept} was erroneously pruned; remaining={remaining:?}"
+        );
+    }
+}

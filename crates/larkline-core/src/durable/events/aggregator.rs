@@ -72,6 +72,17 @@ impl EventAggregator {
         let outcome = view.apply(envelope)?;
         let view = Arc::new(view);
         if matches!(outcome, FoldOutcome::Applied | FoldOutcome::Hidden) {
+            const MAX_VIEWS: usize = 256;
+            if self.views.len() >= MAX_VIEWS {
+                // Evict terminal views first to prevent unbounded memory growth
+                // in long-lived daemons.
+                self.views.retain(|_, existing| !existing.is_terminal());
+                if self.views.len() >= MAX_VIEWS
+                    && let Some(key) = self.views.keys().next().cloned()
+                {
+                    self.views.remove(&key);
+                }
+            }
             self.views
                 .insert(envelope.agent_session_id.clone(), Arc::clone(&view));
         }

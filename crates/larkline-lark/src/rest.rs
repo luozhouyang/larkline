@@ -89,15 +89,29 @@ impl RestClient {
             .json::<Value>()
             .await?;
 
+        let code = response.get("code").and_then(Value::as_i64).unwrap_or(0);
+        if code != 0 {
+            return Err(RestError::Api {
+                code,
+                message: response
+                    .get("msg")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tenant_access_token request failed")
+                    .to_string(),
+            });
+        }
+
         let token = response
             .get("tenant_access_token")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
             .ok_or_else(|| {
                 RestError::Message(
                     response
                         .get("msg")
                         .and_then(Value::as_str)
-                        .unwrap_or("tenant_access_token missing from response")
+                        .unwrap_or("tenant_access_token missing or empty in response")
                         .to_string(),
                 )
             })?
@@ -130,6 +144,37 @@ impl RestClient {
             .await
     }
 
+    /// Drop a cached token if it matches `failed_token` (so a concurrent
+    /// refresh that already installed a fresh token is preserved).
+    pub async fn invalidate_token(&self, failed_token: &str) {
+        let mut cache = self.token.lock().await;
+        if cache
+            .as_ref()
+            .is_some_and(|cached| cached.value == failed_token)
+        {
+            *cache = None;
+        }
+    }
+
+    /// Fetch bot identity (`(open_id, app_name)`) via `/open-apis/bot/v3/info`.
+    pub async fn fetch_bot_info(&self) -> RestResult<(Option<String>, Option<String>)> {
+        let value = self.get("/open-apis/bot/v3/info", &[]).await?;
+        let bot = value.get("bot").unwrap_or(&value);
+        let open_id = bot
+            .get("open_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        let name = bot
+            .get("app_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        Ok((open_id, name))
+    }
+
     pub async fn request(
         &self,
         method: reqwest::Method,
@@ -137,38 +182,56 @@ impl RestClient {
         body: Option<&Value>,
         query: &[(&str, &str)],
     ) -> RestResult<Value> {
-        let token = self.tenant_token().await?;
-        let url = format!("{}{}", self.base, normalize_path(path));
-        let mut request = self.client.request(method, url).bearer_auth(token);
-        if !query.is_empty() {
-            request = request.query(query);
-        }
-        if let Some(body) = body {
-            request = request.json(body);
-        }
+        for attempt in 0..2 {
+            let token = self.tenant_token().await?;
+            let url = format!("{}{}", self.base, normalize_path(path));
+            let mut request = self.client.request(method.clone(), url).bearer_auth(&token);
+            if !query.is_empty() {
+                request = request.query(query);
+            }
+            if let Some(body) = body {
+                request = request.json(body);
+            }
 
-        let response = request.send().await?;
-        let status = response.status();
-        let text = response.text().await?;
-        if !status.is_success() {
-            return Err(RestError::Message(format!(
-                "http {status} from {path}: {}",
-                truncate(&text, 300)
-            )));
+            let response = request.send().await?;
+            let status = response.status();
+            let text = response.text().await?;
+            if status == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
+                self.invalidate_token(&token).await;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(RestError::Message(format!(
+                    "http {status} from {path}: {}",
+                    truncate(&text, 300)
+                )));
+            }
+            // Some endpoints answer 200 with an empty body; the TypeScript
+            // client treats that as `{}` (`if (!text) return {}`) instead of a
+            // JSON error.
+            if text.trim().is_empty() {
+                return Ok(Value::Object(Default::default()));
+            }
+            let value: Value = serde_json::from_str(&text)
+                .map_err(|e| RestError::Message(format!("invalid json from {path}: {e}")))?;
+            match parse_envelope(value) {
+                Ok(data) => return Ok(data),
+                Err(RestError::Api {
+                    code: 99991663 | 99991661 | 99991664,
+                    ..
+                }) if attempt == 0 => {
+                    self.invalidate_token(&token).await;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
         }
-        // Some endpoints answer 200 with an empty body; the TypeScript client
-        // treats that as `{}` (`if (!text) return {}`) instead of a JSON error.
-        if text.trim().is_empty() {
-            return Ok(Value::Null);
-        }
-        let value: Value = serde_json::from_str(&text)
-            .map_err(|e| RestError::Message(format!("invalid json from {path}: {e}")))?;
-        parse_envelope(value)
+        unreachable!("token refresh retry loop exits within 2 attempts")
     }
 }
 
 /// Unwrap Feishu's `{ code, msg, data }` envelope.
-fn parse_envelope(value: Value) -> RestResult<Value> {
+fn parse_envelope(mut value: Value) -> RestResult<Value> {
     let code = value.get("code").and_then(Value::as_i64).unwrap_or(0);
     if code != 0 {
         return Err(RestError::Api {
@@ -180,10 +243,11 @@ fn parse_envelope(value: Value) -> RestResult<Value> {
                 .to_string(),
         });
     }
-    Ok(match value.get("data") {
-        Some(data) => data.clone(),
-        None => value,
-    })
+    if let Some(data) = value.as_object_mut().and_then(|obj| obj.remove("data")) {
+        Ok(data)
+    } else {
+        Ok(value)
+    }
 }
 
 fn normalize_path(path: &str) -> String {
@@ -230,5 +294,107 @@ mod tests {
     fn leaves_non_enveloped_payloads_alone() {
         let value = parse_envelope(json!({ "tenant_access_token": "t" })).unwrap();
         assert_eq!(value["tenant_access_token"], "t");
+    }
+
+    async fn spawn_mock_http<F>(handler: F) -> String
+    where
+        F: Fn(&str, &str) -> (u16, String) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or_default();
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    let (status, body) = handler(path, &req);
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn refreshes_token_once_on_99991663_and_returns_empty_object_on_empty_200_body() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let token_calls = Arc::new(AtomicUsize::new(0));
+        let api_calls = Arc::new(AtomicUsize::new(0));
+        let tc = Arc::clone(&token_calls);
+        let ac = Arc::clone(&api_calls);
+
+        let base = spawn_mock_http(move |path, req| {
+            if path.contains("tenant_access_token") {
+                let n = tc.fetch_add(1, Ordering::SeqCst);
+                let tok = if n == 0 { "tok_stale" } else { "tok_fresh" };
+                (
+                    200,
+                    json!({ "code": 0, "tenant_access_token": tok, "expire": 7200 }).to_string(),
+                )
+            } else {
+                ac.fetch_add(1, Ordering::SeqCst);
+                if req.contains("Bearer tok_stale") {
+                    (
+                        200,
+                        json!({ "code": 99991663, "msg": "invalid access token" }).to_string(),
+                    )
+                } else if req.contains("Bearer tok_fresh") {
+                    // Empty 200 body must normalize to `{}` rather than `null`.
+                    (200, String::new())
+                } else {
+                    (
+                        401,
+                        json!({ "code": 401, "msg": "unauthorized" }).to_string(),
+                    )
+                }
+            }
+        })
+        .await;
+
+        let mut client = RestClient::new(TenantBrand::Feishu, "app", "secret");
+        client.base = base;
+
+        let result = client.get("/open-apis/test", &[]).await.unwrap();
+        assert_eq!(result, json!({}));
+        assert_eq!(token_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(api_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn tenant_token_rejects_nonzero_code_without_caching() {
+        let base = spawn_mock_http(|_path, _req| {
+            (
+                200,
+                json!({ "code": 10003, "msg": "invalid app", "tenant_access_token": "" })
+                    .to_string(),
+            )
+        })
+        .await;
+
+        let mut client = RestClient::new(TenantBrand::Feishu, "app", "bad");
+        client.base = base;
+
+        let err = client.tenant_token().await.unwrap_err();
+        assert!(matches!(err, RestError::Api { code: 10003, .. }), "{err:?}");
+        assert!(client.token.lock().await.is_none());
     }
 }

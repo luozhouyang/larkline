@@ -377,3 +377,83 @@ async fn maintenance_lease_renewal_and_expiry_work_across_connections() {
     store_b.release_maintenance_lease("owner-b").await.unwrap();
     store_b.checkpoint_wal_passive().await.unwrap();
 }
+
+#[tokio::test]
+async fn repair_integrity_restores_all_indexes_and_task_tables_and_preserves_legacy_agent_sessions()
+{
+    use larkline_contract::ports::durable::{
+        AgentSessionRepository, DurableMaintenancePort, TurnRepository,
+    };
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    // Simulate a legacy database that has an agent_session and turn without a
+    // top-level `sessions` row, plus missing task tables and dropped indexes.
+    let mut legacy_session = agent_session("agent-legacy", AgentSessionStatus::Active);
+    legacy_session.session_id = SessionId::new("session-legacy");
+    AgentSessionRepository::upsert(&store, &legacy_session)
+        .await
+        .unwrap();
+    let mut legacy_turn = turn("turn-legacy", "key-legacy", 1, TurnStatus::Completed);
+    legacy_turn.session_id = SessionId::new("session-legacy");
+    legacy_turn.agent_session_id = AgentSessionRecordId::new("agent-legacy");
+    TurnRepository::insert(&store, &legacy_turn).await.unwrap();
+    {
+        let conn = store.lock_conn();
+        conn.execute_batch(
+            "DROP TABLE chat_task_states; \
+             DROP TABLE chat_task_groups; \
+             DROP INDEX idx_events_persisted_at; \
+             DROP INDEX idx_turns_status;",
+        )
+        .unwrap();
+    }
+
+    let dirty = store.verify_integrity().await.unwrap();
+    assert!(!dirty.is_ok());
+    assert!(
+        dirty
+            .missing_tables
+            .contains(&"chat_task_groups".to_string())
+    );
+    assert!(
+        dirty
+            .missing_tables
+            .contains(&"chat_task_states".to_string())
+    );
+
+    let recreated = store.recreate_missing_tables_sync().unwrap();
+    assert_eq!(recreated, 2);
+
+    // Also drop idx_chat_task_groups_scope after table recreation to verify its
+    // REQUIRED_INDEX_DDL is valid SQL.
+    {
+        let conn = store.lock_conn();
+        conn.execute_batch("DROP INDEX idx_chat_task_groups_scope;")
+            .unwrap();
+    }
+
+    let repaired = store.repair_integrity_sync(false).unwrap();
+    assert!(repaired.analyze_done);
+
+    // Every required index (including idx_chat_task_groups_scope and
+    // idx_events_persisted_at) must now exist cleanly.
+    let after = store.verify_integrity().await.unwrap();
+    assert!(after.missing_tables.is_empty(), "{after:?}");
+    assert!(after.missing_indexes.is_empty(), "{after:?}");
+
+    // Legacy agent_session + turn referenced by turns must NOT be deleted.
+    assert!(
+        AgentSessionRepository::get(&store, &AgentSessionRecordId::new("agent-legacy"))
+            .await
+            .unwrap()
+            .is_some(),
+        "repair_integrity must not delete agent_sessions still referenced by turns"
+    );
+    assert!(
+        TurnRepository::get(&store, &TurnId::new("turn-legacy"))
+            .await
+            .unwrap()
+            .is_some(),
+        "repair_integrity must not cascade-delete turns for legacy agent_sessions"
+    );
+}

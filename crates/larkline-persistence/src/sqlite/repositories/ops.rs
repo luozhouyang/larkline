@@ -27,8 +27,8 @@ impl SqliteStore {
         &self,
         dry_run: bool,
     ) -> Result<super::super::maintenance::RepairReport, RepositoryError> {
-        let conn = self.lock_conn();
-        super::super::maintenance::repair_integrity(&conn, dry_run)
+        let mut conn = self.lock_conn();
+        super::super::maintenance::repair_integrity(&mut conn, dry_run)
     }
 
     /// Checkpoint the WAL after a repair/cleanup pass. Best-effort.
@@ -142,53 +142,70 @@ impl SqliteStore {
                 "interaction operation requires non-empty operator and reason",
             ));
         }
-        let conn = self.lock_conn();
-        let tx = conn.unchecked_transaction().map_err(repo_err)?;
-        let old_status: Option<String> = tx
-            .query_row(
-                "SELECT status FROM pending_interactions WHERE id = ?1",
-                params![id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(repo_err)?;
-        let changed =
-            resolve_interaction(&tx, id, status, responder_user_id, response, responded_at)?;
-        let mut turn_updated = false;
-        if changed && let Some(transition) = transition {
-            turn_updated = update_turn_status(
+        let id = id.clone();
+        let responder_user_id = responder_user_id.map(str::to_string);
+        let response = response.cloned();
+        let transition = transition.cloned();
+        let action = action.to_string();
+        let operator = operator.trim().to_string();
+        let reason = reason.trim().to_string();
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(repo_err)?;
+            let old_status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM pending_interactions WHERE id = ?1",
+                    params![id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(repo_err)?;
+            let changed = resolve_interaction(
                 &tx,
-                &transition.turn_id,
-                transition.expected,
-                transition.next,
-                transition.error.as_ref(),
+                &id,
+                status,
+                responder_user_id.as_deref(),
+                response.as_ref(),
+                responded_at,
             )?;
-        }
-        if changed {
-            let old_status = old_status.ok_or_else(|| {
-                RepositoryError::new("interaction disappeared during audited resolution")
-            })?;
-            tx.execute(
-                "INSERT INTO interaction_operations \
-                 (interaction_id, action, operator, reason, old_status, new_status, created_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    id.as_str(),
-                    action,
-                    operator.trim(),
-                    reason.trim(),
-                    old_status,
-                    codec::interaction_status_str(status),
-                    codec::fmt_ts(responded_at)
-                ],
-            )
-            .map_err(repo_err)?;
-        }
-        tx.commit().map_err(repo_err)?;
-        Ok(InteractionWriteResult {
-            changed,
-            turn_updated,
+            let mut turn_updated = false;
+            if changed && let Some(transition) = transition.as_ref() {
+                turn_updated = update_turn_status(
+                    &tx,
+                    &transition.turn_id,
+                    transition.expected,
+                    transition.next,
+                    transition.error.as_ref(),
+                )?;
+            }
+            if changed {
+                let old_status = old_status.ok_or_else(|| {
+                    RepositoryError::new("interaction disappeared during audited resolution")
+                })?;
+                tx.execute(
+                    "INSERT INTO interaction_operations \
+                     (interaction_id, action, operator, reason, old_status, new_status, created_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        id.as_str(),
+                        action,
+                        operator,
+                        reason,
+                        old_status,
+                        codec::interaction_status_str(status),
+                        codec::fmt_ts(responded_at)
+                    ],
+                )
+                .map_err(repo_err)?;
+            }
+            tx.commit().map_err(repo_err)?;
+            Ok(InteractionWriteResult {
+                changed,
+                turn_updated,
+            })
         })
+        .await
     }
 
     pub fn interaction_operations(

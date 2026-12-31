@@ -34,11 +34,47 @@ use crate::rest::RestClient;
 use crate::transport::{BridgeStream, BridgeTransport, ReactionTransport};
 
 fn lark_card(card: &RenderedCard) -> Result<Card, PlatformError> {
-    Card::from_value(card.as_value().clone()).map_err(PlatformError::other)
+    Card::from_value(card.as_value().clone()).map_err(map_channel_error)
 }
 
 fn core_mid(id: LarkMessageId) -> MessageId {
     MessageId(id.0)
+}
+
+/// Map `lark_channel::Error` into structured `PlatformError` variants so
+/// outbox and reply fallback logic can accurately distinguish permanent
+/// failures, missing/expired targets, and rate limits from transient errors.
+pub(crate) fn map_channel_error(error: lark_channel::Error) -> PlatformError {
+    match &error {
+        lark_channel::Error::HttpStatus { status } => match *status {
+            404 => PlatformError::NotFound(error.to_string()),
+            401 | 403 => PlatformError::PermissionDenied(error.to_string()),
+            429 => PlatformError::RateLimited(error.to_string()),
+            400 | 422 => PlatformError::BadRequest(error.to_string()),
+            _ => PlatformError::Other(error.to_string()),
+        },
+        lark_channel::Error::Api { code, .. } => match *code {
+            // Feishu missing/withdrawn/deleted message or card entity codes
+            230002 | 230011 | 230072 | 231003 | 200300 => {
+                PlatformError::NotFound(error.to_string())
+            }
+            // Feishu permission / bot-not-in-chat / auth denied codes
+            230027 | 230013 | 99991663 | 99991668 | 99991672 => {
+                PlatformError::PermissionDenied(error.to_string())
+            }
+            // Feishu rate limit / QPS exceeded codes
+            99991400 | 11232 => PlatformError::RateLimited(error.to_string()),
+            // Feishu invalid parameter / oversized content / schema errors
+            230001 | 230025 | 200621 | 200622 => PlatformError::BadRequest(error.to_string()),
+            _ => PlatformError::Other(error.to_string()),
+        },
+        lark_channel::Error::Validation(_)
+        | lark_channel::Error::Config(_)
+        | lark_channel::Error::Url(_) => PlatformError::BadRequest(error.to_string()),
+        lark_channel::Error::Transport(_) | lark_channel::Error::Serde(_) => {
+            PlatformError::Other(error.to_string())
+        }
+    }
 }
 
 fn card_reply_keyed<'a, T: OpenApiTransport>(
@@ -66,25 +102,22 @@ impl PlatformStream for LarkStream {
     }
 
     async fn set_content(&mut self, content: &str) -> Result<bool, PlatformError> {
-        self.0
-            .set_content(content)
-            .await
-            .map_err(PlatformError::other)
+        self.0.set_content(content).await.map_err(map_channel_error)
     }
 
     async fn set_card(&mut self, card: &RenderedCard) -> Result<bool, PlatformError> {
         let card = lark_card(card)?;
-        self.0.set_card(&card).await.map_err(PlatformError::other)
+        self.0.set_card(&card).await.map_err(map_channel_error)
     }
 
     async fn set_live_card(&mut self, card: &RenderedCard) -> Result<bool, PlatformError> {
         let card = lark_card(card)?;
-        let card = crate::enable_streaming(card).map_err(PlatformError::other)?;
-        self.0.set_card(&card).await.map_err(PlatformError::other)
+        let card = crate::enable_streaming(card).map_err(map_channel_error)?;
+        self.0.set_card(&card).await.map_err(map_channel_error)
     }
 
     async fn finish(&mut self, content: &str) -> Result<bool, PlatformError> {
-        self.0.finish(content).await.map_err(PlatformError::other)
+        self.0.finish(content).await.map_err(map_channel_error)
     }
 }
 
@@ -94,14 +127,29 @@ impl PlatformPort for crate::Channel {
         <Self as BridgeTransport>::send_text(self, chat_id, text)
             .await
             .map(core_mid)
-            .map_err(PlatformError::other)
+            .map_err(map_channel_error)
+    }
+
+    async fn send_text_keyed(
+        &self,
+        chat_id: &str,
+        text: String,
+        idempotency_key: &str,
+    ) -> Result<MessageId, PlatformError> {
+        self.sender()
+            .text_message(Recipient::Chat(chat_id.to_owned()), text)
+            .uuid(idempotency_key)
+            .send()
+            .await
+            .map(core_mid)
+            .map_err(map_channel_error)
     }
 
     async fn send_dm_text(&self, open_id: &str, text: String) -> Result<MessageId, PlatformError> {
         <Self as BridgeTransport>::send_dm_text(self, open_id, text)
             .await
             .map(core_mid)
-            .map_err(PlatformError::other)
+            .map_err(map_channel_error)
     }
 
     async fn send_markdown(
@@ -112,7 +160,25 @@ impl PlatformPort for crate::Channel {
         <Self as BridgeTransport>::send_markdown(self, chat_id, markdown)
             .await
             .map(core_mid)
-            .map_err(PlatformError::other)
+            .map_err(map_channel_error)
+    }
+
+    async fn send_markdown_keyed(
+        &self,
+        chat_id: &str,
+        markdown: String,
+        idempotency_key: &str,
+    ) -> Result<MessageId, PlatformError> {
+        self.sender()
+            .post_message(
+                Recipient::Chat(chat_id.to_owned()),
+                lark_channel::message::PostContent::markdown(markdown),
+            )
+            .uuid(idempotency_key)
+            .send()
+            .await
+            .map(core_mid)
+            .map_err(map_channel_error)
     }
 
     async fn send_card(
@@ -124,7 +190,7 @@ impl PlatformPort for crate::Channel {
         <Self as BridgeTransport>::send_card(self, chat_id, &card)
             .await
             .map(core_mid)
-            .map_err(PlatformError::other)
+            .map_err(map_channel_error)
     }
 
     async fn send_card_keyed(
@@ -140,7 +206,7 @@ impl PlatformPort for crate::Channel {
             .send()
             .await
             .map(core_mid)
-            .map_err(PlatformError::other)
+            .map_err(map_channel_error)
     }
 
     async fn reply_text(
@@ -152,7 +218,24 @@ impl PlatformPort for crate::Channel {
         <Self as BridgeTransport>::reply_text(self, &parent, text)
             .await
             .map(core_mid)
-            .map_err(PlatformError::other)
+            .map_err(map_channel_error)
+    }
+
+    async fn reply_text_keyed(
+        &self,
+        parent: &MessageId,
+        text: String,
+        idempotency_key: &str,
+    ) -> Result<MessageId, PlatformError> {
+        let parent = LarkMessageId(parent.0.clone());
+        self.sender()
+            .text_reply(parent, text)
+            .reply_in_thread(true)
+            .uuid(idempotency_key)
+            .send()
+            .await
+            .map(core_mid)
+            .map_err(map_channel_error)
     }
 
     async fn reply_markdown(
@@ -164,7 +247,27 @@ impl PlatformPort for crate::Channel {
         <Self as BridgeTransport>::reply_markdown(self, &parent, markdown)
             .await
             .map(core_mid)
-            .map_err(PlatformError::other)
+            .map_err(map_channel_error)
+    }
+
+    async fn reply_markdown_keyed(
+        &self,
+        parent: &MessageId,
+        markdown: String,
+        idempotency_key: &str,
+    ) -> Result<MessageId, PlatformError> {
+        let parent = LarkMessageId(parent.0.clone());
+        self.sender()
+            .post_reply(
+                parent,
+                lark_channel::message::PostContent::markdown(markdown),
+            )
+            .reply_in_thread(true)
+            .uuid(idempotency_key)
+            .send()
+            .await
+            .map(core_mid)
+            .map_err(map_channel_error)
     }
 
     async fn reply_card(
@@ -177,7 +280,7 @@ impl PlatformPort for crate::Channel {
         <Self as BridgeTransport>::reply_card(self, &parent, &card)
             .await
             .map(core_mid)
-            .map_err(PlatformError::other)
+            .map_err(map_channel_error)
     }
 
     async fn reply_card_keyed(
@@ -192,7 +295,7 @@ impl PlatformPort for crate::Channel {
             .send()
             .await
             .map(core_mid)
-            .map_err(PlatformError::other)
+            .map_err(map_channel_error)
     }
 
     async fn send_card_reference(
@@ -204,7 +307,7 @@ impl PlatformPort for crate::Channel {
         <Self as BridgeTransport>::send_card_reference(self, chat_id, &card_id)
             .await
             .map(core_mid)
-            .map_err(PlatformError::other)
+            .map_err(map_channel_error)
     }
 
     async fn reply_card_reference(
@@ -217,7 +320,7 @@ impl PlatformPort for crate::Channel {
         <Self as BridgeTransport>::reply_card_reference(self, &parent, &card_id)
             .await
             .map(core_mid)
-            .map_err(PlatformError::other)
+            .map_err(map_channel_error)
     }
 
     async fn update_card_message(
@@ -228,7 +331,7 @@ impl PlatformPort for crate::Channel {
         let card = lark_card(card)?;
         <Self as BridgeTransport>::update_card_message(self, message_id, &card)
             .await
-            .map_err(PlatformError::other)
+            .map_err(map_channel_error)
     }
 
     async fn create_card_entity(&self, card: &RenderedCard) -> Result<String, PlatformError> {
@@ -236,7 +339,7 @@ impl PlatformPort for crate::Channel {
         <Self as BridgeTransport>::create_card_entity(self, &card)
             .await
             .map(|id| id.0)
-            .map_err(PlatformError::other)
+            .map_err(map_channel_error)
     }
 
     async fn send_file(
@@ -249,14 +352,14 @@ impl PlatformPort for crate::Channel {
         let uploaded = uploader
             .upload(MediaUpload::file(file_name, bytes))
             .await
-            .map_err(PlatformError::other)?;
-        let content = MessageContent::try_from(uploaded).map_err(PlatformError::other)?;
+            .map_err(map_channel_error)?;
+        let content = MessageContent::try_from(uploaded).map_err(map_channel_error)?;
         self.sender()
             .message(Recipient::Chat(chat_id.to_owned()), content)
             .send()
             .await
             .map(core_mid)
-            .map_err(PlatformError::other)
+            .map_err(map_channel_error)
     }
 
     async fn start_stream(
@@ -274,7 +377,7 @@ impl PlatformPort for crate::Channel {
         };
         let stream = <Self as BridgeTransport>::start_stream(self, target, card, element_id)
             .await
-            .map_err(PlatformError::other)?;
+            .map_err(map_channel_error)?;
         Ok(Box::new(LarkStream(stream)))
     }
 }

@@ -203,37 +203,47 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "state".to_string());
-    let tmp = parent.join(format!(".{file_name}.tmp-{}", std::process::id()));
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.tmp-{}-{seq}", std::process::id()));
 
-    {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+    let write_result = (|| -> std::io::Result<()> {
+        {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(mode);
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+
+            let mut file = options.open(&tmp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
+
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(mode);
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
         }
-        #[cfg(not(unix))]
-        let _ = mode;
 
-        let mut file = options.open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
-    }
-
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => {}
-        Err(_) if cfg!(windows) && path.exists() => {
-            std::fs::remove_file(path)?;
-            std::fs::rename(&tmp, path)?;
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => {}
+            Err(_) if cfg!(windows) && path.exists() => {
+                std::fs::remove_file(path)?;
+                std::fs::rename(&tmp, path)?;
+            }
+            Err(err) => return Err(err),
         }
-        Err(err) => return Err(err),
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
     }
 
     #[cfg(unix)]
@@ -395,5 +405,40 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn concurrent_persist_across_threads_never_collides_or_leaves_temp_files() {
+        let (dir, store) = temp_store();
+        let store = std::sync::Arc::new(store);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut threads = Vec::new();
+        for worker in 0..8usize {
+            let store = std::sync::Arc::clone(&store);
+            let barrier = std::sync::Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                for iter in 0..15usize {
+                    let map = HashMap::from([(
+                        format!("n_{worker}_{iter}"),
+                        entry(NonceState::Used, 99_999),
+                    )]);
+                    store
+                        .persist(&map)
+                        .expect("concurrent callback store persist must not collide");
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let loaded = store.load(1_000);
+        assert_eq!(loaded.len(), 1);
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
     }
 }

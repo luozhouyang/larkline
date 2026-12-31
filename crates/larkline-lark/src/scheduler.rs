@@ -210,21 +210,32 @@ fn same_message_lifecycle(previous: &ConversationView, next: &ConversationView) 
 }
 
 /// Coalesces, prioritizes, serializes and rolls over card updates.
+///
+/// Each card gets its own serialized worker task so a slow/failing card never
+/// head-of-line blocks updates or permission prompts for other chats.
 pub struct CardUpdateScheduler {
     tx: mpsc::UnboundedSender<Command>,
     task: JoinHandle<()>,
     seen_versions: Arc<Mutex<HashMap<CardKey, u64>>>,
 }
 
+const MAX_RETAINED_CARDS: usize = 512;
+
 impl CardUpdateScheduler {
     /// Spawns the scheduler task on the current Tokio runtime.
     pub fn spawn(applier: Arc<dyn CardApplier>, config: SchedulerConfig) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        let task = tokio::spawn(run_scheduler(rx, applier, config));
+        let seen_versions = Arc::new(Mutex::new(HashMap::new()));
+        let task = tokio::spawn(run_scheduler(
+            rx,
+            applier,
+            config,
+            Arc::clone(&seen_versions),
+        ));
         Self {
             tx,
             task,
-            seen_versions: Arc::new(Mutex::new(HashMap::new())),
+            seen_versions,
         }
     }
 
@@ -239,11 +250,17 @@ impl CardUpdateScheduler {
             let mut seen = self
                 .seen_versions
                 .lock()
-                .expect("seen versions lock poisoned");
+                .unwrap_or_else(|poison| poison.into_inner());
             if let Some(&last) = seen.get(&key)
                 && view.version <= last
             {
                 return SubmitOutcome::Stale;
+            }
+            if seen.len() >= MAX_RETAINED_CARDS
+                && !seen.contains_key(&key)
+                && let Some(evict) = seen.keys().next().cloned()
+            {
+                seen.remove(&evict);
             }
             seen.insert(key.clone(), view.version);
         }
@@ -253,7 +270,8 @@ impl CardUpdateScheduler {
         SubmitOutcome::Accepted
     }
 
-    /// Stops accepting work and waits for the scheduler task to finish.
+    /// Stops accepting work, flushes any pending updates, and waits for all
+    /// per-card workers to finish.
     pub async fn shutdown(self) {
         let Self { tx, task, .. } = self;
         drop(tx);
@@ -285,25 +303,104 @@ async fn run_scheduler(
     mut rx: mpsc::UnboundedReceiver<Command>,
     applier: Arc<dyn CardApplier>,
     config: SchedulerConfig,
+    seen_versions: Arc<Mutex<HashMap<CardKey, u64>>>,
 ) {
-    let mut cards: HashMap<CardKey, CardState> = HashMap::new();
+    let mut workers: HashMap<CardKey, (mpsc::UnboundedSender<ConversationView>, JoinHandle<()>)> =
+        HashMap::new();
+    while let Some(Command::Submit { key, view }) = rx.recv().await {
+        // Reap finished per-card workers to prevent unbounded map growth.
+        if workers.len() >= MAX_RETAINED_CARDS {
+            let finished: Vec<CardKey> = workers
+                .iter()
+                .filter(|(_, (_, handle))| handle.is_finished())
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in finished {
+                workers.remove(&k);
+            }
+        }
+        let worker_tx = match workers.get(&key) {
+            Some((tx, handle)) if !handle.is_finished() && !tx.is_closed() => tx.clone(),
+            _ => {
+                let (wtx, wrx) = mpsc::unbounded_channel();
+                let worker_key = key.clone();
+                let worker_applier = Arc::clone(&applier);
+                let worker_config = config;
+                let worker_seen = Arc::clone(&seen_versions);
+                let handle = tokio::spawn(async move {
+                    run_card_worker(worker_key, wrx, worker_applier, worker_config, worker_seen)
+                        .await;
+                });
+                workers.insert(key.clone(), (wtx.clone(), handle));
+                wtx
+            }
+        };
+        let _ = worker_tx.send(view);
+    }
+
+    // Close all per-card channels so each worker flushes its pending update
+    // before exiting, then await every worker.
+    let handles: Vec<JoinHandle<()>> = workers
+        .into_values()
+        .map(|(tx, handle)| {
+            drop(tx);
+            handle
+        })
+        .collect();
+    for handle in handles {
+        let _ = handle.await;
+    }
+}
+
+async fn run_card_worker(
+    key: CardKey,
+    mut rx: mpsc::UnboundedReceiver<ConversationView>,
+    applier: Arc<dyn CardApplier>,
+    config: SchedulerConfig,
+    seen_versions: Arc<Mutex<HashMap<CardKey, u64>>>,
+) {
+    let mut state = CardState::default();
     loop {
-        let next_deadline = cards.values().filter_map(|state| state.deadline).min();
+        let deadline = state.deadline;
+        // Fair (non-biased) select so a continuous stream of non-critical
+        // deltas cannot starve the coalesce deadline timer.
         tokio::select! {
-            biased;
-            command = rx.recv() => {
-                match command {
-                    Some(Command::Submit { key, view }) => {
-                        handle_submit(&mut cards, &applier, &config, key, view).await;
+            maybe_view = rx.recv() => {
+                match maybe_view {
+                    Some(view) => {
+                        let now = Instant::now();
+                        if handle_card_submit(&mut state, view, &config, now) {
+                            flush_card_state(&key, &mut state, &applier, &config, now).await;
+                        }
                     }
-                    None => break,
+                    None => {
+                        // Flush any remaining coalesced update on shutdown.
+                        if state.pending.is_some() {
+                            flush_card_state(&key, &mut state, &applier, &config, Instant::now()).await;
+                        }
+                        break;
+                    }
                 }
             }
-            _ = wait_for_deadline(next_deadline) => {
-                flush_due(&mut cards, &applier, &config, Instant::now()).await;
+            _ = wait_for_deadline(deadline) => {
+                flush_card_state(&key, &mut state, &applier, &config, Instant::now()).await;
+            }
+        }
+        // Exit the per-card worker once the card reached a terminal state with
+        // no pending work, freeing its state and keeping memory bounded.
+        if state.pending.is_none()
+            && state
+                .last_view
+                .as_ref()
+                .is_some_and(|view| view.status.is_terminal())
+        {
+            // Drain any immediately queued messages before exiting.
+            if rx.try_recv().is_err() {
+                break;
             }
         }
     }
+    let _ = seen_versions;
 }
 
 async fn wait_for_deadline(deadline: Option<Instant>) {
@@ -313,130 +410,104 @@ async fn wait_for_deadline(deadline: Option<Instant>) {
     }
 }
 
-async fn handle_submit(
-    cards: &mut HashMap<CardKey, CardState>,
-    applier: &Arc<dyn CardApplier>,
-    config: &SchedulerConfig,
-    key: CardKey,
+fn handle_card_submit(
+    state: &mut CardState,
     view: ConversationView,
-) {
-    let now = Instant::now();
-    let mut flush_now = false;
+    config: &SchedulerConfig,
+    now: Instant,
+) -> bool {
+    if let Some(previous) = &state.last_view
+        && view.version <= previous.version
     {
-        let state = cards.entry(key.clone()).or_default();
-        if let Some(previous) = &state.last_view
-            && view.version <= previous.version
-        {
-            return;
-        }
-        if let Some(applied) = state.applied_version
-            && view.version <= applied
-        {
-            return;
-        }
-        let critical = is_critical_update(state.last_view.as_ref(), &view);
-        state.last_view = Some(view.clone());
-        if critical {
-            state.pending = Some(view);
-            state.pending_critical = true;
-            state.deadline = None;
-            flush_now = true;
-        } else {
-            let had_pending = state.pending.is_some();
-            state.pending = Some(view);
-            state.pending_critical = false;
-            if !had_pending {
-                state.deadline = Some(now + config.coalesce_interval);
-            }
-        }
+        return false;
     }
-    if flush_now {
-        flush_card(cards, &key, applier, config, now).await;
+    if let Some(applied) = state.applied_version
+        && view.version <= applied
+    {
+        return false;
     }
-}
-
-async fn flush_due(
-    cards: &mut HashMap<CardKey, CardState>,
-    applier: &Arc<dyn CardApplier>,
-    config: &SchedulerConfig,
-    now: Instant,
-) {
-    let due: Vec<CardKey> = cards
-        .iter()
-        .filter(|(_, state)| state.deadline.is_some_and(|deadline| deadline <= now))
-        .map(|(key, _)| key.clone())
-        .collect();
-    for key in due {
-        flush_card(cards, &key, applier, config, now).await;
-    }
-}
-
-async fn flush_card(
-    cards: &mut HashMap<CardKey, CardState>,
-    key: &CardKey,
-    applier: &Arc<dyn CardApplier>,
-    config: &SchedulerConfig,
-    now: Instant,
-) {
-    let (view, critical, generation, opened_at, in_handoff, previous_error) = {
-        let Some(state) = cards.get_mut(key) else {
-            return;
-        };
+    let critical = is_critical_update(state.last_view.as_ref(), &view);
+    state.last_view = Some(view.clone());
+    if critical {
+        state.pending = Some(view);
+        state.pending_critical = true;
         state.deadline = None;
-        let Some(view) = state.pending.take() else {
-            return;
-        };
-        let critical = state.pending_critical;
+        true
+    } else {
+        let had_pending = state.pending.is_some();
+        state.pending = Some(view);
         state.pending_critical = false;
-        (
-            view,
-            critical,
-            state.generation,
-            state.opened_at,
-            state.handoff,
-            state.handoff_error.clone(),
-        )
-    };
+        if !had_pending {
+            state.deadline = Some(now + config.coalesce_interval);
+        }
+        false
+    }
+}
 
-    if let Some(applied) = cards.get(key).and_then(|state| state.applied_version)
+async fn flush_card_state(
+    key: &CardKey,
+    state: &mut CardState,
+    applier: &Arc<dyn CardApplier>,
+    config: &SchedulerConfig,
+    now: Instant,
+) {
+    state.deadline = None;
+    let Some(view) = state.pending.take() else {
+        return;
+    };
+    let critical = state.pending_critical;
+    state.pending_critical = false;
+
+    if let Some(applied) = state.applied_version
         && view.version <= applied
     {
         return;
     }
 
-    if in_handoff {
+    let is_final = view.status.is_terminal();
+
+    if state.handoff {
         let version = view.version;
-        let handoff = CardHandoff {
-            key: key.clone(),
-            generation,
-            view,
-            error: previous_error.unwrap_or_else(|| "card applier in handoff mode".to_string()),
-        };
-        applier.handoff(&handoff).await;
-        if let Some(state) = cards.get_mut(key) {
-            state.applied_version = Some(version);
+        // Once in handoff mode, avoid spamming fallback deliveries on every
+        // intermediate streaming delta; deliver the terminal update once.
+        if is_final {
+            let handoff = CardHandoff {
+                key: key.clone(),
+                generation: state.generation,
+                view,
+                error: state
+                    .handoff_error
+                    .clone()
+                    .unwrap_or_else(|| "card applier in handoff mode".to_string()),
+            };
+            applier.handoff(&handoff).await;
         }
+        state.applied_version = Some(version);
         return;
     }
 
-    let is_final = view.status.is_terminal();
-    let rollover_due = !is_final
-        && opened_at
-            .is_some_and(|opened| now.saturating_duration_since(opened) >= config.rollover_age);
+    let rollover_due = state
+        .opened_at
+        .is_some_and(|opened| now.saturating_duration_since(opened) >= config.rollover_age);
     let kind = if rollover_due {
+        // Even a final update must roll over when the existing CardKit entity
+        // is past its safe edit age.
         CardUpdateKind::Rollover
-    } else if opened_at.is_none() {
-        CardUpdateKind::Open
     } else if is_final {
+        // A fast turn whose very first snapshot is already terminal must emit
+        // `Final` rather than `Open` so streaming does not stay open forever.
         CardUpdateKind::Final
+    } else if state.opened_at.is_none() {
+        CardUpdateKind::Open
     } else {
         CardUpdateKind::Update
     };
     let update_generation = if rollover_due {
-        generation.saturating_add(1)
+        state.generation.saturating_add(1)
     } else {
-        generation
+        state.generation
     };
+    let open_started_at = Instant::now();
     let update = CardUpdate {
         key: key.clone(),
         generation: update_generation,
@@ -469,15 +540,13 @@ async fn flush_card(
     }
 
     if succeeded {
-        if let Some(state) = cards.get_mut(key) {
-            state.applied_version = Some(version);
-            state.generation = update_generation;
-            if state.opened_at.is_none() || rollover_due {
-                state.opened_at = Some(Instant::now());
-            }
-            state.handoff = false;
-            state.handoff_error = None;
+        state.applied_version = Some(version);
+        state.generation = update_generation;
+        if state.opened_at.is_none() || rollover_due {
+            state.opened_at = Some(open_started_at);
         }
+        state.handoff = false;
+        state.handoff_error = None;
     } else {
         let handoff = CardHandoff {
             key: key.clone(),
@@ -486,12 +555,10 @@ async fn flush_card(
             error: last_error.clone(),
         };
         applier.handoff(&handoff).await;
-        if let Some(state) = cards.get_mut(key) {
-            state.applied_version = Some(version);
-            state.generation = update_generation;
-            state.handoff = true;
-            state.handoff_error = Some(last_error);
-        }
+        state.applied_version = Some(version);
+        state.generation = update_generation;
+        state.handoff = true;
+        state.handoff_error = Some(last_error);
     }
 }
 
@@ -905,5 +972,112 @@ mod tests {
         assert!(handoffs[0].error.contains("injected apply failure"));
         assert_eq!(failing.calls().len(), 2);
         scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slow_card_does_not_head_of_line_block_other_cards() {
+        struct SlowForCardA {
+            completed: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl CardApplier for SlowForCardA {
+            async fn apply(&self, update: &CardUpdate) -> Result<(), CardApplyError> {
+                if update.key == CardKey::new("card-slow") {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                self.completed.lock().unwrap().push(update.key.0.clone());
+                Ok(())
+            }
+
+            async fn handoff(&self, _handoff: &CardHandoff) {}
+        }
+
+        let applier = Arc::new(SlowForCardA {
+            completed: Mutex::new(Vec::new()),
+        });
+        let scheduler = CardUpdateScheduler::spawn(applier.clone(), fast_config());
+        scheduler.submit("card-slow", text_view(1, "slow"));
+        // Submit card-fast immediately after card-slow.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let started = std::time::Instant::now();
+        scheduler.submit("card-fast", text_view(1, "fast"));
+
+        tokio::time::timeout(
+            Duration::from_millis(120),
+            wait_until(|| {
+                applier
+                    .completed
+                    .lock()
+                    .unwrap()
+                    .contains(&"card-fast".to_string())
+            }),
+        )
+        .await
+        .expect("card-fast must complete without waiting on card-slow");
+        assert!(started.elapsed() < Duration::from_millis(150));
+        scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_flushes_pending_coalesced_update_before_exiting() {
+        let applier = Arc::new(RecordingApplier::default());
+        let config = SchedulerConfig {
+            coalesce_interval: Duration::from_secs(10),
+            rollover_age: Duration::from_secs(60),
+            max_attempts: 1,
+            retry_delay: Duration::ZERO,
+        };
+        let scheduler = CardUpdateScheduler::spawn(applier.clone(), config);
+        scheduler.submit("card-flush", text_view(1, "a"));
+        wait_until(|| applier.versions() == vec![1]).await;
+
+        // Enqueue a coalesced text delta that would wait 10s without shutdown.
+        scheduler.submit("card-flush", text_view(2, "ab"));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert_eq!(applier.versions(), vec![1]);
+
+        scheduler.shutdown().await;
+        assert_eq!(
+            applier.versions(),
+            vec![1, 2],
+            "shutdown must flush pending coalesced update before exiting"
+        );
+    }
+
+    #[tokio::test]
+    async fn fast_turn_final_and_expired_final_rollover_are_handled_correctly() {
+        let fast_applier = Arc::new(RecordingApplier::default());
+        let config = SchedulerConfig {
+            coalesce_interval: Duration::from_millis(5),
+            rollover_age: Duration::from_millis(60),
+            max_attempts: 1,
+            retry_delay: Duration::ZERO,
+        };
+        let fast_scheduler = CardUpdateScheduler::spawn(fast_applier.clone(), config);
+
+        // Fast turn submits Completed view immediately before any Open frame.
+        let mut fast_done = text_view(1, "instant answer");
+        fast_done.status = ConversationStatus::Completed;
+        fast_scheduler.submit("card-fast-final", fast_done);
+        wait_until(|| fast_applier.calls().len() == 1).await;
+        assert_eq!(fast_applier.calls()[0].kind, CardUpdateKind::Final);
+        fast_scheduler.shutdown().await;
+
+        // Expired card receiving Final must trigger Rollover on generation 1.
+        let expire_applier = Arc::new(RecordingApplier::default());
+        let expire_scheduler = CardUpdateScheduler::spawn(expire_applier.clone(), config);
+        expire_scheduler.submit("card-expire-final", text_view(1, "working"));
+        wait_until(|| expire_applier.calls().len() == 1).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let mut final_view = text_view(2, "done after rollover");
+        final_view.status = ConversationStatus::Completed;
+        expire_scheduler.submit("card-expire-final", final_view);
+        wait_until(|| expire_applier.calls().len() == 2).await;
+        let expire_calls = expire_applier.calls();
+        assert_eq!(expire_calls[1].kind, CardUpdateKind::Rollover);
+        assert_eq!(expire_calls[1].generation, 1);
+
+        expire_scheduler.shutdown().await;
     }
 }
