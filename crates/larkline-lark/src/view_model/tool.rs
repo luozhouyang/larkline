@@ -5,11 +5,18 @@ use larkline_i18n::Localizer;
 use larkline_kernel::domain::ContentBlock;
 use serde_json::Value;
 
-use super::elements::{markdown, single_line, truncate_chars};
+use super::elements::{collapsible_panel, markdown, single_line, truncate_chars};
 use super::sections::content_block_text;
 use super::{COMPACT_INPUT_CHARS, COMPACT_OUTPUT_CHARS, MAX_INPUT_CHARS, MAX_OUTPUT_CHARS};
 
-pub(super) fn render_tool(tool: &ToolView, compact: bool, locale: Localizer) -> Value {
+/// One tool call as a nested collapsible panel: the header carries the
+/// tool/status summary and the body holds the input/output preview.
+pub(super) fn render_tool_panel(
+    tool: &ToolView,
+    compact: bool,
+    expanded: bool,
+    locale: Localizer,
+) -> Value {
     let (status_key, icon_token, color) = match tool.status {
         ToolViewStatus::Running => ("card.tool.running", "loading_outlined", "blue"),
         ToolViewStatus::Completed => ("card.tool.completed", "check_outlined", "green"),
@@ -17,16 +24,17 @@ pub(super) fn render_tool(tool: &ToolView, compact: bool, locale: Localizer) -> 
     };
     let status = locale.t(status_key, &[]);
     let name = single_line(&tool.name, 80);
-    let mut out = format!("**{name}**");
-    if let Some(title) = tool
+    let mut title = name;
+    if let Some(title_text) = tool
         .title
         .as_deref()
         .map(str::trim)
         .filter(|title| !title.is_empty() && *title != tool.name)
     {
-        out.push_str(&format!(" · {}", single_line(title, 120)));
+        title.push_str(&format!(" · {}", single_line(title_text, 120)));
     }
-    out.push_str(&format!(" · <font color='{color}'>{status}</font>"));
+    title.push_str(&format!(" · {status}"));
+    let mut out = String::new();
     let input_limit = if compact {
         COMPACT_INPUT_CHARS
     } else {
@@ -34,7 +42,7 @@ pub(super) fn render_tool(tool: &ToolView, compact: bool, locale: Localizer) -> 
     };
     if let Some((input, lang)) = tool_input_code(tool, input_limit, compact) {
         let heading = format!("**{}**", locale.t("card.input", &[]));
-        out.push_str(&format!("\n{heading}\n{}", fenced_code(&input, lang)));
+        out.push_str(&format!("{heading}\n{}\n", fenced_code(&input, lang)));
     }
     let output_limit = if compact {
         COMPACT_OUTPUT_CHARS
@@ -43,17 +51,20 @@ pub(super) fn render_tool(tool: &ToolView, compact: bool, locale: Localizer) -> 
     };
     if let Some((output, lang)) = tool_output_code(tool, output_limit, compact, locale) {
         let heading = format!("**{}**", locale.t("card.output", &[]));
-        out.push_str(&format!("\n{heading}\n{}", fenced_code(&output, lang)));
+        out.push_str(&format!("{heading}\n{}\n", fenced_code(&output, lang)));
     } else if tool.is_error {
         let heading = format!("**{}**", locale.t("card.output", &[]));
         out.push_str(&format!(
-            "\n{heading}\n```plain_text\n{}\n```",
+            "{heading}\n```plain_text\n{}\n```\n",
             locale.t("lark.tool.execution_failed", &[])
         ));
     }
-    let mut element = markdown(out);
-    element["icon"] = crate::icons::standard_icon(icon_token, color);
-    element
+    let body = if out.trim().is_empty() {
+        "—".to_string()
+    } else {
+        out.trim().to_string()
+    };
+    collapsible_panel(title, icon_token, color, expanded, vec![markdown(body)])
 }
 
 fn tool_input_code(

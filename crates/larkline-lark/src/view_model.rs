@@ -133,13 +133,10 @@ fn render_adaptive_card(
 ///
 /// It keeps the same collapsible thinking/tool panels as the rich card so long
 /// tool traces never bury or flood the answer. Live frames still support the
-/// signed stop button; metadata notes and trailing notes stay omitted.
+/// signed stop button; a trailing note is only rendered when a caller supplies
+/// one (for example the paused-progress snapshot).
 pub fn render_markdown_card(view: &ConversationView, options: &CardRenderOptions) -> RenderedCard {
-    let options = CardRenderOptions {
-        trailing_note: None,
-        ..options.clone()
-    };
-    render_adaptive_card(view, &options, true)
+    render_adaptive_card(view, options, true)
 }
 
 /// Render a markdown-style conversation reply as one or more cards.
@@ -147,11 +144,7 @@ pub fn render_markdown_cards(
     view: &ConversationView,
     options: &CardRenderOptions,
 ) -> Vec<RenderedCard> {
-    let options = CardRenderOptions {
-        trailing_note: None,
-        ..options.clone()
-    };
-    render_adaptive_cards(view, &options, true)
+    render_adaptive_cards(view, options, true)
 }
 
 fn render_adaptive_cards(
@@ -292,7 +285,6 @@ fn build_elements(
 ) -> Vec<Value> {
     let mut elements = Vec::new();
     let locale = options.locale;
-    let expanded = view.status.is_active();
 
     let mut last_answer_index = None;
     push_timeline_elements(
@@ -300,7 +292,6 @@ fn build_elements(
         options,
         policy,
         markdown_mode,
-        expanded,
         &mut elements,
         &mut last_answer_index,
     );

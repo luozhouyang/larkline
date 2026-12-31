@@ -200,7 +200,10 @@ fn process_panels_are_collapsible_and_collapse_when_terminal() {
         .find(|element| element["header"]["title"]["content"] == "思考过程")
         .expect("thinking panel");
     assert_eq!(thinking["tag"], "collapsible_panel");
-    assert_eq!(thinking["expanded"], true);
+    assert_eq!(
+        thinking["expanded"], false,
+        "earlier sections stay folded while the answer streams"
+    );
     let tools = running_elements
         .iter()
         .find(|element| {
@@ -210,7 +213,7 @@ fn process_panels_are_collapsible_and_collapse_when_terminal() {
         })
         .expect("tools panel");
     assert_eq!(tools["tag"], "collapsible_panel");
-    assert_eq!(tools["expanded"], true);
+    assert_eq!(tools["expanded"], false);
 
     view.status = ConversationStatus::Completed;
     let finished = render_conversation_card(&view, &CardRenderOptions::default());
@@ -229,6 +232,130 @@ fn process_panels_are_collapsible_and_collapse_when_terminal() {
         })
         .expect("tools panel");
     assert_eq!(tools["expanded"], false);
+}
+
+#[test]
+fn streaming_expands_only_the_current_section() {
+    use larkline_kernel::domain::agent_event::AgentEvent;
+
+    let view = folded_view(vec![
+        AgentEvent::TurnStarted,
+        AgentEvent::MessageStarted {
+            message_id: Some("m1".into()),
+            role: MessageRole::Assistant,
+        },
+        AgentEvent::ThinkingDelta {
+            message_id: Some("m1".into()),
+            text: "first thought".into(),
+        },
+        started_tool("tool-a", "bash", "ToolA"),
+        completed_tool("tool-a"),
+        AgentEvent::ThinkingDelta {
+            message_id: Some("m1".into()),
+            text: "second thought".into(),
+        },
+    ]);
+    let card = render_markdown_card(&view, &CardRenderOptions::default());
+    let elements = card.as_value()["body"]["elements"].as_array().unwrap();
+    let thinking_panels: Vec<&serde_json::Value> = elements
+        .iter()
+        .filter(|element| element["header"]["title"]["content"] == "思考过程")
+        .collect();
+    assert_eq!(
+        thinking_panels.len(),
+        2,
+        "each thinking block is its own section"
+    );
+    assert_eq!(
+        thinking_panels[0]["expanded"], false,
+        "the older thinking section stays collapsed"
+    );
+    assert_eq!(
+        thinking_panels[1]["expanded"], true,
+        "only the current thinking section expands"
+    );
+    let tools = elements
+        .iter()
+        .find(|element| {
+            element["header"]["title"]["content"]
+                .as_str()
+                .is_some_and(|title| title.starts_with("工具调用"))
+        })
+        .expect("tools panel");
+    assert_eq!(
+        tools["expanded"], false,
+        "a tool section with no running tool stays collapsed"
+    );
+}
+
+#[test]
+fn running_tool_streams_open_then_folds_into_the_same_section() {
+    use larkline_kernel::domain::agent_event::AgentEvent;
+
+    let events = || {
+        vec![
+            AgentEvent::TurnStarted,
+            AgentEvent::MessageStarted {
+                message_id: Some("m1".into()),
+                role: MessageRole::Assistant,
+            },
+            AgentEvent::ThinkingDelta {
+                message_id: Some("m1".into()),
+                text: "plan".into(),
+            },
+            started_tool("tool-a", "bash", "ToolA"),
+            completed_tool("tool-a"),
+            started_tool("tool-b", "read", "ToolB"),
+        ]
+    };
+    let find_tools = |view: &ConversationView| {
+        let card = render_markdown_card(view, &CardRenderOptions::default());
+        let elements = card.as_value()["body"]["elements"]
+            .as_array()
+            .unwrap()
+            .clone();
+        elements
+            .into_iter()
+            .find(|element| {
+                element["header"]["title"]["content"]
+                    .as_str()
+                    .is_some_and(|title| title.starts_with("工具调用"))
+            })
+            .expect("tools panel")
+    };
+
+    let running_view = folded_view(events());
+    let running = find_tools(&running_view);
+    assert_eq!(running["expanded"], true, "running tool opens the section");
+    let tools = running["elements"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    assert_eq!(
+        tools[0]["header"]["title"]["content"],
+        "bash · ToolA · 完成"
+    );
+    assert_eq!(tools[0]["expanded"], false, "previous tool stays folded");
+    assert_eq!(
+        tools[1]["header"]["title"]["content"],
+        "read · ToolB · 运行中"
+    );
+    assert_eq!(tools[1]["expanded"], true, "current tool streams open");
+
+    let mut done_events = events();
+    done_events.push(completed_tool("tool-b"));
+    let done_view = folded_view(done_events);
+    let done = find_tools(&done_view);
+    assert_eq!(
+        done["expanded"], false,
+        "tool section folds once no tool is running"
+    );
+    let tools = done["elements"].as_array().unwrap();
+    assert_eq!(tools.len(), 2, "finished tool folds into the same section");
+    assert_eq!(tools[0]["expanded"], false);
+    assert_eq!(
+        tools[1]["header"]["title"]["content"],
+        "read · ToolB · 完成"
+    );
+    assert_eq!(tools[1]["expanded"], false);
 }
 
 #[test]
@@ -318,7 +445,13 @@ fn very_long_answers_split_into_five_or_more_ordered_cards() {
     );
     assert!(combined.contains(&answer), "split lost answer content");
     let mut cursor = 0usize;
-    for marker in ["line-0000", "line-1000", "line-2000", "line-3000", "line-3999"] {
+    for marker in [
+        "line-0000",
+        "line-1000",
+        "line-2000",
+        "line-3000",
+        "line-3999",
+    ] {
         let found = combined[cursor..]
             .find(marker)
             .unwrap_or_else(|| panic!("missing or out-of-order marker {marker}"));
@@ -397,7 +530,7 @@ fn markdown_card_folds_process_panels_and_keeps_stop_button() {
         .find(|element| element["header"]["title"]["content"] == "思考过程")
         .expect("thinking panel");
     assert_eq!(thinking["tag"], "collapsible_panel");
-    assert_eq!(thinking["expanded"], true);
+    assert_eq!(thinking["expanded"], false);
     let tools = elements
         .iter()
         .find(|element| {
@@ -407,7 +540,7 @@ fn markdown_card_folds_process_panels_and_keeps_stop_button() {
         })
         .expect("tools panel");
     assert_eq!(tools["tag"], "collapsible_panel");
-    assert_eq!(tools["expanded"], true);
+    assert_eq!(tools["expanded"], false);
     let answer = elements
         .iter()
         .find(|element| element["element_id"] == STREAMING_ELEMENT_ID)
@@ -450,6 +583,7 @@ fn markdown_card_folds_process_panels_and_keeps_stop_button() {
 #[test]
 fn tool_calls_render_fenced_code_blocks() {
     let mut view = base_view();
+    view.status = ConversationStatus::Running;
     view.tools.push(ToolView {
         id: "t-tool".into(),
         name: "bash".into(),
@@ -488,26 +622,28 @@ fn tool_calls_render_fenced_code_blocks() {
         .expect("tools panel");
     let tool_elements = tools["elements"].as_array().unwrap();
     assert_eq!(tool_elements.len(), 2);
-    let body = tool_elements[0]["content"].as_str().unwrap();
-    assert_eq!(tool_elements[0]["icon"]["tag"], "standard_icon");
-    assert_eq!(tool_elements[0]["icon"]["token"], "check_outlined");
-    assert_eq!(tool_elements[0]["icon"]["color"], "green");
-    assert!(
-        body.contains("**bash** · Run tests · <font color='green'>完成</font>"),
-        "{body}"
+    let done = &tool_elements[0];
+    assert_eq!(done["tag"], "collapsible_panel");
+    assert_eq!(done["expanded"], false, "finished tools are folded");
+    assert_eq!(
+        done["header"]["title"]["content"],
+        "bash · Run tests · 完成"
     );
+    assert_eq!(done["header"]["icon"]["token"], "check_outlined");
+    assert_eq!(done["header"]["icon"]["color"], "green");
+    let body = done["elements"][0]["content"].as_str().unwrap();
     assert!(body.contains("```bash\ncargo test\n--all\n```"), "{body}");
     assert!(
         body.contains("```plain_text\nline one\nline two\n```"),
         "{body}"
     );
-    let read = tool_elements[1]["content"].as_str().unwrap();
-    assert_eq!(tool_elements[1]["icon"]["token"], "loading_outlined");
-    assert_eq!(tool_elements[1]["icon"]["color"], "blue");
-    assert!(
-        read.contains("**read** · <font color='blue'>运行中</font>"),
-        "{read}"
-    );
+    let running = &tool_elements[1];
+    assert_eq!(running["tag"], "collapsible_panel");
+    assert_eq!(running["expanded"], true, "the running tool streams open");
+    assert_eq!(running["header"]["title"]["content"], "read · 运行中");
+    assert_eq!(running["header"]["icon"]["token"], "loading_outlined");
+    assert_eq!(running["header"]["icon"]["color"], "blue");
+    let read = running["elements"][0]["content"].as_str().unwrap();
     assert!(
         read.contains("```json\n{\n  \"path\": \"src/lib.rs\",\n  \"offset\": 10\n}\n```"),
         "{read}"
@@ -570,6 +706,28 @@ fn plan_steps_use_feishu_status_icons() {
         assert!(!text.contains(glyph), "{glyph}: {text}");
     }
     assert!(!text.contains("…"), "{text}");
+}
+
+#[test]
+fn markdown_card_renders_paused_note_and_drops_stop_button() {
+    let mut view = rich_view();
+    view.status = ConversationStatus::Running;
+    let card = render_markdown_card(
+        &view,
+        &CardRenderOptions {
+            stop_value: Some(json!({"action": "stop"})),
+            summary_override: Some("已暂停更新".into()),
+            trailing_note: Some(
+                "任务仍在运行，过程消息已停止更新；完成后会单独发送最终答案。".into(),
+            ),
+            ..CardRenderOptions::default()
+        },
+    );
+    let text = serde_json::to_string(card.as_value()).unwrap();
+    assert!(text.contains("已暂停更新"), "{text}");
+    assert!(text.contains("任务仍在运行，过程消息已停止更新"), "{text}");
+    let elements = card.as_value()["body"]["elements"].as_array().unwrap();
+    assert!(elements.iter().all(|element| element["tag"] != "button"));
 }
 
 #[test]
@@ -695,13 +853,17 @@ fn card_preserves_interleaved_thinking_tools_text_and_notices_order() {
                         return Some("thinking");
                     }
                     if title.starts_with("工具调用") {
-                        let body = element["elements"][0]["content"]
-                            .as_str()
-                            .unwrap_or_default();
-                        if body.contains("ToolA") {
+                        let nested: String = element["elements"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|tool| tool["header"]["title"]["content"].as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if nested.contains("ToolA") {
                             return Some("tool-a");
                         }
-                        if body.contains("ToolB") {
+                        if nested.contains("ToolB") {
                             return Some("tool-b");
                         }
                         return Some("tools");

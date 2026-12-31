@@ -1,14 +1,15 @@
 //! Timeline-driven rendering that preserves the agent's emission order.
 
 use larkline_contract::model::view_model::{
-    ConversationView, MessagePart, TimelineEntry, ToolView,
+    ConversationView, MessagePart, TimelineEntry, ToolView, ToolViewStatus,
 };
 use larkline_contract::presentation::CardRenderOptions;
+use larkline_i18n::Localizer;
 use serde_json::Value;
 
 use super::elements::{collapsible_panel, markdown, truncate_section, with_role};
 use super::sections::content_block_text;
-use super::tool::render_tool;
+use super::tool::render_tool_panel;
 use super::{CardPolicy, ToolsMode};
 
 enum TimelineRenderBlock<'a> {
@@ -49,7 +50,15 @@ fn flush_timeline_block(
             let compact = policy.tools_mode == ToolsMode::Compact;
             let mut tool_elements = Vec::with_capacity(tools.len());
             for tool in &tools {
-                tool_elements.push(render_tool(tool, compact, locale));
+                let running = tool.status == ToolViewStatus::Running;
+                // Only the running tool streams open; finished tools stay
+                // folded inside the shared tool-calls section.
+                tool_elements.push(render_tool_panel(
+                    tool,
+                    compact,
+                    expanded && running,
+                    locale,
+                ));
             }
             let count = tools.len().to_string();
             elements.push(collapsible_panel(
@@ -80,21 +89,14 @@ fn flush_timeline_block(
     }
 }
 
-pub(super) fn push_timeline_elements(
-    view: &ConversationView,
-    options: &CardRenderOptions,
-    policy: CardPolicy,
-    markdown_mode: bool,
-    expanded: bool,
-    elements: &mut Vec<Value>,
-    last_answer_index: &mut Option<usize>,
-) {
-    let locale = options.locale;
-    let show_thinking = options.show_reasoning && policy.reasoning_limit.is_some();
-    let show_tools = options.show_tools && policy.tools_mode != ToolsMode::Hidden;
-    let blocks = view.timeline_entries();
-    let mut pending: Option<TimelineRenderBlock<'_>> = None;
-    for entry in blocks.iter() {
+fn collect_timeline_blocks<'a>(
+    view: &'a ConversationView,
+    show_thinking: bool,
+    show_tools: bool,
+    locale: Localizer,
+) -> Vec<TimelineRenderBlock<'a>> {
+    let mut blocks: Vec<TimelineRenderBlock<'a>> = Vec::new();
+    for entry in view.timeline_entries().iter() {
         match entry {
             TimelineEntry::MessagePart {
                 message_index,
@@ -112,23 +114,10 @@ pub(super) fn push_timeline_elements(
                         if text.is_empty() {
                             continue;
                         }
-                        if matches!(pending.as_ref(), Some(TimelineRenderBlock::Thinking(_))) {
-                            if let Some(TimelineRenderBlock::Thinking(texts)) = &mut pending {
-                                texts.push(text);
-                            }
+                        if let Some(TimelineRenderBlock::Thinking(texts)) = blocks.last_mut() {
+                            texts.push(text);
                         } else {
-                            if let Some(block) = pending.take() {
-                                flush_timeline_block(
-                                    block,
-                                    options,
-                                    policy,
-                                    markdown_mode,
-                                    expanded,
-                                    elements,
-                                    last_answer_index,
-                                );
-                            }
-                            pending = Some(TimelineRenderBlock::Thinking(vec![text]));
+                            blocks.push(TimelineRenderBlock::Thinking(vec![text]));
                         }
                     }
                     MessagePart::Text { text } => {
@@ -136,23 +125,10 @@ pub(super) fn push_timeline_elements(
                             continue;
                         }
                         let rendered = with_role(message.role, text, locale);
-                        if matches!(pending.as_ref(), Some(TimelineRenderBlock::Text(_))) {
-                            if let Some(TimelineRenderBlock::Text(answers)) = &mut pending {
-                                answers.push(rendered);
-                            }
+                        if let Some(TimelineRenderBlock::Text(answers)) = blocks.last_mut() {
+                            answers.push(rendered);
                         } else {
-                            if let Some(block) = pending.take() {
-                                flush_timeline_block(
-                                    block,
-                                    options,
-                                    policy,
-                                    markdown_mode,
-                                    expanded,
-                                    elements,
-                                    last_answer_index,
-                                );
-                            }
-                            pending = Some(TimelineRenderBlock::Text(vec![rendered]));
+                            blocks.push(TimelineRenderBlock::Text(vec![rendered]));
                         }
                     }
                     MessagePart::Content { block } => {
@@ -163,23 +139,10 @@ pub(super) fn push_timeline_elements(
                             continue;
                         }
                         let rendered = with_role(message.role, &rendered, locale);
-                        if matches!(pending.as_ref(), Some(TimelineRenderBlock::Text(_))) {
-                            if let Some(TimelineRenderBlock::Text(answers)) = &mut pending {
-                                answers.push(rendered);
-                            }
+                        if let Some(TimelineRenderBlock::Text(answers)) = blocks.last_mut() {
+                            answers.push(rendered);
                         } else {
-                            if let Some(block) = pending.take() {
-                                flush_timeline_block(
-                                    block,
-                                    options,
-                                    policy,
-                                    markdown_mode,
-                                    expanded,
-                                    elements,
-                                    last_answer_index,
-                                );
-                            }
-                            pending = Some(TimelineRenderBlock::Text(vec![rendered]));
+                            blocks.push(TimelineRenderBlock::Text(vec![rendered]));
                         }
                     }
                     _ => {}
@@ -192,51 +155,55 @@ pub(super) fn push_timeline_elements(
                 let Some(tool) = view.tools.iter().find(|tool| tool.id == *tool_call_id) else {
                     continue;
                 };
-                if matches!(pending.as_ref(), Some(TimelineRenderBlock::Tools(_))) {
-                    if let Some(TimelineRenderBlock::Tools(tools)) = &mut pending {
-                        tools.push(tool);
-                    }
+                if let Some(TimelineRenderBlock::Tools(tools)) = blocks.last_mut() {
+                    tools.push(tool);
                 } else {
-                    if let Some(block) = pending.take() {
-                        flush_timeline_block(
-                            block,
-                            options,
-                            policy,
-                            markdown_mode,
-                            expanded,
-                            elements,
-                            last_answer_index,
-                        );
-                    }
-                    pending = Some(TimelineRenderBlock::Tools(vec![tool]));
+                    blocks.push(TimelineRenderBlock::Tools(vec![tool]));
                 }
             }
             TimelineEntry::Notice { notice_index } => {
                 let Some(notice) = view.notices.get(*notice_index) else {
                     continue;
                 };
-                if matches!(pending.as_ref(), Some(TimelineRenderBlock::Notices(_))) {
-                    if let Some(TimelineRenderBlock::Notices(notices)) = &mut pending {
-                        notices.push(notice.as_str());
-                    }
+                if let Some(TimelineRenderBlock::Notices(notices)) = blocks.last_mut() {
+                    notices.push(notice.as_str());
                 } else {
-                    if let Some(block) = pending.take() {
-                        flush_timeline_block(
-                            block,
-                            options,
-                            policy,
-                            markdown_mode,
-                            expanded,
-                            elements,
-                            last_answer_index,
-                        );
-                    }
-                    pending = Some(TimelineRenderBlock::Notices(vec![notice.as_str()]));
+                    blocks.push(TimelineRenderBlock::Notices(vec![notice.as_str()]));
                 }
             }
         }
     }
-    if let Some(block) = pending.take() {
+    blocks
+}
+
+pub(super) fn push_timeline_elements(
+    view: &ConversationView,
+    options: &CardRenderOptions,
+    policy: CardPolicy,
+    markdown_mode: bool,
+    elements: &mut Vec<Value>,
+    last_answer_index: &mut Option<usize>,
+) {
+    let locale = options.locale;
+    let show_thinking = options.show_reasoning && policy.reasoning_limit.is_some();
+    let show_tools = options.show_tools && policy.tools_mode != ToolsMode::Hidden;
+    let blocks = collect_timeline_blocks(view, show_thinking, show_tools, locale);
+    let active = view.status.is_active();
+    let last = blocks.len().saturating_sub(1);
+    for (index, block) in blocks.into_iter().enumerate() {
+        // Every panel owns its collapsed state. While streaming, only the
+        // section currently producing content stays open: the latest thinking
+        // block, or a tool-calls block with a running tool. Older sections
+        // collapse automatically as the run grows, and the terminal frame
+        // collapses everything.
+        let expanded = active
+            && match &block {
+                TimelineRenderBlock::Thinking(_) => index == last,
+                TimelineRenderBlock::Tools(tools) => tools
+                    .iter()
+                    .any(|tool| tool.status == ToolViewStatus::Running),
+                TimelineRenderBlock::Text(_) | TimelineRenderBlock::Notices(_) => false,
+            };
         flush_timeline_block(
             block,
             options,
