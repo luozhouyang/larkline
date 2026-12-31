@@ -1,7 +1,10 @@
 //! Core port implementations over the real Lark transport/adapters.
 
 use async_trait::async_trait;
-use lark_channel::message::{MessageContent, MessageId as LarkMessageId, Recipient};
+use lark_channel::lark_openapi::OpenApiTransport;
+use lark_channel::message::{
+    MessageContent, MessageId as LarkMessageId, MessageReplyBuilder, MessageSender, Recipient,
+};
 use lark_channel::{Card, MediaUpload, MediaUploader};
 
 use larkline_contract::model::cot::{CotCompleteReason, CotEvent, CotRef};
@@ -36,6 +39,18 @@ fn lark_card(card: &RenderedCard) -> Result<Card, PlatformError> {
 
 fn core_mid(id: LarkMessageId) -> MessageId {
     MessageId(id.0)
+}
+
+fn card_reply_keyed<'a, T: OpenApiTransport>(
+    sender: &'a MessageSender<T>,
+    parent: LarkMessageId,
+    card: Card,
+    idempotency_key: &str,
+) -> MessageReplyBuilder<'a, T> {
+    sender
+        .card_reply(parent, card)
+        .reply_in_thread(true)
+        .uuid(idempotency_key)
 }
 
 struct LarkStream(Box<dyn BridgeStream>);
@@ -173,9 +188,7 @@ impl PlatformPort for crate::Channel {
     ) -> Result<MessageId, PlatformError> {
         let parent = LarkMessageId(parent.0.clone());
         let card = lark_card(card)?;
-        self.sender()
-            .card_reply(parent, card)
-            .uuid(idempotency_key)
+        card_reply_keyed(self.sender(), parent, card, idempotency_key)
             .send()
             .await
             .map(core_mid)
@@ -438,10 +451,54 @@ impl OwnerDirectory for RestOwnerSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
+    use lark_channel::lark_openapi::{BoxFuture, HttpRequest, HttpResponse, OpenApiClient};
     use larkline_kernel::domain::card::RenderedCard;
     use serde_json::{Value, json};
+
+    #[derive(Clone)]
+    struct MockTransport {
+        state: Arc<Mutex<MockState>>,
+    }
+
+    struct MockState {
+        responses: VecDeque<HttpResponse>,
+        calls: Vec<HttpRequest>,
+    }
+
+    impl MockTransport {
+        fn new(responses: Vec<HttpResponse>) -> Self {
+            Self {
+                state: Arc::new(Mutex::new(MockState {
+                    responses: responses.into(),
+                    calls: Vec::new(),
+                })),
+            }
+        }
+
+        fn calls(&self) -> Vec<HttpRequest> {
+            self.state.lock().unwrap().calls.clone()
+        }
+    }
+
+    impl OpenApiTransport for MockTransport {
+        fn send_json(
+            &self,
+            request: HttpRequest,
+        ) -> BoxFuture<'static, lark_channel::Result<HttpResponse>> {
+            let response = {
+                let mut state = self.state.lock().unwrap();
+                state.calls.push(request);
+                state
+                    .responses
+                    .pop_front()
+                    .expect("mock response for every request")
+            };
+            Box::pin(async move { Ok(response) })
+        }
+    }
 
     struct CaptureStream {
         cards: Arc<Mutex<Vec<Value>>>,
@@ -478,6 +535,56 @@ mod tests {
             "body": { "elements": [{ "tag": "markdown", "content": "hi" }] }
         }))
         .expect("valid card")
+    }
+
+    #[tokio::test]
+    async fn keyed_card_reply_keeps_thread_and_uuid_options() {
+        let transport = MockTransport::new(vec![
+            HttpResponse::json(
+                200,
+                json!({
+                    "code": 0,
+                    "msg": "ok",
+                    "tenant_access_token": "tenant-token-1",
+                    "expire": 7200
+                }),
+            ),
+            HttpResponse::json(
+                200,
+                json!({
+                    "code": 0,
+                    "msg": "ok",
+                    "data": { "message_id": "om_reply" }
+                }),
+            ),
+        ]);
+        let client = OpenApiClient::new(
+            lark_channel::ChannelConfig::new("cli_a", "secret"),
+            transport.clone(),
+        );
+        let sender = MessageSender::new(client);
+        let card = Card::from_value(json!({
+            "schema": "2.0",
+            "body": { "elements": [{ "tag": "markdown", "content": "hi" }] }
+        }))
+        .expect("valid card");
+
+        let id = card_reply_keyed(
+            &sender,
+            LarkMessageId("om_parent".to_owned()),
+            card,
+            "lk-key",
+        )
+        .send()
+        .await
+        .expect("keyed reply");
+
+        assert_eq!(id.0, "om_reply");
+        let calls = transport.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].body["uuid"], "lk-key");
+        assert_eq!(calls[1].body["reply_in_thread"], true);
+        assert_eq!(calls[1].body["msg_type"], "interactive");
     }
 
     #[tokio::test]

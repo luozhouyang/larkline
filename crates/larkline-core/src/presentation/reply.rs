@@ -180,15 +180,7 @@ pub async fn send_cards_keyed(
     let mut first = None;
     for (index, card) in cards.iter().enumerate() {
         let key = idempotency_key(index);
-        let id = send_card_keyed(
-            transport,
-            scope,
-            chat_id,
-            source_message_id,
-            card,
-            &key,
-        )
-        .await?;
+        let id = send_card_keyed(transport, scope, chat_id, source_message_id, card, &key).await?;
         if first.is_none() {
             first = Some(id);
         }

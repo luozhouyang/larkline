@@ -41,11 +41,18 @@ fn optional_string<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
 /// outbox entry. Retries of the same entry derive the same key, so a partial
 /// multi-card delivery does not duplicate the cards that already landed.
 fn card_idempotency_key(base: &str, index: usize) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    base.hash(&mut hasher);
-    index.hash(&mut hasher);
-    format!("lk-{:016x}", hasher.finish())
+    // FNV-1a is fixed across Rust releases, unlike `DefaultHasher`, so a
+    // retry after an upgrade still derives the same Lark `uuid`.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in base
+        .bytes()
+        .chain(std::iter::once(0))
+        .chain(index.to_le_bytes())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("lk-{hash:016x}")
 }
 
 #[async_trait]
@@ -383,6 +390,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn card_idempotency_keys_are_fixed_across_releases() {
+        // FNV-1a golden values: changing the algorithm or input framing would
+        // break deduplication of retries produced by an older build.
+        assert_eq!(
+            card_idempotency_key("oc_chat:turn-1:1", 0),
+            "lk-d2d51241961e8250"
+        );
+        assert_eq!(
+            card_idempotency_key("oc_chat:turn-1:1", 1),
+            "lk-f1cfd94aa10dcc71"
+        );
+    }
+
     #[tokio::test]
     async fn six_cards_deliver_in_order_with_stable_idempotency_keys() {
         let platform = Arc::new(RecordingPlatform::default());
@@ -425,7 +446,8 @@ mod tests {
         unique.dedup();
         assert_eq!(unique.len(), keys.len(), "keys must be distinct per card");
         assert!(
-            keys.iter().all(|key| !key.is_empty() && key.chars().count() <= 50),
+            keys.iter()
+                .all(|key| !key.is_empty() && key.chars().count() <= 50),
             "keys must fit Lark's uuid limit: {keys:?}"
         );
 
