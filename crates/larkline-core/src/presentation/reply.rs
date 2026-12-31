@@ -129,6 +129,73 @@ pub async fn send_cards(
     Ok(first)
 }
 
+/// Send one card with a caller-provided idempotency key.
+pub async fn send_card_keyed(
+    transport: &dyn PlatformPort,
+    scope: &str,
+    chat_id: &str,
+    source_message_id: Option<&str>,
+    card: &RenderedCard,
+    idempotency_key: &str,
+) -> Result<MessageId, PlatformError> {
+    match reply_route(scope, source_message_id) {
+        ReplyRoute::Chat => {
+            transport
+                .send_card_keyed(chat_id, card, idempotency_key)
+                .await
+        }
+        ReplyRoute::Thread { parent_message_id } => {
+            let parent = MessageId(parent_message_id.to_owned());
+            match transport
+                .reply_card_keyed(&parent, card, idempotency_key)
+                .await
+            {
+                Ok(id) => Ok(id),
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        chat = %chat_id,
+                        parent = %parent_message_id,
+                        "thread card reply failed; falling back to a top-level card"
+                    );
+                    transport
+                        .send_card_keyed(chat_id, card, idempotency_key)
+                        .await
+                }
+            }
+        }
+    }
+}
+
+/// Send several cards consecutively in order with one stable idempotency key
+/// per card, so retrying the batch never duplicates the cards already created.
+pub async fn send_cards_keyed(
+    transport: &dyn PlatformPort,
+    scope: &str,
+    chat_id: &str,
+    source_message_id: Option<&str>,
+    cards: &[RenderedCard],
+    idempotency_key: impl Fn(usize) -> String,
+) -> Result<Option<MessageId>, PlatformError> {
+    let mut first = None;
+    for (index, card) in cards.iter().enumerate() {
+        let key = idempotency_key(index);
+        let id = send_card_keyed(
+            transport,
+            scope,
+            chat_id,
+            source_message_id,
+            card,
+            &key,
+        )
+        .await?;
+        if first.is_none() {
+            first = Some(id);
+        }
+    }
+    Ok(first)
+}
+
 pub async fn start_streaming_card(
     transport: &dyn PlatformPort,
     scope: &str,

@@ -803,7 +803,7 @@ fn long_command_cards_split_into_sequential_cards() {
     use larkline_contract::presentation::CARD_MAX_BYTES;
     use larkline_contract::presentation::cards::CommandCardInput;
 
-    let body = (0..1200)
+    let body = (0..5000)
         .map(|index| format!("line-{index:04} {}", "x".repeat(40)))
         .collect::<Vec<_>>()
         .join("\n");
@@ -814,7 +814,7 @@ fn long_command_cards_split_into_sequential_cards() {
         body: &body,
         icon_token: "command_outlined",
     });
-    assert!(cards.len() > 1, "expected continuation cards");
+    assert!(cards.len() >= 5, "expected 5+ continuation cards");
     let mut combined = String::new();
     for card in &cards {
         let text = serde_json::to_string(card).unwrap();
@@ -829,7 +829,7 @@ fn long_command_cards_split_into_sequential_cards() {
             }
         }
     }
-    for index in [0, 599, 1199] {
+    for index in [0, 1000, 2500, 4000, 4999] {
         assert!(
             combined.contains(&format!("line-{index:04}")),
             "missing line {index}"

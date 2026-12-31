@@ -74,6 +74,18 @@ pub trait PlatformPort: Send + Sync {
         card: &RenderedCard,
     ) -> Result<MessageId, PlatformError>;
 
+    /// Send a card with a caller-provided idempotency key so delivery retries
+    /// do not duplicate the message. Adapters without server-side dedup fall
+    /// back to a plain send.
+    async fn send_card_keyed(
+        &self,
+        chat_id: &str,
+        card: &RenderedCard,
+        _idempotency_key: &str,
+    ) -> Result<MessageId, PlatformError> {
+        self.send_card(chat_id, card).await
+    }
+
     async fn reply_text(
         &self,
         parent: &MessageId,
@@ -91,6 +103,16 @@ pub trait PlatformPort: Send + Sync {
         parent: &MessageId,
         card: &RenderedCard,
     ) -> Result<MessageId, PlatformError>;
+
+    /// Reply with a card using a caller-provided idempotency key.
+    async fn reply_card_keyed(
+        &self,
+        parent: &MessageId,
+        card: &RenderedCard,
+        _idempotency_key: &str,
+    ) -> Result<MessageId, PlatformError> {
+        self.reply_card(parent, card).await
+    }
 
     async fn send_card_reference(
         &self,

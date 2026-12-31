@@ -112,6 +112,22 @@ impl PlatformPort for crate::Channel {
             .map_err(PlatformError::other)
     }
 
+    async fn send_card_keyed(
+        &self,
+        chat_id: &str,
+        card: &RenderedCard,
+        idempotency_key: &str,
+    ) -> Result<MessageId, PlatformError> {
+        let card = lark_card(card)?;
+        self.sender()
+            .card_message(Recipient::Chat(chat_id.to_owned()), card)
+            .uuid(idempotency_key)
+            .send()
+            .await
+            .map(core_mid)
+            .map_err(PlatformError::other)
+    }
+
     async fn reply_text(
         &self,
         parent: &MessageId,
@@ -144,6 +160,23 @@ impl PlatformPort for crate::Channel {
         let parent = LarkMessageId(parent.0.clone());
         let card = lark_card(card)?;
         <Self as BridgeTransport>::reply_card(self, &parent, &card)
+            .await
+            .map(core_mid)
+            .map_err(PlatformError::other)
+    }
+
+    async fn reply_card_keyed(
+        &self,
+        parent: &MessageId,
+        card: &RenderedCard,
+        idempotency_key: &str,
+    ) -> Result<MessageId, PlatformError> {
+        let parent = LarkMessageId(parent.0.clone());
+        let card = lark_card(card)?;
+        self.sender()
+            .card_reply(parent, card)
+            .uuid(idempotency_key)
+            .send()
             .await
             .map(core_mid)
             .map_err(PlatformError::other)

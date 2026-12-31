@@ -268,6 +268,65 @@ fn long_answers_split_into_sequential_cards_without_truncation() {
 }
 
 #[test]
+fn very_long_answers_split_into_five_or_more_ordered_cards() {
+    use larkline_contract::presentation::CARD_MAX_BYTES;
+
+    let mut view = rich_view();
+    view.status = ConversationStatus::Completed;
+    let answer = (0..4000)
+        .map(|index| format!("line-{index:04} {}\n", "x".repeat(40)))
+        .collect::<String>();
+    view.messages[0].parts.push(MessagePart::Text {
+        text: answer.clone(),
+    });
+    let options = CardRenderOptions {
+        answer_element_id: Some(STREAMING_ELEMENT_ID.into()),
+        ..CardRenderOptions::default()
+    };
+    let cards = render_conversation_cards(&view, &options);
+    assert!(cards.len() >= 5, "expected 5+ cards, got {}", cards.len());
+
+    let mut combined = String::new();
+    let mut stream_element_cards = 0usize;
+    for card in &cards {
+        let value = card.as_value();
+        let serialized = serde_json::to_string(value).unwrap();
+        assert!(
+            serialized.len() <= CARD_MAX_BYTES,
+            "card exceeds budget: {} bytes",
+            serialized.len()
+        );
+        assert!(!serialized.contains("内容过长，卡片已截断"), "{serialized}");
+        let mut has_stream_element = false;
+        for element in value["body"]["elements"].as_array().unwrap() {
+            if element["tag"] == "markdown"
+                && let Some(content) = element["content"].as_str()
+            {
+                combined.push_str(content);
+            }
+            if element.get("element_id").and_then(|id| id.as_str()) == Some(STREAMING_ELEMENT_ID) {
+                has_stream_element = true;
+            }
+        }
+        if has_stream_element {
+            stream_element_cards += 1;
+        }
+    }
+    assert_eq!(
+        stream_element_cards, 1,
+        "only one card may carry the streaming element id"
+    );
+    assert!(combined.contains(&answer), "split lost answer content");
+    let mut cursor = 0usize;
+    for marker in ["line-0000", "line-1000", "line-2000", "line-3000", "line-3999"] {
+        let found = combined[cursor..]
+            .find(marker)
+            .unwrap_or_else(|| panic!("missing or out-of-order marker {marker}"));
+        cursor += found + marker.len();
+    }
+}
+
+#[test]
 fn max_bytes_degrades_and_truncates_answers() {
     let mut view = rich_view();
     view.messages[0].parts.push(MessagePart::Text {

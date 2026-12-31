@@ -37,12 +37,23 @@ fn optional_string<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
     payload.get(key).and_then(Value::as_str)
 }
 
+/// Deterministic Lark/Feishu message `uuid` (≤50 chars) for one card of an
+/// outbox entry. Retries of the same entry derive the same key, so a partial
+/// multi-card delivery does not duplicate the cards that already landed.
+fn card_idempotency_key(base: &str, index: usize) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    base.hash(&mut hasher);
+    index.hash(&mut hasher);
+    format!("lk-{:016x}", hasher.finish())
+}
+
 #[async_trait]
 impl OutboxTransport for PlatformOutboxTransport {
     async fn deliver(
         &self,
         entry: &OutboxEntry,
-        _idempotency_key: &str,
+        idempotency_key: &str,
     ) -> Result<(), OutboxTransportError> {
         let payload = &entry.payload;
         let kind = string(payload, "kind")?;
@@ -77,9 +88,17 @@ impl OutboxTransport for PlatformOutboxTransport {
                     .map_err(|error| {
                         OutboxTransportError::permanent(format!("invalid card: {error}"))
                     })?;
-                reply::send_card(&*self.transport, scope, chat_id, source_message_id, &card)
-                    .await
-                    .map(|_| ())
+                let key = card_idempotency_key(idempotency_key, 0);
+                reply::send_card_keyed(
+                    &*self.transport,
+                    scope,
+                    chat_id,
+                    source_message_id,
+                    &card,
+                    &key,
+                )
+                .await
+                .map(|_| ())
             }
             "card_update" => {
                 let message_id = string(payload, "message_id")?;
@@ -116,19 +135,27 @@ impl OutboxTransport for PlatformOutboxTransport {
                         .update_card_message(message_id, &cards[0])
                         .await
                         .map_err(|error| OutboxTransportError::retryable(error.to_string()))?;
-                    reply::send_cards(
+                    reply::send_cards_keyed(
                         &*self.transport,
                         scope,
                         chat_id,
                         source_message_id,
                         &cards[1..],
+                        |index| card_idempotency_key(idempotency_key, index + 1),
                     )
                     .await
                     .map(|_| ())
                 } else {
-                    reply::send_cards(&*self.transport, scope, chat_id, source_message_id, &cards)
-                        .await
-                        .map(|_| ())
+                    reply::send_cards_keyed(
+                        &*self.transport,
+                        scope,
+                        chat_id,
+                        source_message_id,
+                        &cards,
+                        |index| card_idempotency_key(idempotency_key, index),
+                    )
+                    .await
+                    .map(|_| ())
                 }
             }
             other => {
@@ -164,6 +191,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingPlatform {
         ops: StdMutex<Vec<String>>,
+        keys: StdMutex<Vec<String>>,
     }
 
     impl RecordingPlatform {
@@ -171,8 +199,16 @@ mod tests {
             self.ops.lock().unwrap().clone()
         }
 
+        fn keys(&self) -> Vec<String> {
+            self.keys.lock().unwrap().clone()
+        }
+
         fn record(&self, op: impl Into<String>) {
             self.ops.lock().unwrap().push(op.into());
+        }
+
+        fn record_key(&self, key: &str) {
+            self.keys.lock().unwrap().push(key.to_string());
         }
     }
 
@@ -253,6 +289,26 @@ mod tests {
             self.record(format!("reply:{}:{}", parent.0, card_summary(card)));
             Ok(MessageId("om_reply".to_string()))
         }
+        async fn send_card_keyed(
+            &self,
+            _: &str,
+            card: &RenderedCard,
+            idempotency_key: &str,
+        ) -> Result<MessageId, PlatformError> {
+            self.record(format!("send:{}", card_summary(card)));
+            self.record_key(idempotency_key);
+            Ok(MessageId("om_sent".to_string()))
+        }
+        async fn reply_card_keyed(
+            &self,
+            parent: &MessageId,
+            card: &RenderedCard,
+            idempotency_key: &str,
+        ) -> Result<MessageId, PlatformError> {
+            self.record(format!("reply:{}:{}", parent.0, card_summary(card)));
+            self.record_key(idempotency_key);
+            Ok(MessageId("om_reply".to_string()))
+        }
         async fn send_card_reference(&self, _: &str, _: &str) -> Result<MessageId, PlatformError> {
             Err(PlatformError::other("unexpected send_card_reference"))
         }
@@ -325,6 +381,63 @@ mod tests {
             platform.ops(),
             vec!["reply:om_src:first", "reply:om_src:second"]
         );
+    }
+
+    #[tokio::test]
+    async fn six_cards_deliver_in_order_with_stable_idempotency_keys() {
+        let platform = Arc::new(RecordingPlatform::default());
+        let transport = PlatformOutboxTransport::new(platform.clone());
+        let payload = json!({
+            "kind": "cards",
+            "scope": "oc_chat",
+            "chat_id": "oc_chat",
+            "source_message_id": "om_src",
+            "message_id": "om_stream",
+            "cards": [
+                card("first"),
+                card("second"),
+                card("third"),
+                card("fourth"),
+                card("fifth"),
+                card("sixth"),
+            ],
+        });
+        let entry = entry(payload);
+        transport
+            .deliver(&entry, "idem-many")
+            .await
+            .expect("six cards deliver");
+        assert_eq!(
+            platform.ops(),
+            vec![
+                "update:om_stream:first",
+                "send:second",
+                "send:third",
+                "send:fourth",
+                "send:fifth",
+                "send:sixth",
+            ]
+        );
+        let keys = platform.keys();
+        assert_eq!(keys.len(), 5, "one key per continuation card");
+        let mut unique = keys.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), keys.len(), "keys must be distinct per card");
+        assert!(
+            keys.iter().all(|key| !key.is_empty() && key.chars().count() <= 50),
+            "keys must fit Lark's uuid limit: {keys:?}"
+        );
+
+        // A retry after a partial failure reuses the exact same keys, so Lark
+        // de-duplicates the cards that already landed.
+        transport
+            .deliver(&entry, "idem-many")
+            .await
+            .expect("retry six cards deliver");
+        let retried = platform.keys();
+        assert_eq!(retried.len(), 10);
+        assert_eq!(&retried[5..], keys.as_slice());
     }
 
     #[tokio::test]
