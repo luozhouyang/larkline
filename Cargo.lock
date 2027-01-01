@@ -1535,7 +1535,7 @@ dependencies = [
 
 [[package]]
 name = "larkline-agent"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -1556,7 +1556,7 @@ dependencies = [
 
 [[package]]
 name = "larkline-cli"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1587,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "larkline-comments"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "async-trait",
  "larkline-contract",
@@ -1604,7 +1604,7 @@ dependencies = [
 
 [[package]]
 name = "larkline-contract"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1618,7 +1618,7 @@ dependencies = [
 
 [[package]]
 name = "larkline-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1637,7 +1637,7 @@ dependencies = [
 
 [[package]]
 name = "larkline-i18n"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "rust-i18n",
  "serde",
@@ -1646,7 +1646,7 @@ dependencies = [
 
 [[package]]
 name = "larkline-kernel"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "chrono",
  "larkline-i18n",
@@ -1658,7 +1658,7 @@ dependencies = [
 
 [[package]]
 name = "larkline-lark"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "async-trait",
  "getrandom 0.3.4",
@@ -1682,7 +1682,7 @@ dependencies = [
 
 [[package]]
 name = "larkline-meeting"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "async-trait",
  "larkline-contract",
@@ -1699,7 +1699,7 @@ dependencies = [
 
 [[package]]
 name = "larkline-persistence"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
