@@ -272,6 +272,156 @@ pub async fn send_cards_keyed(
     Ok(first)
 }
 
+/// Deterministic Lark/Feishu message `uuid` (<=50 chars) for one card of a
+/// multi-card or outbox delivery. Retries of the same delivery derive the same
+/// key across Rust releases (fixed FNV-1a), so partial multi-card retries never
+/// duplicate cards that already landed.
+pub fn card_idempotency_key(base: &str, index: usize) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in base
+        .bytes()
+        .chain(std::iter::once(0))
+        .chain(index.to_le_bytes())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("lk-{hash:016x}")
+}
+
+/// Parameters for delivering a static multi-card reply (Outbox final delivery
+/// or direct-delivery fallback) while reusing live slots and preserving strict
+/// reading order.
+pub struct StaticDeckDelivery<'a> {
+    pub scope: &'a str,
+    pub chat_id: &'a str,
+    pub source_message_id: Option<&'a str>,
+    pub primary_message_id: Option<&'a str>,
+    pub continuation_message_ids: &'a [String],
+    pub cards: &'a [RenderedCard],
+    pub retired_card: Option<&'a RenderedCard>,
+    /// Optional base idempotency key for fresh sends (Outbox supplies one;
+    /// direct-delivery fallback passes `None`).
+    pub idempotency_key: Option<&'a str>,
+}
+
+/// Best-effort rewrite of orphaned continuation messages with a small merged
+/// placeholder card.
+pub async fn retire_card_messages(
+    transport: &dyn PlatformPort,
+    message_ids: &[&str],
+    retired_card: Option<&RenderedCard>,
+) {
+    let Some(retired) = retired_card else {
+        return;
+    };
+    for id in message_ids {
+        if let Err(error) = transport.update_card_message(id, retired).await {
+            tracing::warn!(
+                %error,
+                message_id = %id,
+                "cannot retire continuation card"
+            );
+        }
+    }
+}
+
+async fn send_static_slice(
+    transport: &dyn PlatformPort,
+    scope: &str,
+    chat_id: &str,
+    source_message_id: Option<&str>,
+    cards: &[RenderedCard],
+    start_index: usize,
+    idempotency_key: Option<&str>,
+) -> Result<(), PlatformError> {
+    if let Some(base) = idempotency_key {
+        send_cards_keyed(
+            transport,
+            scope,
+            chat_id,
+            source_message_id,
+            cards,
+            |offset| card_idempotency_key(base, start_index + offset),
+        )
+        .await
+        .map(|_| ())
+    } else {
+        send_cards(transport, scope, chat_id, source_message_id, cards)
+            .await
+            .map(|_| ())
+    }
+}
+
+/// Deliver a static card deck (`cards`), updating existing live slots in place,
+/// appending any overflow cards, retiring shrunk slots, and performing **suffix
+/// rollover** whenever any existing slot is unavailable (`is_target_unavailable`)
+/// so the user never sees cards out of order in chat.
+pub async fn deliver_static_deck(
+    transport: &dyn PlatformPort,
+    req: StaticDeckDelivery<'_>,
+) -> Result<(), PlatformError> {
+    if req.cards.is_empty() {
+        return Ok(());
+    }
+
+    let mut existing: Vec<&str> = Vec::new();
+    if let Some(primary) = req.primary_message_id {
+        existing.push(primary);
+        existing.extend(req.continuation_message_ids.iter().map(String::as_str));
+    }
+
+    for (index, card) in req.cards.iter().enumerate() {
+        let Some(&target_id) = existing.get(index) else {
+            send_static_slice(
+                transport,
+                req.scope,
+                req.chat_id,
+                req.source_message_id,
+                &req.cards[index..],
+                index,
+                req.idempotency_key,
+            )
+            .await?;
+            return Ok(());
+        };
+        match transport.update_card_message(target_id, card).await {
+            Ok(()) => {}
+            Err(error) if error.is_target_unavailable() => {
+                // Suffix rollover: send `cards[index..]` fresh in order so
+                // later slots never update above a newly posted card, then
+                // retire all remaining old slots `existing[index + 1..]`.
+                tracing::warn!(
+                    %error,
+                    message_id = target_id,
+                    slot = index,
+                    "card update target unavailable; rolling over remaining deck to fresh cards"
+                );
+                send_static_slice(
+                    transport,
+                    req.scope,
+                    req.chat_id,
+                    req.source_message_id,
+                    &req.cards[index..],
+                    index,
+                    req.idempotency_key,
+                )
+                .await?;
+                if index + 1 < existing.len() {
+                    retire_card_messages(transport, &existing[index + 1..], req.retired_card).await;
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    if existing.len() > req.cards.len() {
+        retire_card_messages(transport, &existing[req.cards.len()..], req.retired_card).await;
+    }
+    Ok(())
+}
+
 pub async fn start_streaming_card(
     transport: &dyn PlatformPort,
     scope: &str,

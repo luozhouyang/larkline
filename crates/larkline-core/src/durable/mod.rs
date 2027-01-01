@@ -716,6 +716,18 @@ impl DurableRun {
         }
     }
 
+    /// Persist the live card deck binding (primary + continuation message ids)
+    /// so crash recovery can reuse or retire pre-crash continuation cards.
+    pub async fn save_card_binding(
+        &self,
+        binding: &larkline_contract::model::durable::CardDeckBinding,
+    ) -> Result<(), RepositoryError> {
+        self.runtime
+            .turns
+            .save_card_binding(&self.turn_id, binding)
+            .await
+    }
+
     /// Persist the terminal state and release ownership.
     pub async fn finish(&mut self, status: TurnStatus, error: Option<&AgentError>) {
         if !status.is_terminal() {

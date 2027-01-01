@@ -12,6 +12,10 @@
     "zh": "\n\n…（内容过长，已截断）",
     "en": "\n\n… (content too long; truncated)"
   },
+  "lark.card.continuation_merged": {
+    "zh": "后续内容已合并到前一张卡片。",
+    "en": "Continuing content was merged into the previous card."
+  },
   "lark.section.plan": {
     "zh": "**计划**",
     "en": "**Plan**"
@@ -43,6 +47,10 @@
   "lark.section.interactions": {
     "zh": "**交互**",
     "en": "**Interactions**"
+  },
+  "lark.interaction.section_title": {
+    "zh": "交互请求（{count}）",
+    "en": "Interactions ({count})"
   },
   "lark.section.notices": {
     "zh": "**提示**",

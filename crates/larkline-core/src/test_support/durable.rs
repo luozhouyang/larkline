@@ -5,6 +5,7 @@ struct TestDurableData {
     turns: Vec<Turn>,
     turn_origins: HashMap<TurnId, TurnOrigin>,
     final_replies: HashMap<TurnId, serde_json::Value>,
+    card_bindings: HashMap<TurnId, larkline_contract::model::durable::CardDeckBinding>,
     unknown_reasons: HashMap<TurnId, String>,
     events: Vec<StoredEvent>,
     interactions: HashMap<InteractionId, PendingInteraction>,
@@ -46,6 +47,16 @@ impl TestDurableStore {
             .final_replies
             .iter()
             .map(|(id, payload)| (id.clone(), payload.clone()))
+            .collect()
+    }
+
+    pub fn card_bindings(
+        &self,
+    ) -> Vec<(TurnId, larkline_contract::model::durable::CardDeckBinding)> {
+        self.lock()
+            .card_bindings
+            .iter()
+            .map(|(id, binding)| (id.clone(), binding.clone()))
             .collect()
     }
 }
@@ -139,6 +150,7 @@ impl TurnRepository for TestDurableStore {
                 runtime_id: None,
                 origin: data.turn_origins.get(&turn.id).cloned(),
                 final_reply: data.final_replies.get(&turn.id).cloned(),
+                card_binding: data.card_bindings.get(&turn.id).cloned(),
             })
             .collect())
     }
@@ -172,6 +184,22 @@ impl TurnRepository for TestDurableStore {
             .final_replies
             .insert(id.clone(), payload.clone());
         Ok(())
+    }
+    async fn save_card_binding(
+        &self,
+        id: &TurnId,
+        binding: &larkline_contract::model::durable::CardDeckBinding,
+    ) -> Result<(), RepositoryError> {
+        self.lock()
+            .card_bindings
+            .insert(id.clone(), binding.clone());
+        Ok(())
+    }
+    async fn card_binding(
+        &self,
+        id: &TurnId,
+    ) -> Result<Option<larkline_contract::model::durable::CardDeckBinding>, RepositoryError> {
+        Ok(self.lock().card_bindings.get(id).cloned())
     }
     async fn final_reply(&self, id: &TurnId) -> Result<Option<serde_json::Value>, RepositoryError> {
         Ok(self.lock().final_replies.get(id).cloned())

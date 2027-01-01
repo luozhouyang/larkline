@@ -1,4 +1,7 @@
+use super::deck::{CardDeckSession, DeckRoute, continuation_merged_card};
 use super::*;
+use larkline_contract::model::durable::CardDeckBinding;
+use larkline_contract::model::outbox::{OutboxEffect, OutboxReplyRoute};
 use larkline_contract::model::view_model::{MessagePart, MessageStatus, TimelineEntry};
 
 pub(super) struct ConversationCardContext<'a> {
@@ -13,8 +16,10 @@ pub(super) struct ConversationCardContext<'a> {
 
 pub(super) struct RefreshConversationCard<'a> {
     pub scope: &'a str,
-    pub streaming: &'a mut Option<Box<dyn PlatformStream>>,
-    pub message_id: Option<&'a str>,
+    pub chat_id: &'a str,
+    pub source_message_id: &'a str,
+    pub deck: &'a mut CardDeckSession,
+    pub durable_run: Option<&'a DurableRun>,
     pub profile: &'a ProfileConfig,
     pub view: &'a ConversationView,
     pub format: CardFormat,
@@ -23,7 +28,6 @@ pub(super) struct RefreshConversationCard<'a> {
     /// When true, and the card structure is unchanged, only the streamed
     /// answer element is updated so local collapsible-panel states survive.
     pub content_only: bool,
-    pub tracker: Option<&'a mut StreamingAnswerTracker>,
 }
 
 /// Tracks the streamed answer element across intermediate card refreshes.
@@ -77,7 +81,7 @@ impl StreamingAnswerTracker {
     }
 
     /// Whether `card` has the same panel/footer structure as the last full
-    /// render. Size-driven policy changes (compact/hidden tools, dropped
+    /// render. Size-driven policy changes (compact/digest tools, dropped
     /// panels) must fall back to a full card update instead of silently
     /// keeping the old layout while the answer element grows.
     pub(super) fn structure_matches(&self, card: &RenderedCard) -> bool {
@@ -86,6 +90,15 @@ impl StreamingAnswerTracker {
 
     pub(super) fn record_content(&mut self, content: String) {
         self.last_content = Some(content);
+    }
+
+    /// Force the next refresh through the full multi-card path. Used when the
+    /// conversation spans more than one message card.
+    pub(super) fn invalidate(&mut self) {
+        self.streamed_text_part = None;
+        self.last_content = None;
+        self.baseline_structure = None;
+        self.full_refresh_needed = true;
     }
 
     fn text_delta_continues_stream(
@@ -195,23 +208,20 @@ pub(super) struct FinalReplyPayload<'a> {
     pub scope: &'a str,
     pub chat_id: &'a str,
     pub source_message_id: &'a str,
-    pub message_id: Option<&'a str>,
+    pub binding: &'a CardDeckBinding,
     pub view: &'a ConversationView,
     pub reply_mode: MessageReplyMode,
     pub started: Instant,
-    pub paused: bool,
 }
 
 pub(super) struct FinalizeConversation<'a> {
     pub scope: &'a str,
     pub chat_id: &'a str,
-    pub streaming: &'a mut Option<Box<dyn PlatformStream>>,
-    pub message_id: Option<&'a str>,
+    pub deck: &'a mut CardDeckSession,
     pub source_message_id: Option<&'a str>,
     pub view: &'a ConversationView,
     pub reply_mode: MessageReplyMode,
     pub started: Instant,
-    pub paused: bool,
     pub agent: ProviderId,
     pub durable_run: Option<&'a mut DurableRun>,
     pub terminal_status: TurnStatus,
@@ -298,7 +308,7 @@ impl CoreRuntime {
         parts.join(" · ")
     }
 
-    fn markdown_card_options(
+    fn card_render_options(
         profile: &ProfileConfig,
         view: &ConversationView,
         started: Instant,
@@ -313,9 +323,9 @@ impl CoreRuntime {
             metadata_note: Some(Self::card_metadata_note(profile, view, started, locale)),
             stop_value: stop.map(Self::stop_callback_value),
             answer_element_id: Some(STREAMING_ELEMENT_ID.to_string()),
+            max_bytes: 0,
             summary_override: paused.then_some(locale.t("execution.card.paused_summary", &[])),
             trailing_note: paused.then(|| locale.t(crate::chat::STREAM_PAUSED_NOTE_KEY, &[])),
-            ..CardRenderOptions::default()
         }
     }
 
@@ -342,29 +352,10 @@ impl CoreRuntime {
             paused,
         } = context;
         let locale = self.localizer_for_scope(scope).await;
+        let options = Self::card_render_options(profile, view, started, stop, paused, locale);
         match format {
-            CardFormat::Markdown => self.cards.render_markdown_cards(
-                view,
-                &Self::markdown_card_options(profile, view, started, stop, paused, locale),
-            ),
-            CardFormat::Rich => {
-                let note = Self::card_metadata_note(profile, view, started, locale);
-                let options = CardRenderOptions {
-                    show_reasoning: card_reasoning(profile),
-                    show_tools: profile.show_tool_calls(),
-                    locale,
-                    metadata_note: Some(note),
-                    stop_value: stop.map(Self::stop_callback_value),
-                    answer_element_id: Some(STREAMING_ELEMENT_ID.to_string()),
-                    max_bytes: 0,
-                    summary_override: paused
-                        .then_some(locale.t("execution.card.paused_summary", &[])),
-                    trailing_note: paused
-                        .then(|| locale.t(crate::chat::STREAM_PAUSED_NOTE_KEY, &[])),
-                };
-                let _ = scope;
-                self.cards.render_conversation_cards(view, &options)
-            }
+            CardFormat::Markdown => self.cards.render_markdown_cards(view, &options),
+            CardFormat::Rich => self.cards.render_conversation_cards(view, &options),
         }
     }
 
@@ -382,47 +373,32 @@ impl CoreRuntime {
             paused,
         } = context;
         let locale = self.localizer_for_scope(scope).await;
+        let options = Self::card_render_options(profile, view, started, stop, paused, locale);
         match format {
-            CardFormat::Markdown => self.cards.render_markdown_card(
-                view,
-                &Self::markdown_card_options(profile, view, started, stop, paused, locale),
-            ),
-            CardFormat::Rich => {
-                let note = Self::card_metadata_note(profile, view, started, locale);
-                let options = CardRenderOptions {
-                    show_reasoning: card_reasoning(profile),
-                    show_tools: profile.show_tool_calls(),
-                    locale,
-                    metadata_note: Some(note),
-                    stop_value: stop.map(Self::stop_callback_value),
-                    answer_element_id: Some(STREAMING_ELEMENT_ID.to_string()),
-                    max_bytes: 0,
-                    summary_override: paused
-                        .then_some(locale.t("execution.card.paused_summary", &[])),
-                    trailing_note: paused
-                        .then(|| locale.t(crate::chat::STREAM_PAUSED_NOTE_KEY, &[])),
-                };
-                let _ = scope;
-                self.cards.render_conversation_card(view, &options)
-            }
+            CardFormat::Markdown => self.cards.render_markdown_card(view, &options),
+            CardFormat::Rich => self.cards.render_conversation_card(view, &options),
         }
     }
 
     pub(super) async fn refresh_conversation_card(&self, context: RefreshConversationCard<'_>) {
         let RefreshConversationCard {
             scope,
-            streaming,
-            message_id,
+            chat_id,
+            source_message_id,
+            deck,
+            durable_run,
             profile,
             view,
             format,
             started,
             stop,
             content_only,
-            mut tracker,
         } = context;
-        let card = self
-            .conversation_card(ConversationCardContext {
+        if deck.is_paused() {
+            return;
+        }
+        let cards = self
+            .conversation_cards(ConversationCardContext {
                 profile,
                 view,
                 format,
@@ -432,63 +408,27 @@ impl CoreRuntime {
                 paused: false,
             })
             .await;
-        if content_only
-            && let Some(content) = streamed_card_content(&card)
-            && tracker
-                .as_deref()
-                .is_some_and(|tracker| tracker.structure_matches(&card))
+        let source = (!source_message_id.is_empty()).then_some(source_message_id);
+        let locale = self.localizer_for_scope(scope).await;
+        let binding_changed = deck
+            .refresh(
+                &*self.transport,
+                DeckRoute {
+                    scope,
+                    chat_id,
+                    source_message_id: source,
+                },
+                view,
+                &cards,
+                content_only,
+                locale,
+            )
+            .await;
+        if binding_changed
+            && let Some(run) = durable_run
+            && let Err(error) = run.save_card_binding(&deck.binding()).await
         {
-            let unchanged = tracker
-                .as_deref()
-                .and_then(StreamingAnswerTracker::last_content)
-                == Some(content.as_str());
-            if unchanged {
-                return;
-            }
-            if let Some(handle) = streaming.as_mut()
-                && handle.is_live()
-            {
-                match handle.set_content(&content).await {
-                    Ok(true) => {
-                        if let Some(tracker) = tracker.as_deref_mut() {
-                            tracker.record_content(content);
-                        }
-                        return;
-                    }
-                    Ok(false) => {
-                        tracing::debug!(
-                            "streaming content update skipped; falling back to a full card"
-                        );
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "cannot update streaming card content");
-                    }
-                }
-            }
-        }
-        if let Some(handle) = streaming.as_mut()
-            && handle.is_live()
-        {
-            match handle.set_live_card(&card).await {
-                Ok(true) => {
-                    if let Some(tracker) = tracker.as_deref_mut() {
-                        tracker.record_full(view, &card);
-                    }
-                    return;
-                }
-                Ok(false) => {
-                    tracing::debug!("streaming card window closed; using message updates");
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "cannot update streaming card");
-                }
-            }
-        }
-        if let Some(id) = message_id
-            && self.transport.update_card_message(id, &card).await.is_ok()
-            && let Some(tracker) = tracker
-        {
-            tracker.record_full(view, &card);
+            tracing::warn!(%error, "cannot persist card deck binding");
         }
     }
 
@@ -501,21 +441,23 @@ impl CoreRuntime {
             scope,
             chat_id,
             source_message_id,
-            message_id,
+            binding,
             view,
             reply_mode,
             started,
-            paused,
         } = context;
         let locale = self.localizer_for_scope(scope).await;
+        let route = OutboxReplyRoute {
+            scope: scope.to_string(),
+            chat_id: chat_id.to_string(),
+            source_message_id: Some(source_message_id.to_string()),
+        };
         if let MessageReplyMode::Text = reply_mode {
-            return serde_json::json!({
-                "kind": "text",
-                "scope": scope,
-                "chat_id": chat_id,
-                "source_message_id": source_message_id,
-                "text": text_final_body(profile, view, locale),
-            });
+            return OutboxEffect::Text {
+                route,
+                text: text_final_body(profile, view, locale),
+            }
+            .into_payload();
         }
         let format = match reply_mode {
             MessageReplyMode::Card => CardFormat::Rich,
@@ -533,68 +475,69 @@ impl CoreRuntime {
             })
             .await;
         if cards.is_empty() {
-            return serde_json::json!({
-                "kind": "text",
-                "scope": scope,
-                "chat_id": chat_id,
-                "source_message_id": source_message_id,
-                "text": text_final_body(profile, view, locale),
-            });
+            return OutboxEffect::Text {
+                route,
+                text: text_final_body(profile, view, locale),
+            }
+            .into_payload();
         }
+        let live_primary = (!binding.paused)
+            .then_some(binding.primary_message_id.as_deref())
+            .flatten();
+        let (continuation_message_ids, retired_card) =
+            if live_primary.is_some() && !binding.continuation_message_ids.is_empty() {
+                (
+                    binding.continuation_message_ids.clone(),
+                    Some(continuation_merged_card(locale)),
+                )
+            } else {
+                (Vec::new(), None)
+            };
         // A paused progress card can no longer be edited, so the final answer
         // always goes out as fresh cards; only a live card is updated in place.
-        if let Some(message_id) = (!paused).then_some(message_id).flatten() {
+        let effect = if let Some(message_id) = live_primary {
             if cards.len() == 1 {
                 let card = cards.into_iter().next().expect("checked non-empty");
-                serde_json::json!({
-                    "kind": "card_update",
-                    "scope": scope,
-                    "chat_id": chat_id,
-                    "source_message_id": source_message_id,
-                    "message_id": message_id,
-                    "card": card,
-                })
+                OutboxEffect::CardUpdate {
+                    route,
+                    message_id: message_id.to_string(),
+                    card,
+                    continuation_message_ids,
+                    retired_card,
+                }
             } else {
-                serde_json::json!({
-                    "kind": "cards",
-                    "scope": scope,
-                    "chat_id": chat_id,
-                    "source_message_id": source_message_id,
-                    "message_id": message_id,
-                    "cards": cards,
-                })
+                OutboxEffect::Cards {
+                    route,
+                    message_id: Some(message_id.to_string()),
+                    cards,
+                    continuation_message_ids,
+                    retired_card,
+                }
             }
         } else if cards.len() == 1 {
             let card = cards.into_iter().next().expect("checked non-empty");
-            serde_json::json!({
-                "kind": "card",
-                "scope": scope,
-                "chat_id": chat_id,
-                "source_message_id": source_message_id,
-                "card": card,
-            })
+            OutboxEffect::Card { route, card }
         } else {
-            serde_json::json!({
-                "kind": "cards",
-                "scope": scope,
-                "chat_id": chat_id,
-                "source_message_id": source_message_id,
-                "cards": cards,
-            })
-        }
+            OutboxEffect::Cards {
+                route,
+                message_id: None,
+                cards,
+                continuation_message_ids: Vec::new(),
+                retired_card: None,
+            }
+        };
+        effect.into_payload()
     }
 
     pub(super) async fn finalize_conversation(&self, context: FinalizeConversation<'_>) -> bool {
         let FinalizeConversation {
             scope,
             chat_id,
-            streaming,
-            message_id,
+            deck,
             source_message_id,
             view,
             reply_mode,
             started,
-            paused,
             agent,
             durable_run,
             terminal_status,
@@ -613,22 +556,19 @@ impl CoreRuntime {
         let mut profile = self.live_profile();
         profile.agent_kind = agent;
         let source_id = source_message_id.unwrap_or_default();
+        let binding = deck.seal_for_final().await;
         let payload = self
             .build_final_reply_payload(FinalReplyPayload {
                 profile: &profile,
                 scope,
                 chat_id,
                 source_message_id: source_id,
-                message_id,
+                binding: &binding,
                 view,
                 reply_mode,
                 started,
-                paused,
             })
             .await;
-        if let Some(handle) = streaming.as_mut() {
-            let _ = handle.finish("").await;
-        }
         if let Some(run) = durable_run {
             if let Err(error) = run.save_final_reply(&payload).await {
                 tracing::warn!(%error, "cannot persist final reply snapshot");
@@ -683,7 +623,9 @@ impl CoreRuntime {
                 }
             }
         }
-        // Fallback to direct delivery only if durable enqueue failed.
+        // Fallback to direct delivery only if durable enqueue failed. Uses the
+        // exact same static deck engine as Outbox so terminal delivery never
+        // leaks open streaming entities and properly retires orphaned slots.
         let locale = self.localizer_for_scope(scope).await;
         match reply_mode {
             MessageReplyMode::Text => reply::send_text(
@@ -712,9 +654,30 @@ impl CoreRuntime {
                         paused: false,
                     })
                     .await;
-                reply::send_cards(&*self.transport, scope, chat_id, source_message_id, &cards)
-                    .await
-                    .is_ok()
+                let primary = (!binding.paused)
+                    .then_some(binding.primary_message_id.as_deref())
+                    .flatten();
+                let retired = (!binding.continuation_message_ids.is_empty())
+                    .then(|| continuation_merged_card(locale));
+                reply::deliver_static_deck(
+                    &*self.transport,
+                    reply::StaticDeckDelivery {
+                        scope,
+                        chat_id,
+                        source_message_id,
+                        primary_message_id: primary,
+                        continuation_message_ids: if primary.is_some() {
+                            &binding.continuation_message_ids
+                        } else {
+                            &[]
+                        },
+                        cards: &cards,
+                        retired_card: retired.as_ref(),
+                        idempotency_key: None,
+                    },
+                )
+                .await
+                .is_ok()
             }
         }
     }

@@ -1,20 +1,26 @@
 //! Timeline-driven rendering that preserves the agent's emission order.
 
+use std::collections::HashSet;
+
 use larkline_contract::model::view_model::{
-    ConversationView, MessagePart, TimelineEntry, ToolView, ToolViewStatus,
+    ConversationView, InteractionView, MessagePart, TimelineEntry, ToolView, ToolViewStatus,
 };
 use larkline_contract::presentation::CardRenderOptions;
 use larkline_i18n::Localizer;
+use larkline_kernel::domain::ids::InteractionId;
 use serde_json::Value;
 
 use super::elements::{collapsible_panel, markdown, truncate_section, with_role};
-use super::sections::content_block_text;
-use super::tool::render_tool_panel;
-use super::{CardPolicy, ToolsMode};
+use super::sections::{
+    content_block_text, render_interaction_digest_line, render_interaction_panel,
+};
+use super::tool::{render_tool_digest_line, render_tool_panel};
+use super::{CardPolicy, ReasoningLimit, ToolsMode};
 
 enum TimelineRenderBlock<'a> {
     Thinking(Vec<&'a str>),
     Tools(Vec<&'a ToolView>),
+    Interactions(Vec<&'a InteractionView>),
     Text(Vec<String>),
     Notices(Vec<&'a str>),
 }
@@ -31,34 +37,48 @@ fn flush_timeline_block(
     let locale = options.locale;
     match block {
         TimelineRenderBlock::Thinking(texts) => {
-            let Some(limit) = policy.reasoning_limit else {
-                return;
-            };
             let joined = texts.join("\n\n");
             if joined.is_empty() {
                 return;
             }
+            let body = match policy.reasoning_limit {
+                ReasoningLimit::MaxChars(limit) => truncate_section(&joined, limit, locale),
+                ReasoningLimit::Unlimited => joined,
+            };
             elements.push(collapsible_panel(
                 locale.t("card.thinking", &[]),
                 "details_outlined",
                 "purple",
                 expanded,
-                vec![markdown(truncate_section(&joined, limit, locale))],
+                vec![markdown(body)],
             ));
         }
         TimelineRenderBlock::Tools(tools) => {
-            let compact = policy.tools_mode == ToolsMode::Compact;
-            let mut tool_elements = Vec::with_capacity(tools.len());
-            for tool in &tools {
-                let running = tool.status == ToolViewStatus::Running;
-                // Only the running tool streams open; finished tools stay
-                // folded inside the shared tool-calls section.
-                tool_elements.push(render_tool_panel(
-                    tool,
-                    compact,
-                    expanded && running,
-                    locale,
-                ));
+            let mut tool_elements = Vec::new();
+            match policy.tools_mode {
+                ToolsMode::Full | ToolsMode::Compact => {
+                    let compact = policy.tools_mode == ToolsMode::Compact;
+                    tool_elements.reserve(tools.len());
+                    for tool in &tools {
+                        let running = tool.status == ToolViewStatus::Running;
+                        // Only the running tool streams open; finished tools stay
+                        // folded inside the shared tool-calls section.
+                        tool_elements.push(render_tool_panel(
+                            tool,
+                            compact,
+                            expanded && running,
+                            locale,
+                        ));
+                    }
+                }
+                ToolsMode::Digest => {
+                    let lines = tools
+                        .iter()
+                        .map(|tool| render_tool_digest_line(tool, locale))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    tool_elements.push(markdown(lines));
+                }
             }
             let count = tools.len().to_string();
             elements.push(collapsible_panel(
@@ -67,6 +87,39 @@ fn flush_timeline_block(
                 "blue",
                 expanded,
                 tool_elements,
+            ));
+        }
+        TimelineRenderBlock::Interactions(interactions) => {
+            let mut interaction_elements = Vec::new();
+            match policy.tools_mode {
+                ToolsMode::Full | ToolsMode::Compact => {
+                    interaction_elements.reserve(interactions.len());
+                    for interaction in &interactions {
+                        // Only pending interactions stay expanded; once
+                        // approved/answered they fold cleanly inside the section.
+                        interaction_elements.push(render_interaction_panel(
+                            interaction,
+                            expanded && interaction.is_pending(),
+                            locale,
+                        ));
+                    }
+                }
+                ToolsMode::Digest => {
+                    let lines = interactions
+                        .iter()
+                        .map(|interaction| render_interaction_digest_line(interaction, locale))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    interaction_elements.push(markdown(lines));
+                }
+            }
+            let count = interactions.len().to_string();
+            elements.push(collapsible_panel(
+                locale.t("lark.interaction.section_title", &[("count", &count)]),
+                "lock_outlined",
+                "orange",
+                expanded,
+                interaction_elements,
             ));
         }
         TimelineRenderBlock::Text(answers) => {
@@ -96,6 +149,7 @@ fn collect_timeline_blocks<'a>(
     locale: Localizer,
 ) -> Vec<TimelineRenderBlock<'a>> {
     let mut blocks: Vec<TimelineRenderBlock<'a>> = Vec::new();
+    let mut seen_interactions: HashSet<&InteractionId> = HashSet::new();
     for entry in view.timeline_entries().iter() {
         match entry {
             TimelineEntry::MessagePart {
@@ -161,6 +215,23 @@ fn collect_timeline_blocks<'a>(
                     blocks.push(TimelineRenderBlock::Tools(vec![tool]));
                 }
             }
+            TimelineEntry::Interaction { interaction_id } => {
+                let Some(interaction) = view
+                    .interactions
+                    .iter()
+                    .find(|interaction| &interaction.id == interaction_id)
+                else {
+                    continue;
+                };
+                if !seen_interactions.insert(&interaction.id) {
+                    continue;
+                }
+                if let Some(TimelineRenderBlock::Interactions(interactions)) = blocks.last_mut() {
+                    interactions.push(interaction);
+                } else {
+                    blocks.push(TimelineRenderBlock::Interactions(vec![interaction]));
+                }
+            }
             TimelineEntry::Notice { notice_index } => {
                 let Some(notice) = view.notices.get(*notice_index) else {
                     continue;
@@ -172,6 +243,16 @@ fn collect_timeline_blocks<'a>(
                 }
             }
         }
+    }
+    // Preserve interactions from legacy snapshots whose `timeline` did not yet
+    // record `TimelineEntry::Interaction`.
+    let trailing_interactions: Vec<&'a InteractionView> = view
+        .interactions
+        .iter()
+        .filter(|interaction| !seen_interactions.contains(&interaction.id))
+        .collect();
+    if !trailing_interactions.is_empty() {
+        blocks.push(TimelineRenderBlock::Interactions(trailing_interactions));
     }
     blocks
 }
@@ -185,8 +266,8 @@ pub(super) fn push_timeline_elements(
     last_answer_index: &mut Option<usize>,
 ) {
     let locale = options.locale;
-    let show_thinking = options.show_reasoning && policy.reasoning_limit.is_some();
-    let show_tools = options.show_tools && policy.tools_mode != ToolsMode::Hidden;
+    let show_thinking = options.show_reasoning;
+    let show_tools = options.show_tools;
     let blocks = collect_timeline_blocks(view, show_thinking, show_tools, locale);
     let active = view.status.is_active();
     let last = blocks.len().saturating_sub(1);
@@ -202,6 +283,9 @@ pub(super) fn push_timeline_elements(
                 TimelineRenderBlock::Tools(tools) => tools
                     .iter()
                     .any(|tool| tool.status == ToolViewStatus::Running),
+                TimelineRenderBlock::Interactions(interactions) => interactions
+                    .iter()
+                    .any(|interaction| interaction.is_pending()),
                 TimelineRenderBlock::Text(_) | TimelineRenderBlock::Notices(_) => false,
             };
         flush_timeline_block(

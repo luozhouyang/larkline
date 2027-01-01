@@ -472,6 +472,12 @@ pub(crate) fn cleanup_before(
                     params![candidate.agent_session_id],
                 )
                 .map_err(|err| RepositoryError::new(format!("cleanup turn final replies: {err}")))?;
+            let _ = tx
+                .execute(
+                    "DELETE FROM turn_card_bindings WHERE turn_id IN (SELECT id FROM turns WHERE agent_session_id = ?1)",
+                    params![candidate.agent_session_id],
+                )
+                .map_err(|err| RepositoryError::new(format!("cleanup turn card bindings: {err}")))?;
             deleted_turns += tx
                 .execute(
                     "DELETE FROM turns WHERE agent_session_id = ?1",
@@ -666,10 +672,11 @@ pub struct RepairReport {
     pub analyze_done: bool,
 }
 
-const ORPHAN_DELETE_ORDER: [&str; 8] = [
+const ORPHAN_DELETE_ORDER: [&str; 9] = [
     "DELETE FROM turn_origins WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_origins.turn_id)",
     "DELETE FROM turn_reconciliations WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_reconciliations.turn_id)",
     "DELETE FROM turn_final_replies WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_final_replies.turn_id)",
+    "DELETE FROM turn_card_bindings WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = turn_card_bindings.turn_id)",
     "DELETE FROM pending_interactions WHERE NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.id = pending_interactions.agent_session_id) OR NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = pending_interactions.turn_id)",
     "DELETE FROM messages WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = messages.session_id) AND NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.session_id = messages.session_id)",
     "DELETE FROM events WHERE NOT EXISTS (SELECT 1 FROM agent_sessions a WHERE a.id = events.agent_session_id) OR (turn_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = events.turn_id))",

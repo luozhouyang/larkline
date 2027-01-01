@@ -9,22 +9,18 @@ use super::elements::{collapsible_panel, markdown, single_line, truncate_chars};
 use super::sections::content_block_text;
 use super::{COMPACT_INPUT_CHARS, COMPACT_OUTPUT_CHARS, MAX_INPUT_CHARS, MAX_OUTPUT_CHARS};
 
-/// One tool call as a nested collapsible panel: the header carries the
-/// tool/status summary and the body holds the input/output preview.
-pub(super) fn render_tool_panel(
-    tool: &ToolView,
-    compact: bool,
-    expanded: bool,
-    locale: Localizer,
-) -> Value {
-    let (status_key, icon_token, color) = match tool.status {
+fn tool_status(tool: &ToolView) -> (&'static str, &'static str, &'static str) {
+    match tool.status {
         ToolViewStatus::Running => ("card.tool.running", "loading_outlined", "blue"),
         ToolViewStatus::Completed => ("card.tool.completed", "check_outlined", "green"),
         ToolViewStatus::Error => ("card.tool.failed", "close_outlined", "red"),
-    };
+    }
+}
+
+fn tool_title(tool: &ToolView, locale: Localizer) -> String {
+    let (status_key, _, _) = tool_status(tool);
     let status = locale.t(status_key, &[]);
-    let name = single_line(&tool.name, 80);
-    let mut title = name;
+    let mut title = single_line(&tool.name, 80);
     if let Some(title_text) = tool
         .title
         .as_deref()
@@ -34,6 +30,25 @@ pub(super) fn render_tool_panel(
         title.push_str(&format!(" · {}", single_line(title_text, 120)));
     }
     title.push_str(&format!(" · {status}"));
+    title
+}
+
+/// One-line summary used by the digest tools mode when the full panel bodies
+/// would exceed the card budget.
+pub(super) fn render_tool_digest_line(tool: &ToolView, locale: Localizer) -> String {
+    format!("- **{}**", tool_title(tool, locale))
+}
+
+/// One tool call as a nested collapsible panel: the header carries the
+/// tool/status summary and the body holds the input/output preview.
+pub(super) fn render_tool_panel(
+    tool: &ToolView,
+    compact: bool,
+    expanded: bool,
+    locale: Localizer,
+) -> Value {
+    let (_, icon_token, color) = tool_status(tool);
+    let title = tool_title(tool, locale);
     let mut out = String::new();
     let input_limit = if compact {
         COMPACT_INPUT_CHARS

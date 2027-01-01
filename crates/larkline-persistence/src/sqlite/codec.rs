@@ -296,6 +296,21 @@ pub fn scrub_secrets(value: &mut Value) {
     }
 }
 
+/// True when `(map, key)` is a Feishu CardKit `standard_icon` identifier
+/// (`{"tag": "standard_icon", "token": "details_outlined"}`), which is a public
+/// UI icon name rather than an authentication credential.
+fn is_cardkit_icon_token(map: &Map<String, Value>, key: &str) -> bool {
+    key == "token"
+        && map.get("tag").and_then(Value::as_str) == Some("standard_icon")
+        && map.get(key).and_then(Value::as_str).is_some_and(|token| {
+            !token.is_empty()
+                && token.len() <= 64
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        })
+}
+
 /// Recursively redact sensitive keys/values before persisting event or outbox
 /// payload JSON. Non-sensitive fields and identifiers are preserved.
 pub fn scrub_payload(value: &mut Value) {
@@ -303,6 +318,9 @@ pub fn scrub_payload(value: &mut Value) {
         Value::Object(map) => {
             let keys: Vec<String> = map.keys().cloned().collect();
             for key in keys {
+                if is_cardkit_icon_token(map, &key) {
+                    continue;
+                }
                 let container = key.eq_ignore_ascii_case("secrets");
                 let sensitive = container || is_sensitive_key(&key);
                 if sensitive {

@@ -11,9 +11,9 @@ use rusqlite::{Connection, TransactionBehavior, params};
 
 use super::codec::fmt_ts;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 9;
+pub const CURRENT_SCHEMA_VERSION: i64 = 10;
 
-pub const REQUIRED_TABLES: [&str; 20] = [
+pub const REQUIRED_TABLES: [&str; 21] = [
     "schema_migrations",
     "profiles",
     "conversations",
@@ -29,6 +29,7 @@ pub const REQUIRED_TABLES: [&str; 20] = [
     "turn_reconciliations",
     "turn_origins",
     "turn_final_replies",
+    "turn_card_bindings",
     "maintenance_state",
     "outbox_operations",
     "interaction_operations",
@@ -187,7 +188,20 @@ const MIGRATIONS: &[Migration] = &[
         description: "index events by persisted_at for retention pruning",
         sql: V9_EVENTS_PERSISTED_INDEX,
     },
+    Migration {
+        version: 10,
+        description: "persist live turn card deck bindings for crash recovery",
+        sql: V10_TURN_CARD_BINDINGS,
+    },
 ];
+
+const V10_TURN_CARD_BINDINGS: &str = r#"
+CREATE TABLE IF NOT EXISTS turn_card_bindings (
+    turn_id TEXT PRIMARY KEY,
+    binding_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"#;
 
 const V9_EVENTS_PERSISTED_INDEX: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_events_persisted_at
@@ -609,6 +623,7 @@ pub fn recreate_missing_tables(conn: &Connection) -> Result<usize, String> {
         V4_TURN_ORIGINS,
         V6_INTERACTION_OPERATIONS,
         V8_CHAT_TASKS,
+        V10_TURN_CARD_BINDINGS,
     ] {
         conn.execute_batch(sql).map_err(sqlite_err)?;
     }

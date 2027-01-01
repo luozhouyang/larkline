@@ -498,13 +498,147 @@ fn large_thinking_and_tool_traces_keep_the_answer_and_fit_the_card() {
             completed_at: Some(timestamp!()),
         });
     }
-    let card = render_conversation_card(&view, &CardRenderOptions::default());
-    let text = serde_json::to_string(card.as_value()).unwrap();
-    assert!(text.len() <= CARD_MAX_BYTES, "{} bytes", text.len());
-    assert!(text.contains("final answer"), "{text}");
-    assert!(text.contains("思考过程"), "{text}");
-    assert!(text.contains("工具调用"), "{text}");
-    assert!(text.contains("已截断"), "{text}");
+    let cards = render_conversation_cards(&view, &CardRenderOptions::default());
+    assert!(cards.len() > 1, "expected continuation cards");
+    let mut markdown = String::new();
+    let mut titles = Vec::new();
+    for card in &cards {
+        let text = serde_json::to_string(card.as_value()).unwrap();
+        assert!(text.len() <= CARD_MAX_BYTES, "{} bytes", text.len());
+        collect_card_content(card.as_value(), &mut markdown, &mut titles);
+    }
+    assert!(markdown.contains("final answer"), "{markdown}");
+    assert!(titles.iter().any(|title| title == "思考过程"), "{titles:?}");
+    assert!(
+        titles.iter().any(|title| title.starts_with("工具调用")),
+        "{titles:?}"
+    );
+    assert!(
+        markdown.contains(&"思".repeat(12_000)),
+        "thinking content was truncated"
+    );
+    assert!(!markdown.contains("内容过长，卡片已截断"));
+}
+
+fn collect_card_content(
+    value: &serde_json::Value,
+    markdown: &mut String,
+    titles: &mut Vec<String>,
+) {
+    if let Some(elements) = value
+        .pointer("/body/elements")
+        .and_then(serde_json::Value::as_array)
+    {
+        for element in elements {
+            collect_card_content(element, markdown, titles);
+        }
+        return;
+    }
+    match value.get("tag").and_then(serde_json::Value::as_str) {
+        Some("markdown") => {
+            if let Some(content) = value.get("content").and_then(serde_json::Value::as_str) {
+                markdown.push_str(content);
+            }
+        }
+        Some("collapsible_panel") => {
+            if let Some(title) = value
+                .pointer("/header/title/content")
+                .and_then(serde_json::Value::as_str)
+            {
+                titles.push(title.to_string());
+            }
+        }
+        _ => {}
+    }
+    if let Some(elements) = value.get("elements").and_then(serde_json::Value::as_array) {
+        for element in elements {
+            collect_card_content(element, markdown, titles);
+        }
+    }
+}
+
+#[test]
+fn live_card_updates_keep_previous_sections_when_tool_and_thinking_content_grows() {
+    let mut view = rich_view();
+    let options = CardRenderOptions {
+        metadata_note: Some("Claude Code · 运行中 · 0.1s".into()),
+        stop_value: Some(json!({"action": "stop", "token": "tk"})),
+        answer_element_id: Some(STREAMING_ELEMENT_ID.into()),
+        ..CardRenderOptions::default()
+    };
+    let small = render_markdown_card(&view, &options);
+    let small_text = serde_json::to_string(small.as_value()).unwrap();
+    assert!(small_text.contains("思考过程"), "{small_text}");
+    assert!(small_text.contains("工具调用（1）"), "{small_text}");
+
+    view.messages[0].parts.push(MessagePart::Thinking {
+        text: "思".repeat(40_000),
+    });
+    view.messages[0].parts.push(MessagePart::Text {
+        text: "答".repeat(20_000),
+    });
+    for index in 0..120 {
+        view.tools.push(ToolView {
+            id: format!("t-growth-{index}"),
+            name: format!("bash-{index}"),
+            title: Some(format!("Growing tool {index}")),
+            kind: Some("command".into()),
+            input: json!({"command": "echo ".to_string() + &"x".repeat(1_000)}),
+            locations: vec![],
+            status: ToolViewStatus::Completed,
+            output: vec![ContentBlock::text("y".repeat(2_000))],
+            is_error: false,
+            started_at: timestamp!(),
+            completed_at: Some(timestamp!()),
+        });
+    }
+    let big = render_markdown_cards(&view, &options);
+    assert!(big.len() > 1, "expected continuation cards");
+    let mut markdown = String::new();
+    let mut titles = Vec::new();
+    let mut serialized_cards = String::new();
+    for card in &big {
+        let text = serde_json::to_string(card.as_value()).unwrap();
+        assert!(
+            text.len() <= larkline_contract::presentation::CARD_MAX_BYTES,
+            "{} bytes",
+            text.len()
+        );
+        serialized_cards.push_str(&text);
+        collect_card_content(card.as_value(), &mut markdown, &mut titles);
+    }
+    assert!(
+        titles.iter().any(|title| title == "思考过程"),
+        "thinking panel disappeared after growth: {titles:?}"
+    );
+    assert!(
+        titles.iter().any(|title| title == "工具调用（121）"),
+        "tools panel disappeared after growth: {titles:?}"
+    );
+    assert!(
+        titles.iter().any(|title| title.starts_with("bash-0 ")),
+        "{titles:?}"
+    );
+    assert!(
+        titles.iter().any(|title| title.starts_with("bash-119 ")),
+        "{titles:?}"
+    );
+    assert!(
+        markdown.contains(&"思".repeat(40_000)),
+        "thinking content was truncated"
+    );
+    assert!(
+        markdown.contains(&"答".repeat(20_000)),
+        "answer content was truncated"
+    );
+    assert_eq!(
+        serialized_cards
+            .matches("\"element_id\":\"stream_md\"")
+            .count(),
+        1,
+        "only one card may carry the streaming element id"
+    );
+    assert!(!markdown.contains("内容过长，卡片已截断"));
 }
 
 #[test]
@@ -910,4 +1044,159 @@ fn card_preserves_interleaved_thinking_tools_text_and_notices_order() {
             "markdown_mode={markdown}"
         );
     }
+}
+
+#[test]
+fn split_cards_remain_within_card_max_bytes_after_enable_streaming() {
+    use larkline_contract::presentation::CARD_MAX_BYTES;
+
+    let mut view = rich_view();
+    view.messages[0].parts.push(MessagePart::Text {
+        text: "word ".repeat(15_000),
+    });
+    let cards = render_markdown_cards(&view, &CardRenderOptions::default());
+    assert!(cards.len() > 1);
+    for (idx, rendered) in cards.iter().enumerate() {
+        let sdk_card = lark_channel::Card::from_value(rendered.as_value().clone()).unwrap();
+        let streaming = crate::enable_streaming(sdk_card).unwrap();
+        let bytes = serde_json::to_vec(streaming.as_value()).unwrap().len();
+        assert!(
+            bytes <= CARD_MAX_BYTES,
+            "streaming card {idx} exceeded CARD_MAX_BYTES ({bytes} > {CARD_MAX_BYTES})"
+        );
+    }
+}
+
+#[test]
+fn trim_answer_text_never_inflates_short_markdown_elements() {
+    use super::elements::trim_answer_text;
+
+    let elements: Vec<serde_json::Value> = (0..40)
+        .map(|i| json!({ "tag": "markdown", "content": format!("x{i}") }))
+        .collect();
+    let card = json!({
+        "schema": "2.0",
+        "body": { "elements": elements }
+    });
+    let before = serde_json::to_vec(&card).unwrap().len();
+    let cap = before.saturating_sub(80);
+    let trimmed = trim_answer_text(card, cap, larkline_i18n::Localizer::default());
+    let after = serde_json::to_vec(&trimmed).unwrap().len();
+    assert!(
+        after <= cap,
+        "trim_answer_text must monotonically shrink short elements ({after} <= {cap})"
+    );
+    assert!(after < before);
+}
+
+#[test]
+fn interaction_section_expands_while_pending_and_collapses_in_timeline_order_once_resolved() {
+    use larkline_contract::model::view_model::TimelineEntry;
+    use larkline_kernel::domain::ProviderId;
+    use larkline_kernel::domain::ids::{InteractionId, TurnId};
+    use larkline_kernel::domain::interaction::{
+        InteractionPayload, InteractionStatus, PermissionKind, PermissionOption, PermissionRequest,
+    };
+    use larkline_kernel::domain::permission::PermissionOptionKind;
+
+    let interaction_id = InteractionId::new("perm-1");
+    let mut view =
+        ConversationView::new(SessionId::new("s-int"), AgentSessionRecordId::new("a-int"));
+    view.status = ConversationStatus::WaitingForInteraction;
+    view.interactions
+        .push(larkline_contract::model::view_model::InteractionView {
+            id: interaction_id.clone(),
+            provider_id: ProviderId::new("claude"),
+            turn_id: TurnId::new("t-int"),
+            status: InteractionStatus::Pending,
+            payload: InteractionPayload::Permission(PermissionRequest {
+                id: interaction_id.clone(),
+                session_id: SessionId::new("s-int"),
+                agent_session_id: AgentSessionRecordId::new("a-int"),
+                provider_id: ProviderId::new("claude"),
+                turn_id: TurnId::new("t-int"),
+                kind: PermissionKind::Command,
+                title: "Run cargo test".into(),
+                description: Some("Execute workspace test suite".into()),
+                resource: None,
+                command: Some("cargo test".into()),
+                options: vec![PermissionOption {
+                    id: "allow".into(),
+                    label: "允许".into(),
+                    kind: PermissionOptionKind::AllowOnce,
+                    description: None,
+                    provider_option_id: None,
+                }],
+                expires_at: None,
+            }),
+            requested_at: timestamp!(),
+            resolved_at: None,
+        });
+    view.timeline.push(TimelineEntry::Interaction {
+        interaction_id: interaction_id.clone(),
+    });
+
+    // While pending, both the outer section and the pending item are expanded.
+    let pending_card = render_markdown_card(&view, &CardRenderOptions::default());
+    let pending_els = pending_card.as_value()["body"]["elements"]
+        .as_array()
+        .unwrap();
+    let pending_section = pending_els
+        .iter()
+        .find(|el| el["header"]["title"]["content"] == "交互请求（1）")
+        .expect("pending interaction collapsible_panel");
+    assert_eq!(pending_section["tag"], "collapsible_panel");
+    assert_eq!(pending_section["expanded"], true);
+    assert_eq!(pending_section["header"]["icon"]["token"], "lock_outlined");
+    let pending_item = &pending_section["elements"][0];
+    assert_eq!(pending_item["tag"], "collapsible_panel");
+    assert_eq!(pending_item["expanded"], true);
+    assert_eq!(pending_item["header"]["icon"]["token"], "loading_outlined");
+    assert_eq!(pending_item["header"]["icon"]["color"], "orange");
+
+    // Once authorized and answer text arrives, the interaction section folds
+    // closed and stays ahead of the final answer in timeline order.
+    assert!(view.resolve_interaction(&interaction_id, InteractionStatus::Responded, timestamp!()));
+    view.messages.push(MessageView {
+        id: "m-final".into(),
+        role: MessageRole::Assistant,
+        parts: vec![MessagePart::Text {
+            text: "Done running tests.".into(),
+        }],
+        status: MessageStatus::Streaming,
+        created_at: None,
+        completed_at: None,
+    });
+    view.timeline.push(TimelineEntry::MessagePart {
+        message_index: 0,
+        part_index: 0,
+    });
+
+    let resolved_card = render_markdown_card(&view, &CardRenderOptions::default());
+    let resolved_els = resolved_card.as_value()["body"]["elements"]
+        .as_array()
+        .unwrap();
+    let interaction_pos = resolved_els
+        .iter()
+        .position(|el| el["header"]["title"]["content"] == "交互请求（1）")
+        .expect("resolved interaction collapsible_panel");
+    let answer_pos = resolved_els
+        .iter()
+        .position(|el| {
+            el["tag"] == "markdown"
+                && el["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("Done running tests."))
+        })
+        .expect("answer markdown");
+    assert!(
+        interaction_pos < answer_pos,
+        "interaction section must remain before subsequent answer text ({interaction_pos} < {answer_pos})"
+    );
+    let resolved_section = &resolved_els[interaction_pos];
+    assert_eq!(resolved_section["expanded"], false);
+    let resolved_item = &resolved_section["elements"][0];
+    assert_eq!(resolved_item["expanded"], false);
+    assert_eq!(resolved_item["header"]["icon"]["token"], "check_outlined");
+    assert_eq!(resolved_item["header"]["icon"]["color"], "green");
 }

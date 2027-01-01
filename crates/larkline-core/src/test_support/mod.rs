@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1036,11 +1037,81 @@ pub struct TestPlatform {
     pub updated_cards: StdMutex<Vec<String>>,
     pub reply_text: StdMutex<Vec<(String, String)>>,
     pub sent_files: StdMutex<Vec<(String, String, Vec<u8>)>>,
+    /// Opt-in CardKit streaming support for tests that exercise continuation
+    /// streaming cards. Off by default so unrelated tests keep the historical
+    /// message-card fallback.
+    pub allow_streaming: AtomicBool,
+    /// `(message_id, op, card)` for every streaming-card operation, where op
+    /// is `start`, `live`, `card`, or `content`.
+    pub streamed_cards: Arc<StdMutex<Vec<(String, String, serde_json::Value)>>>,
+    stream_counter: AtomicUsize,
 }
 
 impl TestPlatform {
     pub fn new() -> Self {
         Self::default()
+    }
+}
+
+struct TestStream {
+    message_id: String,
+    live: bool,
+    log: Arc<StdMutex<Vec<(String, String, serde_json::Value)>>>,
+}
+
+impl TestStream {
+    fn record(&self, op: &str, card: Option<&CoreRenderedCard>) {
+        self.log.lock().unwrap().push((
+            self.message_id.clone(),
+            op.to_string(),
+            card.map(|card| card.as_value().clone())
+                .unwrap_or(serde_json::Value::Null),
+        ));
+    }
+}
+
+#[async_trait]
+impl PlatformStream for TestStream {
+    fn message_id(&self) -> &str {
+        &self.message_id
+    }
+
+    fn is_live(&self) -> bool {
+        self.live
+    }
+
+    async fn set_content(&mut self, content: &str) -> Result<bool, PlatformError> {
+        if !self.live {
+            return Ok(false);
+        }
+        self.log.lock().unwrap().push((
+            self.message_id.clone(),
+            "content".to_string(),
+            serde_json::Value::String(content.to_string()),
+        ));
+        Ok(true)
+    }
+
+    async fn set_card(&mut self, card: &CoreRenderedCard) -> Result<bool, PlatformError> {
+        if !self.live {
+            return Ok(false);
+        }
+        self.record("card", Some(card));
+        Ok(true)
+    }
+
+    async fn set_live_card(&mut self, card: &CoreRenderedCard) -> Result<bool, PlatformError> {
+        if !self.live {
+            return Ok(false);
+        }
+        self.record("live", Some(card));
+        Ok(true)
+    }
+
+    async fn finish(&mut self, _content: &str) -> Result<bool, PlatformError> {
+        self.record("finish", None);
+        self.live = false;
+        Ok(true)
     }
 }
 
@@ -1171,12 +1242,28 @@ impl PlatformPort for TestPlatform {
     async fn start_stream(
         &self,
         _target: StreamTarget<'_>,
-        _card: CoreRenderedCard,
+        card: CoreRenderedCard,
         _element_id: &str,
     ) -> Result<Box<dyn PlatformStream>, PlatformError> {
-        Err(PlatformError::Other(
-            "test transport has no stream".to_string(),
-        ))
+        if !self.allow_streaming.load(Ordering::SeqCst) {
+            return Err(PlatformError::Other(
+                "test transport has no stream".to_string(),
+            ));
+        }
+        let message_id = format!(
+            "om_stream_{}",
+            self.stream_counter.fetch_add(1, Ordering::SeqCst) + 1
+        );
+        self.streamed_cards.lock().unwrap().push((
+            message_id.clone(),
+            "start".to_string(),
+            card.as_value().clone(),
+        ));
+        Ok(Box::new(TestStream {
+            message_id,
+            live: true,
+            log: Arc::clone(&self.streamed_cards),
+        }))
     }
 }
 
@@ -1241,6 +1328,46 @@ fn empty_card() -> CoreRenderedCard {
     .expect("valid empty card")
 }
 
+fn test_streaming_cards(
+    view: &larkline_contract::model::view_model::ConversationView,
+    options: &CardRenderOptions,
+) -> Vec<CoreRenderedCard> {
+    let answer = view.best_answer();
+    let chunks: Vec<String> = if answer.chars().count() <= 64 {
+        vec![answer]
+    } else {
+        let chars: Vec<char> = answer.chars().collect();
+        chars
+            .chunks(64)
+            .map(|chunk| chunk.iter().collect())
+            .collect()
+    };
+    if chunks.len() <= 1 {
+        return vec![test_streaming_card(view, options)];
+    }
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(index, chunk)| {
+            let mut element = json!({
+                "tag": "markdown",
+                "content": chunk,
+            });
+            if index == 0
+                && let Some(element_id) = options.answer_element_id.as_deref()
+            {
+                element["element_id"] = json!(element_id);
+            }
+            CoreRenderedCard::from_value(json!({
+                "schema": "2.0",
+                "config": { "update_multi": true, "streaming_mode": true },
+                "body": { "elements": [element] },
+            }))
+            .expect("valid test card")
+        })
+        .collect()
+}
+
 fn test_streaming_card(
     view: &larkline_contract::model::view_model::ConversationView,
     options: &CardRenderOptions,
@@ -1278,6 +1405,20 @@ impl CardRenderer for TestCards {
         options: &CardRenderOptions,
     ) -> CoreRenderedCard {
         test_streaming_card(view, options)
+    }
+    fn render_conversation_cards(
+        &self,
+        view: &larkline_contract::model::view_model::ConversationView,
+        options: &CardRenderOptions,
+    ) -> Vec<CoreRenderedCard> {
+        test_streaming_cards(view, options)
+    }
+    fn render_markdown_cards(
+        &self,
+        view: &larkline_contract::model::view_model::ConversationView,
+        options: &CardRenderOptions,
+    ) -> Vec<CoreRenderedCard> {
+        test_streaming_cards(view, options)
     }
     fn permission_card(&self, _input: &PermissionCardInput<'_>) -> CoreRenderedCard {
         empty_card()

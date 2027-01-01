@@ -129,31 +129,52 @@ impl RecoveryFinalReplyReconstructor for DefaultFinalReplyReconstructor {
         }
         let origin = turn.origin.as_ref()?;
         let payload = if let Some(snapshot) = turn.final_reply.as_ref() {
-            validated_snapshot(snapshot, origin)?
+            let mut effect = validated_snapshot(snapshot, origin)?;
+            // If a live card binding was persisted prior to the crash and the
+            // snapshot did not yet capture continuation ids, attach them so
+            // outbox delivery reuses/retires pre-crash continuation cards.
+            if let Some(binding) = turn.card_binding.as_ref()
+                && !binding.paused
+                && !binding.continuation_message_ids.is_empty()
+            {
+                match &mut effect {
+                    larkline_contract::model::OutboxEffect::CardUpdate {
+                        continuation_message_ids,
+                        ..
+                    }
+                    | larkline_contract::model::OutboxEffect::Cards {
+                        message_id: Some(_),
+                        continuation_message_ids,
+                        ..
+                    } if continuation_message_ids.is_empty() => {
+                        *continuation_message_ids = binding.continuation_message_ids.clone();
+                    }
+                    _ => {}
+                }
+            }
+            effect.into_payload()
         } else {
             if origin.reply_mode.eq_ignore_ascii_case("card") {
                 return None;
             }
             let body = final_assistant_text(events)?;
-            if origin.reply_mode.eq_ignore_ascii_case("text") {
-                serde_json::json!({
-                    "kind": "text",
-                    "scope": origin.scope,
-                    "chat_id": origin.chat_id,
-                    "source_message_id": origin.source_message_id,
-                    "text": body,
-                })
+            let route = larkline_contract::model::OutboxReplyRoute {
+                scope: origin.scope.clone(),
+                chat_id: origin.chat_id.clone(),
+                source_message_id: (!origin.source_message_id.is_empty())
+                    .then(|| origin.source_message_id.clone()),
+            };
+            let effect = if origin.reply_mode.eq_ignore_ascii_case("text") {
+                larkline_contract::model::OutboxEffect::Text { route, text: body }
             } else if origin.reply_mode.eq_ignore_ascii_case("markdown") {
-                serde_json::json!({
-                    "kind": "markdown",
-                    "scope": origin.scope,
-                    "chat_id": origin.chat_id,
-                    "source_message_id": origin.source_message_id,
-                    "markdown": body,
-                })
+                larkline_contract::model::OutboxEffect::Markdown {
+                    route,
+                    markdown: body,
+                }
             } else {
                 return None;
-            }
+            };
+            effect.into_payload()
         };
         Some(OutboxEntry {
             id: format!("outbox-final-{}", turn.turn.id.as_str()),
@@ -174,64 +195,31 @@ impl RecoveryFinalReplyReconstructor for DefaultFinalReplyReconstructor {
 }
 
 /// Validate a persisted final reply snapshot before it can be replayed from
-/// recovery. The snapshot must target the same scope/chat/source and match the
-/// persisted reply mode; corrupt or mismatched snapshots are ignored so the
-/// turn is parked in `Unknown` instead of fabricating a reply.
+/// recovery. The snapshot must decode as a valid [`OutboxEffect`], target the
+/// same scope/chat/source, and match the persisted reply mode; corrupt or
+/// mismatched snapshots are ignored so the turn is parked in `Unknown` instead
+/// of fabricating a reply.
 fn validated_snapshot(
     snapshot: &serde_json::Value,
     origin: &larkline_contract::model::durable::TurnOrigin,
-) -> Option<serde_json::Value> {
-    let obj = snapshot.as_object()?;
-    let kind = obj.get("kind")?.as_str()?;
-    let scope = obj.get("scope")?.as_str()?;
-    let chat_id = obj.get("chat_id")?.as_str()?;
-    let source_message_id = obj
-        .get("source_message_id")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    if scope != origin.scope
-        || chat_id != origin.chat_id
+) -> Option<larkline_contract::model::OutboxEffect> {
+    let effect = larkline_contract::model::OutboxEffect::from_payload(snapshot).ok()?;
+    let route = effect.route();
+    let source_message_id = route.source_message_id.as_deref().unwrap_or_default();
+    if route.scope != origin.scope
+        || route.chat_id != origin.chat_id
         || source_message_id != origin.source_message_id
     {
         return None;
     }
+    let kind = effect.kind();
     let mode_ok = match origin.reply_mode.to_ascii_lowercase().as_str() {
         "text" => kind == "text",
         "markdown" => matches!(kind, "markdown" | "card" | "card_update" | "cards"),
         "card" => matches!(kind, "card" | "card_update" | "cards"),
         _ => false,
     };
-    if !mode_ok {
-        return None;
-    }
-    let body_ok = match kind {
-        "text" => obj
-            .get("text")
-            .and_then(serde_json::Value::as_str)
-            .is_some(),
-        "markdown" => obj
-            .get("markdown")
-            .and_then(serde_json::Value::as_str)
-            .is_some(),
-        "card" => obj.get("card").is_some_and(serde_json::Value::is_object),
-        "card_update" => {
-            obj.get("card").is_some_and(serde_json::Value::is_object)
-                && obj
-                    .get("message_id")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some()
-        }
-        "cards" => {
-            obj.get("cards")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|cards| {
-                    !cards.is_empty() && cards.iter().all(serde_json::Value::is_object)
-                })
-                && obj.get("message_id").is_none_or(|id| id.is_string())
-        }
-        _ => false,
-    };
-    body_ok.then(|| snapshot.clone())
+    mode_ok.then_some(effect)
 }
 
 /// Return the last non-empty assistant message text found in the persisted
@@ -819,6 +807,7 @@ mod tests {
                     runtime_id: agent_session.runtime_id.clone(),
                     origin: None,
                     final_reply: None,
+                    card_binding: None,
                 });
             }
             Ok(result)
@@ -1522,14 +1511,14 @@ mod cards_snapshot_tests {
                 ],
             });
             assert_eq!(
-                validated_snapshot(&snapshot, &origin(mode)),
+                validated_snapshot(&snapshot, &origin(mode)).map(|e| e.into_payload()),
                 Some(snapshot.clone()),
                 "mode={mode}"
             );
             let mut fresh = snapshot.clone();
             fresh.as_object_mut().unwrap().remove("message_id");
             assert_eq!(
-                validated_snapshot(&fresh, &origin(mode)),
+                validated_snapshot(&fresh, &origin(mode)).map(|e| e.into_payload()),
                 Some(fresh),
                 "mode={mode} fresh send"
             );
@@ -1572,11 +1561,11 @@ mod cards_snapshot_tests {
             "card": { "schema": "2.0", "body": { "elements": [] } },
         });
         assert_eq!(
-            validated_snapshot(&snapshot, &origin("markdown")),
+            validated_snapshot(&snapshot, &origin("markdown")).map(|e| e.into_payload()),
             Some(snapshot.clone())
         );
         assert_eq!(
-            validated_snapshot(&snapshot, &origin("card")),
+            validated_snapshot(&snapshot, &origin("card")).map(|e| e.into_payload()),
             Some(snapshot)
         );
     }

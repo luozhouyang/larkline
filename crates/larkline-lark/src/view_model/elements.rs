@@ -140,67 +140,118 @@ pub(super) fn json_len(value: &Value) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-/// Shrink markdown elements until the serialized card fits `cap`.
+#[derive(Clone)]
+struct TrimCandidate {
+    pointer: String,
+    bytes: usize,
+    tier: u8,
+}
+
+fn collect_trim_candidates(value: &Value, suffix: &str, out: &mut Vec<TrimCandidate>) {
+    let Some(elements) = value.pointer("/body/elements").and_then(Value::as_array) else {
+        return;
+    };
+    for index in 0..elements.len() {
+        collect_element_candidates(value, &format!("/body/elements/{index}"), suffix, out);
+    }
+}
+
+fn collect_element_candidates(
+    value: &Value,
+    pointer: &str,
+    suffix: &str,
+    out: &mut Vec<TrimCandidate>,
+) {
+    let Some(element) = value.pointer(pointer) else {
+        return;
+    };
+    if element.get("tag").and_then(Value::as_str) == Some("markdown") {
+        let content = element
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let bytes = content.len();
+        if bytes > 0 {
+            let notation = element.get("text_size").is_some();
+            // Tier 0: content markdown longer than `suffix` (shrink with suffix).
+            // Tier 1: notation markdown longer than `suffix` (shrink with suffix).
+            // Tier 2: content markdown <= `suffix` (shrink to empty, never inflate).
+            // Tier 3: notation markdown <= `suffix` (shrink to empty, never inflate).
+            let tier = if bytes > suffix.len() && content != suffix {
+                u8::from(notation)
+            } else {
+                2 + u8::from(notation)
+            };
+            out.push(TrimCandidate {
+                pointer: pointer.to_owned(),
+                bytes,
+                tier,
+            });
+        }
+    }
+    if let Some(children) = element.get("elements").and_then(Value::as_array) {
+        for index in 0..children.len() {
+            collect_element_candidates(value, &format!("{pointer}/elements/{index}"), suffix, out);
+        }
+    }
+}
+
+/// Shrink markdown content until the serialized card fits `cap`.
 ///
-/// Plain markdown elements (answer blocks) are preferred; notation blocks
-/// (such as a pathological terminal notice) are only shrunk when nothing else
-/// remains. Buttons and note elements are never candidates.
+/// Content markdown (answers and collapsible-panel bodies) is trimmed before
+/// notation footers. Sections and panels are never removed: only their body
+/// text shrinks. Short elements are never inflated with a longer truncation
+/// suffix; every step strictly reduces serialized byte length.
 pub(super) fn trim_answer_text(value: Value, cap: usize, locale: Localizer) -> Value {
     let suffix = locale.t(CARD_TRUNCATION_KEY, &[]);
     let mut value = value;
-    for _ in 0..128 {
+    let mut candidates = Vec::new();
+    for _ in 0..512 {
         let len = json_len(&value);
         if len <= cap {
             return value;
         }
-        let Some(elements) = value["body"]["elements"].as_array_mut() else {
+        candidates.clear();
+        collect_trim_candidates(&value, &suffix, &mut candidates);
+        let Some(tier) = candidates.iter().map(|candidate| candidate.tier).min() else {
             return value;
         };
-        let mut best: Option<usize> = None;
-        let mut best_chars = 0;
-        let mut fallback: Option<(usize, usize)> = None;
-        for (index, element) in elements.iter().enumerate() {
-            if element["tag"] != "markdown" {
-                continue;
-            }
-            let chars = element["content"]
-                .as_str()
-                .map(|content| content.chars().count())
-                .unwrap_or(0);
-            if chars == 0 {
-                continue;
-            }
-            if element.get("text_size").is_none() {
-                if chars > best_chars {
-                    best_chars = chars;
-                    best = Some(index);
-                }
-            } else if fallback.is_none_or(|(_, fallback_chars)| chars > fallback_chars) {
-                fallback = Some((index, chars));
-            }
-        }
-        let (index, best_chars) = match best {
-            Some(index) => (index, best_chars),
-            None => match fallback {
-                Some((index, chars)) => (index, chars),
-                None => return value,
-            },
-        };
-        if best_chars == 0 {
+        let Some(candidate) = candidates
+            .iter()
+            .filter(|candidate| candidate.tier == tier)
+            .max_by_key(|candidate| candidate.bytes)
+            .cloned()
+        else {
             return value;
-        }
+        };
         let overflow = len.saturating_sub(cap);
-        let already_suffixed = elements[index]["content"]
-            .as_str()
-            .is_some_and(|content| content.ends_with(&suffix));
-        let reserve = if already_suffixed { 0 } else { suffix.len() };
-        let drop_chars = ((overflow + reserve) / 3).max(1) + 1;
-        let content = elements[index]["content"].as_str().unwrap_or_default();
-        let body = content.strip_suffix(&suffix).unwrap_or(content);
-        let keep = body.chars().count().saturating_sub(drop_chars);
-        let mut next: String = body.chars().take(keep).collect();
-        next.push_str(&suffix);
-        elements[index]["content"] = Value::String(next);
+        let Some(element) = value.pointer_mut(&candidate.pointer) else {
+            return value;
+        };
+        let content = element
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let next = if tier >= 2 {
+            // Element is already at or shorter than the truncation suffix;
+            // clear it rather than inflating it with a longer suffix.
+            String::new()
+        } else {
+            let already_suffixed = content.ends_with(&suffix);
+            let reserve = if already_suffixed { 0 } else { suffix.len() };
+            let drop_chars = ((overflow + reserve) / 3).max(1) + 1;
+            let body = content.strip_suffix(&suffix).unwrap_or(content);
+            let keep = body.chars().count().saturating_sub(drop_chars);
+            let mut shrunk: String = body.chars().take(keep).collect();
+            shrunk.push_str(&suffix);
+            if shrunk.len() >= content.len() {
+                // Guarantee strict monotonic shrinkage on every iteration.
+                String::new()
+            } else {
+                shrunk
+            }
+        };
+        element["content"] = Value::String(next);
     }
     value
 }

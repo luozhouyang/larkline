@@ -5,6 +5,7 @@ use crate::test_support::{TestAgentAdapter, TestBridge};
 use larkline_contract::ports::agent_driver::{
     AgentSessionHandle, ConfigSnapshot, SetConfigRequest, StartSessionRequest,
 };
+use larkline_contract::ports::platform::PlatformStream;
 use larkline_kernel::config::{Preferences, ProfileConfig, ProviderId};
 use larkline_kernel::domain::agent_event::{AgentEvent as Event, MessageRole};
 use larkline_kernel::domain::interaction::{PermissionOption, QuestionOption, UserQuestion};
@@ -1502,6 +1503,8 @@ fn stream_text_view(text: &str) -> ConversationView {
 
 #[tokio::test]
 async fn text_delta_streaming_updates_only_the_answer_element() {
+    use super::deck::CardDeckSession;
+
     let root = tempfile::tempdir().unwrap();
     let profile = ProfileConfig::new(
         ProviderId::new("claude"),
@@ -1511,31 +1514,31 @@ async fn text_delta_streaming_updates_only_the_answer_element() {
     );
     let bridge = TestBridge::new(root.path(), profile.clone());
     let calls = Arc::new(StreamCalls::default());
-    let mut streaming: Option<Box<dyn PlatformStream>> =
-        Some(Box::new(RecordingStream(Arc::clone(&calls))));
-    let mut tracker = StreamingAnswerTracker::new();
+    let mut deck =
+        CardDeckSession::with_primary_stream(Box::new(RecordingStream(Arc::clone(&calls))));
     let started = std::time::Instant::now();
     let view = stream_text_view("hello");
     bridge
         .core
         .refresh_conversation_card(RefreshConversationCard {
             scope: "oc_chat",
-            streaming: &mut streaming,
-            message_id: Some("om_stream"),
+            chat_id: "oc_chat",
+            source_message_id: "om_source",
+            deck: &mut deck,
+            durable_run: None,
             profile: &profile,
             view: &view,
             format: CardFormat::Markdown,
             started,
             stop: None,
             content_only: false,
-            tracker: Some(&mut tracker),
         })
         .await;
     assert_eq!(calls.cards.lock().unwrap().len(), 1);
     assert!(calls.content.lock().unwrap().is_empty());
-    assert!(!tracker.full_refresh_needed());
+    assert!(!deck.full_refresh_needed());
 
-    tracker.observe_event(
+    deck.observe_event(
         &view,
         &Event::TextDelta {
             message_id: Some("m1".into()),
@@ -1543,23 +1546,25 @@ async fn text_delta_streaming_updates_only_the_answer_element() {
         },
     );
     assert!(
-        !tracker.full_refresh_needed(),
+        !deck.full_refresh_needed(),
         "plain text continuation stays element-only"
     );
     let updated = stream_text_view("hello world");
+    let content_only = !deck.full_refresh_needed();
     bridge
         .core
         .refresh_conversation_card(RefreshConversationCard {
             scope: "oc_chat",
-            streaming: &mut streaming,
-            message_id: Some("om_stream"),
+            chat_id: "oc_chat",
+            source_message_id: "om_source",
+            deck: &mut deck,
+            durable_run: None,
             profile: &profile,
             view: &updated,
             format: CardFormat::Markdown,
             started,
             stop: None,
-            content_only: !tracker.full_refresh_needed(),
-            tracker: Some(&mut tracker),
+            content_only,
         })
         .await;
     assert_eq!(calls.cards.lock().unwrap().len(), 1, "no full card rewrite");
@@ -1570,14 +1575,14 @@ async fn text_delta_streaming_updates_only_the_answer_element() {
 
     // Thinking/tool structure changes still schedule a full card update so the
     // new sections render as collapsible panels.
-    tracker.observe_event(
+    deck.observe_event(
         &updated,
         &Event::ThinkingDelta {
             message_id: Some("m1".into()),
             text: "thinking".into(),
         },
     );
-    assert!(tracker.full_refresh_needed());
+    assert!(deck.full_refresh_needed());
 
     // A new text part after a tool starts a new timeline block, not an append
     // to the streamed element.
@@ -1586,6 +1591,8 @@ async fn text_delta_streaming_updates_only_the_answer_element() {
     tool_view.timeline.push(TimelineEntry::Tool {
         tool_call_id: "tool-1".into(),
     });
+    use super::cards::StreamingAnswerTracker;
+    let mut tracker = StreamingAnswerTracker::new();
     let saved_card = RenderedCard::from_value(calls.cards.lock().unwrap()[0].clone())
         .expect("recording stream stores valid cards");
     tracker.record_full(&updated, &saved_card);
@@ -1597,6 +1604,502 @@ async fn text_delta_streaming_updates_only_the_answer_element() {
         },
     );
     assert!(tracker.full_refresh_needed());
+}
+
+#[tokio::test]
+async fn live_card_growth_creates_continuation_cards_and_final_payload_reuses_them() {
+    use super::deck::CardDeckSession;
+    use larkline_contract::model::durable::CardDeckBinding;
+
+    let root = tempfile::tempdir().unwrap();
+    let profile = ProfileConfig::new(
+        ProviderId::new("claude"),
+        "cli_test_app",
+        larkline_kernel::config::SecretInput::Plain("secret".into()),
+        larkline_kernel::config::TenantBrand::Feishu,
+    );
+    let bridge = TestBridge::new(root.path(), profile.clone());
+    bridge
+        .platform
+        .allow_streaming
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let calls = Arc::new(StreamCalls::default());
+    let mut deck =
+        CardDeckSession::with_primary_stream(Box::new(RecordingStream(Arc::clone(&calls))));
+    let started = std::time::Instant::now();
+
+    let first = stream_text_view(&"a".repeat(200));
+    bridge
+        .core
+        .refresh_conversation_card(RefreshConversationCard {
+            scope: "oc_chat",
+            chat_id: "oc_chat",
+            source_message_id: "om_source",
+            deck: &mut deck,
+            durable_run: None,
+            profile: &profile,
+            view: &first,
+            format: CardFormat::Markdown,
+            started,
+            stop: None,
+            content_only: false,
+        })
+        .await;
+    assert_eq!(
+        calls.cards.lock().unwrap().len(),
+        1,
+        "first card updated in place"
+    );
+    assert_eq!(
+        bridge.platform.sent_cards.lock().unwrap().len(),
+        0,
+        "continuations start as CardKit streaming entities, not plain cards"
+    );
+    assert_eq!(deck.continuation_count(), 3);
+    let started_streams = bridge
+        .platform
+        .streamed_cards
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, op, _)| op == "start")
+        .count();
+    assert_eq!(started_streams, 3, "all continuations are streaming cards");
+    assert!(
+        deck.full_refresh_needed(),
+        "multi-card frames disable element-only updates"
+    );
+
+    let grown = stream_text_view(&"a".repeat(260));
+    bridge
+        .core
+        .refresh_conversation_card(RefreshConversationCard {
+            scope: "oc_chat",
+            chat_id: "oc_chat",
+            source_message_id: "om_source",
+            deck: &mut deck,
+            durable_run: None,
+            profile: &profile,
+            view: &grown,
+            format: CardFormat::Markdown,
+            started,
+            stop: None,
+            content_only: false,
+        })
+        .await;
+    assert_eq!(
+        calls.cards.lock().unwrap().len(),
+        1,
+        "first card is unchanged once growth only appends to continuations"
+    );
+    assert_eq!(
+        deck.continuation_count(),
+        4,
+        "growth appends one continuation card"
+    );
+    assert_eq!(
+        bridge.platform.sent_cards.lock().unwrap().len(),
+        0,
+        "continuation growth still uses CardKit streaming cards"
+    );
+    assert_eq!(
+        bridge.platform.updated_cards.lock().unwrap().len(),
+        0,
+        "live continuation updates go through streaming handles"
+    );
+    let log = bridge.platform.streamed_cards.lock().unwrap().clone();
+    assert_eq!(
+        log.iter().filter(|(_, op, _)| op == "start").count(),
+        4,
+        "four continuation cards were started as rich streaming cards"
+    );
+    assert_eq!(
+        log.iter().filter(|(_, op, _)| op == "live").count(),
+        1,
+        "only the continuation whose slice changed was updated live"
+    );
+
+    // Repeating an identical refresh must send ZERO duplicate updates (proves
+    // updated continuation slots record their new content hash).
+    bridge
+        .core
+        .refresh_conversation_card(RefreshConversationCard {
+            scope: "oc_chat",
+            chat_id: "oc_chat",
+            source_message_id: "om_source",
+            deck: &mut deck,
+            durable_run: None,
+            profile: &profile,
+            view: &grown,
+            format: CardFormat::Markdown,
+            started,
+            stop: None,
+            content_only: false,
+        })
+        .await;
+    let log_after_repeat = bridge.platform.streamed_cards.lock().unwrap().clone();
+    assert_eq!(
+        log_after_repeat
+            .iter()
+            .filter(|(_, op, _)| op == "live")
+            .count(),
+        1,
+        "unchanged continuation slots must not be re-pushed on subsequent ticks"
+    );
+
+    for (_, op, card) in log
+        .iter()
+        .filter(|(_, op, _)| op == "start" || op == "live")
+    {
+        assert_eq!(
+            card["schema"], "2.0",
+            "continuation must be a rich card: {op}"
+        );
+        assert!(card.get("body").is_some(), "rich card body missing");
+    }
+
+    let shrunk = stream_text_view(&"a".repeat(70));
+    bridge
+        .core
+        .refresh_conversation_card(RefreshConversationCard {
+            scope: "oc_chat",
+            chat_id: "oc_chat",
+            source_message_id: "om_source",
+            deck: &mut deck,
+            durable_run: None,
+            profile: &profile,
+            view: &shrunk,
+            format: CardFormat::Markdown,
+            started,
+            stop: None,
+            content_only: false,
+        })
+        .await;
+    assert_eq!(
+        calls.cards.lock().unwrap().len(),
+        1,
+        "shrink did not change the first card slice"
+    );
+    assert_eq!(
+        deck.continuation_count(),
+        1,
+        "shrink retires orphaned continuation slots"
+    );
+    let log = bridge.platform.streamed_cards.lock().unwrap().clone();
+    assert_eq!(
+        log.iter().filter(|(_, op, _)| op == "live").count(),
+        2,
+        "one remaining continuation updated live during shrink"
+    );
+    assert_eq!(
+        log.iter().filter(|(_, op, _)| op == "card").count(),
+        3,
+        "three orphaned continuation cards were retired via their streams"
+    );
+    assert_eq!(
+        log.iter().filter(|(_, op, _)| op == "finish").count(),
+        3,
+        "retired streams were closed"
+    );
+    assert_eq!(
+        bridge.platform.updated_cards.lock().unwrap().len(),
+        0,
+        "streaming slots never fall back to message updates"
+    );
+
+    let binding = CardDeckBinding {
+        primary_message_id: Some("om_stream".into()),
+        continuation_message_ids: vec!["om_c1".into(), "om_c2".into()],
+        paused: false,
+    };
+    let payload = bridge
+        .core
+        .build_final_reply_payload(FinalReplyPayload {
+            profile: &profile,
+            scope: "oc_chat",
+            chat_id: "oc_chat",
+            source_message_id: "om_source",
+            binding: &binding,
+            view: &stream_text_view("final"),
+            reply_mode: larkline_kernel::config::MessageReplyMode::Markdown,
+            started,
+        })
+        .await;
+    assert_eq!(payload["kind"], "card_update", "{payload}");
+    assert_eq!(
+        payload["continuation_message_ids"],
+        serde_json::json!(["om_c1", "om_c2"])
+    );
+    assert!(payload.get("retired_card").is_some(), "{payload}");
+}
+
+#[tokio::test]
+async fn paused_deck_blocks_later_refreshes_and_rate_limit_preserves_live_stream() {
+    use super::deck::{CardDeckSession, DeckRoute};
+    use larkline_contract::ports::platform::{PlatformError, PlatformStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct RateLimitedOnceStream {
+        live: AtomicBool,
+        fail_next: AtomicBool,
+        writes: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl PlatformStream for RateLimitedOnceStream {
+        fn message_id(&self) -> &str {
+            "om_rl_stream"
+        }
+        fn is_live(&self) -> bool {
+            self.live.load(Ordering::SeqCst)
+        }
+        async fn set_content(&mut self, _: &str) -> Result<bool, PlatformError> {
+            Err(PlatformError::RateLimited("429".into()))
+        }
+        async fn set_card(&mut self, _: &RenderedCard) -> Result<bool, PlatformError> {
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err(PlatformError::RateLimited("429".into()));
+            }
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }
+        async fn finish(&mut self, _: &str) -> Result<bool, PlatformError> {
+            self.live.store(false, Ordering::SeqCst);
+            Ok(true)
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let profile = ProfileConfig::new(
+        ProviderId::new("claude"),
+        "cli_test_app",
+        larkline_kernel::config::SecretInput::Plain("secret".into()),
+        larkline_kernel::config::TenantBrand::Feishu,
+    );
+    let bridge = TestBridge::new(root.path(), profile.clone());
+    let writes = Arc::new(AtomicUsize::new(0));
+    let stream = RateLimitedOnceStream {
+        live: AtomicBool::new(true),
+        fail_next: AtomicBool::new(true),
+        writes: Arc::clone(&writes),
+    };
+    let mut deck = CardDeckSession::with_primary_stream(Box::new(stream));
+    let started = std::time::Instant::now();
+    let view = stream_text_view("hello rate limit");
+
+    // 1. Rate-limited update must keep the stream live, skip fallback
+    //    `update_card_message`, and engage cooldown.
+    bridge
+        .core
+        .refresh_conversation_card(RefreshConversationCard {
+            scope: "oc_chat",
+            chat_id: "oc_chat",
+            source_message_id: "om_src",
+            deck: &mut deck,
+            durable_run: None,
+            profile: &profile,
+            view: &view,
+            format: CardFormat::Markdown,
+            started,
+            stop: None,
+            content_only: false,
+        })
+        .await;
+    assert!(
+        deck.has_live_primary_stream(),
+        "429 rate limit must never kill a live CardKit stream"
+    );
+    assert!(
+        bridge.platform.updated_cards.lock().unwrap().is_empty(),
+        "429 rate limit must not hammer fallback update_card_message"
+    );
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+
+    // 2. While cooling down, refreshes are skipped cleanly.
+    bridge
+        .core
+        .refresh_conversation_card(RefreshConversationCard {
+            scope: "oc_chat",
+            chat_id: "oc_chat",
+            source_message_id: "om_src",
+            deck: &mut deck,
+            durable_run: None,
+            profile: &profile,
+            view: &view,
+            format: CardFormat::Markdown,
+            started,
+            stop: None,
+            content_only: false,
+        })
+        .await;
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+
+    // 3. Once cooldown elapses, the same live stream resumes cleanly.
+    deck.clear_cooldown_for_test();
+    bridge
+        .core
+        .refresh_conversation_card(RefreshConversationCard {
+            scope: "oc_chat",
+            chat_id: "oc_chat",
+            source_message_id: "om_src",
+            deck: &mut deck,
+            durable_run: None,
+            profile: &profile,
+            view: &view,
+            format: CardFormat::Markdown,
+            started,
+            stop: None,
+            content_only: false,
+        })
+        .await;
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+
+    // 4. Pausing freezes the deck so later refreshes (e.g. post-permission)
+    //    cannot overwrite the paused card.
+    let locale = larkline_i18n::Localizer::default();
+    deck.pause(
+        &*bridge.platform,
+        DeckRoute {
+            scope: "oc_chat",
+            chat_id: "oc_chat",
+            source_message_id: Some("om_src"),
+        },
+        None,
+        locale,
+    )
+    .await;
+    assert!(deck.is_paused());
+    let after_pause = stream_text_view("should not overwrite paused snapshot");
+    bridge
+        .core
+        .refresh_conversation_card(RefreshConversationCard {
+            scope: "oc_chat",
+            chat_id: "oc_chat",
+            source_message_id: "om_src",
+            deck: &mut deck,
+            durable_run: None,
+            profile: &profile,
+            view: &after_pause,
+            format: CardFormat::Markdown,
+            started,
+            stop: None,
+            content_only: false,
+        })
+        .await;
+    assert!(bridge.platform.updated_cards.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn continuation_open_failure_stops_prefix_growth_without_shifting_slots() {
+    use super::deck::{CardDeckSession, DeckRoute};
+    use larkline_contract::ports::platform::{
+        PlatformError, PlatformPort, PlatformStream, StreamTarget,
+    };
+    use larkline_kernel::domain::ids::MessageId;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FailFirstContinuationPlatform {
+        send_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl PlatformPort for FailFirstContinuationPlatform {
+        async fn send_text(&self, _: &str, _: String) -> Result<MessageId, PlatformError> {
+            Err(PlatformError::other("unused"))
+        }
+        async fn send_dm_text(&self, _: &str, _: String) -> Result<MessageId, PlatformError> {
+            Err(PlatformError::other("unused"))
+        }
+        async fn send_markdown(&self, _: &str, _: String) -> Result<MessageId, PlatformError> {
+            Err(PlatformError::other("unused"))
+        }
+        async fn send_card(&self, _: &str, _: &RenderedCard) -> Result<MessageId, PlatformError> {
+            let n = self.send_calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Err(PlatformError::other("transient failure on slot 1"))
+            } else {
+                Ok(MessageId(format!("om_unexpected_{n}")))
+            }
+        }
+        async fn reply_text(&self, _: &MessageId, _: String) -> Result<MessageId, PlatformError> {
+            Err(PlatformError::other("unused"))
+        }
+        async fn reply_markdown(
+            &self,
+            _: &MessageId,
+            _: String,
+        ) -> Result<MessageId, PlatformError> {
+            Err(PlatformError::other("unused"))
+        }
+        async fn reply_card(
+            &self,
+            _: &MessageId,
+            _: &RenderedCard,
+        ) -> Result<MessageId, PlatformError> {
+            Err(PlatformError::other("unused"))
+        }
+        async fn send_card_reference(&self, _: &str, _: &str) -> Result<MessageId, PlatformError> {
+            Err(PlatformError::other("unused"))
+        }
+        async fn reply_card_reference(
+            &self,
+            _: &MessageId,
+            _: &str,
+        ) -> Result<MessageId, PlatformError> {
+            Err(PlatformError::other("unused"))
+        }
+        async fn update_card_message(
+            &self,
+            _: &str,
+            _: &RenderedCard,
+        ) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        async fn create_card_entity(&self, _: &RenderedCard) -> Result<String, PlatformError> {
+            Err(PlatformError::other("unused"))
+        }
+        async fn start_stream(
+            &self,
+            _: StreamTarget<'_>,
+            _: RenderedCard,
+            _: &str,
+        ) -> Result<Box<dyn PlatformStream>, PlatformError> {
+            Err(PlatformError::other("streaming disabled"))
+        }
+    }
+
+    let platform = FailFirstContinuationPlatform {
+        send_calls: AtomicUsize::new(0),
+    };
+    let mut deck = CardDeckSession::with_primary_message("om_primary");
+    let make_card = |label: &str| {
+        RenderedCard::from_value(serde_json::json!({
+            "schema": "2.0",
+            "body": { "elements": [{ "tag": "markdown", "content": label }] }
+        }))
+        .unwrap()
+    };
+    let cards = vec![make_card("c0"), make_card("c1"), make_card("c2")];
+    let view = stream_text_view("text");
+    deck.refresh(
+        &platform,
+        DeckRoute {
+            scope: "oc_chat",
+            chat_id: "oc_chat",
+            source_message_id: Some("om_src"),
+        },
+        &view,
+        &cards,
+        false,
+        larkline_i18n::Localizer::default(),
+    )
+    .await;
+    assert_eq!(
+        platform.send_calls.load(Ordering::SeqCst),
+        1,
+        "must stop immediately when slot 1 fails instead of opening slot 2 out of order"
+    );
+    assert_eq!(deck.continuation_count(), 0);
 }
 
 #[test]
@@ -1629,6 +2132,7 @@ fn streaming_content_update_falls_back_when_panel_structure_changes() {
         }))
         .expect("valid card")
     };
+    use super::cards::StreamingAnswerTracker;
     let mut tracker = StreamingAnswerTracker::new();
     tracker.record_full(&view, &card("hello", "Claude · 运行中 · 0.1s", true));
 
@@ -1679,6 +2183,11 @@ async fn paused_markdown_final_reply_is_delivered_as_card() {
     // A short answer after the 8.5-minute pause still goes out as a card, not
     // as a bare markdown message.
     let short = build_view("short answer".into(), "paused-short");
+    let paused_binding = larkline_contract::model::durable::CardDeckBinding {
+        primary_message_id: Some("om_stream".into()),
+        continuation_message_ids: Vec::new(),
+        paused: true,
+    };
     let payload = bridge
         .core
         .build_final_reply_payload(FinalReplyPayload {
@@ -1686,11 +2195,10 @@ async fn paused_markdown_final_reply_is_delivered_as_card() {
             scope: "oc_chat",
             chat_id: "oc_chat",
             source_message_id: "om_src",
-            message_id: Some("om_stream"),
+            binding: &paused_binding,
             view: &short,
             reply_mode: MessageReplyMode::Markdown,
             started,
-            paused: true,
         })
         .await;
     assert_eq!(payload["kind"], "card", "{payload}");

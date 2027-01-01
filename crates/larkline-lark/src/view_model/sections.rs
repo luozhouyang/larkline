@@ -4,9 +4,10 @@ use larkline_contract::model::view_model::{InteractionView, UsageView};
 use larkline_i18n::Localizer;
 use larkline_kernel::domain::ContentBlock;
 use larkline_kernel::domain::interaction::{InteractionPayload, InteractionStatus};
+use serde_json::Value;
 
 use super::MAX_INPUT_CHARS;
-use super::elements::single_line;
+use super::elements::{collapsible_panel, markdown, single_line};
 
 pub(super) fn render_usage(usage: &UsageView, locale: Localizer) -> String {
     let mut parts = Vec::new();
@@ -48,39 +49,62 @@ pub(super) fn render_usage(usage: &UsageView, locale: Localizer) -> String {
     parts.join(" · ")
 }
 
-pub(super) fn render_interaction(interaction: &InteractionView, locale: Localizer) -> String {
-    let status = locale.t(
-        match interaction.status {
-            InteractionStatus::Pending => "lark.interaction.status.pending",
-            InteractionStatus::Resolving => "lark.interaction.status.resolving",
-            InteractionStatus::Responded => "lark.interaction.status.responded",
-            InteractionStatus::Expired => "lark.interaction.status.expired",
-            InteractionStatus::Cancelled => "lark.interaction.status.cancelled",
-            InteractionStatus::Failed => "lark.interaction.status.failed",
-        },
-        &[],
-    );
+fn interaction_status(status: InteractionStatus) -> (&'static str, &'static str, &'static str) {
+    match status {
+        InteractionStatus::Pending => (
+            "lark.interaction.status.pending",
+            "loading_outlined",
+            "orange",
+        ),
+        InteractionStatus::Resolving => (
+            "lark.interaction.status.resolving",
+            "loading_outlined",
+            "blue",
+        ),
+        InteractionStatus::Responded => (
+            "lark.interaction.status.responded",
+            "check_outlined",
+            "green",
+        ),
+        InteractionStatus::Expired => {
+            ("lark.interaction.status.expired", "reduce_outlined", "grey")
+        }
+        InteractionStatus::Cancelled => (
+            "lark.interaction.status.cancelled",
+            "reduce_outlined",
+            "grey",
+        ),
+        InteractionStatus::Failed => ("lark.interaction.status.failed", "close_outlined", "red"),
+    }
+}
+
+fn interaction_title(interaction: &InteractionView, locale: Localizer) -> String {
+    let (status_key, _, _) = interaction_status(interaction.status);
+    let status = locale.t(status_key, &[]);
+    let raw_title = match &interaction.payload {
+        InteractionPayload::Permission(request) => request.title.as_str(),
+        InteractionPayload::Question(request) => request.title.as_str(),
+    };
+    format!("{} · {status}", single_line(raw_title, 120))
+}
+
+fn interaction_body(interaction: &InteractionView, locale: Localizer) -> String {
     match &interaction.payload {
         InteractionPayload::Permission(request) => {
-            let mut lines = vec![larkline_i18n::tr!(
-                locale,
-                "lark.interaction.permission_line",
-                status = status.as_str(),
-                title = single_line(&request.title, 160)
-            )];
+            let mut lines = Vec::new();
             if let Some(description) = &request.description {
-                lines.push(format!("  {}", single_line(description, 240)));
+                lines.push(single_line(description, 240));
             }
             if let Some(resource) = &request.resource {
                 lines.push(format!(
-                    "  {}: `{}`",
+                    "{}: `{}`",
                     locale.t("lark.interaction.resource", &[]),
                     single_line(resource, 160)
                 ));
             }
             if let Some(command) = &request.command {
                 lines.push(format!(
-                    "  {}: `{}`",
+                    "{}: `{}`",
                     locale.t("lark.interaction.command", &[]),
                     single_line(command, 160)
                 ));
@@ -93,19 +117,18 @@ pub(super) fn render_interaction(interaction: &InteractionView, locale: Localize
                     .collect::<Vec<_>>()
                     .join(" / ");
                 lines.push(format!(
-                    "  {}: {labels}",
+                    "{}: {labels}",
                     locale.t("lark.interaction.options", &[])
                 ));
             }
-            lines.join("\n")
+            if lines.is_empty() {
+                "—".to_string()
+            } else {
+                lines.join("\n")
+            }
         }
         InteractionPayload::Question(request) => {
-            let mut lines = vec![larkline_i18n::tr!(
-                locale,
-                "lark.interaction.question_line",
-                status = status.as_str(),
-                title = single_line(&request.title, 160)
-            )];
+            let mut lines = Vec::new();
             for question in &request.questions {
                 let labels = question
                     .options
@@ -114,18 +137,50 @@ pub(super) fn render_interaction(interaction: &InteractionView, locale: Localize
                     .collect::<Vec<_>>()
                     .join(" / ");
                 if labels.is_empty() {
-                    lines.push(format!("  - {}", single_line(&question.question, 200)));
+                    lines.push(format!("- {}", single_line(&question.question, 200)));
                 } else {
                     lines.push(format!(
-                        "  - {} ({})",
+                        "- {} ({})",
                         single_line(&question.question, 200),
                         labels
                     ));
                 }
             }
-            lines.join("\n")
+            if lines.is_empty() {
+                "—".to_string()
+            } else {
+                lines.join("\n")
+            }
         }
     }
+}
+
+/// One-line summary used by the digest policy when full interaction panels
+/// would exceed the card budget.
+pub(super) fn render_interaction_digest_line(
+    interaction: &InteractionView,
+    locale: Localizer,
+) -> String {
+    format!("- **{}**", interaction_title(interaction, locale))
+}
+
+/// One permission/question interaction rendered as a nested collapsible panel,
+/// mirroring tool-call panels so resolved interactions collapse automatically.
+pub(super) fn render_interaction_panel(
+    interaction: &InteractionView,
+    expanded: bool,
+    locale: Localizer,
+) -> Value {
+    let (_, icon_token, icon_color) = interaction_status(interaction.status);
+    let title = interaction_title(interaction, locale);
+    let body = interaction_body(interaction, locale);
+    collapsible_panel(
+        title,
+        icon_token,
+        icon_color,
+        expanded,
+        vec![markdown(body)],
+    )
 }
 
 pub(super) fn content_block_text(block: &ContentBlock, locale: Localizer) -> Option<String> {

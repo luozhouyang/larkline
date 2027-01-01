@@ -29,7 +29,6 @@ use larkline_contract::ports::agent_driver::{
     AgentEventSink, AgentSessionHandle, DriverContext, SendMessageRequest,
 };
 use larkline_contract::ports::media::{NormalizedAttachment, to_prompt_attachments};
-use larkline_contract::ports::platform::PlatformStream;
 use larkline_contract::presentation::{CardRenderOptions, PermissionCardInput, QuestionCardInput};
 use larkline_kernel::config::{MessageReplyMode, ProfileConfig, ProviderId};
 use larkline_kernel::domain::PermissionDecision;
@@ -49,11 +48,12 @@ use larkline_kernel::domain::{
 };
 
 mod cards;
+mod deck;
 
 use cards::{
     ConversationCardContext, FinalReplyPayload, FinalizeConversation, RefreshConversationCard,
-    StreamingAnswerTracker,
 };
+use deck::{CardDeckSession, DeckRoute};
 pub mod cot;
 mod headless;
 mod interactions;
@@ -269,10 +269,7 @@ impl CoreRuntime {
         view.model = effective.model.clone();
         view.effort = effective.effort.clone();
 
-        let mut streaming: Option<Box<dyn PlatformStream>> = None;
-        let mut message_id: Option<String> = None;
-        let mut paused = false;
-        let mut stream_tracker = StreamingAnswerTracker::new();
+        let mut card_deck = CardDeckSession::new();
         let pause_deadline =
             card_format.map(|_| tokio::time::Instant::from_std(started + self.card_safe_age));
         if let Some(format) = card_format {
@@ -287,34 +284,20 @@ impl CoreRuntime {
                     paused: false,
                 })
                 .await;
-            match reply::start_streaming_card(
-                &*self.transport,
-                &scope,
-                &chat_id,
-                Some(&last_message_id),
-                card.clone(),
-                STREAMING_ELEMENT_ID,
-            )
-            .await
+            if card_deck
+                .open(
+                    &*self.transport,
+                    DeckRoute {
+                        scope: &scope,
+                        chat_id: &chat_id,
+                        source_message_id: Some(&last_message_id),
+                    },
+                    card,
+                )
+                .await
+                && let Err(error) = durable_run.save_card_binding(&card_deck.binding()).await
             {
-                Ok(handle) => {
-                    message_id = Some(handle.message_id().to_string());
-                    streaming = Some(handle);
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "cannot start streaming card; using message card");
-                    if let Ok(id) = reply::send_card(
-                        &*self.transport,
-                        &scope,
-                        &chat_id,
-                        Some(&last_message_id),
-                        &card,
-                    )
-                    .await
-                    {
-                        message_id = Some(id.0);
-                    }
-                }
+                tracing::warn!(%error, "cannot persist initial card deck binding");
             }
         }
 
@@ -402,13 +385,11 @@ impl CoreRuntime {
                                 .finalize_conversation(FinalizeConversation {
                                     scope: &scope,
                                     chat_id: &chat_id,
-                                    streaming: &mut streaming,
-                                    message_id: message_id.as_deref(),
+                                    deck: &mut card_deck,
                                     source_message_id: Some(&last_message_id),
                                     view: &view,
                                     reply_mode,
                                     started,
-                                    paused,
                                     agent,
                                     durable_run: Some(&mut durable_run),
                                     terminal_status: crate::durable::failure_turn_status(&error),
@@ -478,13 +459,11 @@ impl CoreRuntime {
                         .finalize_conversation(FinalizeConversation {
                             scope: &scope,
                             chat_id: &chat_id,
-                            streaming: &mut streaming,
-                            message_id: message_id.as_deref(),
+                            deck: &mut card_deck,
                             source_message_id: Some(&last_message_id),
                             view: &view,
                             reply_mode,
                             started,
-                            paused,
                             agent,
                             durable_run: Some(&mut durable_run),
                             terminal_status: crate::durable::failure_turn_status(&error),
@@ -514,13 +493,11 @@ impl CoreRuntime {
                 .finalize_conversation(FinalizeConversation {
                     scope: &scope,
                     chat_id: &chat_id,
-                    streaming: &mut streaming,
-                    message_id: message_id.as_deref(),
+                    deck: &mut card_deck,
                     source_message_id: Some(&last_message_id),
                     view: &view,
                     reply_mode,
                     started,
-                    paused,
                     agent,
                     durable_run: Some(&mut durable_run),
                     terminal_status: TurnStatus::Cancelled,
@@ -570,13 +547,11 @@ impl CoreRuntime {
                 .finalize_conversation(FinalizeConversation {
                     scope: &scope,
                     chat_id: &chat_id,
-                    streaming: &mut streaming,
-                    message_id: message_id.as_deref(),
+                    deck: &mut card_deck,
                     source_message_id: Some(&last_message_id),
                     view: &view,
                     reply_mode,
                     started,
-                    paused,
                     agent,
                     durable_run: Some(&mut durable_run),
                     terminal_status: crate::durable::failure_turn_status(&error),
@@ -597,7 +572,11 @@ impl CoreRuntime {
         let mut final_error: Option<AgentError> = None;
 
         loop {
-            let pause_at = if paused { None } else { pause_deadline };
+            let pause_at = if card_deck.is_paused() {
+                None
+            } else {
+                pause_deadline
+            };
             let idle_deadline = watchdog.deadline();
             let tick = tokio::select! {
                 biased;
@@ -674,20 +653,22 @@ impl CoreRuntime {
                 RunTick::FlushCard => {
                     pending_flush = None;
                     if let Some(format) = card_format
-                        && !paused
+                        && !card_deck.is_paused()
                         && !view.status.is_terminal()
                     {
+                        let content_only = !card_deck.full_refresh_needed();
                         self.refresh_conversation_card(RefreshConversationCard {
                             scope: &scope,
-                            streaming: &mut streaming,
-                            message_id: message_id.as_deref(),
+                            chat_id: &chat_id,
+                            source_message_id: &last_message_id,
+                            deck: &mut card_deck,
+                            durable_run: Some(&durable_run),
                             profile: &profile,
                             view: &view,
                             format,
                             started,
                             stop: Some((&scope, &self.tokens.sign(&scope, "stop"))),
-                            content_only: !stream_tracker.full_refresh_needed(),
-                            tracker: Some(&mut stream_tracker),
+                            content_only,
                         })
                         .await;
                         last_update = Instant::now();
@@ -696,12 +677,12 @@ impl CoreRuntime {
                 RunTick::PauseElapsed => {
                     pending_flush = None;
                     if let Some(format) = card_format {
-                        if !view.is_empty() {
+                        let paused_cards = if !view.is_empty() {
                             let stop_token = self.tokens.sign(&scope, "stop");
                             let stop = (!view.status.is_terminal())
                                 .then_some((scope.as_str(), stop_token.as_str()));
-                            let card = self
-                                .conversation_card(ConversationCardContext {
+                            Some(
+                                self.conversation_cards(ConversationCardContext {
                                     profile: &profile,
                                     view: &view,
                                     format,
@@ -710,39 +691,29 @@ impl CoreRuntime {
                                     stop,
                                     paused: true,
                                 })
-                                .await;
-                            // Update and close the existing progress card in
-                            // place rather than posting a duplicate card while
-                            // leaving the original streaming card open.
-                            let mut updated = false;
-                            if let Some(handle) = streaming.as_mut()
-                                && handle.is_live()
-                            {
-                                if handle.set_card(&card).await.is_ok_and(|ok| ok) {
-                                    updated = true;
-                                }
-                                let _ = handle.finish("").await;
-                            }
-                            if !updated
-                                && let Some(id) = message_id.as_deref()
-                                && self.transport.update_card_message(id, &card).await.is_ok()
-                            {
-                                updated = true;
-                            }
-                            if !updated {
-                                let _ = reply::send_card(
-                                    &*self.transport,
-                                    &scope,
-                                    &chat_id,
-                                    Some(&last_message_id),
-                                    &card,
-                                )
-                                .await;
-                            }
-                        } else if let Some(handle) = streaming.as_mut() {
-                            let _ = handle.finish("").await;
+                                .await,
+                            )
+                        } else {
+                            None
+                        };
+                        let locale = self.localizer_for_scope(&scope).await;
+                        card_deck
+                            .pause(
+                                &*self.transport,
+                                DeckRoute {
+                                    scope: &scope,
+                                    chat_id: &chat_id,
+                                    source_message_id: Some(&last_message_id),
+                                },
+                                paused_cards.as_deref(),
+                                locale,
+                            )
+                            .await;
+                        if let Err(error) =
+                            durable_run.save_card_binding(&card_deck.binding()).await
+                        {
+                            tracing::warn!(%error, "cannot persist paused card deck binding");
                         }
-                        paused = true;
                     }
                 }
                 RunTick::Closed => {
@@ -759,7 +730,7 @@ impl CoreRuntime {
                     if envelope.agent_session_id != session.agent_session_id {
                         continue;
                     }
-                    stream_tracker.observe_event(&view, &envelope.event);
+                    card_deck.observe_event(&view, &envelope.event);
                     let deferred_terminal = matches!(
                         &envelope.event,
                         AgentEvent::TurnCompleted
@@ -773,17 +744,17 @@ impl CoreRuntime {
                         } else {
                             view.clone()
                         };
+                        let binding = card_deck.binding();
                         let snapshot = self
                             .build_final_reply_payload(FinalReplyPayload {
                                 profile: &profile,
                                 scope: &scope,
                                 chat_id: &chat_id,
                                 source_message_id: &last_message_id,
-                                message_id: message_id.as_deref(),
+                                binding: &binding,
                                 view: &snapshot_view,
                                 reply_mode,
                                 started,
-                                paused,
                             })
                             .await;
                         if let Err(error) = durable_run.save_final_reply(&snapshot).await {
@@ -822,10 +793,9 @@ impl CoreRuntime {
                                         profile: &profile,
                                         cwd: &cwd_str,
                                         started,
-                                        streaming: &mut streaming,
-                                        conversation_message_id: message_id.as_deref(),
+                                        deck: &mut card_deck,
+                                        card_format,
                                         stop: Some((scope.as_str(), stop_token.as_str())),
-                                        tracker: Some(&mut stream_tracker),
                                     },
                                     interactions::InteractionState {
                                         rx: &mut interaction_rx,
@@ -882,21 +852,23 @@ impl CoreRuntime {
                         _ => {}
                     }
                     if let Some(format) = card_format
-                        && !paused
+                        && !card_deck.is_paused()
                         && !view.status.is_terminal()
                     {
                         if last_update.elapsed() >= CARD_UPDATE_INTERVAL {
+                            let content_only = !card_deck.full_refresh_needed();
                             self.refresh_conversation_card(RefreshConversationCard {
                                 scope: &scope,
-                                streaming: &mut streaming,
-                                message_id: message_id.as_deref(),
+                                chat_id: &chat_id,
+                                source_message_id: &last_message_id,
+                                deck: &mut card_deck,
+                                durable_run: Some(&durable_run),
                                 profile: &profile,
                                 view: &view,
                                 format,
                                 started,
                                 stop: Some((&scope, &self.tokens.sign(&scope, "stop"))),
-                                content_only: !stream_tracker.full_refresh_needed(),
-                                tracker: Some(&mut stream_tracker),
+                                content_only,
                             })
                             .await;
                             last_update = Instant::now();
@@ -989,13 +961,11 @@ impl CoreRuntime {
         self.finalize_conversation(FinalizeConversation {
             scope: &scope,
             chat_id: &chat_id,
-            streaming: &mut streaming,
-            message_id: message_id.as_deref(),
+            deck: &mut card_deck,
             source_message_id: Some(&last_message_id),
             view: &final_view,
             reply_mode,
             started,
-            paused,
             agent,
             durable_run: Some(&mut durable_run),
             terminal_status: final_status,
@@ -1215,7 +1185,7 @@ fn answer_only_view(view: &ConversationView) -> ConversationView {
             TimelineEntry::Notice { notice_index } => timeline.push(TimelineEntry::Notice {
                 notice_index: *notice_index,
             }),
-            TimelineEntry::Tool { .. } => {}
+            TimelineEntry::Tool { .. } | TimelineEntry::Interaction { .. } => {}
         }
     }
     answer_only.messages = messages;

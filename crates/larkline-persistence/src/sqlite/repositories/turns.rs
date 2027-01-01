@@ -229,11 +229,12 @@ pub(crate) fn list_recoverable_turns(
                     t.idempotency_key, t.started_at, t.completed_at, t.error_json, \
                     COALESCE(a.provider_id, 'unknown'), a.native_session_id, a.runtime_id, \
                     o.profile_id, o.scope, o.chat_id, o.source_message_id, o.reply_mode, \
-                    f.payload_json \
+                    f.payload_json, b.binding_json \
              FROM turns t \
              LEFT JOIN agent_sessions a ON a.id = t.agent_session_id \
              LEFT JOIN turn_origins o ON o.turn_id = t.id \
              LEFT JOIN turn_final_replies f ON f.turn_id = t.id \
+             LEFT JOIN turn_card_bindings b ON b.turn_id = t.id \
              WHERE t.status IN ('created','queued','starting','running', \
                                 'waiting_for_permission','waiting_for_user_input','cancelling') \
              ORDER BY t.created_at ASC, t.sequence ASC, t.id ASC",
@@ -250,6 +251,7 @@ pub(crate) fn list_recoverable_turns(
         Option<String>,
         Option<String>,
         String,
+        Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
@@ -280,6 +282,7 @@ pub(crate) fn list_recoverable_turns(
                 row.get(15)?,
                 row.get(16)?,
                 row.get(17)?,
+                row.get(18)?,
             ))
         })
         .map_err(repo_err)?
@@ -307,6 +310,7 @@ pub(crate) fn list_recoverable_turns(
             origin_source_message_id,
             origin_reply_mode,
             final_reply_json,
+            card_binding_json,
         ) = row;
         let turn = parse_turn((
             id,
@@ -344,6 +348,9 @@ pub(crate) fn list_recoverable_turns(
         let final_reply = final_reply_json
             .as_deref()
             .and_then(|raw| serde_json::from_str(raw).ok());
+        let card_binding = card_binding_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok());
         result.push(RecoverableTurn {
             turn,
             provider_id: ProviderId::new(provider_id),
@@ -351,6 +358,7 @@ pub(crate) fn list_recoverable_turns(
             runtime_id: runtime_id.map(RuntimeId::new),
             origin,
             final_reply,
+            card_binding,
         });
     }
     Ok(result)
@@ -535,6 +543,52 @@ impl TurnRepository for SqliteStore {
                 .map(|value| {
                     serde_json::from_str(value)
                         .map_err(|err| RepositoryError::new(format!("decode final reply: {err}")))
+                })
+                .transpose()
+        })
+        .await
+    }
+
+    async fn save_card_binding(
+        &self,
+        id: &TurnId,
+        binding: &larkline_contract::model::durable::CardDeckBinding,
+    ) -> Result<(), RepositoryError> {
+        let id = id.clone();
+        let raw = serde_json::to_string(binding)
+            .map_err(|err| RepositoryError::new(format!("encode card binding: {err}")))?;
+        self.run_blocking(move |conn| {
+            conn.execute(
+                "INSERT INTO turn_card_bindings (turn_id, binding_json, updated_at) \
+                 VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(turn_id) DO UPDATE SET binding_json = excluded.binding_json, \
+                     updated_at = excluded.updated_at",
+                params![id.as_str(), raw, codec::fmt_ts(Utc::now())],
+            )
+            .map_err(repo_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn card_binding(
+        &self,
+        id: &TurnId,
+    ) -> Result<Option<larkline_contract::model::durable::CardDeckBinding>, RepositoryError> {
+        let id = id.clone();
+        self.run_blocking(move |conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT binding_json FROM turn_card_bindings WHERE turn_id = ?1",
+                    params![id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(repo_err)?;
+            raw.as_deref()
+                .map(|value| {
+                    serde_json::from_str(value)
+                        .map_err(|err| RepositoryError::new(format!("decode card binding: {err}")))
                 })
                 .transpose()
         })

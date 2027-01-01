@@ -21,6 +21,7 @@ pub mod meeting_gateway;
 pub mod owner;
 pub mod platform_port;
 pub mod qr;
+pub mod rate_limit;
 pub mod reactions;
 pub mod reply;
 pub mod rest;
@@ -38,6 +39,7 @@ pub use meeting::{EventsPage, JoinResult, MeetingActivityItem, VcBotClient, is_n
 pub use meeting_gateway::LarkMeetingGateway;
 pub use platform_port as _platform_port_impl;
 pub use qr::{QrError, RegistrationOptions, RegistrationResult, RegistrationSession};
+pub use rate_limit::{LarkRateLimiter, RateLimitConfig, RateLimitPriority};
 pub use rest::{RestClient, RestError, RestResult};
 pub use streaming::{
     CARD_SAFE_AGE, FinishPlan, STREAMING_ELEMENT_ID, SkipReason, StreamingCard, StreamingState,

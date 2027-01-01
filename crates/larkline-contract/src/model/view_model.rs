@@ -90,6 +90,9 @@ pub enum TimelineEntry {
     Tool {
         tool_call_id: String,
     },
+    Interaction {
+        interaction_id: InteractionId,
+    },
     Notice {
         notice_index: usize,
     },
@@ -379,6 +382,11 @@ impl ConversationView {
         for tool in &self.tools {
             timeline.push(TimelineEntry::Tool {
                 tool_call_id: tool.id.clone(),
+            });
+        }
+        for interaction in &self.interactions {
+            timeline.push(TimelineEntry::Interaction {
+                interaction_id: interaction.id.clone(),
             });
         }
         for (message_index, message) in self.messages.iter().enumerate() {
@@ -860,6 +868,9 @@ impl ConversationView {
                 requested_at: now,
                 resolved_at: None,
             });
+            self.timeline.push(TimelineEntry::Interaction {
+                interaction_id: request.id.clone(),
+            });
             true
         };
         // Only a newly inserted pending interaction blocks the turn; a
@@ -886,6 +897,9 @@ impl ConversationView {
                 payload: InteractionPayload::Question(request.clone()),
                 requested_at: now,
                 resolved_at: None,
+            });
+            self.timeline.push(TimelineEntry::Interaction {
+                interaction_id: request.id.clone(),
             });
             true
         };

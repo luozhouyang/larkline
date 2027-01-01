@@ -155,6 +155,72 @@ async fn event_and_outbox_payloads_scrub_secrets_before_sqlite() {
         json!({"source": "exec", "provider": "bridge", "id": "secret-ref"})
     );
     assert_eq!(stored.payload["authorization"], json!("[REDACTED]"));
+
+    // CardKit `standard_icon` uses `"token"` for public icon names (e.g.
+    // `details_outlined`, `code_outlined`). Outbox scrubbing must preserve
+    // those while still redacting credential-like `"token"` fields.
+    let mut icon_entry = outbox_entry(
+        "outbox-card-icons",
+        "feishu:card",
+        "turn-icons",
+        1,
+        OutboxStatus::Pending,
+        None,
+    );
+    icon_entry.payload = json!({
+        "kind": "card_update",
+        "scope": "oc_chat",
+        "chat_id": "oc_chat",
+        "message_id": "om_card",
+        "token": "should-be-redacted",
+        "card": {
+            "schema": "2.0",
+            "body": {
+                "elements": [
+                    {
+                        "tag": "collapsible_panel",
+                        "header": {
+                            "title": { "tag": "plain_text", "content": "思考过程" },
+                            "icon": {
+                                "tag": "standard_icon",
+                                "token": "details_outlined",
+                                "color": "purple",
+                                "size": "16px 16px"
+                            }
+                        },
+                        "elements": []
+                    },
+                    {
+                        "tag": "collapsible_panel",
+                        "header": {
+                            "title": { "tag": "plain_text", "content": "工具调用（1）" },
+                            "icon": {
+                                "tag": "standard_icon",
+                                "token": "code_outlined",
+                                "color": "blue",
+                                "size": "16px 16px"
+                            }
+                        },
+                        "elements": []
+                    }
+                ]
+            }
+        }
+    });
+    store.enqueue(&icon_entry).await.unwrap();
+    let stored_icon = OutboxRepository::get(&store, "outbox-card-icons")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_icon.payload["token"], json!("[REDACTED]"));
+    assert_eq!(
+        stored_icon.payload["card"]["body"]["elements"][0]["header"]["icon"]["token"],
+        json!("details_outlined")
+    );
+    assert_eq!(
+        stored_icon.payload["card"]["body"]["elements"][1]["header"]["icon"]["token"],
+        json!("code_outlined")
+    );
 }
 
 #[tokio::test]

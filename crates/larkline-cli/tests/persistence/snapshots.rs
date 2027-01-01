@@ -50,7 +50,11 @@ async fn recovery_prefers_persisted_snapshot_for_card_and_records_structured_rea
         "scope": "chat-card",
         "chat_id": "chat-card",
         "source_message_id": "om-card",
-        "card": {"header": {"title": "Recovered card"}}
+        "card": {
+            "schema": "2.0",
+            "header": {"title": "Recovered card"},
+            "body": {"elements": []}
+        }
     });
     TurnRepository::save_final_reply(&store, &card_turn.id, &snapshot)
         .await
@@ -187,7 +191,11 @@ async fn recovery_rejects_corrupt_snapshot_and_accepts_valid_card_update_snapsho
             "chat_id": "chat-card",
             "source_message_id": "om-card",
             "message_id": "om-message-1",
-            "card": {"header": {"title": "Recovered update"}}
+            "card": {
+                "schema": "2.0",
+                "header": {"title": "Recovered update"},
+                "body": {"elements": []}
+            }
         }),
     )
     .await

@@ -46,6 +46,9 @@ pub struct OutboxTransportError {
     /// `true` when retrying later may succeed. Permanent errors skip retries
     /// and dead-letter the entry immediately.
     pub retryable: bool,
+    /// Optional server or rate-limiter retry hint; the dispatcher schedules
+    /// the next attempt at `max(retry_after, retry_delay(attempts))`.
+    pub retry_after: Option<Duration>,
 }
 
 impl OutboxTransportError {
@@ -53,6 +56,15 @@ impl OutboxTransportError {
         Self {
             message: message.into(),
             retryable: true,
+            retry_after: None,
+        }
+    }
+
+    pub fn retryable_after(message: impl Into<String>, retry_after: Duration) -> Self {
+        Self {
+            message: message.into(),
+            retryable: true,
+            retry_after: Some(retry_after),
         }
     }
 
@@ -60,6 +72,7 @@ impl OutboxTransportError {
         Self {
             message: message.into(),
             retryable: false,
+            retry_after: None,
         }
     }
 }
@@ -370,7 +383,11 @@ impl OutboxDispatcher {
                             report.skipped += 1;
                         }
                     } else {
-                        let delay = self.config.retry_delay(attempts);
+                        let base_delay = self.config.retry_delay(attempts);
+                        let delay = error
+                            .retry_after
+                            .map_or(base_delay, |hint| hint.max(base_delay))
+                            .min(self.config.max_backoff);
                         let next_attempt_at = done_now
                             + ChronoDuration::from_std(delay)
                                 .unwrap_or_else(|_| ChronoDuration::zero());

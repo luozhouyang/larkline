@@ -89,6 +89,34 @@ fn card_reply_keyed<'a, T: OpenApiTransport>(
         .uuid(idempotency_key)
 }
 
+async fn run_high_priority<T, F>(
+    channel: &crate::Channel,
+    target: &str,
+    op: F,
+) -> Result<T, PlatformError>
+where
+    F: std::future::Future<Output = crate::LarkResult<T>>,
+{
+    if let Err(wait) = channel.rate_limiter().acquire_high(target).await {
+        return Err(PlatformError::RateLimited(format!(
+            "local rate limit cooldown ({}ms)",
+            wait.as_millis().max(1)
+        )));
+    }
+    match op.await {
+        Ok(value) => {
+            channel.rate_limiter().record_success(target);
+            Ok(value)
+        }
+        Err(error) => {
+            if crate::streaming::is_rate_limit_error(&error) {
+                channel.rate_limiter().record_rate_limited(target, None);
+            }
+            Err(map_channel_error(error))
+        }
+    }
+}
+
 struct LarkStream(Box<dyn BridgeStream>);
 
 #[async_trait]
@@ -136,13 +164,16 @@ impl PlatformPort for crate::Channel {
         text: String,
         idempotency_key: &str,
     ) -> Result<MessageId, PlatformError> {
-        self.sender()
-            .text_message(Recipient::Chat(chat_id.to_owned()), text)
-            .uuid(idempotency_key)
-            .send()
-            .await
-            .map(core_mid)
-            .map_err(map_channel_error)
+        run_high_priority(
+            self,
+            chat_id,
+            self.sender()
+                .text_message(Recipient::Chat(chat_id.to_owned()), text)
+                .uuid(idempotency_key)
+                .send(),
+        )
+        .await
+        .map(core_mid)
     }
 
     async fn send_dm_text(&self, open_id: &str, text: String) -> Result<MessageId, PlatformError> {
@@ -169,16 +200,19 @@ impl PlatformPort for crate::Channel {
         markdown: String,
         idempotency_key: &str,
     ) -> Result<MessageId, PlatformError> {
-        self.sender()
-            .post_message(
-                Recipient::Chat(chat_id.to_owned()),
-                lark_channel::message::PostContent::markdown(markdown),
-            )
-            .uuid(idempotency_key)
-            .send()
-            .await
-            .map(core_mid)
-            .map_err(map_channel_error)
+        run_high_priority(
+            self,
+            chat_id,
+            self.sender()
+                .post_message(
+                    Recipient::Chat(chat_id.to_owned()),
+                    lark_channel::message::PostContent::markdown(markdown),
+                )
+                .uuid(idempotency_key)
+                .send(),
+        )
+        .await
+        .map(core_mid)
     }
 
     async fn send_card(
@@ -187,10 +221,13 @@ impl PlatformPort for crate::Channel {
         card: &RenderedCard,
     ) -> Result<MessageId, PlatformError> {
         let card = lark_card(card)?;
-        <Self as BridgeTransport>::send_card(self, chat_id, &card)
-            .await
-            .map(core_mid)
-            .map_err(map_channel_error)
+        run_high_priority(
+            self,
+            chat_id,
+            <Self as BridgeTransport>::send_card(self, chat_id, &card),
+        )
+        .await
+        .map(core_mid)
     }
 
     async fn send_card_keyed(
@@ -200,13 +237,16 @@ impl PlatformPort for crate::Channel {
         idempotency_key: &str,
     ) -> Result<MessageId, PlatformError> {
         let card = lark_card(card)?;
-        self.sender()
-            .card_message(Recipient::Chat(chat_id.to_owned()), card)
-            .uuid(idempotency_key)
-            .send()
-            .await
-            .map(core_mid)
-            .map_err(map_channel_error)
+        run_high_priority(
+            self,
+            chat_id,
+            self.sender()
+                .card_message(Recipient::Chat(chat_id.to_owned()), card)
+                .uuid(idempotency_key)
+                .send(),
+        )
+        .await
+        .map(core_mid)
     }
 
     async fn reply_text(
@@ -227,15 +267,19 @@ impl PlatformPort for crate::Channel {
         text: String,
         idempotency_key: &str,
     ) -> Result<MessageId, PlatformError> {
-        let parent = LarkMessageId(parent.0.clone());
-        self.sender()
-            .text_reply(parent, text)
-            .reply_in_thread(true)
-            .uuid(idempotency_key)
-            .send()
-            .await
-            .map(core_mid)
-            .map_err(map_channel_error)
+        let parent_id = parent.0.clone();
+        let parent = LarkMessageId(parent_id.clone());
+        run_high_priority(
+            self,
+            &parent_id,
+            self.sender()
+                .text_reply(parent, text)
+                .reply_in_thread(true)
+                .uuid(idempotency_key)
+                .send(),
+        )
+        .await
+        .map(core_mid)
     }
 
     async fn reply_markdown(
@@ -256,18 +300,22 @@ impl PlatformPort for crate::Channel {
         markdown: String,
         idempotency_key: &str,
     ) -> Result<MessageId, PlatformError> {
-        let parent = LarkMessageId(parent.0.clone());
-        self.sender()
-            .post_reply(
-                parent,
-                lark_channel::message::PostContent::markdown(markdown),
-            )
-            .reply_in_thread(true)
-            .uuid(idempotency_key)
-            .send()
-            .await
-            .map(core_mid)
-            .map_err(map_channel_error)
+        let parent_id = parent.0.clone();
+        let parent = LarkMessageId(parent_id.clone());
+        run_high_priority(
+            self,
+            &parent_id,
+            self.sender()
+                .post_reply(
+                    parent,
+                    lark_channel::message::PostContent::markdown(markdown),
+                )
+                .reply_in_thread(true)
+                .uuid(idempotency_key)
+                .send(),
+        )
+        .await
+        .map(core_mid)
     }
 
     async fn reply_card(
@@ -275,12 +323,16 @@ impl PlatformPort for crate::Channel {
         parent: &MessageId,
         card: &RenderedCard,
     ) -> Result<MessageId, PlatformError> {
-        let parent = LarkMessageId(parent.0.clone());
+        let parent_id = parent.0.clone();
+        let parent = LarkMessageId(parent_id.clone());
         let card = lark_card(card)?;
-        <Self as BridgeTransport>::reply_card(self, &parent, &card)
-            .await
-            .map(core_mid)
-            .map_err(map_channel_error)
+        run_high_priority(
+            self,
+            &parent_id,
+            <Self as BridgeTransport>::reply_card(self, &parent, &card),
+        )
+        .await
+        .map(core_mid)
     }
 
     async fn reply_card_keyed(
@@ -289,13 +341,16 @@ impl PlatformPort for crate::Channel {
         card: &RenderedCard,
         idempotency_key: &str,
     ) -> Result<MessageId, PlatformError> {
-        let parent = LarkMessageId(parent.0.clone());
+        let parent_id = parent.0.clone();
+        let parent = LarkMessageId(parent_id.clone());
         let card = lark_card(card)?;
-        card_reply_keyed(self.sender(), parent, card, idempotency_key)
-            .send()
-            .await
-            .map(core_mid)
-            .map_err(map_channel_error)
+        run_high_priority(
+            self,
+            &parent_id,
+            card_reply_keyed(self.sender(), parent, card, idempotency_key).send(),
+        )
+        .await
+        .map(core_mid)
     }
 
     async fn send_card_reference(
@@ -329,9 +384,12 @@ impl PlatformPort for crate::Channel {
         card: &RenderedCard,
     ) -> Result<(), PlatformError> {
         let card = lark_card(card)?;
-        <Self as BridgeTransport>::update_card_message(self, message_id, &card)
-            .await
-            .map_err(map_channel_error)
+        run_high_priority(
+            self,
+            message_id,
+            <Self as BridgeTransport>::update_card_message(self, message_id, &card),
+        )
+        .await
     }
 
     async fn create_card_entity(&self, card: &RenderedCard) -> Result<String, PlatformError> {

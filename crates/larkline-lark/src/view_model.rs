@@ -16,7 +16,9 @@ mod english;
 mod tests;
 
 use larkline_contract::model::view_model::ConversationView;
-use larkline_contract::presentation::{CARD_MAX_BYTES, CardRenderOptions, conversation_summary};
+use larkline_contract::presentation::{
+    CARD_MAX_BYTES, CardRenderOptions, STREAMING_CARD_MAX_BYTES, conversation_summary,
+};
 use larkline_i18n::Localizer;
 use larkline_kernel::domain::card::RenderedCard;
 use larkline_kernel::domain::redaction::redact_sensitive_text;
@@ -27,7 +29,7 @@ use self::elements::{
     empty_state_text, json_len, markdown, markdown_with_icon, notation, stop_button,
     streaming_state_text, terminal_state_text, trim_answer_text,
 };
-use self::sections::{render_interaction, render_usage};
+use self::sections::render_usage;
 use self::timeline::push_timeline_elements;
 
 const MAX_INPUT_CHARS: usize = 800;
@@ -126,6 +128,9 @@ fn render_adaptive_card(
         }
         last = card;
     }
+    // Last-resort single-card contract: callers that cannot accept multiple
+    // cards (legacy card_update paths and tiny caps) get trimmed content.
+    // Production streaming and final delivery use the plural renderers below.
     into_rendered_card(trim_answer_text(last, cap, options.locale))
 }
 
@@ -152,8 +157,8 @@ fn render_adaptive_cards(
     options: &CardRenderOptions,
     markdown_mode: bool,
 ) -> Vec<RenderedCard> {
-    let cap = if options.max_bytes == 0 {
-        CARD_MAX_BYTES
+    let cap = if options.max_bytes == 0 || options.max_bytes >= CARD_MAX_BYTES {
+        STREAMING_CARD_MAX_BYTES
     } else {
         options.max_bytes
     };
@@ -161,17 +166,30 @@ fn render_adaptive_cards(
     let title = conversation_title(view, locale);
     let summary = options.summary_override.as_deref().unwrap_or(&title);
 
-    let mut last = Value::Null;
-    for policy in CardPolicy::ALL {
-        let mut card = build_card(view, options, policy, summary, markdown_mode);
-        mask_card_sensitive(&mut card);
-        if json_len(&card) <= cap {
-            return vec![into_rendered_card(card)];
+    // Render the complete conversation first and spread it over sequential
+    // cards. Sections are never hidden or truncated because the card grew:
+    // collapsible panels and long answers continue on the next card.
+    let mut card = build_card(view, options, CardPolicy::FULL, summary, markdown_mode);
+    mask_card_sensitive(&mut card);
+    if json_len(&card) <= cap {
+        return vec![into_rendered_card(card)];
+    }
+    if let Some(cards) = crate::card_split::split_card_value(card.clone(), cap) {
+        return cards.into_iter().map(into_rendered_card).collect();
+    }
+    // Degenerate caps or unsplittable headers fall back through degraded
+    // policies, still preferring multi-card splitting before single-card trim.
+    let mut last = card;
+    for policy in CardPolicy::DEGRADED {
+        let mut candidate = build_card(view, options, policy, summary, markdown_mode);
+        mask_card_sensitive(&mut candidate);
+        if json_len(&candidate) <= cap {
+            return vec![into_rendered_card(candidate)];
         }
-        if let Some(cards) = crate::card_split::split_card_value(card.clone(), cap) {
+        if let Some(cards) = crate::card_split::split_card_value(candidate.clone(), cap) {
             return cards.into_iter().map(into_rendered_card).collect();
         }
-        last = card;
+        last = candidate;
     }
     vec![into_rendered_card(trim_answer_text(
         last,
@@ -198,75 +216,73 @@ fn build_card(
     })
 }
 
-/// How much of the card survives the size budget.
+/// Reasoning body budget for one card rendering pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReasoningLimit {
+    /// Keep the complete reasoning text without truncation.
+    Unlimited,
+    /// Cap reasoning text to this many Unicode scalar values.
+    MaxChars(usize),
+}
+
+/// How much content each rendered section keeps in a single-card render.
 ///
-/// Policies are ordered from richest to leanest; [`render_conversation_card`]
-/// picks the first one that fits. Reasoning is reduced before tool previews are
-/// compacted, and tool details are dropped before the answer is trimmed.
+/// Multi-card renders (`render_*_cards`) always start from [`CardPolicy::FULL`]
+/// and split the completed card across messages, so sections are never hidden
+/// or truncated just because the conversation grew. The leaner policies exist
+/// only as a fallback for the singular legacy API and caps too small to split.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CardPolicy {
-    reasoning_limit: Option<usize>,
+    reasoning_limit: ReasoningLimit,
     tools_mode: ToolsMode,
-    shows_metadata: bool,
-    shows_streaming_footer: bool,
 }
 
 impl CardPolicy {
-    const ALL: [Self; 9] = [
+    const FULL: Self = Self {
+        reasoning_limit: ReasoningLimit::Unlimited,
+        tools_mode: ToolsMode::Full,
+    };
+
+    const DEGRADED: [Self; 7] = [
         Self {
-            reasoning_limit: Some(REASONING_MAX_CHARS),
+            reasoning_limit: ReasoningLimit::MaxChars(REASONING_MAX_CHARS),
             tools_mode: ToolsMode::Full,
-            shows_metadata: true,
-            shows_streaming_footer: true,
         },
         Self {
-            reasoning_limit: Some(SHORT_REASONING_MAX_CHARS),
+            reasoning_limit: ReasoningLimit::MaxChars(SHORT_REASONING_MAX_CHARS),
             tools_mode: ToolsMode::Full,
-            shows_metadata: true,
-            shows_streaming_footer: true,
         },
         Self {
-            reasoning_limit: None,
-            tools_mode: ToolsMode::Full,
-            shows_metadata: true,
-            shows_streaming_footer: true,
-        },
-        Self {
-            reasoning_limit: Some(SHORT_REASONING_MAX_CHARS),
+            reasoning_limit: ReasoningLimit::MaxChars(SHORT_REASONING_MAX_CHARS),
             tools_mode: ToolsMode::Compact,
-            shows_metadata: true,
-            shows_streaming_footer: true,
         },
         Self {
-            reasoning_limit: None,
+            reasoning_limit: ReasoningLimit::MaxChars(600),
             tools_mode: ToolsMode::Compact,
-            shows_metadata: true,
-            shows_streaming_footer: true,
         },
         Self {
-            reasoning_limit: Some(SHORT_REASONING_MAX_CHARS),
-            tools_mode: ToolsMode::Hidden,
-            shows_metadata: true,
-            shows_streaming_footer: true,
+            reasoning_limit: ReasoningLimit::MaxChars(200),
+            tools_mode: ToolsMode::Compact,
         },
         Self {
-            reasoning_limit: None,
-            tools_mode: ToolsMode::Hidden,
-            shows_metadata: true,
-            shows_streaming_footer: true,
+            reasoning_limit: ReasoningLimit::MaxChars(200),
+            tools_mode: ToolsMode::Digest,
         },
         Self {
-            reasoning_limit: None,
-            tools_mode: ToolsMode::Hidden,
-            shows_metadata: false,
-            shows_streaming_footer: true,
+            reasoning_limit: ReasoningLimit::MaxChars(80),
+            tools_mode: ToolsMode::Digest,
         },
-        Self {
-            reasoning_limit: None,
-            tools_mode: ToolsMode::Hidden,
-            shows_metadata: false,
-            shows_streaming_footer: false,
-        },
+    ];
+
+    const ALL: [Self; 8] = [
+        Self::FULL,
+        Self::DEGRADED[0],
+        Self::DEGRADED[1],
+        Self::DEGRADED[2],
+        Self::DEGRADED[3],
+        Self::DEGRADED[4],
+        Self::DEGRADED[5],
+        Self::DEGRADED[6],
     ];
 }
 
@@ -274,7 +290,8 @@ impl CardPolicy {
 enum ToolsMode {
     Full,
     Compact,
-    Hidden,
+    /// Render every tool as one compact status line in the shared panel.
+    Digest,
 }
 
 fn build_elements(
@@ -365,14 +382,6 @@ fn build_elements(
         )));
     }
 
-    if !view.interactions.is_empty() {
-        let mut lines = vec![locale.t("lark.section.interactions", &[])];
-        for interaction in &view.interactions {
-            lines.push(render_interaction(interaction, locale));
-        }
-        elements.push(markdown(lines.join("\n")));
-    }
-
     if let Some(error) = &view.error {
         elements.push(markdown(format!(
             "{}\n{}",
@@ -385,16 +394,15 @@ fn build_elements(
         elements.push(notation(empty_state_text(view.status, locale)));
     }
 
-    let metadata_note = policy
-        .shows_metadata
-        .then_some(options.metadata_note.as_deref())
-        .flatten()
+    let metadata_note = options
+        .metadata_note
+        .as_deref()
         .map(str::trim)
         .filter(|note| !note.is_empty());
     let metadata_carries_status = markdown_mode && metadata_note.is_some();
 
     if view.status.is_active() {
-        if policy.shows_streaming_footer && !metadata_carries_status {
+        if !metadata_carries_status {
             elements.push(notation(streaming_state_text(view.status, locale)));
         }
     } else if view.status.is_terminal() && !metadata_carries_status {

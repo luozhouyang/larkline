@@ -113,6 +113,26 @@ pub trait TurnRepository: Send + Sync {
         Ok(None)
     }
 
+    /// Persist the live card deck binding (primary + continuation message ids)
+    /// for crash-recovery reuse and orphan retirement.
+    async fn save_card_binding(
+        &self,
+        id: &TurnId,
+        binding: &crate::model::durable::CardDeckBinding,
+    ) -> Result<(), RepositoryError> {
+        let _ = (id, binding);
+        Ok(())
+    }
+
+    /// Load a persisted card deck binding for one turn.
+    async fn card_binding(
+        &self,
+        id: &TurnId,
+    ) -> Result<Option<crate::model::durable::CardDeckBinding>, RepositoryError> {
+        let _ = id;
+        Ok(None)
+    }
+
     /// Update status and persist a structured reason when moving to Unknown.
     async fn update_status_with_reason(
         &self,

@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use super::cards::RefreshConversationCard;
+use super::deck::CardDeckSession;
 use super::*;
 
 /// Immutable run/session context shared by unified permission and question
@@ -30,10 +31,9 @@ pub(super) struct PermissionInteraction<'a> {
     pub profile: &'a ProfileConfig,
     pub cwd: &'a str,
     pub started: Instant,
-    pub streaming: &'a mut Option<Box<dyn PlatformStream>>,
-    pub conversation_message_id: Option<&'a str>,
+    pub deck: &'a mut CardDeckSession,
+    pub card_format: Option<CardFormat>,
     pub stop: Option<(&'a str, &'a str)>,
-    pub tracker: Option<&'a mut super::cards::StreamingAnswerTracker>,
 }
 
 fn effective_interaction_deadline(
@@ -61,10 +61,9 @@ impl CoreRuntime {
             profile,
             cwd,
             started,
-            streaming,
-            conversation_message_id,
+            deck,
+            card_format,
             stop,
-            tracker,
         } = interaction;
         let InteractionContext {
             scope,
@@ -232,20 +231,22 @@ impl CoreRuntime {
         let _ = self.transport.update_card_message(&message_id, &card).await;
         let _ = view.resolve_interaction(&request.id, outcome_status, Utc::now());
         watchdog.interaction_resolved(&request_id, tokio::time::Instant::now());
-        if let Some(format) = CardFormat::for_reply_mode(profile.message_reply())
+        if let Some(format) = card_format
+            && !deck.is_paused()
             && !view.status.is_terminal()
         {
             self.refresh_conversation_card(RefreshConversationCard {
                 scope,
-                streaming,
-                message_id: conversation_message_id,
+                chat_id,
+                source_message_id,
+                deck,
+                durable_run: Some(durable_run),
                 profile,
                 view,
                 format,
                 started,
                 stop,
                 content_only: false,
-                tracker,
             })
             .await;
         }

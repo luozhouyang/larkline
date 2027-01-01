@@ -33,6 +33,11 @@ impl PlatformError {
         )
     }
 
+    /// Whether the platform rejected the call due to rate limiting / QPS quota.
+    pub fn is_rate_limited(&self) -> bool {
+        matches!(self, Self::RateLimited(_))
+    }
+
     /// Errors indicating that a specific parent message or editable card target
     /// is gone, withdrawn, or past its edit window (safe to fall back to a
     /// fresh message instead of failing).

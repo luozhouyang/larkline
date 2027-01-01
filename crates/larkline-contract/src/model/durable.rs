@@ -165,6 +165,27 @@ pub struct TurnOrigin {
     pub reply_mode: String,
 }
 
+/// Persisted correlation between one durable turn and the live Feishu card
+/// messages created while that turn streamed.
+///
+/// Storing this mapping lets crash recovery reuse or retire pre-crash
+/// continuation cards instead of leaving orphaned streaming cards in chat.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardDeckBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub continuation_message_ids: Vec<String>,
+    #[serde(default)]
+    pub paused: bool,
+}
+
+impl CardDeckBinding {
+    pub fn is_empty(&self) -> bool {
+        self.primary_message_id.is_none() && self.continuation_message_ids.is_empty()
+    }
+}
+
 /// A turn row plus the provider/session metadata needed to check whether a
 /// recovered run is still alive.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -179,6 +200,9 @@ pub struct RecoverableTurn {
     /// terminal event, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_reply: Option<Value>,
+    /// Persisted primary and continuation card message ids for this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_binding: Option<CardDeckBinding>,
 }
 
 /// Persisted session aggregate used by session/agent-session repositories.

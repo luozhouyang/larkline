@@ -632,3 +632,71 @@ async fn prune_events_before_retains_all_critical_event_types() {
         );
     }
 }
+
+#[tokio::test]
+async fn card_deck_binding_persists_through_recoverable_turns_and_repairs_orphans() {
+    use larkline_contract::model::durable::{CardDeckBinding, TurnOrigin};
+    use larkline_contract::ports::durable::{
+        BeginTurnRequest, BeginTurnResult, DurableTransactionPort, TurnRepository,
+    };
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    let turn_id = TurnId::new("turn-card-bind");
+    let mut session = agent_session("agent-bind", AgentSessionStatus::Active);
+    session.session_id = SessionId::new("session-bind");
+    let created = store
+        .begin_turn_atomic(&BeginTurnRequest {
+            session_id: SessionId::new("session-bind"),
+            conversation_id: ConversationScopeId::new("oc_bind"),
+            workspace_id: WorkspaceId::new("ws_bind"),
+            agent_session: session,
+            turn_id: turn_id.clone(),
+            idempotency_key: "idem-card-bind".into(),
+            started_at: ts(100),
+            origin: Some(TurnOrigin {
+                profile_id: ProfileId::new("default"),
+                scope: "oc_bind".into(),
+                chat_id: "oc_bind".into(),
+                source_message_id: "om_src".into(),
+                reply_mode: "markdown".into(),
+            }),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(created, BeginTurnResult::Created(_)));
+
+    let binding = CardDeckBinding {
+        primary_message_id: Some("om_primary".into()),
+        continuation_message_ids: vec!["om_c1".into(), "om_c2".into()],
+        paused: false,
+    };
+    store.save_card_binding(&turn_id, &binding).await.unwrap();
+    assert_eq!(
+        store.card_binding(&turn_id).await.unwrap(),
+        Some(binding.clone())
+    );
+
+    let recoverable = store.list_recoverable().await.unwrap();
+    let found = recoverable
+        .iter()
+        .find(|item| item.turn.id == turn_id)
+        .expect("recoverable turn");
+    assert_eq!(found.card_binding, Some(binding));
+
+    // Insert an orphaned binding row and verify repair_integrity removes it.
+    let orphan_id = TurnId::new("turn-orphan-bind");
+    store
+        .save_card_binding(
+            &orphan_id,
+            &CardDeckBinding {
+                primary_message_id: Some("om_orphan".into()),
+                continuation_message_ids: vec![],
+                paused: false,
+            },
+        )
+        .await
+        .unwrap();
+    let report = store.repair_integrity_sync(false).unwrap();
+    assert!(report.orphan_rows_removed >= 1);
+    assert_eq!(store.card_binding(&orphan_id).await.unwrap(), None);
+}

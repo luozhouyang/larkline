@@ -11,6 +11,12 @@ use crate::model::view_model::{ConversationStatus, ConversationView};
 
 /// Card payload byte cap used by renderers and option defaults.
 pub const CARD_MAX_BYTES: usize = 30_000;
+/// Reserved byte budget for CardKit streaming config injected by
+/// `enable_streaming` (`streaming_mode: true` + `streaming_config`), so split
+/// cards never exceed [`CARD_MAX_BYTES`] once streaming is enabled.
+pub const STREAMING_CONFIG_OVERHEAD_BYTES: usize = 256;
+/// Effective byte cap for multi-card splitting before `enable_streaming`.
+pub const STREAMING_CARD_MAX_BYTES: usize = CARD_MAX_BYTES - STREAMING_CONFIG_OVERHEAD_BYTES;
 /// Sanity cap for one rendered answer block.
 pub const MAX_CARD_TEXT_CHARS: usize = 100_000;
 /// Form field/button name submitted by the `/new` wizard step 1.

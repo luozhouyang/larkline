@@ -6,6 +6,7 @@ pub mod chat_task;
 pub mod cot;
 pub mod durable;
 pub mod keepalive;
+pub mod outbox;
 pub mod pending;
 pub mod project;
 pub mod prompt;
@@ -19,9 +20,10 @@ pub use action::{CallbackError, CardActionEvent, PlatformRawEvent};
 pub use chat::CreatedChat;
 pub use chat_task::ChatTaskGroup;
 pub use durable::{
-    OutboxEntry, OutboxStatus, RecoverableTurn, RecoveryReport, SessionBundle, StoredEvent,
-    TurnOrigin, UnknownTurnReason,
+    CardDeckBinding, OutboxEntry, OutboxStatus, RecoverableTurn, RecoveryReport, SessionBundle,
+    StoredEvent, TurnOrigin, UnknownTurnReason,
 };
+pub use outbox::{OutboxEffect, OutboxReplyRoute};
 pub use pending::{LoadedPending, PendingLoadStats};
 pub use project::ProjectEntry;
 pub use prompt::{PromptContext, PromptMention};

@@ -4,10 +4,13 @@
 //! media, the event consumer). The bridge only wraps it so the rest of the
 //! codebase depends on one small surface instead of the whole crate.
 
+use std::sync::Arc;
+
 use lark_channel::lark_openapi::{OpenApiClient, ReqwestOpenApiTransport};
 use lark_channel::message::{MessageContent, MessageId, MessageSender, Recipient};
 use lark_channel::{Card, ChannelConfig, Domain, MediaDownloader};
 
+use crate::rate_limit::LarkRateLimiter;
 use crate::rest::RestClient;
 
 pub type LarkResult<T> = lark_channel::Result<T>;
@@ -19,6 +22,7 @@ pub struct Channel {
     openapi: OpenApiClient<ReqwestOpenApiTransport>,
     sender: MessageSender<ReqwestOpenApiTransport>,
     rest: RestClient,
+    rate_limiter: Arc<LarkRateLimiter>,
 }
 
 impl std::fmt::Debug for Channel {
@@ -44,12 +48,23 @@ impl Channel {
         let openapi = OpenApiClient::new(config.clone(), ReqwestOpenApiTransport::new());
         let sender = MessageSender::new(openapi.clone());
         let rest = RestClient::new(tenant, &config.app_id, &config.app_secret);
+        let rate_limiter = Arc::new(LarkRateLimiter::default());
         Self {
             config,
             openapi,
             sender,
             rest,
+            rate_limiter,
         }
+    }
+
+    pub fn with_rate_limiter(mut self, rate_limiter: Arc<LarkRateLimiter>) -> Self {
+        self.rate_limiter = rate_limiter;
+        self
+    }
+
+    pub fn rate_limiter(&self) -> &Arc<LarkRateLimiter> {
+        &self.rate_limiter
     }
 
     pub fn app_id(&self) -> &str {

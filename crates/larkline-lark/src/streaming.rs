@@ -25,6 +25,29 @@ use lark_channel::{Card, CardId, CardSettings, CardStreamingConfig, Error};
 use serde_json::{Map, Value};
 
 use crate::client::{Channel, LarkResult};
+use crate::rate_limit::RateLimitPriority;
+
+/// Returns true when Feishu rejected a request due to rate limiting / QPS quota.
+///
+/// Streaming cards treat rate limits as a soft cooldown rather than fatal card
+/// death so the live CardKit entity survives temporary bursts.
+pub(crate) fn is_rate_limit_error(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::HttpStatus { status: 429 }
+            | Error::Api {
+                code: 99991400 | 11232,
+                ..
+            }
+    )
+}
+
+fn local_rate_limit_error(wait: Duration) -> Error {
+    Error::Api {
+        code: 99991400,
+        message: format!("local rate limit cooldown ({}ms)", wait.as_millis().max(1)),
+    }
+}
 
 /// Feishu force-finalizes a streaming card about ten minutes after creation;
 /// updates after that point are silently discarded. Stop well before the
@@ -459,6 +482,13 @@ impl StreamingCard {
     /// `is_live` false; from then on the caller owns the card through
     /// message-level updates.
     pub async fn set_content(&mut self, content: &str) -> LarkResult<bool> {
+        if let Err(wait) = self
+            .channel
+            .rate_limiter()
+            .try_acquire(RateLimitPriority::Low, self.card_id.as_str())
+        {
+            return Err(local_rate_limit_error(wait));
+        }
         let now = Instant::now();
         match self.state.plan_content(content, now) {
             UpdatePlan::Send { sequence } => {
@@ -474,8 +504,26 @@ impl StreamingCard {
                     .await;
                 match result {
                     Ok(()) => {
+                        self.channel
+                            .rate_limiter()
+                            .record_success(self.card_id.as_str());
                         self.state.record_written(content);
                         Ok(true)
+                    }
+                    Err(error) if is_rate_limit_error(&error) => {
+                        let cooldown = self
+                            .channel
+                            .rate_limiter()
+                            .record_rate_limited(self.card_id.as_str(), None);
+                        tracing::warn!(
+                            error = %error,
+                            card_id = self.card_id.as_str(),
+                            message_id = self.message_id.0.as_str(),
+                            sequence,
+                            cooldown_ms = cooldown.as_millis(),
+                            "streaming card element update rate limited; keeping stream live"
+                        );
+                        Err(error)
                     }
                     Err(error) => {
                         self.state.mark_failed();
@@ -519,6 +567,13 @@ impl StreamingCard {
     /// every in-window call is sent. The last streamed element content is
     /// forgotten after a successful write.
     pub async fn set_card(&mut self, card: &Card) -> LarkResult<bool> {
+        if let Err(wait) = self
+            .channel
+            .rate_limiter()
+            .try_acquire(RateLimitPriority::Low, self.card_id.as_str())
+        {
+            return Err(local_rate_limit_error(wait));
+        }
         let now = Instant::now();
         match self.state.plan_card(now) {
             UpdatePlan::Send { sequence } => {
@@ -529,8 +584,26 @@ impl StreamingCard {
                     .await;
                 match result {
                     Ok(()) => {
+                        self.channel
+                            .rate_limiter()
+                            .record_success(self.card_id.as_str());
                         self.state.record_card_written();
                         Ok(true)
+                    }
+                    Err(error) if is_rate_limit_error(&error) => {
+                        let cooldown = self
+                            .channel
+                            .rate_limiter()
+                            .record_rate_limited(self.card_id.as_str(), None);
+                        tracing::warn!(
+                            error = %error,
+                            card_id = self.card_id.as_str(),
+                            message_id = self.message_id.0.as_str(),
+                            sequence,
+                            cooldown_ms = cooldown.as_millis(),
+                            "streaming card entity update rate limited; keeping stream live"
+                        );
+                        Err(error)
                     }
                     Err(error) => {
                         self.state.mark_failed();
@@ -636,9 +709,12 @@ impl StreamingCard {
     async fn disable_streaming(&mut self, content: &str) {
         self.streaming_disabled = true;
         let sequence = self.state.next_sequence();
-        let settings = CardSettings::new()
-            .streaming_mode(false)
-            .summary(summarize(content));
+        let mut settings = CardSettings::new().streaming_mode(false);
+        // Preserve the existing card summary when closing without final body
+        // text (e.g. paused snapshot or before outbox final card update).
+        if !content.is_empty() {
+            settings = settings.summary(summarize(content));
+        }
         if let Err(error) = self
             .channel
             .openapi()
